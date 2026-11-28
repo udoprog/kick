@@ -521,6 +521,44 @@ fn skip_header(lines: &mut Peekable<Lines<'_>>, wordmark: bool) {
     }
 }
 
+/// Replace the generated header at the start of `source_lines` with the
+/// wordmark and badges, separated from the body by a blank line.
+fn write_header(
+    lib_rs: &mut File,
+    source_lines: &mut Peekable<Lines<'_>>,
+    wordmark: Option<&WordmarkParams>,
+    badges: &[BadgeParams],
+) {
+    skip_header(source_lines, wordmark.is_some());
+
+    let has_badges = badges.iter().any(|b| b.markdown.is_some());
+
+    if let Some(wordmark) = wordmark {
+        lib_rs.line(format_args!("//! {}", wordmark.markdown));
+
+        if has_badges {
+            lib_rs.line("//!");
+        }
+    }
+
+    for badge in badges {
+        if let Some(markdown) = &badge.markdown {
+            lib_rs.line(format_args!("//! {markdown}"));
+        }
+    }
+
+    let has_header = wordmark.is_some() || has_badges;
+
+    let body_follows = source_lines
+        .peek()
+        .and_then(|line| line.as_rust_comment())
+        .is_some_and(|line| !line.trim().is_empty());
+
+    if has_header && body_follows {
+        lib_rs.line("//!");
+    }
+}
+
 #[derive(Serialize)]
 struct WordmarkParams {
     html: String,
@@ -620,23 +658,7 @@ fn process_lib_rs(
         comments
     } else {
         let mut comments = File::new();
-        let has_wordmark = wordmark.is_some();
-
-        skip_header(&mut source_lines, has_wordmark);
-
-        if let Some(wordmark) = wordmark {
-            lib_rs.line(format_args!("//! {}", wordmark.markdown));
-
-            if badges.iter().any(|b| b.markdown.is_some()) {
-                lib_rs.line("//!");
-            }
-        }
-
-        for badge in badges {
-            if let Some(markdown) = &badge.markdown {
-                lib_rs.line(format_args!("//! {markdown}"));
-            }
-        }
+        write_header(&mut lib_rs, &mut source_lines, wordmark, badges);
 
         for line in source_lines {
             lib_rs.line(line.as_ref().trim_end());
@@ -1071,6 +1093,63 @@ mod tests {
     fn skips_wordmark_and_duplicated_badges() {
         let source = format!("{BADGE}\n{WORDMARK}\n//!\n{BADGE}\n//!\n//! Body.\n");
         assert_eq!(rest(&source, true), "//!\n//! Body.\n");
+    }
+
+    fn header(source: &str, wordmark: bool) -> String {
+        let file = File::from_string(source.to_owned());
+        let mut lines = file.lines().peekable();
+        let mut out = File::new();
+
+        let wordmark = wordmark.then(|| WordmarkParams {
+            html: String::new(),
+            markdown: WORDMARK.trim_start_matches("//! ").to_owned(),
+        });
+
+        let badges = [BadgeParams {
+            html: None,
+            markdown: Some(BADGE.trim_start_matches("//! ").to_owned()),
+        }];
+
+        write_header(&mut out, &mut lines, wordmark.as_ref(), &badges);
+
+        for line in lines {
+            out.line(line.as_ref());
+        }
+
+        out.ensure_trailing_newline();
+        out.as_str().to_owned()
+    }
+
+    #[test]
+    fn header_separates_body_without_existing_badges() {
+        assert_eq!(
+            header("//! Body.\n", false),
+            format!("{BADGE}\n//!\n//! Body.\n")
+        );
+    }
+
+    #[test]
+    fn header_keeps_single_separator() {
+        assert_eq!(
+            header(&format!("{BADGE}\n//!\n//! Body.\n"), false),
+            format!("{BADGE}\n//!\n//! Body.\n")
+        );
+    }
+
+    #[test]
+    fn header_separates_wordmark_and_badges_from_body() {
+        assert_eq!(
+            header("//! Body.\n", true),
+            format!("{WORDMARK}\n//!\n{BADGE}\n//!\n//! Body.\n")
+        );
+    }
+
+    #[test]
+    fn header_no_separator_before_code() {
+        assert_eq!(
+            header("use std::fs;\n", false),
+            format!("{BADGE}\nuse std::fs;\n")
+        );
     }
 
     struct MapSources(&'static [(&'static str, &'static str)]);
