@@ -89,6 +89,75 @@ pub(super) fn find(
     library(root, name)
 }
 
+/// A dependency declared in the manifest of a package in the registry cache.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Requirement {
+    /// The name the dependency is known by in the package.
+    pub(super) key: String,
+    /// The package depended on.
+    pub(super) package: String,
+    /// The version requirement, if any.
+    pub(super) version: Option<String>,
+}
+
+/// The normal dependencies of the package unpacked in `root`, including
+/// optional and target-specific ones, but not dev or build dependencies.
+/// Manifests in the registry cache are normalized, so they only name registry
+/// dependencies.
+pub(super) fn dependencies(root: &Path) -> Result<Vec<Requirement>> {
+    let path = root.join("Cargo.toml");
+
+    let input = match fs::read_to_string(&path) {
+        Ok(input) => input,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| anyhow!("Reading {}", path.display())),
+    };
+
+    let manifest: toml::Table =
+        toml::from_str(&input).with_context(|| anyhow!("Parsing {}", path.display()))?;
+
+    let mut tables = Vec::new();
+    tables.extend(manifest.get("dependencies").and_then(|d| d.as_table()));
+
+    if let Some(targets) = manifest.get("target").and_then(|t| t.as_table()) {
+        for target in targets.values() {
+            tables.extend(target.get("dependencies").and_then(|d| d.as_table()));
+        }
+    }
+
+    let mut requirements = Vec::<Requirement>::new();
+
+    for table in tables {
+        for (key, value) in table {
+            let (package, version) = match value {
+                toml::Value::String(version) => (key.as_str(), Some(version.as_str())),
+                toml::Value::Table(table) => {
+                    if table.contains_key("path") || table.contains_key("git") {
+                        continue;
+                    }
+
+                    let package = table.get("package").and_then(|p| p.as_str()).unwrap_or(key);
+
+                    (package, table.get("version").and_then(|v| v.as_str()))
+                }
+                _ => continue,
+            };
+
+            if requirements.iter().any(|r| r.key == *key) {
+                continue;
+            }
+
+            requirements.push(Requirement {
+                key: key.clone(),
+                package: package.to_owned(),
+                version: version.map(str::to_owned),
+            });
+        }
+    }
+
+    Ok(requirements)
+}
+
 /// The library target of the package unpacked in `root`.
 fn library(root: &Path, name: &str) -> Result<Option<Source>> {
     let path = root.join("Cargo.toml");
@@ -170,6 +239,64 @@ mod tests {
         let req = VersionReq::parse("3").unwrap();
         assert_eq!(find(home, "serde", Some(&req), &[]).unwrap(), None);
         assert_eq!(find(home, "missing", None, &[]).unwrap(), None);
+    }
+
+    #[test]
+    fn reads_dependencies() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+
+        package(
+            home,
+            "a",
+            "facade-1.0.0",
+            r#"
+[package]
+name = "facade"
+
+[dependencies]
+facade-core = { version = "=1.0.0", default-features = false }
+plain = "0.2"
+renamed = { package = "other-name", version = "1" }
+local = { path = "../local" }
+
+[dependencies.facade_derive]
+version = "1"
+optional = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+plain = "0.3"
+
+[dev-dependencies]
+dev-only = "1"
+
+[build-dependencies]
+build-only = "1"
+"#,
+            Some("src/lib.rs"),
+        );
+
+        let root = home.join("registry/src/a/facade-1.0.0");
+
+        let requirement = |key: &str, package: &str, version: &str| Requirement {
+            key: key.to_owned(),
+            package: package.to_owned(),
+            version: Some(version.to_owned()),
+        };
+
+        assert_eq!(
+            dependencies(&root).unwrap(),
+            [
+                requirement("facade-core", "facade-core", "=1.0.0"),
+                requirement("plain", "plain", "0.2"),
+                requirement("renamed", "other-name", "1"),
+                requirement("facade_derive", "facade_derive", "1"),
+                requirement("libc", "libc", "0.2"),
+            ]
+        );
+
+        assert_eq!(dependencies(&home.join("missing")).unwrap(), []);
     }
 
     #[test]

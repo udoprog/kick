@@ -28,6 +28,8 @@ pub(super) enum Syntax {
     Attribute,
     Visibility,
     Name,
+    /// The name of the macro a macro invocation invokes.
+    MacroName,
     /// A balanced token tree which is not looked into.
     Group,
     /// The items of an inline module, an impl block or a trait.
@@ -53,8 +55,8 @@ pub(super) enum Syntax {
     MacroRules,
     Use,
     ExternCrate,
-    /// An item-position macro invocation with a `{ .. }` body, whose body is
-    /// parsed as items.
+    /// An item-position macro invocation, whose `{ .. }` body is parsed as
+    /// items.
     MacroCall,
     /// Anything else, such as macro invocations.
     Other,
@@ -425,6 +427,20 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// Skip the rest of a balanced token tree, up to and including the
+    /// delimiter which closes it.
+    fn skip_to_close(&mut self) -> Result<()> {
+        while let Some(syntax) = self.peek() {
+            match syntax {
+                syntax if is_open(syntax) => self.group()?,
+                syntax if is_close(syntax) => return self.bump(),
+                _ => self.bump()?,
+            }
+        }
+
+        Ok(())
+    }
+
     /// Skip to the end of an item which ends with a `;`.
     fn skip_to_semi(&mut self) -> Result<()> {
         while let Some(syntax) = self.peek() {
@@ -578,8 +594,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// The number of tokens of the path and `!` of a macro invocation with
-    /// a `{ .. }` body, such as `path::name! { .. }`.
+    /// The number of tokens of the path and `!` of a macro invocation, such
+    /// as `path::name! { .. }` or `name!();`.
     fn macro_call(&self) -> Option<usize> {
         let mut n = 0usize;
 
@@ -595,7 +611,7 @@ impl<'a> Parser<'a> {
 
             let bang = n.checked_add(1)?;
 
-            if self.nth_is(bang, "!") && self.nth(bang.checked_add(1)?)?.syntax == OpenBrace {
+            if self.nth_is(bang, "!") && is_open(self.nth(bang.checked_add(1)?)?.syntax) {
                 return bang.checked_add(1);
             }
 
@@ -672,7 +688,21 @@ impl<'a> Parser<'a> {
                 self.bump()?;
                 self.name()?;
 
-                if self.peek().is_some_and(is_open) {
+                if self.peek() == Some(OpenBrace)
+                    && self.nth(1).is_some_and(|t| t.syntax == OpenParen)
+                    && self.nth(2).is_some_and(|t| t.syntax == CloseParen)
+                    && self.nth_is(3, "=>")
+                    && self.nth(4).is_some_and(|t| t.syntax == OpenBrace)
+                {
+                    // A first rule which takes no arguments, whose expansion
+                    // is parsed as items for invocations such as `name!();`.
+                    for _ in 0..4 {
+                        self.bump()?;
+                    }
+
+                    self.block(depth)?;
+                    self.skip_to_close()?;
+                } else if self.peek().is_some_and(is_open) {
                     self.group()?;
                 }
 
@@ -686,9 +716,18 @@ impl<'a> Parser<'a> {
             }
             ExternCrate => self.skip_to_semi()?,
             MacroCall => {
-                for _ in 0..self.macro_call().unwrap_or_default() {
+                // The path up to its last segment, which names the macro.
+                for _ in 0..self.macro_call().unwrap_or_default().saturating_sub(2) {
                     self.bump()?;
                 }
+
+                if self.peek() == Some(Ident) {
+                    self.open(MacroName)?;
+                    self.bump()?;
+                    self.tree.close()?;
+                }
+
+                self.bump()?;
 
                 if self.peek() == Some(OpenBrace) {
                     self.block(depth)?;
@@ -1006,6 +1045,18 @@ impl File {
         Some(scope)
     }
 
+    /// The items the `macro_rules!` macro `name` declared at the root of the
+    /// file expands to when invoked without arguments.
+    pub(super) fn macro_expansion(&self, name: &str) -> Option<Scope<'_>> {
+        let node = self
+            .root()?
+            .items()
+            .filter(|item| item.kind() == MacroRules && item.name() == Some(name))
+            .find_map(|item| item.child(Block))?;
+
+        Some(Scope { file: self, node })
+    }
+
     /// The impl blocks for the type named `ty` anywhere in the file.
     fn impls(&self, ty: &str) -> impl Iterator<Item = Item<'_>> {
         self.tree
@@ -1055,14 +1106,19 @@ pub(super) struct Scope<'a> {
 
 impl<'a> Scope<'a> {
     /// The items of the module, including those inside the bodies of
-    /// item-position macro invocations.
+    /// item-position macro invocations, and those a macro invocation without
+    /// arguments such as `name!();` expands to when `name` is a `macro_rules!`
+    /// in the file whose first rule takes no arguments. Other invocations
+    /// without arguments are items of their own.
     pub(super) fn items(self) -> impl Iterator<Item = Item<'a>> {
         let file = self.file;
-        let mut stack = vec![self.node.children()];
+        // The bodies being looked into, with the name of the macro each is
+        // the expansion of.
+        let mut stack = vec![(self.node.children(), None)];
 
         std::iter::from_fn(move || {
             loop {
-                let children = stack.last_mut()?;
+                let (children, _) = stack.last_mut()?;
 
                 let Some(e) = children.next() else {
                     stack.pop();
@@ -1077,9 +1133,40 @@ impl<'a> Scope<'a> {
                     Group => {}
                     MacroCall => {
                         let item = Item { file, node };
+                        let block = item.child(Block);
 
-                        if let Some(block) = item.child(Block) {
-                            stack.push(block.children());
+                        // Arguments in parentheses or brackets are a group.
+                        let empty = block
+                            .is_none_or(|b| b.children().all(|e| e.into_node().is_none()))
+                            && item.child(Group).is_none_or(|g| {
+                                let text = file.text(g);
+                                text.get(1..text.len().saturating_sub(1))
+                                    .is_none_or(|inner| inner.trim().is_empty())
+                            });
+
+                        if !empty {
+                            if let Some(block) = block {
+                                stack.push((block.children(), None));
+                            }
+
+                            continue;
+                        }
+
+                        let Some(name) = item.macro_name() else {
+                            continue;
+                        };
+
+                        match macro_expansion(file, node, name) {
+                            // A macro which invokes itself is expanded once.
+                            Some(body) => {
+                                if !stack.iter().any(|(_, n)| *n == Some(name)) {
+                                    stack.push((body.children(), Some(name)));
+                                }
+                            }
+                            // A macro defined elsewhere, such as in a
+                            // `#[macro_use]` module, is for the caller to
+                            // expand.
+                            None => return Some(item),
                         }
                     }
                     _ => return Some(Item { file, node }),
@@ -1145,6 +1232,18 @@ pub(super) enum Member {
     Type,
     Variant,
     Field,
+}
+
+/// The expansion of an argument-less invocation of the `macro_rules!` macro
+/// `name` at `node`, found in the modules of the file which enclose it.
+fn macro_expansion<'a>(file: &'a File, node: N<'a>, name: &str) -> Option<N<'a>> {
+    node.ancestors()
+        .filter(|n| matches!(n.value(), Root | Block))
+        .flat_map(|n| n.children().filter_map(|e| e.into_node()))
+        .filter(|&node| node.value() == MacroRules)
+        .map(|node| Item { file, node })
+        .filter(|item| item.name() == Some(name))
+        .find_map(|item| item.child(Block))
 }
 
 /// The kind of procedural macro a function defines.
@@ -1251,6 +1350,15 @@ impl<'a> Item<'a> {
                 .and_then(|a| a.strip_prefix('('))
                 .is_some_and(|args| args.split([',', ')']).any(|arg| arg.trim() == "no_inline"))
         })
+    }
+
+    /// The name of the macro a macro invocation invokes.
+    pub(super) fn macro_name(self) -> Option<&'a str> {
+        Some(strip_raw(self.file.text(self.child(MacroName)?)))
+    }
+
+    pub(super) fn is_macro_use(self) -> bool {
+        self.attribute("macro_use").is_some()
     }
 
     pub(super) fn is_macro_export(self) -> bool {

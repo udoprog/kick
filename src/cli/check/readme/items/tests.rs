@@ -429,3 +429,68 @@ impl F { pub fn method(&self) {} }
     assert_eq!(root.members("F", "field"), [Member::Field]);
     assert_eq!(root.members("F", "method"), [Member::Method]);
 }
+
+#[test]
+fn expands_macros_without_arguments() {
+    let file = file(
+        "
+macro_rules! root {
+    () => {
+        pub struct Expanded;
+        pub use crate::a::B;
+        mod inner { pub fn f() {} }
+    };
+    ($x:ident) => { pub struct Other; };
+}
+macro_rules! with_args { ($x:ident) => { pub struct NotExpanded; } }
+macro_rules! recursive { () => { recursive!(); pub struct Once; } }
+root!();
+with_args!(x);
+recursive! {}
+elsewhere!();
+pub mod m { root! {} }
+",
+    );
+
+    let root = file.scope::<&str>(&[]).unwrap();
+
+    assert_eq!(
+        names(root),
+        [
+            (MacroRules, "root".to_owned(), false),
+            (MacroRules, "with_args".to_owned(), false),
+            (MacroRules, "recursive".to_owned(), false),
+            (Struct, "Expanded".to_owned(), true),
+            (Mod, "inner".to_owned(), false),
+            (Struct, "Once".to_owned(), true),
+            (Mod, "m".to_owned(), true),
+        ]
+    );
+
+    // Invocations of macros defined elsewhere are items of their own.
+    let calls = root
+        .items()
+        .filter(|item| item.kind() == MacroCall)
+        .filter_map(|item| item.macro_name())
+        .collect::<Vec<_>>();
+
+    assert_eq!(calls, ["elsewhere"]);
+    assert!(root.items().any(|item| item.kind() == Use));
+
+    assert_eq!(
+        names(file.scope(&["inner"]).unwrap()),
+        [(Fn, "f".to_owned(), true)]
+    );
+
+    assert_eq!(
+        names(file.scope(&["m"]).unwrap())[0],
+        (Struct, "Expanded".to_owned(), true)
+    );
+
+    assert_eq!(
+        names(file.macro_expansion("root").unwrap())[0],
+        (Struct, "Expanded".to_owned(), true)
+    );
+    assert!(file.macro_expansion("with_args").is_none());
+    assert!(file.macro_expansion("missing").is_none());
+}

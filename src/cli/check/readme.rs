@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::iter::Peekable;
 use std::ops::Range;
 use std::path::Path;
@@ -35,6 +36,8 @@ struct Readme<'a, 'outer> {
     entry: &'a RelativePath,
     params: &'a RepoParams<'a>,
     urls: &'outer mut Urls,
+    crates: &'a Crates,
+    manifest: &'a Manifest,
     docs: links::DocsRs<'a>,
     do_readme: bool,
     do_lib: bool,
@@ -93,6 +96,8 @@ pub(crate) fn build(
         entry: &entry,
         params,
         urls,
+        crates,
+        manifest,
         docs,
         do_readme,
         do_lib,
@@ -120,7 +125,8 @@ fn lib_ident(manifest: &Manifest) -> Option<String> {
 
 /// The dependencies of a package whose sources are available: workspace
 /// members, `path` dependencies, and registry dependencies unpacked in the
-/// cargo registry cache. The dependencies of dependencies are not included.
+/// cargo registry cache. The dependencies of dependencies are read by
+/// [`CtxtSources`] when a re-export leads into them.
 fn dependency_crates(
     cx: &Ctxt<'_>,
     crates: &Crates,
@@ -169,7 +175,7 @@ fn dependency_crates(
                 }),
             };
 
-            let (crate_name, root, entry) = match member {
+            let (crate_name, root, entry, path) = match member {
                 Some(member) => {
                     let Some(crate_name) = lib_ident(member) else {
                         continue;
@@ -182,7 +188,7 @@ fn dependency_crates(
                         continue;
                     };
 
-                    (crate_name, None, entry)
+                    (crate_name, None, entry, Some(member.path().to_owned()))
                 }
                 None => {
                     let lock = match &mut lock {
@@ -194,7 +200,7 @@ fn dependency_crates(
                         continue;
                     };
 
-                    (source.crate_name, Some(source.root), source.entry)
+                    (source.crate_name, Some(source.root), source.entry, None)
                 }
             };
 
@@ -215,6 +221,7 @@ fn dependency_crates(
                 crate_name,
                 root,
                 entry,
+                manifest: path,
             });
         }
     }
@@ -679,14 +686,93 @@ fn visit_url(
     Ok(())
 }
 
-struct CtxtSources<'a, 'cx>(&'a Ctxt<'cx>);
+struct CtxtSources<'a, 'cx> {
+    cx: &'a Ctxt<'cx>,
+    crates: &'a Crates,
+    /// The manifest of the documented package, whose `Cargo.lock` decides the
+    /// versions of registry packages.
+    manifest: &'a Manifest,
+    lock: RefCell<Option<Vec<LockedPackage>>>,
+}
+
+impl CtxtSources<'_, '_> {
+    /// The dependencies of a registry package unpacked in `root`.
+    fn registry_dependencies(&self, root: &Path) -> Result<Vec<links::Dep>> {
+        let requirements = registry::dependencies(root)?;
+
+        if requirements.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut lock = self.lock.borrow_mut();
+
+        let lock = match &mut *lock {
+            Some(lock) => lock,
+            None => lock.insert(read_lock(self.cx, self.manifest)?),
+        };
+
+        let mut deps = Vec::new();
+
+        for requirement in requirements {
+            let Some(source) =
+                registry_source(lock, &requirement.package, requirement.version.as_deref())?
+            else {
+                continue;
+            };
+
+            let ident = if requirement.key != requirement.package {
+                requirement.key.replace('-', "_")
+            } else {
+                source.crate_name.clone()
+            };
+
+            deps.push(links::Dep {
+                ident,
+                package: requirement.package,
+                crate_name: source.crate_name,
+                root: Some(source.root),
+                entry: source.entry,
+                manifest: None,
+            });
+        }
+
+        Ok(deps)
+    }
+}
 
 impl links::Sources for CtxtSources<'_, '_> {
     fn read(&self, root: Option<&Path>, path: &RelativePath) -> Result<Option<String>> {
         match root {
-            Some(root) => self.0.read_path_to_string(&path.to_path(root)),
-            None => self.0.read_path_to_string(&self.0.to_path(path)),
+            Some(root) => self.cx.read_path_to_string(&path.to_path(root)),
+            None => self.cx.read_path_to_string(&self.cx.to_path(path)),
         }
+    }
+
+    fn dependencies(&self, dep: &links::Dep) -> Result<Vec<links::Dep>> {
+        if let Some(root) = &dep.root {
+            return self.registry_dependencies(root);
+        }
+
+        let Some(path) = &dep.manifest else {
+            return Ok(Vec::new());
+        };
+
+        let opened;
+
+        let member = match self.crates.manifests().find(|m| m.path() == path) {
+            Some(member) => member,
+            None => {
+                opened = cargo::open(self.cx, path)?;
+
+                let Some(opened) = &opened else {
+                    return Ok(Vec::new());
+                };
+
+                opened
+            }
+        };
+
+        dependency_crates(self.cx, self.crates, member)
     }
 }
 
@@ -697,7 +783,14 @@ fn rewrite_links(
     source: &File,
     comments: &File,
 ) -> Result<File> {
-    let errors = match links::rewrite(comments.as_str(), &rm.docs, &CtxtSources(cx)) {
+    let sources = CtxtSources {
+        cx,
+        crates: rm.crates,
+        manifest: rm.manifest,
+        lock: RefCell::new(None),
+    };
+
+    let errors = match links::rewrite(comments.as_str(), &rm.docs, &sources) {
         Ok(rewritten) => return Ok(File::from_string(rewritten)),
         Err(errors) => errors,
     };
@@ -892,6 +985,10 @@ mod tests {
                 .iter()
                 .find(|(p, _)| *p == path)
                 .map(|(_, s)| (*s).to_owned()))
+        }
+
+        fn dependencies(&self, _: &links::Dep) -> Result<Vec<links::Dep>> {
+            Ok(Vec::new())
         }
     }
 
@@ -1882,6 +1979,7 @@ macro_rules! test { () => {} }
             ("derive@Key", "derive.Key.html"),
             ("trait@Key", "trait.Key.html"),
             ("type@Key", "trait.Key.html"),
+            ("Key", "trait.Key.html"),
             ("test!", "macro.test.html"),
         ] {
             assert_eq!(
@@ -1892,7 +1990,6 @@ macro_rules! test { () => {} }
         }
 
         for (input, reason) in [
-            ("[`Key`]", "`Key` is ambiguous"),
             ("[`macro@test`]", "`test` is ambiguous"),
             ("[`derive@Hidden`]", "no matching public item `Hidden`"),
             ("[`derive@quote`]", "no matching public item `quote`"),
@@ -1979,6 +2076,7 @@ macro_rules! rules { () => {} }
                     crate_name: "my_crate_macros".to_owned(),
                     root: None,
                     entry: "my-crate-macros/src/lib.rs".into(),
+                    manifest: None,
                 },
                 links::Dep {
                     ident: "renamed".to_owned(),
@@ -1986,6 +2084,7 @@ macro_rules! rules { () => {} }
                     crate_name: "renamed_package".to_owned(),
                     root: None,
                     entry: "renamed/src/lib.rs".into(),
+                    manifest: None,
                 },
             ],
             ..docs(true)
@@ -2005,6 +2104,7 @@ macro_rules! rules { () => {} }
             ("macro@quote#imports", "macro.quote.html#imports"),
             ("derive@Key", "derive.Key.html"),
             ("trait@Key", "trait.Key.html"),
+            ("Key", "trait.Key.html"),
             ("sub", "sub/index.html"),
             ("sub::Deep", "sub/struct.Deep.html"),
             ("sub::Deep::go", "sub/struct.Deep.html#method.go"),
@@ -2028,7 +2128,6 @@ macro_rules! rules { () => {} }
         }
 
         for (input, reason) in [
-            ("[`Key`]", "`Key` is ambiguous"),
             ("[`Missing`]", "no matching public item `Missing`"),
             ("[`Foreign`]", "no matching public item `Foreign`"),
             (
@@ -2108,6 +2207,7 @@ macro_rules! forward { () => {} }
                     crate_name: "serde".to_owned(),
                     root: Some("/registry/serde-1.0.0".into()),
                     entry: "src/lib.rs".into(),
+                    manifest: None,
                 },
                 links::Dep {
                     ident: "json".to_owned(),
@@ -2115,6 +2215,7 @@ macro_rules! forward { () => {} }
                     crate_name: "serde_json".to_owned(),
                     root: Some("/registry/serde_json-1.0.0".into()),
                     entry: "src/lib.rs".into(),
+                    manifest: None,
                 },
             ],
             ..docs(true)
@@ -2192,6 +2293,186 @@ macro_rules! forward { () => {} }
             ("[`missing::forward!`]", "no dependency `missing`"),
         ] {
             let errors = match links::rewrite(&format!("{input}\n"), &registry_docs(), &REGISTRY) {
+                Ok(output) => panic!("{input}: expected error, got {output}"),
+                Err(errors) => errors.into_iter().map(|e| e.reason).collect::<Vec<_>>(),
+            };
+
+            assert_eq!(errors.len(), 1, "{input}: {errors:?}");
+            assert!(errors[0].contains(reason), "{input}: {errors:?}");
+        }
+    }
+
+    /// Sources whose registry packages under `/registry` depend on others.
+    struct DepSources {
+        files: MapSources,
+        /// The dependencies of each package, by the name it uses for them.
+        deps: &'static [(&'static str, &'static [(&'static str, &'static str)])],
+    }
+
+    impl links::Sources for DepSources {
+        fn read(&self, root: Option<&Path>, path: &RelativePath) -> Result<Option<String>> {
+            self.files.read(root, path)
+        }
+
+        fn dependencies(&self, dep: &links::Dep) -> Result<Vec<links::Dep>> {
+            let Some((_, deps)) = self.deps.iter().find(|(p, _)| *p == dep.package) else {
+                return Ok(Vec::new());
+            };
+
+            Ok(deps
+                .iter()
+                .map(|(ident, package)| links::Dep {
+                    ident: (*ident).to_owned(),
+                    package: (*package).to_owned(),
+                    crate_name: package.replace('-', "_"),
+                    root: Some(format!("/registry/{package}").into()),
+                    entry: "src/lib.rs".into(),
+                    manifest: None,
+                })
+                .collect())
+        }
+    }
+
+    const FACADE: DepSources = DepSources {
+        files: MapSources(&[
+            (
+                "my-crate/src/lib.rs",
+                "pub use facade::Serialize as Reexported;\n",
+            ),
+            (
+                "/registry/facade/src/lib.rs",
+                r#"
+#[macro_use]
+mod root;
+crate_root!();
+pub use facade_derive::{Serialize, Deserialize, main};
+pub use facade_core::*;
+#[doc(no_inline)]
+pub use facade_core::Error;
+pub use renamed_core::Other;
+"#,
+            ),
+            (
+                "/registry/facade/src/root.rs",
+                r#"
+macro_rules! crate_root {
+    () => {
+        pub use facade_core::{de, forward, Serialize};
+    };
+}
+"#,
+            ),
+            (
+                "/registry/facade-core/src/lib.rs",
+                r#"
+pub trait Serialize { fn serialize(&self); }
+pub trait Deserialize {}
+pub trait Error {}
+pub struct Other;
+pub mod de { pub trait DeserializeOwned {} }
+pub use deeper::Deep;
+#[macro_export]
+macro_rules! forward { () => {} }
+"#,
+            ),
+            (
+                "/registry/facade-derive/src/lib.rs",
+                r#"
+#[proc_macro_derive(Serialize)]
+pub fn derive_serialize(input: TokenStream) -> TokenStream { input }
+#[proc_macro_derive(Deserialize)]
+pub fn derive_deserialize(input: TokenStream) -> TokenStream { input }
+#[proc_macro_attribute]
+pub fn main(args: TokenStream, input: TokenStream) -> TokenStream { input }
+"#,
+            ),
+            ("/registry/deeper/src/lib.rs", "pub struct Deep;\n"),
+        ]),
+        deps: &[
+            (
+                "facade",
+                &[
+                    ("facade_core", "facade-core"),
+                    ("facade_derive", "facade-derive"),
+                    ("renamed_core", "facade-core"),
+                ],
+            ),
+            ("facade-core", &[("deeper", "deeper")]),
+        ],
+    };
+
+    fn facade_docs() -> links::DocsRs<'static> {
+        links::DocsRs {
+            deps: vec![links::Dep {
+                ident: "facade".to_owned(),
+                package: "facade".to_owned(),
+                crate_name: "facade".to_owned(),
+                root: Some("/registry/facade".into()),
+                entry: "src/lib.rs".into(),
+                manifest: None,
+            }],
+            ..docs(true)
+        }
+    }
+
+    #[test]
+    fn rewrites_reexports_from_dependencies_of_dependencies() {
+        const URL: &str = "https://docs.rs/facade/latest/facade/";
+        const CORE: &str = "https://docs.rs/facade-core/latest/facade_core/";
+
+        for (input, url) in [
+            ("facade::Serialize", format!("{URL}trait.Serialize.html")),
+            (
+                "trait@facade::Serialize",
+                format!("{URL}trait.Serialize.html"),
+            ),
+            (
+                "derive@facade::Serialize",
+                format!("{URL}derive.Serialize.html"),
+            ),
+            (
+                "facade::Serialize::serialize",
+                format!("{URL}trait.Serialize.html#tymethod.serialize"),
+            ),
+            (
+                "facade::Deserialize",
+                format!("{URL}trait.Deserialize.html"),
+            ),
+            (
+                "derive@facade::Deserialize",
+                format!("{URL}derive.Deserialize.html"),
+            ),
+            ("facade::main", format!("{URL}attr.main.html")),
+            ("facade::forward!", format!("{URL}macro.forward.html")),
+            (
+                "facade::de::DeserializeOwned",
+                format!("{URL}de/trait.DeserializeOwned.html"),
+            ),
+            ("facade::Other", format!("{URL}struct.Other.html")),
+            ("facade::Error", format!("{CORE}trait.Error.html")),
+            ("Reexported", format!("{BASE}trait.Reexported.html")),
+        ] {
+            let output = match links::rewrite(&format!("[`{input}`]\n"), &facade_docs(), &FACADE) {
+                Ok(output) => output,
+                Err(errors) => panic!("{input}: {errors:?}"),
+            };
+
+            assert_eq!(
+                output,
+                format!("[`{input}`]\n\n[`{input}`]: {url}\n"),
+                "{input}"
+            );
+        }
+
+        for (input, reason) in [
+            // Dependencies are followed two levels deep.
+            ("[`facade::Deep`]", "no matching public item `Deep`"),
+            (
+                "[`facade_core::Serialize`]",
+                "no public module or type `facade_core`",
+            ),
+        ] {
+            let errors = match links::rewrite(&format!("{input}\n"), &facade_docs(), &FACADE) {
                 Ok(output) => panic!("{input}: expected error, got {output}"),
                 Err(errors) => errors.into_iter().map(|e| e.reason).collect::<Vec<_>>(),
             };

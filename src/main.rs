@@ -256,11 +256,15 @@
 //! registry dependencies, preferring the version in `Cargo.lock`; nothing is
 //! downloaded. Items re-exported with `pub use` from a dependency, such as a
 //! derive macro from a proc-macro crate, link to where rustdoc inlines them in
-//! the re-exporting crate, unless the re-export is `#[doc(no_inline)]`. Links
-//! that can't be resolved, such as items of dependencies whose sources are not
-//! available or which a dependency re-exports from its own dependencies,
-//! relative paths, or links to the crate's own items in a crate without a
-//! library target, make `check` fail instead of producing a README with broken
+//! the re-exporting crate, unless the re-export is `#[doc(no_inline)]`. That
+//! includes what a dependency re-exports from its own dependencies, such as
+//! `[serde::Serialize]` from `serde_core` or `[tokio::main]` from
+//! `tokio-macros`, but not from dependencies further away. Like rustdoc, a
+//! link naming both a trait and a derive macro, such as `[clap::Parser]`, links
+//! to the trait. Links that can't be resolved, such as items of dependencies
+//! whose sources are not available, relative paths, or links to the crate's own
+//! items in a crate without a library target, make `check` fail instead of
+//! producing a README with broken
 //! links. So does defining a label twice, since
 //! labels are case-insensitive and only the first definition counts, as in
 //! `` [`Foo`]: Foo `` followed by `` [`foo`]: foo ``.
