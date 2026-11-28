@@ -719,7 +719,10 @@ impl<'a> Parser<'a> {
                 self.bump()?;
                 self.use_rest()?;
             }
-            ExternCrate => self.skip_to_semi()?,
+            ExternCrate => {
+                self.bump()?;
+                self.use_rest()?;
+            }
             MacroCall => {
                 // The path up to its last segment, which names the macro.
                 for _ in 0..self.macro_call().unwrap_or_default().saturating_sub(2) {
@@ -1506,7 +1509,8 @@ impl<'a> Item<'a> {
     }
 
     /// The paths of a use declaration, one per name it binds or glob it
-    /// imports, with `{ .. }` groups expanded.
+    /// imports, with `{ .. }` groups expanded. An `extern crate` declaration
+    /// has one path, which starts with `"::"`.
     pub(super) fn use_trees(self) -> Vec<UseTree<'a>> {
         let mut trees = Vec::new();
 
@@ -1516,7 +1520,13 @@ impl<'a> Item<'a> {
 
         let mut path = Vec::new();
 
-        if use_path
+        // `extern crate name as alias;` names a crate, as `use ::name as
+        // alias;` does, unless it is `extern crate self as alias;`.
+        if self.kind() == ExternCrate {
+            if self.idents(use_path).next() != Some("self") {
+                path.push("::");
+            }
+        } else if use_path
             .children()
             .find(|e| !matches!(e.value(), Whitespace | Comment))
             .is_some_and(|e| self.file.source.get(e.range()) == Some("::"))

@@ -3002,4 +3002,305 @@ pub fn main(args: TokenStream, input: TokenStream) -> TokenStream { input }
         let source = format!("{WORDMARK}\n//!\n{BADGE}\n\nuse std::fmt;\n");
         assert_eq!(rest(&source, true), "\nuse std::fmt;\n");
     }
+
+    const ALIASES: MapSources = MapSources(&[
+        (
+            "my-crate/src/lib.rs",
+            r#"
+pub mod phrasebookcatalog01 { pub struct Local; }
+pub mod outer;
+mod top { pub struct Top; }
+
+#[allow(unused_imports)]
+extern crate phrasebookcatalog01 as phrasebook_catalog;
+use ::phrasebookcatalog01 as catalog;
+extern crate serde;
+use ::json;
+
+#[doc(inline)]
+pub use core_dep as types;
+pub use core_dep as linked;
+pub use ::core_dep;
+#[doc(inline)]
+pub extern crate core_dep as inlined;
+#[cfg(feature = "yew")]
+#[doc(inline)]
+pub use yew_dep as yew;
+#[cfg(feature = "other")]
+#[doc(inline)]
+pub use yew_dep as other;
+"#,
+        ),
+        (
+            "my-crate/src/outer.rs",
+            "mod hidden;\npub mod inner;\npub struct Visible;\n",
+        ),
+        ("my-crate/src/outer/hidden.rs", "pub struct Hidden;\n"),
+        (
+            "my-crate/src/outer/inner.rs",
+            r#"
+pub mod deepest;
+pub use super::hidden::Hidden;
+pub use super::Visible;
+pub use super::super::top::Top;
+pub use super::super::outer::Visible as Again;
+"#,
+        ),
+        (
+            "my-crate/src/outer/inner/deepest.rs",
+            "pub use super::super::hidden::Hidden as Deep;\n",
+        ),
+        (
+            "/registry/phrasebook-catalog/src/lib.rs",
+            "pub struct Catalog;\nimpl Catalog { pub fn get(&self) {} }\n",
+        ),
+        (
+            "/registry/serde/src/lib.rs",
+            r#"
+pub trait Deserializer { fn deserialize_u32(self); }
+pub mod de { pub struct Error; }
+#[macro_export]
+macro_rules! forward { () => {} }
+"#,
+        ),
+        (
+            "/registry/serde_json/src/lib.rs",
+            "pub enum Value { Null }\n",
+        ),
+        (
+            "core-dep/src/lib.rs",
+            "pub mod ids;\npub use self::ids::UserId;\npub struct Session;\n",
+        ),
+        ("core-dep/src/ids.rs", "pub struct UserId;\n"),
+        ("yew-dep/src/lib.rs", "pub struct Component;\n"),
+    ]);
+
+    fn aliases_docs() -> links::DocsRs<'static> {
+        fn dep(ident: &str, package: &str, root: Option<&str>, entry: &str) -> links::Dep {
+            links::Dep {
+                ident: ident.to_owned(),
+                package: package.to_owned(),
+                crate_name: package.replace('-', "_"),
+                root: root.map(Into::into),
+                entry: entry.into(),
+                manifest: None,
+            }
+        }
+
+        links::DocsRs {
+            deps: vec![
+                dep(
+                    "phrasebookcatalog01",
+                    "phrasebook-catalog",
+                    Some("/registry/phrasebook-catalog"),
+                    "src/lib.rs",
+                ),
+                dep("serde", "serde", Some("/registry/serde"), "src/lib.rs"),
+                dep(
+                    "json",
+                    "serde_json",
+                    Some("/registry/serde_json"),
+                    "src/lib.rs",
+                ),
+                dep("core_dep", "core-dep", None, "core-dep/src/lib.rs"),
+                dep("yew_dep", "yew-dep", None, "yew-dep/src/lib.rs"),
+            ],
+            features: Some(Rc::new(std::collections::HashSet::from(["yew".to_owned()]))),
+            ..docs(true)
+        }
+    }
+
+    fn rewrite_aliases(input: &str) -> Result<String, Vec<String>> {
+        links::rewrite(&format!("[`{input}`]\n"), &aliases_docs(), &ALIASES)
+            .map_err(|errors| errors.into_iter().map(|e| e.reason).collect())
+    }
+
+    fn assert_aliases(cases: &[(&str, String)]) {
+        for (input, url) in cases {
+            let output = match rewrite_aliases(input) {
+                Ok(output) => output,
+                Err(errors) => panic!("{input}: {errors:?}"),
+            };
+
+            assert_eq!(
+                output,
+                format!("[`{input}`]\n\n[`{input}`]: {url}\n"),
+                "{input}"
+            );
+        }
+    }
+
+    fn assert_aliases_err(cases: &[(&str, &str)]) {
+        for (input, reason) in cases {
+            let errors = match rewrite_aliases(input) {
+                Ok(output) => panic!("{input}: expected error, got {output}"),
+                Err(errors) => errors,
+            };
+
+            assert_eq!(errors.len(), 1, "{input}: {errors:?}");
+            assert!(errors[0].contains(reason), "{input}: {errors:?}");
+        }
+    }
+
+    /// `extern crate dep as alias;` and `use ::dep as alias;` in the crate
+    /// root name the crate for links in the crate documentation.
+    #[test]
+    fn rewrites_private_crate_aliases() {
+        const CATALOG: &str = "https://docs.rs/phrasebook-catalog/latest/phrasebook_catalog/";
+        const SERDE: &str = "https://docs.rs/serde/latest/serde/";
+
+        assert_aliases(&[
+            ("phrasebook_catalog", format!("{CATALOG}index.html")),
+            (
+                "phrasebook_catalog::Catalog",
+                format!("{CATALOG}struct.Catalog.html"),
+            ),
+            (
+                "phrasebook_catalog::Catalog::get",
+                format!("{CATALOG}struct.Catalog.html#method.get"),
+            ),
+            ("catalog", format!("{CATALOG}index.html")),
+            ("catalog::Catalog", format!("{CATALOG}struct.Catalog.html")),
+            ("serde", format!("{SERDE}index.html")),
+            ("serde::de::Error", format!("{SERDE}de/struct.Error.html")),
+            (
+                "json::Value",
+                "https://docs.rs/serde_json/latest/serde_json/enum.Value.html".to_owned(),
+            ),
+            // The crate's own module shadows the dependency.
+            (
+                "phrasebookcatalog01::Local",
+                format!("{BASE}phrasebookcatalog01/struct.Local.html"),
+            ),
+        ]);
+
+        assert_aliases_err(&[(
+            "phrasebook_catalog::Local",
+            "no matching public item `Local`",
+        )]);
+    }
+
+    /// A crate re-exported with `pub use dep as name;` is documented as a
+    /// module of the crate with `#[doc(inline)]`, as rustdoc does, and is
+    /// linked to otherwise.
+    #[test]
+    fn rewrites_reexported_crates() {
+        const CORE: &str = "https://docs.rs/core-dep/latest/core_dep/";
+
+        assert_aliases(&[
+            ("crate::types", format!("{BASE}types/index.html")),
+            ("types", format!("{BASE}types/index.html")),
+            // Re-exported from a public module of the inlined crate, so
+            // documented there.
+            (
+                "crate::types::UserId",
+                format!("{BASE}types/ids/struct.UserId.html"),
+            ),
+            ("types::Session", format!("{BASE}types/struct.Session.html")),
+            ("types::ids", format!("{BASE}types/ids/index.html")),
+            (
+                "types::ids::UserId",
+                format!("{BASE}types/ids/struct.UserId.html"),
+            ),
+            (
+                "inlined::Session",
+                format!("{BASE}inlined/struct.Session.html"),
+            ),
+            ("linked", format!("{CORE}index.html")),
+            ("linked::Session", format!("{CORE}struct.Session.html")),
+            ("crate::core_dep", format!("{CORE}index.html")),
+            (
+                "crate::core_dep::UserId",
+                format!("{CORE}ids/struct.UserId.html"),
+            ),
+            ("yew::Component", format!("{BASE}yew/struct.Component.html")),
+        ]);
+
+        assert_aliases_err(&[
+            ("other::Component", "no public module or type `other`"),
+            ("types::Missing", "no matching public item `Missing`"),
+        ]);
+    }
+
+    /// A path starting with `::` names an item of a crate in the extern
+    /// prelude, skipping the items of the crate.
+    #[test]
+    fn rewrites_global_paths() {
+        const CATALOG: &str = "https://docs.rs/phrasebook-catalog/latest/phrasebook_catalog/";
+        const SERDE: &str = "https://docs.rs/serde/latest/serde/";
+
+        assert_aliases(&[
+            ("::phrasebookcatalog01", format!("{CATALOG}index.html")),
+            (
+                "::phrasebookcatalog01::Catalog",
+                format!("{CATALOG}struct.Catalog.html"),
+            ),
+            (
+                "::serde::Deserializer::deserialize_u32",
+                format!("{SERDE}trait.Deserializer.html#tymethod.deserialize_u32"),
+            ),
+            (
+                "trait@::serde::Deserializer",
+                format!("{SERDE}trait.Deserializer.html"),
+            ),
+            ("::serde::de", format!("{SERDE}de/index.html")),
+            ("::serde::forward!", format!("{SERDE}macro.forward.html")),
+            ("::serde#derive", format!("{SERDE}index.html#derive")),
+            (
+                "::std::string::String",
+                "https://doc.rust-lang.org/std/string/struct.String.html".to_owned(),
+            ),
+        ]);
+
+        // Inline links too, which are otherwise read as relative URLs.
+        let output = links::rewrite("[x](::serde::Deserializer)\n", &aliases_docs(), &ALIASES)
+            .unwrap_or_else(|errors| panic!("{errors:?}"));
+        assert_eq!(
+            output,
+            format!(
+                "[x][::serde::Deserializer]\n\n[::serde::Deserializer]: {SERDE}trait.Deserializer.html\n"
+            )
+        );
+
+        assert_aliases_err(&[
+            (
+                "::phrasebookcatalog01::Local",
+                "no matching public item `Local`",
+            ),
+            ("::phrasebook_catalog", "no dependency `phrasebook_catalog`"),
+            ("::types", "no dependency `types`"),
+            ("::String", "no dependency `String`"),
+            ("::forward!", "no dependency `forward`"),
+            ("::serde!", "must name a crate"),
+            ("fn@::serde", "names a crate"),
+        ]);
+    }
+
+    /// `super::` in a `pub use` of a module in a file of its own names the
+    /// module it is declared in.
+    #[test]
+    fn rewrites_reexports_through_super() {
+        assert_aliases(&[
+            (
+                "outer::inner::Hidden",
+                format!("{BASE}outer/inner/struct.Hidden.html"),
+            ),
+            (
+                "outer::inner::Visible",
+                format!("{BASE}outer/struct.Visible.html"),
+            ),
+            (
+                "outer::inner::Top",
+                format!("{BASE}outer/inner/struct.Top.html"),
+            ),
+            (
+                "outer::inner::Again",
+                format!("{BASE}outer/struct.Visible.html"),
+            ),
+            (
+                "outer::inner::deepest::Deep",
+                format!("{BASE}outer/inner/deepest/struct.Deep.html"),
+            ),
+        ]);
+    }
 }

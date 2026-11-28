@@ -215,6 +215,9 @@ enum Suffix {
 #[derive(Debug)]
 struct ItemLink<'a> {
     filter: Filter,
+    /// Whether the path starts with `::`, so that it names an item of a
+    /// crate in the extern prelude. The `::` is not part of [`Self::path`].
+    global: bool,
     path: Vec<&'a str>,
     suffix: Suffix,
     /// The `#fragment` to add to the URL of the item.
@@ -258,6 +261,11 @@ impl<'a> ItemLink<'a> {
             None => (Filter::Any, s),
         };
 
+        let (s, global) = match s.strip_prefix("::") {
+            Some(s) => (s, true),
+            None => (s, false),
+        };
+
         let (s, suffix) = if let Some(s) = s.strip_suffix('!') {
             (s, Suffix::Bang)
         } else if let Some(s) = s.strip_suffix("()") {
@@ -273,6 +281,7 @@ impl<'a> ItemLink<'a> {
             .map(|s| s.strip_prefix("mut ").unwrap_or(s).trim_start());
 
         let path = match reference {
+            Some(..) if global => return None,
             Some(name) if prelude::is_primitive(name) => vec![name],
             Some(..) => return None,
             None => split_path(s)?.0,
@@ -280,6 +289,7 @@ impl<'a> ItemLink<'a> {
 
         Some(Self {
             filter,
+            global,
             path,
             suffix,
             fragment,
@@ -505,6 +515,8 @@ struct Place {
     url: String,
     /// Whether the module is reachable through public modules.
     public: bool,
+    /// The module this one is declared in, which `super` names, if known.
+    parent: Option<Rc<Place>>,
 }
 
 /// An item found in a module.
@@ -525,12 +537,18 @@ struct Found {
     def_name: String,
     /// For modules, where their items are.
     target: Option<Result<Module, String>>,
+    /// For modules, the module they are declared in.
+    parent: Option<Rc<Place>>,
 }
 
 impl Place {
-    /// The module an inline module is declared in. The parents of modules in
-    /// files of their own are not known.
+    /// The module this one is declared in. Without a known parent, that is
+    /// only known for inline modules.
     fn parent(&self) -> Option<Place> {
+        if let Some(parent) = &self.parent {
+            return Some(Place::clone(parent));
+        }
+
         let mut module = self.module.clone();
         module.inline.pop()?;
 
@@ -544,6 +562,7 @@ impl Place {
             module,
             url,
             public: self.public,
+            parent: None,
         })
     }
 }
@@ -560,6 +579,7 @@ impl Found {
             module,
             url: format!("{}{}/", self.url, self.name),
             public: self.public,
+            parent: self.parent.clone(),
         })
     }
 }
@@ -649,6 +669,7 @@ impl Resolver<'_> {
             module: self.root(),
             url: String::new(),
             public: true,
+            parent: None,
         }
     }
 
@@ -690,6 +711,7 @@ impl Resolver<'_> {
             module: self.crate_root(krate)?,
             url,
             public: true,
+            parent: None,
         })
     }
 
@@ -890,7 +912,7 @@ impl Resolver<'_> {
             .items()
             .chain(expansions.iter().flat_map(|scope| scope.items()))
         {
-            if item.kind() == Syntax::Use {
+            if matches!(item.kind(), Syntax::Use | Syntax::ExternCrate) {
                 if item.is_public() {
                     let inline = match item.doc_inline() {
                         Some(true) => Inline::Always,
@@ -937,6 +959,7 @@ impl Resolver<'_> {
                         def: place.module.clone(),
                         def_name: name.to_owned(),
                         target: None,
+                        parent: None,
                     });
                 }
 
@@ -956,15 +979,17 @@ impl Resolver<'_> {
                 continue;
             };
 
-            let target = if kind == Kind::Mod {
-                Some(match item.block() {
+            let (target, parent) = if kind == Kind::Mod {
+                let target = match item.block() {
                     Some(..) => Ok(place.module.inline(name)),
                     None => self
                         .child(&place.module, name, item.path_attribute())
                         .map_err(Unresolved::into_reason),
-                })
+                };
+
+                (Some(target), Some(Rc::new(place.clone())))
             } else {
-                None
+                (None, None)
             };
 
             found.push(Found {
@@ -976,6 +1001,7 @@ impl Resolver<'_> {
                 def: place.module.clone(),
                 def_name: name.to_owned(),
                 target,
+                parent,
             });
         }
 
@@ -1048,6 +1074,17 @@ impl Resolver<'_> {
             )));
         }
 
+        // Like rustdoc, a re-exported crate is only documented where it is
+        // re-exported with `#[doc(inline)]`, and is linked to otherwise.
+        if let Some(krate) = self.crate_import(place, &import.path)? {
+            let inline = match import.inline {
+                Inline::Default => Inline::Never,
+                inline => inline,
+            };
+
+            return Ok(reexported(place, name, vec![krate], inline));
+        }
+
         let Some((last, modules)) = import.path.split_last() else {
             return Ok(Vec::new());
         };
@@ -1110,6 +1147,7 @@ impl Resolver<'_> {
                 def: place.module.clone(),
                 def_name: name.to_owned(),
                 target: None,
+                parent: None,
             });
         }
 
@@ -1167,6 +1205,32 @@ impl Resolver<'_> {
         Ok(Some(current))
     }
 
+    /// The root of the crate which the path of a `use` or `extern crate`
+    /// declaration in the module at `place` names, such as `::dep` or `dep`
+    /// where no module `dep` is declared, as a module item.
+    fn crate_import(
+        &mut self,
+        place: &Place,
+        path: &[String],
+    ) -> Result<Option<Found>, Unresolved> {
+        let ident = match path {
+            [global, ident] if global == "::" => ident,
+            [ident]
+                if !matches!(ident.as_str(), "crate" | "self" | "super")
+                    && !self.declares_mod(place, ident)? =>
+            {
+                ident
+            }
+            _ => return Ok(None),
+        };
+
+        let Some(root) = self.dep_place(place.module.krate, ident)? else {
+            return Ok(None);
+        };
+
+        Ok(crate_item(root))
+    }
+
     /// Find the module `name` in the module at `place`. A declared module is
     /// preferred, so that a re-export of a function or macro with the same
     /// name as the module it comes from is never followed in its place.
@@ -1221,7 +1285,7 @@ impl Resolver<'_> {
         let mut paths = Vec::new();
 
         for item in scope.items() {
-            if item.kind() != Syntax::Use || item.is_public() {
+            if !matches!(item.kind(), Syntax::Use | Syntax::ExternCrate) || item.is_public() {
                 continue;
             }
 
@@ -1240,7 +1304,10 @@ impl Resolver<'_> {
         let mut found = Vec::new();
 
         for path in paths {
-            let std = path.first().is_some_and(|first| self.is_std_crate(first));
+            let std = path
+                .iter()
+                .find(|segment| *segment != "::")
+                .is_some_and(|first| self.is_std_crate(first));
 
             match self.find_through(&root, &path) {
                 Ok(targets) => found.extend(targets),
@@ -1257,6 +1324,10 @@ impl Resolver<'_> {
     /// The public items of dependencies which the private `use` of `path` in
     /// the module at `place` imports.
     fn find_through(&mut self, place: &Place, path: &[String]) -> Result<Vec<Found>, Unresolved> {
+        if let Some(krate) = self.crate_import(place, path)? {
+            return Ok(vec![krate]);
+        }
+
         let Some((last, modules)) = path.split_last() else {
             return Ok(Vec::new());
         };
@@ -1431,6 +1502,17 @@ impl Resolver<'_> {
             return None;
         }
 
+        // A global path only names the crates of the standard library, not
+        // the prelude.
+        if link.global
+            && !link
+                .path
+                .first()
+                .is_some_and(|first| matches!(*first, "std" | "core" | "alloc"))
+        {
+            return None;
+        }
+
         let prim = link.filter == Filter::Kinds(PRIM);
 
         prelude::resolve(&link.path, prim, |kind| {
@@ -1442,7 +1524,8 @@ impl Resolver<'_> {
     fn resolve_path(&mut self, link: &ItemLink<'_>) -> Result<String, Unresolved> {
         let mut path = link.path.as_slice();
 
-        if let Some((first, rest)) = path.split_first()
+        if !link.global
+            && let Some((first, rest)) = path.split_first()
             && matches!(*first, "crate" | "self")
         {
             path = rest;
@@ -1459,16 +1542,54 @@ impl Resolver<'_> {
             return Ok("index.html".to_owned());
         };
 
+        if link.global {
+            let Some((&krate, _)) = path.split_first() else {
+                return Err(other("a path starting with `::` must name a crate"));
+            };
+
+            if self.direct_place(krate).is_none() {
+                return Err(Unresolved::NotFound(format!(
+                    "no dependency `{krate}` with available sources ({UNSUPPORTED})"
+                )));
+            }
+        }
+
         if link.suffix == Suffix::Bang || link.filter == Filter::Kinds(MACRO_NS) {
+            if link.global && modules.is_empty() {
+                return Err(other("a path starting with `::` must name a crate"));
+            }
+
             return self.resolve_macro(link, modules, name);
         }
 
         let mut place = self.root_place();
 
+        // A global path starts at the root of a crate of the extern prelude.
+        let (start, modules) = match (link.global, modules.split_first()) {
+            (true, Some((krate, rest))) => (self.direct_place(krate), rest),
+            _ => (None, modules),
+        };
+
+        if let Some(start) = start {
+            place = start;
+        } else if link.global {
+            // `::dep` names the root of the crate.
+            return match self.direct_place(name) {
+                Some(dep) if link.filter.allows(Kind::Mod) && link.suffix == Suffix::None => {
+                    Ok(format!("{}index.html", dep.url))
+                }
+                _ => Err(other(format!(
+                    "`::{name}` names a crate, which is a module"
+                ))),
+            };
+        }
+
+        let local = !link.global;
+
         for (index, segment) in modules.iter().enumerate() {
             let mut found = self.find_public(&place, segment)?;
 
-            if index == 0 && !found.iter().any(|f| TYPE_NS.contains(&f.kind)) {
+            if local && index == 0 && !found.iter().any(|f| TYPE_NS.contains(&f.kind)) {
                 found = self.find_in_scope(segment)?;
 
                 // The extern prelude, which only names types.
@@ -1505,7 +1626,7 @@ impl Resolver<'_> {
         let mut candidates = Vec::<Found>::new();
         let mut found = self.find_public(&place, name)?;
 
-        if modules.is_empty() && found.is_empty() {
+        if local && modules.is_empty() && found.is_empty() {
             found = self.find_in_scope(name)?;
 
             // A dependency named by itself links to its crate root.
@@ -1829,6 +1950,24 @@ enum Inline {
     Never,
     /// Everything, as with `#[doc(inline)]`.
     Always,
+}
+
+/// The root of a crate as an item, which is the module documented at the
+/// last segment of the URL of the crate.
+fn crate_item(root: Place) -> Option<Found> {
+    let (url, name) = root.url.strip_suffix('/')?.rsplit_once('/')?;
+
+    Some(Found {
+        kind: Kind::Mod,
+        url: format!("{url}/"),
+        name: name.to_owned(),
+        public: true,
+        visible: true,
+        def: root.module.clone(),
+        def_name: name.to_owned(),
+        target: Some(Ok(root.module)),
+        parent: None,
+    })
 }
 
 /// Items found through a re-export in the module at `place` under `name`.

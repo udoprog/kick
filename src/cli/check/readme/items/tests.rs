@@ -343,6 +343,9 @@ pub use g::{H, I};
 use j::K as _;
 pub use l::{m::{N, O as P}, self, Q as r#R, s::*, /* c */ T};
 pub use ::u::V;
+extern crate w;
+pub extern crate x as y;
+extern crate self as z;
 ",
     );
 
@@ -373,11 +376,22 @@ pub use ::u::V;
             ("l::s".to_owned(), None),
             ("l::T".to_owned(), Some("T")),
             ("::::u::V".to_owned(), Some("V")),
+            ("::::w".to_owned(), Some("w")),
+            ("::::x".to_owned(), Some("y")),
+            ("self".to_owned(), Some("z")),
         ]
     );
 
     assert_eq!(trees[1].rename, Some("E"));
     assert!(trees[2].glob);
+
+    let public = root
+        .items()
+        .filter(|item| item.kind() == ExternCrate)
+        .map(|item| item.is_public())
+        .collect::<Vec<_>>();
+
+    assert_eq!(public, [false, true, false]);
 }
 
 #[test]
