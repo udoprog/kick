@@ -1,3 +1,4 @@
+mod logs;
 mod release;
 mod status;
 mod workflows;
@@ -18,6 +19,11 @@ pub(crate) struct Opts {
 enum Command {
     /// Get the build status of workflows.
     Status(self::status::Opts),
+    /// Print the logs of jobs in the latest run of each workflow.
+    ///
+    /// By default only the logs of failed jobs are printed, each preceded by a
+    /// header naming its repo, workflow, job, conclusion and url.
+    Logs(self::logs::Opts),
     /// Modify workflows.
     Workflows(self::workflows::Opts),
     /// Build a release and upload files.
@@ -30,6 +36,9 @@ pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts)
     match &opts.command {
         Command::Status(opts) => {
             self::status::entry(opts, with_repos, &client).await?;
+        }
+        Command::Logs(opts) => {
+            self::logs::entry(opts, with_repos, &client).await?;
         }
         Command::Workflows(opts) => {
             self::workflows::entry(opts, with_repos, &client).await?;

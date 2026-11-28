@@ -188,6 +188,37 @@ impl Client {
         Ok(Some(PagedWorkflowRuns::new(url, initial)))
     }
 
+    /// Download the plain text log of a workflow job.
+    ///
+    /// The API answers with a redirect to the log, which is followed.
+    ///
+    /// Returns `None` if the job or its log doesn't exist.
+    pub(crate) async fn job_logs(
+        &self,
+        owner: &str,
+        repo: &str,
+        job_id: u64,
+    ) -> Result<Option<String>> {
+        let mut url = self.url.clone();
+
+        url.path_segments_mut()
+            .ok()
+            .context("path")?
+            .extend(["repos", owner, repo, "actions", "jobs"])
+            .push(&job_id.to_string())
+            .push("logs");
+
+        let req = self.request(Method::GET, url)?.build()?;
+        let res = self.client.execute(req).await?;
+
+        if matches!(res.status(), StatusCode::NOT_FOUND | StatusCode::GONE) {
+            return Ok(None);
+        }
+
+        let res = ensure(res).await?;
+        Ok(Some(res.text().await?))
+    }
+
     /// Fetch all releases related to a repository.
     pub(crate) async fn releases(&self, owner: &str, repo: &str) -> Result<Option<Paged<Release>>> {
         let mut url = self.url.clone();
@@ -622,6 +653,7 @@ pub(crate) struct WorkflowRun {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct Job {
+    pub(crate) id: u64,
     pub(crate) name: String,
     pub(crate) status: String,
     #[serde(default)]

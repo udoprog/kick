@@ -94,6 +94,9 @@
 //!     time: 2025-11-27
 //! ```
 //!
+//! When a workflow fails, `kick gh logs` prints the logs of the failed jobs in its
+//! latest run, and `--tail <N>` keeps only the last lines of each log.
+//!
 //! To run over only some of the repos, pass `-p`/`--path`. A path to an existing
 //! directory, relative to the current directory, absolute or starting with `~/`,
 //! selects the repo containing it no matter how it is spelled, so `-p .` inside of
