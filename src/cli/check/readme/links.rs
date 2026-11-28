@@ -30,7 +30,6 @@ pub(super) trait Sources {
 /// Where the crate documentation lives on docs.rs.
 pub(super) struct DocsRs<'a> {
     pub(super) package: Option<&'a str>,
-    pub(super) version: Option<&'a str>,
     /// The identifier of the library crate, `None` if the package has no
     /// library target.
     pub(super) crate_ident: Option<String>,
@@ -759,14 +758,7 @@ impl Resolver<'_> {
             .package
             .ok_or_else(|| other("the README does not belong to a package"))?;
 
-        let version = self
-            .docs
-            .version
-            .ok_or_else(|| other("the package version could not be determined"))?;
-
-        Ok(format!(
-            "https://docs.rs/{package}/{version}/{crate_ident}/"
-        ))
+        Ok(format!("https://docs.rs/{package}/latest/{crate_ident}/"))
     }
 
     fn resolve(&mut self, link: &ItemLink<'_>) -> Result<String, Unresolved> {

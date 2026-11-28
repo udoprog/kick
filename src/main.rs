@@ -243,9 +243,9 @@
 //!
 //! Since the README is generated from the crate documentation, rustdoc intra-doc
 //! links in it such as `[Foo]` or `[text](crate::module::function)` are rewritten
-//! to links to the item on docs.rs, for the version of the package in
-//! `Cargo.toml`. The links stay in reference form in the text, with their
-//! definitions added to the bottom of the README. Links that can't be
+//! to links to the latest version of the item on docs.rs. The links stay in
+//! reference form in the text, with their definitions added to the bottom of
+//! the README. Links that can't be
 //! resolved, such as items in other crates, re-exports, relative paths, or any
 //! item link in a crate without a library target, make `check` fail instead of
 //! producing a README with broken links.

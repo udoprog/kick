@@ -76,7 +76,6 @@ pub(crate) fn build(
 
     let docs = links::DocsRs {
         package: package.and_then(|p| p.name().ok()),
-        version: package.and_then(|p| p.version()),
         crate_ident,
         entry: &entry,
     };
@@ -779,12 +778,11 @@ macro_rules! nested {}
         ("my-crate/src/a/b/nested.rs", NESTED_RS),
     ]);
 
-    const BASE: &str = "https://docs.rs/my-crate/1.2.3/my_crate/";
+    const BASE: &str = "https://docs.rs/my-crate/latest/my_crate/";
 
     fn docs(lib: bool) -> links::DocsRs<'static> {
         links::DocsRs {
             package: Some("my-crate"),
-            version: Some("1.2.3"),
             crate_ident: lib.then(|| "my_crate".to_owned()),
             entry: RelativePath::new("my-crate/src/lib.rs"),
         }
