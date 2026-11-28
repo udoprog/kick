@@ -1015,6 +1015,35 @@ impl File {
             .map(|node| Item { file: self, node })
             .filter(move |item| item.self_type() == Some(ty))
     }
+
+    /// The members named `name` of the impl blocks for the type named `ty`
+    /// anywhere in the file.
+    pub(super) fn impl_members(&self, ty: &str, name: &str) -> Vec<Member> {
+        let mut members = Vec::new();
+
+        for imp in self.impls(ty) {
+            let is_trait = imp.child(ImplTrait).is_some();
+
+            let Some(block) = imp.block() else {
+                continue;
+            };
+
+            for item in block.items().filter(|item| item.name() == Some(name)) {
+                let member = match item.kind() {
+                    Fn if is_trait || item.is_public() => Member::Method,
+                    Const if is_trait || item.is_public() => Member::Const,
+                    TypeAlias => Member::Type,
+                    _ => continue,
+                };
+
+                if !members.contains(&member) {
+                    members.push(member);
+                }
+            }
+        }
+
+        members
+    }
 }
 
 /// The items of a module.
@@ -1094,24 +1123,9 @@ impl<'a> Scope<'a> {
             }
         }
 
-        for imp in self.file.impls(ty) {
-            let is_trait = imp.child(ImplTrait).is_some();
-
-            let Some(block) = imp.block() else {
-                continue;
-            };
-
-            for item in block.items().filter(|item| item.name() == Some(name)) {
-                let member = match item.kind() {
-                    Fn if is_trait || item.is_public() => Member::Method,
-                    Const if is_trait || item.is_public() => Member::Const,
-                    TypeAlias => Member::Type,
-                    _ => continue,
-                };
-
-                if !members.contains(&member) {
-                    members.push(member);
-                }
+        for member in self.file.impl_members(ty, name) {
+            if !members.contains(&member) {
+                members.push(member);
             }
         }
 
@@ -1220,7 +1234,9 @@ impl<'a> Item<'a> {
             })
     }
 
-    fn attribute(self, name: &str) -> Option<&'a str> {
+    /// The arguments of the attribute `name`, such as `(Name)` or `= ".."`,
+    /// or an empty string when it has none.
+    pub(super) fn attribute(self, name: &str) -> Option<&'a str> {
         self.attributes().find_map(|a| {
             let rest = a.strip_prefix(name)?;
             (!rest.starts_with(is_ident_continue)).then_some(rest.trim_start())

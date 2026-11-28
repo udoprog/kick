@@ -1521,6 +1521,147 @@ pub struct Shadow;
         }
     }
 
+    const SPLIT_IMPLS: MapSources = MapSources(&[
+        (
+            "my-crate/src/lib.rs",
+            "mod driver;\npub use self::driver::Driver;\n",
+        ),
+        (
+            "my-crate/src/driver.rs",
+            "pub struct Driver { pub field: u32 }
+mod capture;
+mod inline {
+    mod deeper;
+    impl super::Driver { pub fn inline(&self) {} }
+}
+#[path = \"elsewhere.rs\"]
+mod renamed;
+",
+        ),
+        (
+            "my-crate/src/driver/capture.rs",
+            "use super::Driver;
+impl Driver {
+    pub async fn snapshot(&self, name: &str) {}
+    fn private(&self) {}
+    pub const LIMIT: usize = 1;
+}
+impl Default for Driver { fn default() -> Self { todo!() } }
+mod nested;
+",
+        ),
+        (
+            "my-crate/src/driver/capture/nested.rs",
+            "impl crate::Driver { pub fn nested(&self) {} pub fn both(&self) {} }\n",
+        ),
+        (
+            "my-crate/src/driver/inline/deeper.rs",
+            "impl crate::driver::Driver { pub fn deeper(&self) {} }\n",
+        ),
+        (
+            "my-crate/src/elsewhere.rs",
+            "impl crate::Driver { pub fn renamed(&self) {} }\n",
+        ),
+        (
+            "my-crate/src/sibling.rs",
+            "impl crate::Driver { pub fn sibling(&self) {} }\n",
+        ),
+    ]);
+
+    #[test]
+    fn rewrites_members_from_impls_in_child_modules() {
+        for (input, page) in [
+            ("Driver::snapshot", "struct.Driver.html#method.snapshot"),
+            (
+                "Driver::LIMIT",
+                "struct.Driver.html#associatedconstant.LIMIT",
+            ),
+            ("Driver::default", "struct.Driver.html#method.default"),
+            ("Driver::nested", "struct.Driver.html#method.nested"),
+            ("Driver::inline", "struct.Driver.html#method.inline"),
+            ("Driver::deeper", "struct.Driver.html#method.deeper"),
+            ("Driver::renamed", "struct.Driver.html#method.renamed"),
+            ("Driver::field", "struct.Driver.html#structfield.field"),
+        ] {
+            assert_eq!(
+                rewrite_with(&SPLIT_IMPLS, &format!("[`{input}`]\n")),
+                format!("[`{input}`]\n\n[`{input}`]: {BASE}{page}\n"),
+                "{input}"
+            );
+        }
+
+        for (input, reason) in [
+            ("[`Driver::private`]", "cannot tell what kind of member"),
+            ("[`Driver::sibling`]", "cannot tell what kind of member"),
+        ] {
+            let errors = match links::rewrite(&format!("{input}\n"), &docs(true), &SPLIT_IMPLS) {
+                Ok(output) => panic!("{input}: expected error, got {output}"),
+                Err(errors) => errors.into_iter().map(|e| e.reason).collect::<Vec<_>>(),
+            };
+
+            assert_eq!(errors.len(), 1, "{input}: {errors:?}");
+            assert!(errors[0].contains(reason), "{input}: {errors:?}");
+        }
+    }
+
+    const COMPONENTS: MapSources = MapSources(&[(
+        "my-crate/src/lib.rs",
+        r#"
+#[function_component]
+pub fn Styles() -> Html { html! {} }
+
+#[yew::function_component]
+pub fn Qualified() -> Html { html! {} }
+
+#[::yew::function_component(Named)]
+pub fn named(props: &Props) -> Html { html! {} }
+
+/// Docs.
+#[function_component(r#Raw)]
+#[allow(non_snake_case)]
+pub fn raw() -> Html { html! {} }
+
+#[function_component_like]
+pub fn Other() {}
+
+#[function_component]
+fn Private() -> Html { html! {} }
+"#,
+    )]);
+
+    #[test]
+    fn rewrites_function_components_as_structs() {
+        for (input, page) in [
+            ("Styles", "struct.Styles.html"),
+            ("struct@Styles", "struct.Styles.html"),
+            ("Qualified", "struct.Qualified.html"),
+            ("Named", "struct.Named.html"),
+            ("Raw", "struct.Raw.html"),
+            ("Other", "fn.Other.html"),
+        ] {
+            assert_eq!(
+                rewrite_with(&COMPONENTS, &format!("[`{input}`]\n")),
+                format!("[`{input}`]\n\n[`{input}`]: {BASE}{page}\n"),
+                "{input}"
+            );
+        }
+
+        for (input, reason) in [
+            ("[`Styles()`]", "no matching public item `Styles`"),
+            ("[`fn@Styles`]", "no matching public item `Styles`"),
+            ("[`named`]", "no matching public item `named`"),
+            ("[`Private`]", "no matching public item `Private`"),
+        ] {
+            let errors = match links::rewrite(&format!("{input}\n"), &docs(true), &COMPONENTS) {
+                Ok(output) => panic!("{input}: expected error, got {output}"),
+                Err(errors) => errors.into_iter().map(|e| e.reason).collect::<Vec<_>>(),
+            };
+
+            assert_eq!(errors.len(), 1, "{input}: {errors:?}");
+            assert!(errors[0].contains(reason), "{input}: {errors:?}");
+        }
+    }
+
     const PROC_MACROS: MapSources = MapSources(&[(
         "my-crate/src/lib.rs",
         r#"

@@ -11,7 +11,7 @@ use pulldown_cmark::{BrokenLink, CowStr, Event, LinkType, Options, Parser, Tag};
 use relative_path::{RelativePath, RelativePathBuf};
 use reqwest::Url;
 
-use super::items::{self, File, Member, ProcMacro, Syntax};
+use super::items::{self, File, Item, Member, ProcMacro, Syntax};
 
 mod prelude;
 
@@ -344,6 +344,42 @@ fn item_kind(syntax: Syntax) -> Option<Kind> {
     })
 }
 
+/// Attributes which turn the item they are on into another kind of item, as
+/// documented by rustdoc. With arguments, the first is the name of the new
+/// item.
+const KIND_ATTRIBUTES: &[(Syntax, &str, Kind)] = &[
+    // yew: `#[function_component]` or `#[function_component(Name)]` on a
+    // function defines a struct of that name.
+    (Syntax::Fn, "function_component", Kind::Struct),
+    (Syntax::Fn, "yew::function_component", Kind::Struct),
+    (Syntax::Fn, "::yew::function_component", Kind::Struct),
+];
+
+/// The kind and name of an item whose kind is changed by one of
+/// [`KIND_ATTRIBUTES`].
+fn kind_attribute(item: Item<'_>) -> Option<(Option<Kind>, Option<&str>)> {
+    KIND_ATTRIBUTES
+        .iter()
+        .find_map(|&(syntax, attribute, kind)| {
+            if item.kind() != syntax {
+                return None;
+            }
+
+            let args = item.attribute(attribute)?;
+
+            let name = args
+                .strip_prefix('(')
+                .and_then(|args| args.strip_suffix(')'))
+                .and_then(|args| args.split(',').next())
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(|name| name.strip_prefix("r#").unwrap_or(name))
+                .or_else(|| item.name());
+
+            Some((Some(kind), name))
+        })
+}
+
 /// A module, which is a file and a path of inline modules inside of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Module {
@@ -627,11 +663,16 @@ impl Resolver<'_> {
                 continue;
             }
 
-            if item.name() != Some(name) {
+            let (kind, item_name) = match kind_attribute(item) {
+                Some(changed) => changed,
+                None => (item_kind(item.kind()), item.name()),
+            };
+
+            if item_name != Some(name) {
                 continue;
             }
 
-            let Some(kind) = item_kind(item.kind()) else {
+            let Some(kind) = kind else {
                 continue;
             };
 
@@ -1073,6 +1114,64 @@ impl Resolver<'_> {
         }
     }
 
+    /// The members named `name` of the item `parent`: those declared with
+    /// it, and those of its impl blocks in the file it is defined in and in
+    /// the files of the modules below the module it is defined in, where
+    /// impl blocks for a type are commonly split out to.
+    fn members(&mut self, parent: &Found, name: &str) -> Result<Vec<Member>, Unresolved> {
+        let mut members = Vec::new();
+        let mut queue = vec![parent.def.clone()];
+        let mut seen = HashSet::new();
+
+        while let Some(module) = queue.pop() {
+            if seen.len() >= MAX_MODULES || !seen.insert(module.path.clone()) {
+                continue;
+            }
+
+            let file = self.module_file(&module)?;
+
+            let Some(scope) = file.scope(&module.inline) else {
+                continue;
+            };
+
+            let found = if module == parent.def {
+                scope.members(&parent.def_name, name)
+            } else {
+                file.impl_members(&parent.def_name, name)
+            };
+
+            for member in found {
+                if !members.contains(&member) {
+                    members.push(member);
+                }
+            }
+
+            // Inline modules are part of a file whose impl blocks are already
+            // looked through, but may declare modules in other files.
+            let mut scopes = vec![(scope, module)];
+
+            while let Some((scope, module)) = scopes.pop() {
+                for item in scope.items() {
+                    if item.kind() != Syntax::Mod {
+                        continue;
+                    }
+
+                    let Some(child) = item.name() else {
+                        continue;
+                    };
+
+                    if let Some(block) = item.block() {
+                        scopes.push((block, module.inline(child)));
+                    } else if let Ok(child) = self.child(&module, child, item.path_attribute()) {
+                        queue.push(child);
+                    }
+                }
+            }
+        }
+
+        Ok(members)
+    }
+
     fn member(
         &mut self,
         parent: &Found,
@@ -1090,12 +1189,7 @@ impl Resolver<'_> {
             Filter::Kinds(&[Kind::Fn, Kind::Method]) => Kind::Method,
             Filter::Any if link.suffix == Suffix::Parens => Kind::Method,
             Filter::Any => {
-                let file = self.module_file(&parent.def)?;
-
-                let members = file
-                    .scope(&parent.def.inline)
-                    .map(|scope| scope.members(&parent.def_name, name))
-                    .unwrap_or_default();
+                let members = self.members(parent, name)?;
 
                 match members.as_slice() {
                     [Member::Method] => Kind::Method,
@@ -1154,13 +1248,7 @@ impl Resolver<'_> {
             _ => return Err(other("unsupported member disambiguator")),
         };
 
-        let file = self.module_file(&parent.def)?;
-
-        let members = file
-            .scope(&parent.def.inline)
-            .map(|scope| scope.members(&parent.def_name, name))
-            .unwrap_or_default();
-
+        let members = self.members(parent, name)?;
         let mut members = members.into_iter().filter(|m| wanted.contains(m));
 
         let anchor = match (members.next(), members.next()) {
