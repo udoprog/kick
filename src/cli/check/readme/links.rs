@@ -157,9 +157,6 @@ struct ItemLink<'a> {
     suffix: Suffix,
     /// The `#fragment` to add to the URL of the item.
     fragment: Option<&'a str>,
-    /// Whether the link unmistakably refers to an item, as opposed to a bare
-    /// word in brackets.
-    explicit: bool,
 }
 
 fn is_ident(s: &str) -> bool {
@@ -178,10 +175,10 @@ impl<'a> ItemLink<'a> {
     fn parse(s: &'a str) -> Option<Self> {
         let s = s.trim();
 
-        let (s, ticks) = match s.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
-            Some(s) => (s, true),
-            None => (s, false),
-        };
+        let s = s
+            .strip_prefix('`')
+            .and_then(|s| s.strip_suffix('`'))
+            .unwrap_or(s);
 
         let (s, fragment) = match s.split_once('#') {
             Some((s, fragment))
@@ -207,17 +204,13 @@ impl<'a> ItemLink<'a> {
             (s, Suffix::None)
         };
 
-        let (path, generics) = split_path(s)?;
-
-        let explicit =
-            ticks || filter != Filter::Any || suffix != Suffix::None || generics || path.len() > 1;
+        let (path, _) = split_path(s)?;
 
         Some(Self {
             filter,
             path,
             suffix,
             fragment,
-            explicit,
         })
     }
 }
@@ -762,9 +755,8 @@ impl Resolver<'_> {
     }
 
     fn resolve(&mut self, link: &ItemLink<'_>) -> Result<String, Unresolved> {
-        let path = self.resolve_path(link)?;
         let base = self.base()?;
-
+        let path = self.resolve_path(link)?;
         let Some(fragment) = link.fragment else {
             return Ok(format!("{base}{path}"));
         };
@@ -1044,7 +1036,8 @@ impl Resolver<'_> {
 
 enum Dest<'a> {
     Item(ItemLink<'a>),
-    Relative,
+    /// A destination which must not reach the README, with the reason why.
+    Invalid(&'static str),
     Other,
 }
 
@@ -1058,12 +1051,22 @@ fn classify(dest: &str) -> Dest<'_> {
     }
 
     match str::parse::<Url>(dest) {
-        Err(url::ParseError::RelativeUrlWithoutBase) => Dest::Relative,
+        Err(url::ParseError::RelativeUrlWithoutBase) => Dest::Invalid(RELATIVE),
+        // Something like `crate::Foo-bar` parses as a URL with the scheme
+        // `crate`.
+        Ok(url)
+            if dest
+                .get(url.scheme().len()..)
+                .is_some_and(|rest| rest.starts_with("::")) =>
+        {
+            Dest::Invalid(NOT_AN_ITEM)
+        }
         _ => Dest::Other,
     }
 }
 
 const RELATIVE: &str = "relative links do not work from the README, use an absolute URL";
+const NOT_AN_ITEM: &str = "this looks like an item path, but is not one that can be linked to";
 
 /// Find the range of the link destination token in `source`, which starts
 /// right after a `(` or `]:`.
@@ -1109,8 +1112,7 @@ pub(super) fn rewrite(
     let mut edits = Vec::<(Range<usize>, String)>::new();
     let mut errors = Vec::new();
 
-    let parser =
-        Parser::new_with_broken_link_callback(markdown, Options::empty(), Some(item_callback));
+    let parser = Parser::new_with_broken_link_callback(markdown, OPTIONS, Some(item_callback));
 
     // Labels which must not be given a new definition at the bottom of the
     // document, since that would change what other text means.
@@ -1127,14 +1129,20 @@ pub(super) fn rewrite(
 
     defs.sort_by_key(|(span, _)| span.start);
 
+    errors.extend(duplicate_definitions(
+        markdown,
+        &reserved,
+        defs.iter().map(|(span, _)| span),
+    ));
+
     for (span, dest) in defs {
         let link = match classify(&dest) {
             Dest::Item(link) => link,
-            Dest::Relative => {
+            Dest::Invalid(reason) => {
                 errors.push(LinkError {
                     offset: span.start,
                     link: dest,
-                    reason: RELATIVE.to_owned(),
+                    reason: reason.to_owned(),
                 });
                 continue;
             }
@@ -1195,28 +1203,22 @@ pub(super) fn rewrite(
                 | LinkType::ReferenceUnknown,
                 Dest::Item(link),
             ) => link,
-            (LinkType::Inline, Dest::Relative) => {
+            (LinkType::Inline, Dest::Invalid(reason)) => {
                 errors.push(LinkError {
                     offset: range.start,
                     link: dest_url.to_string(),
-                    reason: RELATIVE.to_owned(),
+                    reason: reason.to_owned(),
                 });
                 continue;
             }
             _ => continue,
         };
 
+        // Like rustdoc, every link which looks like an item path must resolve,
+        // including bare words in brackets such as `[Foo]`, since otherwise
+        // the README would show them as plain text.
         let url = match resolver.resolve(&link) {
             Ok(url) => url,
-            Err(Unresolved::NotFound(..)) if !link.explicit && link_type != LinkType::Inline => {
-                // The link stays plain text, so its label must not be
-                // defined at the bottom.
-                if let Some(label) = reference_label(link_type, source) {
-                    reserved.insert(normalize_label(label));
-                }
-
-                continue;
-            }
             Err(e) => {
                 errors.push(LinkError {
                     offset: range.start,
@@ -1397,6 +1399,103 @@ fn append_definitions(out: &mut String, defs: Vec<(String, String)>) {
     }
 
     *out = text;
+}
+
+/// Options the documentation is parsed with. Task list markers such as
+/// `[x]` are not links, as with rustdoc.
+const OPTIONS: Options = Options::ENABLE_TASKLISTS;
+
+/// Find definitions of labels which are already defined. Only the first
+/// definition of a label counts, so later ones are dropped by the parser and
+/// would be copied to the README unchanged.
+fn duplicate_definitions<'a>(
+    markdown: &str,
+    labels: &HashSet<String>,
+    defs: impl IntoIterator<Item = &'a Range<usize>>,
+) -> Vec<LinkError> {
+    // Everything which is not a definition the parser knows of or a leaf
+    // block, such as a paragraph or code block, is either whitespace, the
+    // markers of container blocks, or an ignored definition.
+    let mut covered = defs.into_iter().cloned().collect::<Vec<_>>();
+
+    for (event, range) in Parser::new_ext(markdown, OPTIONS).into_offset_iter() {
+        match event {
+            Event::Start(
+                Tag::Paragraph
+                | Tag::Heading { .. }
+                | Tag::CodeBlock(..)
+                | Tag::HtmlBlock
+                | Tag::Table(..),
+            )
+            | Event::Rule
+            | Event::Html(..) => covered.push(range),
+            _ => {}
+        }
+    }
+
+    let mut errors = Vec::new();
+    let mut offset = 0usize;
+
+    for line in markdown.split_inclusive('\n') {
+        let start = offset;
+        offset = offset.saturating_add(line.len());
+
+        let Some((index, label)) = marked_definition_label(line) else {
+            continue;
+        };
+
+        let at = start.saturating_add(index);
+
+        if covered.iter().any(|range| range.contains(&at)) {
+            continue;
+        }
+
+        if labels.contains(&normalize_label(label)) {
+            errors.push(LinkError {
+                offset: start,
+                link: line.trim().to_owned(),
+                reason: format!("the label [{label}] is already defined above, so this definition is ignored (labels are case-insensitive), use an inline link instead"),
+            });
+        }
+    }
+
+    errors
+}
+
+/// The label of a line which looks like a link reference definition, after
+/// any block quote and list item markers, and where its `[` is in the line.
+fn marked_definition_label(line: &str) -> Option<(usize, &str)> {
+    let mut rest = line.trim_start();
+
+    loop {
+        if let Some(r) = rest.strip_prefix('>') {
+            rest = r.trim_start();
+            continue;
+        }
+
+        let digits = rest
+            .len()
+            .saturating_sub(rest.trim_start_matches(|c: char| c.is_ascii_digit()).len());
+
+        let marker = match rest.get(digits..)?.chars().next() {
+            Some('-' | '*' | '+') if digits == 0 => 1,
+            Some('.' | ')') if digits > 0 => digits.saturating_add(1),
+            _ => break,
+        };
+
+        match rest.get(marker..) {
+            Some(r) if r.starts_with(char::is_whitespace) => rest = r.trim_start(),
+            _ => break,
+        }
+    }
+
+    let (label, after) = rest.strip_prefix('[')?.split_once(']')?;
+
+    if !after.starts_with(':') || label.contains('[') || label.trim().is_empty() {
+        return None;
+    }
+
+    Some((line.len().saturating_sub(rest.len()), label))
 }
 
 /// Normalize a link label the way CommonMark matches them: case-insensitive

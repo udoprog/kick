@@ -248,7 +248,9 @@
 //! the README. Links that can't be
 //! resolved, such as items in other crates, re-exports, relative paths, or any
 //! item link in a crate without a library target, make `check` fail instead of
-//! producing a README with broken links.
+//! producing a README with broken links. So does defining a label twice, since
+//! labels are case-insensitive and only the first definition counts, as in
+//! `` [`Foo`]: Foo `` followed by `` [`foo`]: foo ``.
 //!
 //! Kick can effortlessly package your Rust projects using actions such
 //! `gzip`,`zip`, or packaging systems such as `rpm`, `deb`, or `msi` preparing

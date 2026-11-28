@@ -926,8 +926,8 @@ macro_rules! nested {}
 
         // Text which is not a definition block gets a new block.
         assert_eq!(
-            rewrite("[`Foo`]\n\nSee [x]: here\n"),
-            format!("[`Foo`]\n\nSee [x]: here\n\n[`Foo`]: {BASE}struct.Foo.html\n")
+            rewrite("[`Foo`]\n\nSee \\[x]: here\n"),
+            format!("[`Foo`]\n\nSee \\[x]: here\n\n[`Foo`]: {BASE}struct.Foo.html\n")
         );
     }
 
@@ -961,18 +961,89 @@ macro_rules! nested {}
                 "[Foo] and [text]({BASE}fn.foo.html) and [foo]({BASE}fn.foo.html)\n\n[Foo]: {BASE}struct.Foo.html\n"
             )
         );
-
-        // Clashes with text which is not a link.
-        assert_eq!(
-            rewrite_with(&CLASHING, "[Bar] and [text](bar)\n"),
-            format!("[Bar] and [text]({BASE}fn.bar.html)\n")
-        );
     }
 
     #[test]
     fn leaves_other_text_alone() {
-        let input = "[x] [some words] [unknown] [#anchor](#anchor) [web](https://example.com)\n\n```rust\n// [`Foo`]\n```\n";
+        let input = "[some words] [1] [#anchor](#anchor) [web](https://example.com)\n\n- [x] done\n- [ ] todo\n\n```rust\n// [`Foo`]\n// [a]: a\n// [A]: a\n```\n";
         assert_eq!(rewrite(input), input);
+    }
+
+    #[test]
+    fn rejects_undefined_shortcut_links() {
+        for input in ["[Missing]", "[missing]", "[Missing][]", "[text][Missing]"] {
+            let errors = rewrite_err(&format!("{input}\n"));
+            assert_eq!(errors.len(), 1, "{input}: {errors:?}");
+            assert!(
+                errors[0].contains("no matching public item `Missing`")
+                    || errors[0].contains("no matching public item `missing`"),
+                "{input}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rewrites_module_definitions() {
+        for dest in ["a", "crate::a", "mod@a", "self::a"] {
+            assert_eq!(
+                rewrite(&format!("See [`a`].\n\n[`a`]: {dest}\n")),
+                format!("See [`a`].\n\n[`a`]: {BASE}a/index.html\n"),
+                "{dest}"
+            );
+        }
+    }
+
+    #[test]
+    fn rewrites_modules_with_items_from_macros() {
+        const SOURCES: MapSources = MapSources(&[
+            (
+                "my-crate/src/lib.rs",
+                "#[macro_use]\nmod macros;\npub mod code;\npub use self::code::Code;\n",
+            ),
+            (
+                "my-crate/src/macros.rs",
+                "macro_rules! define_code { ($name:ident) => { pub struct $name; } }\n",
+            ),
+            ("my-crate/src/code.rs", "define_code!(Code);\n"),
+        ]);
+
+        assert_eq!(
+            rewrite_with(&SOURCES, "See [`code`](code) and [module](crate::code).\n"),
+            format!(
+                "See [`code`][code] and [module][crate::code].\n\n[code]: {BASE}code/index.html\n[crate::code]: {BASE}code/index.html\n"
+            )
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_definitions() {
+        for (input, label) in [
+            ("[`a`] [`A`]\n\n[`a`]: a\n[`A`]: crate::a::Bar\n", "`A`"),
+            (
+                "[x]\n\n[x]: https://a.example\n[X]: https://b.example\n",
+                "X",
+            ),
+            ("[`a`]\n\n[`a`]: a\n\n> [`a`]: crate::a::Bar\n", "`a`"),
+            ("[`a`]\n\n[`a`]: a\n\n- [`a`]: crate::a::Bar\n", "`a`"),
+        ] {
+            let errors = match links::rewrite(input, &docs(true), &SOURCES) {
+                Ok(output) => panic!("{input}: expected error, got {output}"),
+                Err(errors) => errors,
+            };
+
+            assert_eq!(errors.len(), 1, "{input}: {errors:?}");
+            assert!(
+                errors[0]
+                    .reason
+                    .contains(&format!("the label [{label}] is already defined")),
+                "{input}: {errors:?}"
+            );
+            assert_eq!(
+                input.get(..errors[0].offset).map(|s| s.lines().count()),
+                Some(input.lines().count().saturating_sub(1)),
+                "{input}: {errors:?}"
+            );
+        }
     }
 
     #[test]
@@ -1004,6 +1075,11 @@ macro_rules! nested {}
             ("[`prim@str`]", "not supported"),
             ("[guide](config.md)", "relative links"),
             ("[guide]\n\n[guide]: ./config.md", "relative links"),
+            ("[text](crate::Foo-bar)", "looks like an item path"),
+            (
+                "[text]\n\n[text]: crate::a::Bar-baz",
+                "looks like an item path",
+            ),
         ] {
             let errors = rewrite_err(&format!("{input}\n"));
             assert_eq!(errors.len(), 1, "{input}: {errors:?}");
@@ -1015,7 +1091,7 @@ macro_rules! nested {}
     fn rejects_links_without_lib_target() {
         let errors =
             links::rewrite("[`Foo`] [Foo] [unknown]\n", &docs(false), &SOURCES).unwrap_err();
-        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert_eq!(errors.len(), 3, "{errors:?}");
         assert!(
             errors
                 .iter()
