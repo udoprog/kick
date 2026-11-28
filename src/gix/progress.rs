@@ -1,4 +1,5 @@
-//! Progress reporting for fetches of GitHub actions.
+//! Progress reporting for fetches of GitHub actions, and for lookups of the
+//! refs of their repos.
 //!
 //! Every concurrent fetch reports to one shared [`Fetches`]. A fetch stays
 //! silent until gix learns that the pack it receives holds objects, which is
@@ -74,6 +75,39 @@ impl Fetches {
             state,
             logger: Logger::new(),
             item: None,
+        }
+    }
+}
+
+impl Fetches {
+    /// Construct the progress of a lookup of the refs of a remote labelled
+    /// `label`.
+    ///
+    /// Unlike a fetch, a lookup is visible from the start: it shows a live
+    /// line on a terminal and leaves one line behind when finished, whether it
+    /// succeeded or not. Otherwise one plain line is printed as it finishes.
+    pub(crate) fn lookup(&self, label: String) -> Lookup {
+        let state = Arc::new(State {
+            shared: self.shared.clone(),
+            id: self.next_id.fetch_add(1, Ordering::Relaxed),
+            label,
+            tree: tree::root::Options::default().into(),
+            visible: AtomicBool::new(false),
+            started: OnceLock::new(),
+            bytes: OnceLock::new(),
+            objects: OnceLock::new(),
+        });
+
+        let item = state.shared.render.is_some().then(|| {
+            let item = state.tree.add_child(format!("Looking up {}", state.label));
+            state.show();
+            item
+        });
+
+        Lookup {
+            state,
+            started: Instant::now(),
+            _item: item,
         }
     }
 }
@@ -173,6 +207,12 @@ impl State {
 
     /// Hide the fetch, leaving `message` behind on a terminal.
     fn hide(&self, message: Option<String>) {
+        self.hide_with(message, true);
+    }
+
+    /// Hide the fetch, leaving `message` behind on a terminal as a success
+    /// or a failure.
+    fn hide_with(&self, message: Option<String>, ok: bool) {
         if !self.visible.load(Ordering::Acquire) {
             return;
         }
@@ -186,7 +226,13 @@ impl State {
         if let Some(message) = message {
             // The renderer right-aligns the names of messages to the longest
             // one, so leave the name empty and put everything in the message.
-            render.messages.add_child("").done(message);
+            let item = render.messages.add_child("");
+
+            if ok {
+                item.done(message);
+            } else {
+                item.fail(message);
+            }
         }
     }
 }
@@ -287,6 +333,36 @@ impl Count for Fetch {
 
     fn counter(&self) -> StepShared {
         self.logger.counter()
+    }
+}
+
+/// The progress of a lookup of the refs of a remote.
+pub(crate) struct Lookup {
+    state: Arc<State>,
+    started: Instant,
+    /// The live line of the lookup on a terminal.
+    _item: Option<tree::Item>,
+}
+
+impl Lookup {
+    /// Mark the lookup as finished with `outcome`, a short description of what
+    /// was found or why it failed.
+    pub(crate) fn finish(self, ok: bool, outcome: &str) {
+        let seconds = self.started.elapsed().as_secs_f32();
+        let label = &self.state.label;
+
+        let message = if ok {
+            format!("Looked up {label} ({outcome}, {seconds:.1}s)")
+        } else {
+            format!("Failed to look up {label} ({outcome})")
+        };
+
+        if self.state.shared.render.is_none() {
+            _ = writeln!(io::stderr(), "{message}");
+            return;
+        }
+
+        self.state.hide_with(Some(message), ok);
     }
 }
 

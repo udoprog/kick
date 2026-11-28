@@ -1,0 +1,509 @@
+//! A filesystem cache of the most recent versions of the GitHub actions used
+//! by workflows.
+//!
+//! The actions used are tallied from the workflows of the selected repos,
+//! keyed by `owner/repo`. For each, the tags and branches of its repo are
+//! listed with gix (no objects are fetched), from which two versions are
+//! picked:
+//!
+//! * The latest major, the highest `vN` among refs named `vN`.
+//! * The latest semver, the highest `X.Y.Z` among refs named `X.Y.Z` or
+//!   `vX.Y.Z`. Pre-releases and build metadata are not considered.
+//!
+//! The results are stored in `<cache>/actions/latest.json`, and an entry is
+//! refreshed when it is missing or older than [`MAX_AGE`]. A failed lookup
+//! keeps whatever was cached before.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::thread;
+
+use anyhow::{Context, Result, anyhow};
+use bstr::{BStr, ByteSlice};
+use chrono::{DateTime, TimeDelta, Utc};
+use nondestructive::yaml;
+use serde::{Deserialize, Serialize};
+
+use crate::ctxt::Ctxt;
+use crate::model::Repo;
+use crate::workflows::WorkflowManifests;
+
+/// Where action repos are looked up.
+const GITHUB_BASE: &str = "https://github.com";
+
+/// How old a cached entry may be before it is refreshed.
+pub(crate) const MAX_AGE: TimeDelta = TimeDelta::hours(24);
+
+/// The maximum number of lookups which run at once.
+const MAX_CONCURRENT_LOOKUPS: usize = 4;
+
+/// The name of the cache file, in the actions cache directory.
+const CACHE_FILE: &str = "latest.json";
+
+/// The bare repo which lookups are configured with, in the actions cache
+/// directory. Action repos live under `<owner>/<repo>`, and owners cannot
+/// contain a dot.
+const LS_REFS_REPO: &str = "ls-refs.git";
+
+/// The version of the cache file format.
+const CACHE_VERSION: u32 = 1;
+
+/// The actions used by workflows, keyed by `owner/repo`, with every ref they
+/// are used at.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Tally {
+    pub(crate) actions: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Tally {
+    /// Tally the actions used by the workflows of `repos`.
+    pub(crate) fn from_repos<'a>(
+        cx: &Ctxt<'_>,
+        repos: impl IntoIterator<Item = &'a Repo>,
+    ) -> Result<Self> {
+        let mut tally = Self::default();
+
+        for repo in repos {
+            let workflows = WorkflowManifests::new(cx, repo)?;
+
+            for workflow in workflows.workflows() {
+                tally.add_workflow(&workflow?.doc);
+            }
+        }
+
+        Ok(tally)
+    }
+
+    /// Add the actions used by the steps and jobs of a workflow.
+    fn add_workflow(&mut self, doc: &yaml::Document) {
+        let Some(jobs) = doc
+            .as_ref()
+            .as_mapping()
+            .and_then(|m| m.get("jobs")?.as_mapping())
+        else {
+            return;
+        };
+
+        for (_, job) in jobs {
+            let Some(job) = job.as_mapping() else {
+                continue;
+            };
+
+            // A reusable workflow.
+            if let Some(uses) = job.get("uses").and_then(|v| v.as_str()) {
+                self.add(uses);
+            }
+
+            let Some(steps) = job.get("steps").and_then(|v| v.as_sequence()) else {
+                continue;
+            };
+
+            for step in steps {
+                if let Some(uses) = step.as_mapping().and_then(|m| m.get("uses")?.as_str()) {
+                    self.add(uses);
+                }
+            }
+        }
+    }
+
+    fn add(&mut self, uses: &str) {
+        if let Some((name, version)) = parse_uses(uses) {
+            self.actions
+                .entry(name.to_owned())
+                .or_default()
+                .insert(version.to_owned());
+        }
+    }
+}
+
+/// Parse `owner/repo[/path]@ref` into `owner/repo` and `ref`.
+///
+/// Local (`./path`) and `docker://` uses, and uses with expressions in them,
+/// give `None`.
+pub(crate) fn parse_uses(uses: &str) -> Option<(&str, &str)> {
+    let uses = uses.trim();
+
+    if uses.starts_with("./") || uses.starts_with("docker://") || uses.contains("${{") {
+        return None;
+    }
+
+    let (path, version) = uses.split_once('@')?;
+
+    if version.is_empty() {
+        return None;
+    }
+
+    let mut it = path.splitn(3, '/');
+    let owner = it.next()?;
+    let repo = it.next()?;
+
+    if owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+
+    Some((&path[..owner.len() + 1 + repo.len()], version))
+}
+
+/// The latest versions found among the refs of an action repo.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Latest {
+    /// The latest major version, like `v4`.
+    pub(crate) major: Option<String>,
+    /// The latest semver version as it is named, like `v4.2.2`.
+    pub(crate) semver: Option<String>,
+}
+
+impl Latest {
+    /// Pick the latest versions among full ref names such as
+    /// `refs/tags/v4.2.2` or `refs/heads/v4`.
+    pub(crate) fn from_refs<'a>(refs: impl IntoIterator<Item = &'a BStr>) -> Self {
+        let mut major = None::<(u64, &str)>;
+        // Ordered by version, then preferring tags and `v`-prefixed names, so
+        // that the pick is the same however the remote orders its refs.
+        let mut semver = None::<((semver::Version, bool, bool), &str)>;
+
+        for full in refs {
+            let (is_tag, name) = if let Some(name) = full.strip_prefix(b"refs/tags/") {
+                (true, name)
+            } else if let Some(name) = full.strip_prefix(b"refs/heads/") {
+                (false, name)
+            } else {
+                continue;
+            };
+
+            let Ok(name) = name.to_str() else {
+                continue;
+            };
+
+            if let Some(n) = parse_major(name) {
+                if major.is_none_or(|(m, _)| n > m) {
+                    major = Some((n, name));
+                }
+
+                continue;
+            }
+
+            if let Some(version) = parse_semver(name) {
+                let key = (version, is_tag, name.starts_with('v'));
+
+                if semver.as_ref().is_none_or(|(k, _)| key > *k) {
+                    semver = Some((key, name));
+                }
+            }
+        }
+
+        Self {
+            major: major.map(|(_, name)| name.to_owned()),
+            semver: semver.map(|(_, name)| name.to_owned()),
+        }
+    }
+
+    fn describe(&self) -> String {
+        match (&self.major, &self.semver) {
+            (Some(major), Some(semver)) => format!("{major}, {semver}"),
+            (Some(major), None) => major.clone(),
+            (None, Some(semver)) => semver.clone(),
+            (None, None) => String::from("no versions"),
+        }
+    }
+}
+
+/// Parse a major version ref name, `vN`.
+fn parse_major(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix('v')?;
+
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+
+    digits.parse().ok()
+}
+
+/// Parse a semver ref name, `X.Y.Z` or `vX.Y.Z`, without pre-release or build
+/// metadata.
+fn parse_semver(name: &str) -> Option<semver::Version> {
+    let version = name.strip_prefix('v').unwrap_or(name);
+    let version = semver::Version::parse(version).ok()?;
+
+    if !version.pre.is_empty() || !version.build.is_empty() {
+        return None;
+    }
+
+    Some(version)
+}
+
+/// A cached entry for one action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Entry {
+    #[serde(flatten)]
+    pub(crate) latest: Latest,
+    /// When the refs were listed.
+    pub(crate) fetched_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct CacheFile {
+    version: u32,
+    actions: BTreeMap<String, Entry>,
+}
+
+/// The latest versions of the tallied actions.
+#[derive(Debug, Default)]
+pub(crate) struct LatestVersions {
+    /// The tally the versions were looked up for.
+    pub(crate) tally: Tally,
+    /// The latest versions of every tallied action that has been looked up
+    /// successfully at some point, fresh or not.
+    pub(crate) entries: BTreeMap<String, Entry>,
+    /// Actions whose lookup failed this time, with the error.
+    pub(crate) failed: BTreeMap<String, String>,
+    /// The actions which were looked up this time.
+    pub(crate) refreshed: BTreeSet<String>,
+}
+
+/// Tally the actions used by `repos` and get their latest versions, looking up
+/// those not cached or cached more than [`MAX_AGE`] ago, or all of them if
+/// `force` is set.
+///
+/// A failed lookup is reported in [`LatestVersions::failed`] and never fails
+/// the call; whatever was cached for the action before is kept.
+pub(crate) fn latest_versions<'a>(
+    cx: &Ctxt<'_>,
+    repos: impl IntoIterator<Item = &'a Repo>,
+    force: bool,
+) -> Result<LatestVersions> {
+    let cache = cx
+        .paths
+        .cache
+        .context("Kick does not have project directories")?;
+
+    let tally = Tally::from_repos(cx, repos)?;
+
+    let options = Options {
+        dir: cache.join("actions"),
+        base: GITHUB_BASE,
+        now: Utc::now(),
+        force,
+    };
+
+    refresh(&options, tally)
+}
+
+struct Options<'a> {
+    /// The actions cache directory.
+    dir: PathBuf,
+    /// Where action repos are looked up, `<base>/<owner>/<repo>`.
+    base: &'a str,
+    now: DateTime<Utc>,
+    force: bool,
+}
+
+/// Refresh the cache for every action in `tally`.
+fn refresh(options: &Options<'_>, tally: Tally) -> Result<LatestVersions> {
+    let path = options.dir.join(CACHE_FILE);
+    let mut cache = read_cache(&path);
+
+    let stale = tally
+        .actions
+        .keys()
+        .filter(|name| {
+            options.force
+                || cache.actions.get(name.as_str()).is_none_or(|e| {
+                    options.now - e.fetched_at >= MAX_AGE || e.fetched_at > options.now
+                })
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+
+    let mut out = LatestVersions::default();
+
+    if !stale.is_empty() {
+        let results = lookup_all(options, &stale)?;
+
+        for (name, result) in stale.into_iter().zip(results) {
+            match result {
+                Ok(latest) => {
+                    cache.actions.insert(
+                        name.clone(),
+                        Entry {
+                            latest,
+                            fetched_at: options.now,
+                        },
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!("Failed to look up latest version of {name}: {error:#}");
+                    out.failed.insert(name.clone(), format!("{error:#}"));
+                }
+            }
+
+            out.refreshed.insert(name);
+        }
+
+        cache.version = CACHE_VERSION;
+        write_cache(&path, &cache)?;
+    }
+
+    for name in tally.actions.keys() {
+        if let Some(entry) = cache.actions.get(name) {
+            out.entries.insert(name.clone(), entry.clone());
+        }
+    }
+
+    out.tally = tally;
+    Ok(out)
+}
+
+/// Read the cache file, treating a missing or unreadable one as empty.
+fn read_cache(path: &Path) -> CacheFile {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return CacheFile::default(),
+        Err(error) => {
+            tracing::warn!("{}: Failed to read: {error}", path.display());
+            return CacheFile::default();
+        }
+    };
+
+    match serde_json::from_slice::<CacheFile>(&bytes) {
+        Ok(cache) if cache.version == CACHE_VERSION => cache,
+        Ok(cache) => {
+            tracing::debug!(
+                "{}: Ignoring cache of version {}",
+                path.display(),
+                cache.version
+            );
+            CacheFile::default()
+        }
+        Err(error) => {
+            tracing::warn!("{}: Ignoring unreadable cache: {error}", path.display());
+            CacheFile::default()
+        }
+    }
+}
+
+/// Write the cache file atomically, so that concurrent readers never see a
+/// partial file.
+fn write_cache(path: &Path, cache: &CacheFile) -> Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| anyhow!("{}: Missing parent directory", path.display()))?;
+
+    fs::create_dir_all(dir).with_context(|| anyhow!("{}: Failed to create", dir.display()))?;
+
+    let mut file = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| anyhow!("{}: Failed to create temporary file", dir.display()))?;
+
+    serde_json::to_writer_pretty(&mut file, cache)?;
+    file.write_all(b"\n")?;
+
+    file.persist(path)
+        .with_context(|| anyhow!("{}: Failed to write", path.display()))?;
+
+    Ok(())
+}
+
+/// Open or initialize the bare repo which lookups are configured with.
+fn open_ls_refs_repo(dir: &Path) -> Result<gix::ThreadSafeRepository> {
+    let git_dir = dir.join(LS_REFS_REPO);
+
+    let error = match gix::open(&git_dir) {
+        Ok(r) => return Ok(r.into_sync()),
+        Err(error) => error,
+    };
+
+    if !error.is_not_found() {
+        return Err(error).context(anyhow!("{}: Failed to open", git_dir.display()));
+    }
+
+    fs::create_dir_all(&git_dir)
+        .with_context(|| anyhow!("{}: Failed to create", git_dir.display()))?;
+
+    match gix::init_bare(&git_dir) {
+        Ok(r) => Ok(r.into_sync()),
+        // Another process might have initialized it first.
+        Err(init) => match gix::open(&git_dir) {
+            Ok(r) => Ok(r.into_sync()),
+            Err(_) => Err(init).context(anyhow!("{}: Failed to initialize", git_dir.display())),
+        },
+    }
+}
+
+/// Look up every action in `names`, at most [`MAX_CONCURRENT_LOOKUPS`] at
+/// once, returning one result per name in order.
+fn lookup_all(options: &Options<'_>, names: &[String]) -> Result<Vec<Result<Latest>>> {
+    let repo = open_ls_refs_repo(&options.dir)?;
+
+    let next = Mutex::new(names.iter().enumerate());
+    let workers = MAX_CONCURRENT_LOOKUPS.min(names.len());
+    let parent = tracing::Span::current();
+
+    // Rendered until every lookup is done, which is when this is dropped.
+    let progress = crate::gix::Fetches::new();
+
+    let done = thread::scope(|s| {
+        let handles = (0..workers)
+            .map(|_| {
+                let (next, parent, progress, repo) = (&next, &parent, &progress, &repo);
+
+                s.spawn(move || {
+                    let _enter = parent.enter();
+                    let repo = repo.to_thread_local();
+                    let mut done = Vec::new();
+
+                    loop {
+                        let Some((index, name)) =
+                            next.lock().unwrap_or_else(|e| e.into_inner()).next()
+                        else {
+                            break;
+                        };
+
+                        let url = format!("{}/{name}", options.base);
+                        let lookup = progress.lookup(name.clone());
+                        let result = crate::gix::ls_refs(&repo, &url);
+
+                        let result = match result {
+                            Ok(refs) => {
+                                let latest = Latest::from_refs(refs.iter().map(|r| r.as_ref()));
+                                lookup.finish(true, &latest.describe());
+                                Ok(latest)
+                            }
+                            Err(error) => {
+                                lookup.finish(false, &format!("{error:#}"));
+                                Err(error)
+                            }
+                        };
+
+                        done.push((index, result));
+                    }
+
+                    done
+                })
+            })
+            .collect::<Vec<_>>();
+
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap_or_default())
+            .collect::<Vec<_>>()
+    });
+
+    let mut results = names.iter().map(|_| None).collect::<Vec<_>>();
+
+    for (index, result) in done {
+        if let Some(slot) = results.get_mut(index) {
+            *slot = Some(result);
+        }
+    }
+
+    Ok(results
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|| Err(anyhow!("Lookup did not run"))))
+        .collect())
+}
+
+#[cfg(test)]
+mod tests;

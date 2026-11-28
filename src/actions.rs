@@ -1,3 +1,5 @@
+pub(crate) mod latest;
+
 use std::collections::HashMap;
 
 use anyhow::Result;

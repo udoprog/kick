@@ -884,6 +884,9 @@ static USER_AGENT: reqwest::header::HeaderValue =
 
 #[derive(Subcommand)]
 enum Command {
+    /// Inspect the GitHub actions used by workflows.
+    #[command(hide = true)]
+    Actions(SharedAction<cli::actions::Opts>),
     /// Print the effective name, configuration and variables of each repo.
     ///
     /// The configuration is every layer of `Kick.toml` which applies to the
@@ -973,6 +976,7 @@ impl Command {
 
     fn shared(&self) -> &SharedOptions {
         match self {
+            Command::Actions(c) => &c.shared,
             Command::Cat(c) => &c.shared,
             Command::Changes(shared) => shared,
             Command::Check(c) => &c.shared,
@@ -1004,6 +1008,7 @@ impl Command {
 
     fn repo(&self) -> Option<&RepoOptions> {
         match self {
+            Command::Actions(c) => Some(&c.repo),
             Command::Cat(c) => Some(&c.repo),
             Command::Changes(..) => None,
             Command::Check(action) => Some(&action.repo),
@@ -1760,6 +1765,10 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
     let mut read_only = false;
 
     match &opts.action {
+        Command::Actions(opts) => {
+            read_only = true;
+            cli::actions::entry(&mut with_repos, &opts.action)?;
+        }
         Command::Cat(opts) => {
             read_only = true;
             cli::cat::entry(&mut with_repos, &opts.action)?;

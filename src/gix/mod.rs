@@ -75,3 +75,39 @@ pub(crate) fn sync(
 
     Ok(output)
 }
+
+/// List the names of the tags and branches of the remote at `url`, without
+/// fetching any objects.
+///
+/// `repo` is only used to configure the connection and is never written to.
+pub(crate) fn ls_refs(repo: &Repository, url: &str) -> Result<Vec<BString>> {
+    let refspecs = [
+        BString::from("+refs/heads/*:refs/remotes/origin/*"),
+        BString::from("+refs/tags/*:refs/tags/*"),
+    ];
+
+    let remote = repo
+        .remote_at(BStr::new(url))
+        .context("Failed to make remote")?
+        .with_fetch_tags(gix::remote::fetch::Tags::None)
+        .with_refspecs(refspecs, gix::remote::Direction::Fetch)?;
+
+    let connect = remote.connect(gix::remote::Direction::Fetch)?;
+
+    let (ref_map, _) = connect.ref_map(
+        gix::progress::Discard,
+        gix::remote::ref_map::Options::default(),
+    )?;
+
+    let mut output = Vec::new();
+
+    for r in &ref_map.remote_refs {
+        let (name, _, _) = r.unpack();
+
+        if name.starts_with(b"refs/heads/") || name.starts_with(b"refs/tags/") {
+            output.push(name.to_owned());
+        }
+    }
+
+    Ok(output)
+}
