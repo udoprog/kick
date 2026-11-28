@@ -5,7 +5,12 @@
 //! variants and struct fields. Everything else is skipped as a balanced token
 //! tree, and input it does not understand is skipped up to the next item.
 
+use std::collections::HashSet;
+use std::rc::Rc;
+
 use syntree::{Builder, FlavorDefault, Node, Tree};
+
+use super::cfg;
 
 /// Nesting of inline modules and impl blocks beyond which bodies are skipped.
 const MAX_DEPTH: usize = 64;
@@ -979,6 +984,9 @@ impl<'a> Parser<'a> {
 pub(super) struct File {
     source: String,
     tree: Tree<Syntax, FlavorDefault>,
+    /// The features `#[cfg(..)]` attributes are evaluated against, if they
+    /// are evaluated.
+    features: Option<Rc<HashSet<String>>>,
 }
 
 type N<'a> = Node<'a, Syntax, FlavorDefault>;
@@ -1009,7 +1017,11 @@ pub(super) fn parse(source: String) -> Result<File> {
     parser.trivia()?;
 
     let tree = parser.tree.build()?;
-    Ok(File { source, tree })
+    Ok(File {
+        source,
+        tree,
+        features: None,
+    })
 }
 
 fn strip_raw(ident: &str) -> &str {
@@ -1017,6 +1029,15 @@ fn strip_raw(ident: &str) -> &str {
 }
 
 impl File {
+    /// Evaluate `#[cfg(..)]` attributes against `features`, so that items
+    /// whose predicate is false are not items of the file.
+    pub(super) fn with_features(self, features: Rc<HashSet<String>>) -> Self {
+        Self {
+            features: Some(features),
+            ..self
+        }
+    }
+
     fn text(&self, node: N<'_>) -> &str {
         self.source.get(node.range()).unwrap_or_default()
     }
@@ -1064,6 +1085,7 @@ impl File {
             .filter_map(|e| e.into_node())
             .filter(|node| node.value() == Impl)
             .map(|node| Item { file: self, node })
+            .filter(|item| item.is_cfg_enabled())
             .filter(move |item| item.self_type() == Some(ty))
     }
 
@@ -1128,6 +1150,10 @@ impl<'a> Scope<'a> {
                 let Some(node) = e.into_node() else {
                     continue;
                 };
+
+                if !(Item { file, node }).is_cfg_enabled() {
+                    continue;
+                }
 
                 match node.value() {
                     Group => {}
@@ -1339,6 +1365,21 @@ impl<'a> Item<'a> {
         self.attributes().find_map(|a| {
             let rest = a.strip_prefix(name)?;
             (!rest.starts_with(is_ident_continue)).then_some(rest.trim_start())
+        })
+    }
+
+    /// Whether the `#[cfg(..)]` attributes of the item hold with the features
+    /// of the file, always true when they are not evaluated.
+    pub(super) fn is_cfg_enabled(self) -> bool {
+        let Some(features) = &self.file.features else {
+            return true;
+        };
+
+        self.attributes().all(|a| {
+            a.strip_prefix("cfg")
+                .map(str::trim_start)
+                .filter(|args| args.starts_with('('))
+                .is_none_or(|args| cfg::is_enabled(args, features))
         })
     }
 

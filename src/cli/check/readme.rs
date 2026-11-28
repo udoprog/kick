@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::iter::Peekable;
 use std::ops::Range;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -20,6 +21,7 @@ use crate::model::{Repo, RepoParams};
 use crate::urls::Urls;
 use crate::workspace::Crates;
 
+mod cfg;
 mod items;
 mod links;
 mod registry;
@@ -88,6 +90,7 @@ pub(crate) fn build(
         crate_ident,
         entry: &entry,
         deps: dependency_crates(cx, crates, manifest)?,
+        features: Some(Rc::new(manifest.docs_rs_features())),
     };
 
     let mut readme = Readme {
@@ -1057,6 +1060,7 @@ macro_rules! nested {}
             crate_ident: lib.then(|| "my_crate".to_owned()),
             entry: RelativePath::new("my-crate/src/lib.rs"),
             deps: Vec::new(),
+            features: None,
         }
     }
 
@@ -1780,6 +1784,127 @@ pub struct Shadow;
             errors[0].reason.contains("no matching public item `C`"),
             "{errors:?}"
         );
+    }
+
+    const CFG_LIB_RS: &str = r#"
+#[cfg(all(feature = "trace", feature = "parking_lot"))]
+mod sync;
+#[doc(inline)]
+#[cfg(all(feature = "trace", feature = "parking_lot"))]
+pub use self::sync::*;
+
+#[cfg(all(not(feature = "trace"), feature = "parking_lot"))]
+pub use parking_lot::{Mutex, RwLock};
+
+#[cfg(any(feature = "a", feature = "trace"))]
+pub struct AnyOf;
+#[cfg(all(feature = "a", feature = "trace"))]
+pub struct AllOf;
+#[cfg(not(feature = "trace"))]
+pub struct NotTrace;
+#[cfg(target_os = "windows")]
+pub struct Windows;
+#[cfg(not(unix))]
+pub struct NotUnix;
+#[cfg(test)]
+pub struct Test;
+
+#[cfg(feature = "trace")]
+pub mod traced {
+    pub fn on() {}
+}
+#[cfg(not(feature = "trace"))]
+pub mod traced {
+    pub fn off() {}
+}
+
+#[cfg(unix)]
+pub use parking_lot::Condvar;
+#[cfg(windows)]
+pub struct Condvar;
+"#;
+
+    const CFG: MapSources = MapSources(&[
+        ("my-crate/src/lib.rs", CFG_LIB_RS),
+        (
+            "my-crate/src/sync.rs",
+            "pub struct RwLock<T>(T);\npub struct Mutex<T>(T);\n",
+        ),
+        (
+            "/registry/parking_lot/src/lib.rs",
+            "pub type RwLock<T> = Inner<T>;\npub type Mutex<T> = Inner<T>;\npub type Condvar = Inner<()>;\n",
+        ),
+    ]);
+
+    fn cfg_docs(features: &[&str]) -> links::DocsRs<'static> {
+        links::DocsRs {
+            deps: vec![links::Dep {
+                ident: "parking_lot".to_owned(),
+                package: "parking_lot".to_owned(),
+                crate_name: "parking_lot".to_owned(),
+                root: Some("/registry/parking_lot".into()),
+                entry: "src/lib.rs".into(),
+                manifest: None,
+            }],
+            features: Some(Rc::new(features.iter().map(|f| (*f).to_owned()).collect())),
+            ..docs(true)
+        }
+    }
+
+    #[test]
+    fn evaluates_cfg_with_docs_rs_features() {
+        let all = &["trace", "parking_lot"][..];
+        let default = &["parking_lot"][..];
+
+        for (features, input, url) in [
+            // The crate's own items, which docs.rs documents.
+            (all, "RwLock", Some("struct.RwLock.html")),
+            (all, "Mutex", Some("struct.Mutex.html")),
+            // The re-export of a dependency is all there is without `trace`.
+            (default, "RwLock", Some("type.RwLock.html")),
+            (default, "Mutex", Some("type.Mutex.html")),
+            (&[], "RwLock", None),
+            (all, "AnyOf", Some("struct.AnyOf.html")),
+            (&["a"], "AnyOf", Some("struct.AnyOf.html")),
+            (default, "AnyOf", None),
+            (all, "AllOf", None),
+            (&["a", "trace"], "AllOf", Some("struct.AllOf.html")),
+            (all, "NotTrace", None),
+            (default, "NotTrace", Some("struct.NotTrace.html")),
+            // Other predicates are left visible, except `test`.
+            (all, "Windows", Some("struct.Windows.html")),
+            (all, "NotUnix", Some("struct.NotUnix.html")),
+            (all, "Test", None),
+            // Of modules declared twice under exclusive predicates, the one
+            // enabled is followed.
+            (all, "traced::on", Some("traced/fn.on.html")),
+            (all, "traced::off", None),
+            (default, "traced::off", Some("traced/fn.off.html")),
+            // An item of the crate is preferred over a re-export of another
+            // crate when both remain.
+            (all, "Condvar", Some("struct.Condvar.html")),
+        ] {
+            let docs = cfg_docs(features);
+
+            match (links::rewrite(&format!("[`{input}`]\n"), &docs, &CFG), url) {
+                (Ok(output), Some(page)) => assert_eq!(
+                    output,
+                    format!("[`{input}`]\n\n[`{input}`]: {BASE}{page}\n"),
+                    "{input} with {features:?}"
+                ),
+                (Err(errors), None) => {
+                    assert_eq!(errors.len(), 1, "{input} with {features:?}: {errors:?}");
+                    assert!(
+                        errors[0].reason.contains("no matching public item")
+                            || errors[0].reason.contains("no public module or type"),
+                        "{input} with {features:?}: {errors:?}"
+                    );
+                }
+                (result, url) => {
+                    panic!("{input} with {features:?}: expected {url:?}, got {result:?}")
+                }
+            }
+        }
     }
 
     #[test]

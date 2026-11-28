@@ -50,6 +50,10 @@ pub(super) struct DocsRs<'a> {
     /// Dependencies whose sources are available, which items can be linked
     /// to and re-exported from.
     pub(super) deps: Vec<Dep>,
+    /// The features docs.rs builds the crate with, against which
+    /// `#[cfg(..)]` attributes in it are evaluated. `None` leaves them
+    /// unevaluated.
+    pub(super) features: Option<Rc<HashSet<String>>>,
 }
 
 /// A dependency whose sources are available, such as a workspace member, a
@@ -577,9 +581,18 @@ impl Resolver<'_> {
             .read(root, path)
             .map_err(|e| other(format!("{path}: {e}")))?
         {
-            Some(source) => Some(Rc::new(
-                items::parse(source).map_err(|e| other(format!("{path}: {e}")))?,
-            )),
+            Some(source) => {
+                let mut file = items::parse(source).map_err(|e| other(format!("{path}: {e}")))?;
+
+                // Only the documented crate is built with known features.
+                if krate == 0
+                    && let Some(features) = &self.docs.features
+                {
+                    file = file.with_features(features.clone());
+                }
+
+                Some(Rc::new(file))
+            }
             None => None,
         };
 
@@ -1414,6 +1427,18 @@ impl Resolver<'_> {
             )
         {
             candidates.retain(|c| c.kind == Kind::Trait);
+        }
+
+        // Of the items of one namespace, those of the crate itself are
+        // preferred over those of other crates.
+        if candidates.len() > 1
+            && candidates
+                .windows(2)
+                .all(|w| matches!(w, [a, b] if a.kind.namespace() == b.kind.namespace()))
+            && candidates.iter().any(|c| c.def.krate == 0)
+            && candidates.iter().any(|c| c.def.krate != 0)
+        {
+            candidates.retain(|c| c.def.krate == 0);
         }
 
         let found = match candidates.as_slice() {

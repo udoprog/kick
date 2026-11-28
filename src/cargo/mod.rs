@@ -226,6 +226,109 @@ impl Manifest {
         Ok(new_features)
     }
 
+    /// The features docs.rs builds the package with, as configured in
+    /// `[package.metadata.docs.rs]`: every feature with `all-features = true`,
+    /// else those of `features = [..]` and the default features unless
+    /// `no-default-features = true`, with the features they enable. Optional
+    /// dependencies count as features of the same name unless a feature names
+    /// them as `dep:<name>`.
+    pub(crate) fn docs_rs_features(&self) -> HashSet<String> {
+        let table = self.doc.get("features").and_then(Item::as_table_like);
+
+        let values = |item: &Item| -> Vec<String> {
+            item.as_array()
+                .into_iter()
+                .flat_map(|a| a.iter())
+                .filter_map(|v| v.as_str())
+                .map(str::to_owned)
+                .collect()
+        };
+
+        let features = table
+            .iter()
+            .flat_map(|t| t.iter())
+            .map(|(key, item)| (key.to_owned(), values(item)))
+            .collect::<Vec<_>>();
+
+        let mut optional = Vec::new();
+
+        let mut tables = vec![self.doc.get(DEPENDENCIES)];
+
+        if let Some(target) = self.doc.get(TARGET).and_then(Item::as_table_like) {
+            tables.extend(target.iter().map(|(_, t)| t.get(DEPENDENCIES)));
+        }
+
+        for deps in tables.into_iter().flatten().filter_map(Item::as_table_like) {
+            for (key, dep) in deps.iter() {
+                if dep.get("optional").and_then(Item::as_bool) == Some(true) {
+                    optional.push(key.to_owned());
+                }
+            }
+        }
+
+        // An optional dependency named with `dep:` has no implicit feature.
+        optional.retain(|dep| {
+            !features
+                .iter()
+                .flat_map(|(_, values)| values)
+                .any(|v| v.strip_prefix("dep:") == Some(dep))
+        });
+
+        let meta = self
+            .doc
+            .get("package")
+            .and_then(|p| p.get("metadata"))
+            .and_then(|m| m.get("docs"))
+            .and_then(|d| d.get("rs"));
+
+        let flag = |key: &str| meta.and_then(|m| m.get(key)).and_then(Item::as_bool) == Some(true);
+
+        if flag("all-features") {
+            return features
+                .into_iter()
+                .map(|(key, _)| key)
+                .chain(optional)
+                .collect();
+        }
+
+        let mut queue = meta
+            .and_then(|m| m.get("features"))
+            .map(values)
+            .unwrap_or_default();
+
+        if !flag("no-default-features") {
+            queue.push("default".to_owned());
+        }
+
+        let mut enabled = HashSet::new();
+
+        while let Some(value) = queue.pop() {
+            // `dep:x` enables a dependency, `x?/y` a feature of a dependency
+            // only if it is enabled otherwise, and `x/y` the dependency `x`
+            // too.
+            if value.starts_with("dep:") {
+                continue;
+            }
+
+            let name = match value.split_once('/') {
+                Some((name, _)) if name.ends_with('?') => continue,
+                Some((name, _)) => name,
+                None => value.as_str(),
+            };
+
+            let known = features.iter().find(|(key, _)| key == name);
+
+            if (known.is_some() || optional.iter().any(|dep| dep == name))
+                && enabled.insert(name.to_owned())
+                && let Some((_, values)) = known
+            {
+                queue.extend(values.iter().cloned());
+            }
+        }
+
+        enabled
+    }
+
     /// Access `[package]` section.
     pub(crate) fn ensure_package(&self) -> Result<&Package> {
         self.as_package().context("missing `[package]`")
@@ -430,5 +533,69 @@ impl Manifest {
 
             f(table);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn features(toml: &str) -> Vec<String> {
+        let manifest = Manifest::parse_for_test("Cargo.toml", toml).unwrap();
+        let mut features = manifest.docs_rs_features().into_iter().collect::<Vec<_>>();
+        features.sort();
+        features
+    }
+
+    const FEATURES: &str = r#"
+[features]
+default = ["std"]
+std = ["alloc", "serde?/std"]
+alloc = []
+trace = ["dep:tracing", "log/std"]
+extra = []
+
+[dependencies]
+serde = { version = "1", optional = true }
+tracing = { version = "0.1", optional = true }
+log = { version = "0.4", optional = true }
+plain = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+"#;
+
+    #[test]
+    fn docs_rs_features() {
+        // Without metadata, the default features.
+        assert_eq!(features(FEATURES), ["alloc", "default", "std"]);
+
+        assert_eq!(
+            features(&format!(
+                "{FEATURES}\n[package.metadata.docs.rs]\nall-features = true\n"
+            )),
+            [
+                "alloc", "default", "extra", "libc", "log", "serde", "std", "trace"
+            ]
+        );
+
+        assert_eq!(
+            features(&format!(
+                "{FEATURES}\n[package.metadata.docs.rs]\nfeatures = [\"trace\", \"serde\"]\n"
+            )),
+            ["alloc", "default", "log", "serde", "std", "trace"]
+        );
+
+        assert_eq!(
+            features(&format!(
+                "{FEATURES}\n[package.metadata.docs.rs]\nfeatures = [\"extra\"]\nno-default-features = true\n"
+            )),
+            ["extra"]
+        );
+
+        assert_eq!(
+            features("[package]\nname = \"empty\"\n"),
+            Vec::<String>::new()
+        );
     }
 }
