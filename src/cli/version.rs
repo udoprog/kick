@@ -6,7 +6,7 @@ use semver::{Comparator, Op, Prerelease, Version, VersionReq};
 use toml_edit::{Formatted, Item, TableLike, Value};
 
 use crate::cargo;
-use crate::changes::Change;
+use crate::changes::{Change, ReleasePackage};
 use crate::cli::WithRepos;
 use crate::cli::check;
 use crate::ctxt::Ctxt;
@@ -31,7 +31,12 @@ pub(crate) struct Opts {
     /// Set a prerelease string.
     #[arg(long)]
     pre: Option<String>,
-    /// Make a commit with the current version with the message `Release <version>`.
+    /// Make a commit with the new version with the message `Release
+    /// <version>`, and tag it `<version>`.
+    ///
+    /// When crates are named, the message names every crate whose version
+    /// changes, like `Release foo-1.2.0, foo-macros-1.2.0`, and each of them
+    /// is tagged `<crate>-<version>`.
     #[arg(long)]
     commit: bool,
     /// Print the planned version changes, the files which would be saved and
@@ -109,6 +114,22 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
     )?;
 
     Ok(())
+}
+
+/// The packages named by a release commit when crates are selected: every
+/// crate whose version is changed, including those pulled in by a version
+/// group or the workspace version, ordered by name.
+fn release_packages(versions: &HashMap<String, VersionChange>) -> Vec<ReleasePackage> {
+    let mut packages = versions
+        .iter()
+        .map(|(name, change)| ReleasePackage {
+            name: name.clone(),
+            version: change.new.clone(),
+        })
+        .collect::<Vec<_>>();
+
+    packages.sort_by(|a, b| a.name.cmp(&b.name));
+    packages
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -451,18 +472,31 @@ fn version(
     }
 
     if opts.commit {
-        let manifest = workspace.primary_package()?;
-        let primary = manifest.ensure_package()?;
+        let (path, version, packages) = if filter.is_empty() {
+            let manifest = workspace.primary_package()?;
+            let primary = manifest.ensure_package()?;
 
-        let version = versions
-            .get(primary.name()?)
-            .context("Missing version for primary package")?
-            .new
-            .clone();
+            let version = versions
+                .get(primary.name()?)
+                .context("Missing version for primary package")?
+                .new
+                .clone();
+
+            (manifest.dir().to_owned(), version, Vec::new())
+        } else {
+            let packages = release_packages(&versions);
+
+            let Some(first) = packages.first() else {
+                bail!("No crates to release");
+            };
+
+            (repo.path().to_owned(), first.version.clone(), packages)
+        };
 
         cx.change(Change::ReleaseCommit {
-            path: manifest.dir().to_owned(),
+            path,
             version,
+            packages,
         })?;
     }
 
@@ -714,7 +748,10 @@ mod tests {
 
     use semver::Version;
 
-    use super::{Candidate, Plan, VersionChange, VersionSet, listing, plan, report};
+    use super::{
+        Candidate, Plan, VersionChange, VersionSet, listing, plan, release_packages, report,
+    };
+    use crate::changes::ReleasePackage;
     use crate::version_groups::{PackageVersion, ResolvedGroups, VersionGroup};
 
     fn v(s: &str) -> Version {
@@ -784,6 +821,29 @@ mod tests {
         assert_eq!(versions["foo"], change("1.0.0", "1.2.1"));
         assert_eq!(versions["foo-macros"], change("1.2.0", "1.2.1"));
         assert_eq!(workspace, None);
+    }
+
+    #[test]
+    fn release_packages_name_every_changed_crate() {
+        let candidates = [
+            explicit("foo", "1.0.0"),
+            explicit("foo-macros", "1.2.0"),
+            explicit("bar", "0.1.0"),
+        ];
+        let groups = groups(&candidates, &[&["foo", "foo-macros"]]);
+        let filter = HashSet::from(["foo-macros"]);
+
+        let Plan { versions, .. } = plan(&candidates, &groups, &filter, &patch()).unwrap();
+
+        let package = |name: &str, version: &str| ReleasePackage {
+            name: name.to_owned(),
+            version: v(version),
+        };
+
+        assert_eq!(
+            release_packages(&versions),
+            [package("foo", "1.2.1"), package("foo-macros", "1.2.1")]
+        );
     }
 
     #[test]

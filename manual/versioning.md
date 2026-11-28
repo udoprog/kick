@@ -65,6 +65,21 @@ INFO kick::changes: Tagging `0.2.0`
 
 Nothing is pushed. Look the commit over and push it, and the tag, yourself.
 
+When you name crates, the release commit names every crate whose version
+changes, crates pulled in by a [version group](#version-several-crates-together)
+included, and tags each of them as `<crate>-<version>` rather than with the
+bare version, so releases of different crates in one repo don't share a tag:
+
+```sh
+kick version --patch hello-macros --commit --save
+```
+
+```text
+INFO kick::changes: Making commit `Release hello-0.1.1, hello-macros-0.1.1`
+INFO kick::changes: Tagging `hello-0.1.1`
+INFO kick::changes: Tagging `hello-macros-0.1.1`
+```
+
 After changing the versions, kick checks the repo the way
 [`kick check`](first-check.md) does, so anything that depends on the version,
 such as a README generated from documentation which mentions it, is fixed in

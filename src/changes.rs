@@ -851,19 +851,31 @@ where
                 replaced.replacement()
             );
         }
-        Change::ReleaseCommit { path, version } => {
+        Change::ReleaseCommit {
+            path,
+            version,
+            packages,
+        } => {
+            let message = release_message(version, packages);
+            let tags = release_tags(version, packages);
+
             if save {
                 let git = cx.require_git()?;
-                let version = version.to_string();
                 let path = cx.to_path(path);
-                tracing::info!("Making commit `Release {version}`");
+                tracing::info!("Making commit `{message}`");
                 git.add(&path, ["-u"])?;
-                git.commit(&path, format_args!("Release {version}"))?;
-                tracing::info!("Tagging `{version}`");
-                git.tag(&path, version)?;
+                git.commit(&path, &message)?;
+
+                for tag in tags {
+                    tracing::info!("Tagging `{tag}`");
+                    git.tag(&path, tag)?;
+                }
             } else {
-                tracing::info!("Would make commit `Release {version}`");
-                tracing::info!("Would make tag `{version}`");
+                tracing::info!("Would make commit `{message}`");
+
+                for tag in tags {
+                    tracing::info!("Would make tag `{tag}`");
+                }
             }
         }
         Change::Publish {
@@ -1244,9 +1256,16 @@ pub(crate) enum Change {
     ReleaseCommit {
         /// Perform a release commit.
         path: RelativePathBuf,
-        /// Version to commit.
+        /// Version to commit when no packages are named.
         #[musli(with = musli::serde)]
         version: Version,
+        /// The packages released, when the release was limited to some
+        /// crates. Each is named in the commit message and gets its own tag.
+        ///
+        /// Left out of the encoding when empty, so changes staged before it
+        /// existed still load and encode the same.
+        #[musli(default, skip_encoding_if = Vec::is_empty)]
+        packages: Vec<ReleasePackage>,
     },
     /// Perform a publish action somewhere.
     Publish {
@@ -1278,6 +1297,50 @@ pub(crate) enum Change {
         /// The files changed by the upgrade.
         files: Vec<UpgradedFile>,
     },
+}
+
+/// A package named by a release commit.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+pub(crate) struct ReleasePackage {
+    /// The name of the package.
+    pub(crate) name: String,
+    /// The version it is released as.
+    #[musli(with = musli::serde)]
+    pub(crate) version: Version,
+}
+
+/// The message of a release commit: `Release <version>`, or with packages
+/// `Release <package>-<version>, ..`.
+fn release_message(version: &Version, packages: &[ReleasePackage]) -> String {
+    if packages.is_empty() {
+        return format!("Release {version}");
+    }
+
+    let mut message = String::from("Release ");
+
+    for (index, package) in packages.iter().enumerate() {
+        if index > 0 {
+            message.push_str(", ");
+        }
+
+        message.push_str(&release_tag(package));
+    }
+
+    message
+}
+
+/// The tags of a release commit: the bare `<version>`, or with packages one
+/// `<package>-<version>` for each.
+fn release_tags(version: &Version, packages: &[ReleasePackage]) -> Vec<String> {
+    if packages.is_empty() {
+        return vec![version.to_string()];
+    }
+
+    packages.iter().map(release_tag).collect()
+}
+
+fn release_tag(package: &ReleasePackage) -> String {
+    format!("{}-{}", package.name, package.version)
 }
 
 /// A file with the content an upgrade gave it.
@@ -1325,8 +1388,16 @@ impl fmt::Display for Change {
             Change::Replace { replaced } => {
                 write!(f, "Replace `{}`", replaced.path().tilde())
             }
-            Change::ReleaseCommit { path, version } => {
-                write!(f, "{path}: Release commit `{version}`")
+            Change::ReleaseCommit {
+                path,
+                version,
+                packages,
+            } => {
+                write!(
+                    f,
+                    "{path}: Release commit `{}`",
+                    release_message(version, packages)
+                )
             }
             Change::Publish { name, .. } => {
                 write!(f, "Publish `{name}`")
@@ -1423,8 +1494,9 @@ mod tests {
     use semver::Version;
 
     use super::{
-        AllowDirty, Change, ChangeWrapper, ChangesFile, ENCODING, Expected, NoVerify, Target,
-        apply_all, escape_path, load_changes, save_changes, save_changes_v2,
+        AllowDirty, Change, ChangeWrapper, ChangesFile, ENCODING, Expected, NoVerify,
+        ReleasePackage, Target, apply_all, escape_path, load_changes, release_message,
+        release_tags, save_changes, save_changes_v2,
     };
     use crate::cargo::Manifest;
 
@@ -1433,6 +1505,7 @@ mod tests {
             change: Change::ReleaseCommit {
                 path: RelativePathBuf::from(path),
                 version: Version::new(1, 0, 0),
+                packages: Vec::new(),
             },
             written,
         }
@@ -1443,6 +1516,76 @@ mod tests {
             Change::ReleaseCommit { path, .. } => path.as_str(),
             _ => unreachable!(),
         }
+    }
+
+    fn package(name: &str, version: &str) -> ReleasePackage {
+        ReleasePackage {
+            name: name.to_owned(),
+            version: Version::parse(version).unwrap(),
+        }
+    }
+
+    #[test]
+    fn release_commit_without_packages() {
+        let version = Version::new(0, 2, 0);
+        assert_eq!(release_message(&version, &[]), "Release 0.2.0");
+        assert_eq!(release_tags(&version, &[]), ["0.2.0"]);
+    }
+
+    #[test]
+    fn release_commit_names_packages() {
+        let version = Version::new(0, 2, 1);
+        let packages = [package("foo", "0.2.1"), package("bar", "0.3.0-alpha.1")];
+
+        assert_eq!(
+            release_message(&version, &packages[..1]),
+            "Release foo-0.2.1"
+        );
+        assert_eq!(release_tags(&version, &packages[..1]), ["foo-0.2.1"]);
+
+        assert_eq!(
+            release_message(&version, &packages),
+            "Release foo-0.2.1, bar-0.3.0-alpha.1"
+        );
+        assert_eq!(
+            release_tags(&version, &packages),
+            ["foo-0.2.1", "bar-0.3.0-alpha.1"]
+        );
+
+        let change = Change::ReleaseCommit {
+            path: RelativePathBuf::from("crates/foo"),
+            version,
+            packages: packages.to_vec(),
+        };
+
+        assert_eq!(
+            change.to_string(),
+            "crates/foo: Release commit `Release foo-0.2.1, bar-0.3.0-alpha.1`"
+        );
+    }
+
+    #[test]
+    fn release_commit_packages_round_trip() {
+        let changes = vec![ChangeWrapper {
+            change: Change::ReleaseCommit {
+                path: RelativePathBuf::from("crates/foo"),
+                version: Version::new(0, 2, 1),
+                packages: vec![package("foo", "0.2.1"), package("foo-macros", "0.2.1")],
+            },
+            written: false,
+        }];
+
+        let bytes = ENCODING.to_vec(&changes).unwrap();
+        let decoded: Vec<ChangeWrapper> = ENCODING.from_slice(&bytes).unwrap();
+
+        let Change::ReleaseCommit { packages, .. } = &decoded[0].change else {
+            panic!("expected a release commit");
+        };
+
+        assert_eq!(
+            packages,
+            &[package("foo", "0.2.1"), package("foo-macros", "0.2.1")]
+        );
     }
 
     #[test]
@@ -1578,6 +1721,7 @@ mod tests {
                 change: Change::ReleaseCommit {
                     path: RelativePathBuf::from("crates/a"),
                     version: Version::parse("1.2.3-alpha.1+build").unwrap(),
+                    packages: Vec::new(),
                 },
                 written: true,
             },
