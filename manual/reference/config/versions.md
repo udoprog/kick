@@ -40,6 +40,15 @@ the workspace is an error. Crates which have `publish = false` are ignored.
 Available fields are:
 
 * `crates` - Array of package names of the crates in the group.
+* `name` - Optional name of the group, used for it in the message and tags of
+  a release commit. Two groups can't share a name, and a group can't be named
+  after a crate in the workspace which is not one of its members.
+
+When the release commit of `kick version --commit` names its crates, which it
+does when crates are named or when the changed crates end up with different
+versions, the crates of a group are one entry `<entry>-<version>` with one tag,
+where `<entry>` is the group's `name`, or else the first crate listed in
+`crates`.
 
 When a crate in a group is selected with `kick version`, every crate in the
 group is changed to the same version:
@@ -68,3 +77,13 @@ means changing `[workspace.package] version`.
 [[version_group]]
 crates = ["foo", "foo-macros", "foo-core"]
 ```
+
+Released as `foo-<version>`, and tagged so.
+
+```toml
+[[version_group]]
+name = "foo-suite"
+crates = ["foo", "foo-macros", "foo-core"]
+```
+
+Released as `foo-suite-<version>`, and tagged so.

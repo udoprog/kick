@@ -34,9 +34,11 @@ pub(crate) struct Opts {
     /// Make a commit with the new version with the message `Release
     /// <version>`, and tag it `<version>`.
     ///
-    /// When crates are named, the message names every crate whose version
-    /// changes, like `Release foo-1.2.0, foo-macros-1.2.0`, and each of them
-    /// is tagged `<crate>-<version>`.
+    /// When crates are named, or the changed crates end up with different
+    /// versions, the message names every crate whose version changes, like
+    /// `Release foo-1.2.0, bar-0.3.0`, and each of them is tagged
+    /// `<crate>-<version>`. The crates of a `[[version_group]]` are one entry,
+    /// named after the group's `name` or else its first crate.
     #[arg(long)]
     commit: bool,
     /// Print the planned version changes, the files which would be saved and
@@ -116,20 +118,44 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
     Ok(())
 }
 
-/// The packages named by a release commit when crates are selected: every
-/// crate whose version is changed, including those pulled in by a version
-/// group or the workspace version, ordered by name.
-fn release_packages(versions: &HashMap<String, VersionChange>) -> Vec<ReleasePackage> {
-    let mut packages = versions
+/// The entries named by a release commit in its per-crate form: every crate
+/// whose version is changed, including those pulled in by a version group or
+/// the workspace version, ordered by name.
+///
+/// The members of a version group are one entry, named after the group or
+/// else the first crate listed in it.
+fn release_packages(
+    versions: &HashMap<String, VersionChange>,
+    groups: &ResolvedGroups,
+) -> Vec<ReleasePackage> {
+    versions
         .iter()
-        .map(|(name, change)| ReleasePackage {
-            name: name.clone(),
-            version: change.new.clone(),
+        .map(|(name, change)| {
+            let name = groups.entry_of(name).unwrap_or(name);
+            (name, &change.new)
         })
-        .collect::<Vec<_>>();
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|(name, version)| ReleasePackage {
+            name: name.to_owned(),
+            version: version.clone(),
+        })
+        .collect()
+}
 
-    packages.sort_by(|a, b| a.name.cmp(&b.name));
-    packages
+/// Test if the release commit names its entries, which it does when crates
+/// are named or when the changed crates end up with different versions.
+fn is_per_crate_release(filter: &HashSet<&str>, versions: &HashMap<String, VersionChange>) -> bool {
+    if !filter.is_empty() {
+        return true;
+    }
+
+    let distinct = versions
+        .values()
+        .map(|change| &change.new)
+        .collect::<HashSet<_>>();
+
+    distinct.len() > 1
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -472,7 +498,7 @@ fn version(
     }
 
     if opts.commit {
-        let (path, version, packages) = if filter.is_empty() {
+        let (path, version, packages) = if !is_per_crate_release(filter, &versions) {
             let manifest = workspace.primary_package()?;
             let primary = manifest.ensure_package()?;
 
@@ -484,7 +510,7 @@ fn version(
 
             (manifest.dir().to_owned(), version, Vec::new())
         } else {
-            let packages = release_packages(&versions);
+            let packages = release_packages(&versions, &groups);
 
             let Some(first) = packages.first() else {
                 bail!("No crates to release");
@@ -749,7 +775,8 @@ mod tests {
     use semver::Version;
 
     use super::{
-        Candidate, Plan, VersionChange, VersionSet, listing, plan, release_packages, report,
+        Candidate, Plan, VersionChange, VersionSet, is_per_crate_release, listing, plan,
+        release_packages, report,
     };
     use crate::changes::ReleasePackage;
     use crate::version_groups::{PackageVersion, ResolvedGroups, VersionGroup};
@@ -773,6 +800,14 @@ mod tests {
     }
 
     fn groups(candidates: &[Candidate], groups: &[&[&str]]) -> ResolvedGroups {
+        let groups = groups.iter().map(|g| (None, *g)).collect::<Vec<_>>();
+        named_groups(candidates, &groups)
+    }
+
+    fn named_groups(
+        candidates: &[Candidate],
+        groups: &[(Option<&str>, &[&str])],
+    ) -> ResolvedGroups {
         let known = candidates
             .iter()
             .map(|c| c.name.as_str())
@@ -780,12 +815,20 @@ mod tests {
 
         let groups = groups
             .iter()
-            .map(|g| VersionGroup {
+            .map(|(name, g)| VersionGroup {
+                name: name.map(str::to_owned),
                 crates: g.iter().map(|s| (*s).to_owned()).collect(),
             })
             .collect::<Vec<_>>();
 
         ResolvedGroups::resolve(&groups, &known).unwrap()
+    }
+
+    fn package(name: &str, version: &str) -> ReleasePackage {
+        ReleasePackage {
+            name: name.to_owned(),
+            version: v(version),
+        }
     }
 
     fn change(old: &str, new: &str) -> VersionChange {
@@ -824,26 +867,101 @@ mod tests {
     }
 
     #[test]
-    fn release_packages_name_every_changed_crate() {
+    fn release_packages_collapse_group_to_first_crate() {
         let candidates = [
             explicit("foo", "1.0.0"),
             explicit("foo-macros", "1.2.0"),
             explicit("bar", "0.1.0"),
         ];
-        let groups = groups(&candidates, &[&["foo", "foo-macros"]]);
+        // Config order, not sorted order, decides the entry.
+        let groups = groups(&candidates, &[&["foo-macros", "foo"]]);
+        let filter = HashSet::from(["foo"]);
+
+        let Plan { versions, .. } = plan(&candidates, &groups, &filter, &patch()).unwrap();
+
+        assert_eq!(versions.len(), 2);
+        assert!(is_per_crate_release(&filter, &versions));
+        assert_eq!(
+            release_packages(&versions, &groups),
+            [package("foo-macros", "1.2.1")]
+        );
+    }
+
+    #[test]
+    fn release_packages_use_group_name() {
+        let candidates = [explicit("foo", "1.0.0"), explicit("foo-macros", "1.2.0")];
+        let groups = named_groups(&candidates, &[(Some("foo-suite"), &["foo", "foo-macros"])]);
         let filter = HashSet::from(["foo-macros"]);
 
         let Plan { versions, .. } = plan(&candidates, &groups, &filter, &patch()).unwrap();
 
-        let package = |name: &str, version: &str| ReleasePackage {
-            name: name.to_owned(),
-            version: v(version),
-        };
-
         assert_eq!(
-            release_packages(&versions),
-            [package("foo", "1.2.1"), package("foo-macros", "1.2.1")]
+            release_packages(&versions, &groups),
+            [package("foo-suite", "1.2.1")]
         );
+    }
+
+    #[test]
+    fn release_packages_ungrouped() {
+        let candidates = [explicit("foo", "1.0.0"), explicit("bar", "0.1.0")];
+        let groups = ResolvedGroups::default();
+        let filter = HashSet::from(["foo", "bar"]);
+
+        let Plan { versions, .. } = plan(&candidates, &groups, &filter, &patch()).unwrap();
+
+        assert!(is_per_crate_release(&filter, &versions));
+        assert_eq!(
+            release_packages(&versions, &groups),
+            [package("bar", "0.1.1"), package("foo", "1.0.1")]
+        );
+    }
+
+    #[test]
+    fn distinct_versions_release_per_crate() {
+        let candidates = [
+            explicit("foo", "1.0.0"),
+            explicit("foo-macros", "1.2.0"),
+            explicit("bar", "0.1.0"),
+            explicit("baz", "0.4.0"),
+            explicit("qux", "2.0.0"),
+        ];
+        let groups = named_groups(
+            &candidates,
+            &[
+                (None, &["foo", "foo-macros"]),
+                (Some("bq"), &["baz", "qux"]),
+            ],
+        );
+        let filter = HashSet::new();
+
+        let Plan { versions, .. } = plan(&candidates, &groups, &filter, &patch()).unwrap();
+
+        assert_eq!(versions.len(), 5);
+        assert!(is_per_crate_release(&filter, &versions));
+        assert_eq!(
+            release_packages(&versions, &groups),
+            [
+                package("bar", "0.1.1"),
+                package("bq", "2.0.1"),
+                package("foo", "1.2.1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn same_version_without_filter_stays_bare() {
+        let candidates = [
+            explicit("foo", "1.0.0"),
+            explicit("foo-macros", "1.0.0"),
+            explicit("bar", "1.0.0"),
+        ];
+        let groups = groups(&candidates, &[&["foo", "foo-macros"]]);
+        let filter = HashSet::new();
+
+        let Plan { versions, .. } = plan(&candidates, &groups, &filter, &patch()).unwrap();
+
+        assert_eq!(versions.len(), 3);
+        assert!(!is_per_crate_release(&filter, &versions));
     }
 
     #[test]

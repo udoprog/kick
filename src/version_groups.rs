@@ -14,6 +14,9 @@ use crate::workspace::Crates;
 /// A configured group of crates which should be versioned together.
 #[derive(Debug, Clone)]
 pub(crate) struct VersionGroup {
+    /// The name of the group, used for it in release commit messages and
+    /// tags.
+    pub(crate) name: Option<String>,
     /// Package names of crates in the group.
     pub(crate) crates: Vec<String>,
 }
@@ -23,6 +26,9 @@ pub(crate) struct VersionGroup {
 pub(crate) struct ResolvedGroups {
     /// Groups of crate names, each sorted and de-duplicated.
     groups: Vec<Vec<String>>,
+    /// The name each group is released as: its configured name, or else the
+    /// first crate listed in it.
+    entries: Vec<String>,
     /// Map from crate name to the index of the group it belongs to.
     by_crate: HashMap<String, usize>,
 }
@@ -30,8 +36,9 @@ pub(crate) struct ResolvedGroups {
 impl ResolvedGroups {
     /// Resolve groups against the set of known crate names.
     ///
-    /// Errors if a group names an unknown crate, or if a crate belongs to more
-    /// than one group.
+    /// Errors if a group names an unknown crate, if a crate belongs to more
+    /// than one group, if two groups share a name, or if a group is named
+    /// after a crate which is not one of its members.
     pub(crate) fn resolve<'a, I>(groups: I, known: &BTreeSet<&str>) -> Result<Self>
     where
         I: IntoIterator<Item = &'a VersionGroup>,
@@ -53,11 +60,33 @@ impl ResolvedGroups {
                 members.insert(name.clone());
             }
 
-            if members.is_empty() {
+            let Some(first) = group.crates.first() else {
                 continue;
-            }
+            };
 
             let index = out.groups.len();
+
+            let entry = match &group.name {
+                Some(name) => {
+                    if known.contains(name.as_str()) && !members.contains(name) {
+                        bail!(
+                            "[[version_group]]: group [{}] is named `{name}`, which is a crate outside of the group",
+                            group.crates.join(", ")
+                        );
+                    }
+
+                    if let Some(existing) = out.entries.iter().position(|e| e == name) {
+                        bail!(
+                            "[[version_group]]: groups [{}] and [{}] are both named `{name}`",
+                            out.groups[existing].join(", "),
+                            group.crates.join(", ")
+                        );
+                    }
+
+                    name.clone()
+                }
+                None => first.clone(),
+            };
 
             for name in &members {
                 if let Some(&existing) = out.by_crate.get(name) {
@@ -72,6 +101,7 @@ impl ResolvedGroups {
             }
 
             out.groups.push(members.into_iter().collect());
+            out.entries.push(entry);
         }
 
         Ok(out)
@@ -81,6 +111,13 @@ impl ResolvedGroups {
     pub(crate) fn group_of(&self, name: &str) -> Option<&[String]> {
         let index = *self.by_crate.get(name)?;
         Some(&self.groups[index])
+    }
+
+    /// Get the name the group the given crate belongs to is released as, if
+    /// it is in a group.
+    pub(crate) fn entry_of(&self, name: &str) -> Option<&str> {
+        let index = *self.by_crate.get(name)?;
+        Some(&self.entries[index])
     }
 
     /// Iterate over all groups.
@@ -198,7 +235,15 @@ mod tests {
 
     fn group(crates: &[&str]) -> VersionGroup {
         VersionGroup {
+            name: None,
             crates: crates.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    fn named(name: &str, crates: &[&str]) -> VersionGroup {
+        VersionGroup {
+            name: Some(name.to_owned()),
+            ..group(crates)
         }
     }
 
@@ -216,6 +261,42 @@ mod tests {
         assert_eq!(resolved.group_of("c"), Some(&["c".to_owned()][..]));
         assert_eq!(resolved.group_of("d"), None);
         assert_eq!(resolved.iter().count(), 2);
+    }
+
+    #[test]
+    fn resolve_entries() {
+        let known = BTreeSet::from(["a", "b", "c", "d", "e"]);
+        let groups = [
+            group(&["b", "a"]),
+            named("cd", &["c", "d"]),
+            named("e", &["e"]),
+        ];
+        let resolved = ResolvedGroups::resolve(&groups, &known).unwrap();
+
+        assert_eq!(resolved.entry_of("a"), Some("b"));
+        assert_eq!(resolved.entry_of("b"), Some("b"));
+        assert_eq!(resolved.entry_of("c"), Some("cd"));
+        assert_eq!(resolved.entry_of("d"), Some("cd"));
+        assert_eq!(resolved.entry_of("e"), Some("e"));
+    }
+
+    #[test]
+    fn resolve_duplicate_names() {
+        let known = BTreeSet::from(["a", "b"]);
+        let groups = [named("x", &["a"]), named("x", &["b"])];
+        let error = ResolvedGroups::resolve(&groups, &known).unwrap_err();
+        assert!(error.to_string().contains("both named `x`"), "{error}");
+    }
+
+    #[test]
+    fn resolve_name_of_outside_crate() {
+        let known = BTreeSet::from(["a", "b"]);
+        let groups = [named("b", &["a"])];
+        let error = ResolvedGroups::resolve(&groups, &known).unwrap_err();
+        assert!(
+            error.to_string().contains("outside of the group"),
+            "{error}"
+        );
     }
 
     #[test]

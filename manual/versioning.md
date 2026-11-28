@@ -66,18 +66,35 @@ INFO kick::changes: Tagging `0.2.0`
 Nothing is pushed. Look the commit over and push it, and the tag, yourself.
 
 When you name crates, the release commit names every crate whose version
-changes, crates pulled in by a [version group](#version-several-crates-together)
-included, and tags each of them as `<crate>-<version>` rather than with the
-bare version, so releases of different crates in one repo don't share a tag:
+changes and tags each of them as `<crate>-<version>` rather than with the bare
+version, so releases of different crates in one repo don't share a tag:
+
+```sh
+kick version --patch hello hello-cli --commit --save
+```
+
+```text
+INFO kick::changes: Making commit `Release hello-0.1.1, hello-cli-0.3.2`
+INFO kick::changes: Tagging `hello-0.1.1`
+INFO kick::changes: Tagging `hello-cli-0.3.2`
+```
+
+The same happens without crate names when the crates end up with different
+versions, such as when `--patch` bumps crates which are on versions of their
+own. When they all end up on one version, the commit and tag are the bare
+`Release <version>` and `<version>`.
+
+The crates of a [version group](#version-several-crates-together) are one
+entry in the message and get one tag, named after the group's `name`, or else
+the first crate listed in it. With `crates = ["hello", "hello-macros"]`:
 
 ```sh
 kick version --patch hello-macros --commit --save
 ```
 
 ```text
-INFO kick::changes: Making commit `Release hello-0.1.1, hello-macros-0.1.1`
+INFO kick::changes: Making commit `Release hello-0.1.1`
 INFO kick::changes: Tagging `hello-0.1.1`
-INFO kick::changes: Tagging `hello-macros-0.1.1`
 ```
 
 After changing the versions, kick checks the repo the way
@@ -120,7 +137,9 @@ crates = ["foo", "foo-macros"]
 ```
 
 Bumping either one now bumps both, to the same version, based on the highest
-of their current versions. `kick check` reports group members whose version
+of their current versions. Give the group a `name` to release it under that
+name, as in `Release foo-suite-1.2.0` and the tag `foo-suite-1.2.0`, rather
+than as its first crate. `kick check` reports group members whose version
 has drifted from the others and proposes bringing them back in line. Pass
 `--no-group` to `kick version` to change only the crates you named.
 

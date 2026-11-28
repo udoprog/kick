@@ -2326,10 +2326,14 @@ impl<'a> Cx<'a> {
 
         let version_group = self.in_array(table, "version_group", None, |cx, value| {
             cx.with_table(value, |cx, table| {
+                let name = cx.in_key(table, "name", Self::string);
                 let crates =
                     cx.require_in_key(table, "crates", |cx, value| cx.array(value, Self::string));
 
-                Ok(VersionGroup { crates: crates? })
+                Ok(VersionGroup {
+                    name: name?,
+                    crates: crates?,
+                })
             })
         });
 
@@ -3614,6 +3618,7 @@ mod tests {
             crates = ["foo", "foo-macros"]
 
             [[version_group]]
+            name = "bar-suite"
             crates = ["bar"]
             "#,
         )
@@ -3622,8 +3627,21 @@ mod tests {
         let repo = cx.repo(value).ok().unwrap();
         assert!(cx.errors.borrow().is_empty());
         assert_eq!(repo.version_group.len(), 2);
+        assert_eq!(repo.version_group[0].name, None);
         assert_eq!(repo.version_group[0].crates, ["foo", "foo-macros"]);
+        assert_eq!(repo.version_group[1].name.as_deref(), Some("bar-suite"));
         assert_eq!(repo.version_group[1].crates, ["bar"]);
+
+        let value: toml::Value = toml::from_str(
+            r#"
+            [[version_group]]
+            name = 42
+            crates = ["foo"]
+            "#,
+        )
+        .unwrap();
+
+        assert!(cx.repo(value).is_err());
 
         let value: toml::Value = toml::from_str(
             r#"
