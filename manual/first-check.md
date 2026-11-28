@@ -101,6 +101,9 @@ does exactly that.
 This is true of every kick command which proposes changes, so you can run them
 freely and decide afterwards.
 
+Since there is something left to do, `kick check` also exits with a failing
+status, which lets it [gate CI](fixing.md#checking-in-ci).
+
 ## What check looks at
 
 Each part of `kick check` is a module, and each module can be turned off with

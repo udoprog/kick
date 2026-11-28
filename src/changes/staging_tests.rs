@@ -340,7 +340,7 @@ fn upgrade_is_staged() {
 fn check_alone_leaves_readme() {
     let project = Project::new();
 
-    let ((), cx) = project.with_cx(|r| block_on(crate::cli::check::entry(r, &Default::default())));
+    let (_, cx) = project.with_cx(|r| block_on(crate::cli::check::entry(r, &Default::default())));
 
     let paths = cx
         .overlay
@@ -359,4 +359,70 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
         .build()
         .unwrap()
         .block_on(f)
+}
+
+/// Run `kick check` over the project and apply its changes, returning whether
+/// it leaves work to do, as `kick check` reports through its exit code.
+fn check_leaves_work(project: &Project, save: bool) -> bool {
+    let (problems, cx) =
+        project.with_cx(|r| block_on(crate::cli::check::entry(r, &Default::default())));
+    let (output, failed) = apply(&cx, save, false);
+    assert_eq!(failed, 0, "{output}");
+    crate::cli::check::leaves_work(&cx, problems)
+}
+
+/// Make the project's manifest complete, so that what remains for `kick check`
+/// to report it can fix.
+fn complete_manifest(project: &Project) {
+    fs::write(
+        project.path("Cargo.toml"),
+        "[package]\n\
+         name = \"proj\"\n\
+         version = \"0.1.0\"\n\
+         authors = [\"Jane Doe <jane@example.com>\"]\n\
+         edition = \"2024\"\n\
+         description = \"A crate.\"\n\
+         keywords = [\"proj\"]\n\
+         categories = [\"development-tools\"]\n",
+    )
+    .unwrap();
+}
+
+/// Staged changes which are not saved leave work to do.
+#[test]
+fn check_without_save_leaves_work() {
+    let project = Project::new();
+    complete_manifest(&project);
+    assert!(check_leaves_work(&project, false));
+}
+
+/// Problems kick can't fix leave work to do, even with `--save`.
+#[test]
+fn check_with_unfixable_problems_leaves_work() {
+    let project = Project::new();
+    assert!(check_leaves_work(&project, true));
+    assert!(project.read("Cargo.toml").contains("license"));
+    assert!(check_leaves_work(&project, true));
+}
+
+/// Saving every change leaves nothing to do, and checking again finds
+/// nothing.
+#[test]
+fn check_with_save_fixing_everything_leaves_no_work() {
+    let project = Project::new();
+    complete_manifest(&project);
+    assert!(!check_leaves_work(&project, true));
+    assert!(project.read("Cargo.toml").contains("license"));
+    assert!(!check_leaves_work(&project, false));
+}
+
+/// A missing readme which is generated is fixed.
+#[test]
+fn check_generating_missing_readme_leaves_no_work() {
+    let project = Project::new();
+    complete_manifest(&project);
+    fs::remove_file(project.path("README.md")).unwrap();
+    assert!(!check_leaves_work(&project, true));
+    assert!(project.path("README.md").is_file());
+    assert!(!check_leaves_work(&project, false));
 }

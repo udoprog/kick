@@ -930,6 +930,57 @@ cargo_issues! {
     }
 }
 
+impl CargoIssue {
+    /// Whether kick fixes the issue in the staged `Cargo.toml`, as opposed to
+    /// only reporting it.
+    pub(crate) fn is_fixable(&self) -> bool {
+        !matches!(
+            self,
+            CargoIssue::PackageDescription
+                | CargoIssue::PackageCategories
+                | CargoIssue::PackageKeywords
+                | CargoIssue::VersionGroupInheritedMismatch { .. }
+        )
+    }
+}
+
+/// Count the problems reported which no staged change fixes, and which are
+/// left for the user to fix by hand.
+///
+/// Changes which are staged but not saved are not counted, see
+/// [`Ctxt::can_save`].
+pub(crate) fn unfixed_problems(cx: &Ctxt<'_>) -> usize {
+    let changes = cx.changes();
+    let mut count = 0;
+
+    for warning in cx.warnings().iter() {
+        // A missing readme is fixed by generating it.
+        if let Warning::MissingReadme { path } = warning
+            && changes
+                .iter()
+                .any(|c| matches!(&c.change, Change::UpdateReadme { path: p, .. } if p == path))
+        {
+            continue;
+        }
+
+        count += 1;
+    }
+
+    for change in changes.iter() {
+        match &change.change {
+            Change::CargoTomlIssues { issues, .. } => {
+                count += issues.iter().filter(|issue| !issue.is_fixable()).count();
+            }
+            Change::BadWorkflow { errors, .. } => {
+                count += errors.len();
+            }
+            _ => {}
+        }
+    }
+
+    count
+}
+
 /// A simple workflow change.
 #[derive(Clone, Encode, Decode)]
 pub(crate) enum WorkflowError {

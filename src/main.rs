@@ -208,6 +208,13 @@ enum Command {
     /// Review or apply staged changes.
     Changes(SharedOptions),
     /// Checks each repo (default action).
+    ///
+    /// Problems are reported and fixes are staged, to be written with
+    /// `--save`.
+    ///
+    /// Exits with status 3 if any change is staged but not saved, or if any
+    /// problem is reported which kick can't fix, so that `kick check` can gate
+    /// CI. Exits with status 1 on errors.
     Check(SharedAction<cli::check::Opts>),
     /// Build an .deb package (builtin).
     Deb(SharedAction<cli::deb::Opts>),
@@ -1077,6 +1084,9 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
     // Commands which only show changes neither save them nor touch an
     // existing changes.gz.
     let mut read_only = false;
+    // Problems found by `kick check` which are left to fix by hand, `None`
+    // for other commands.
+    let mut check_problems = None;
 
     match &opts.action {
         Command::Actions(opts) => {
@@ -1088,7 +1098,7 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
             cli::cat::entry(&mut with_repos, &opts.action)?;
         }
         Command::Check(opts) => {
-            cli::check::entry(&mut with_repos, &opts.action).await?;
+            check_problems = Some(cli::check::entry(&mut with_repos, &opts.action).await?);
         }
         Command::Inspect(..) => {
             unreachable!("inspect is handled before repos are processed")
@@ -1244,6 +1254,15 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
     if failed > 0 {
         tracing::error!("Failed to apply {failed} change(s)");
         outcome = ExitCode::FAILURE;
+    }
+
+    // NB: `kick check` fails with a distinct exit code when it leaves anything
+    // to fix, errors take precedence.
+    if let Some(problems) = check_problems
+        && outcome == ExitCode::SUCCESS
+        && cli::check::leaves_work(&cx, problems)
+    {
+        outcome = ExitCode::from(cli::check::FINDINGS);
     }
 
     if let Some(opts) = repo_opts {

@@ -28,7 +28,10 @@ pub(crate) struct Opts {
     url_checks: bool,
 }
 
-pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
+/// Check the selected repos, staging changes for what needs fixing.
+///
+/// Returns the number of bad URLs found, which are left for the user to fix.
+pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<usize> {
     let mut urls = Urls::default();
     let latest = latest_actions(&with_repos.cx);
 
@@ -39,8 +42,10 @@ pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts)
     let paths = with_repos.cx.paths;
     let o = std::io::stdout();
     let mut o = o.lock();
+    let mut problems = 0;
 
     for (url, test) in urls.bad_urls() {
+        problems += 1;
         let path = paths.display(&test.path);
         let (line, column, string) =
             changes::temporary_line_fix(&test.file, test.range.start, test.line_offset)?;
@@ -55,10 +60,21 @@ pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts)
     }
 
     if opts.url_checks {
-        url_checks(&mut o, paths, urls).await?;
+        problems += url_checks(&mut o, paths, urls).await?;
     }
 
-    Ok(())
+    Ok(problems)
+}
+
+/// The exit code of `kick check` when it leaves anything to fix, distinct
+/// from errors (1) and command line usage errors (2, from clap).
+pub(crate) const FINDINGS: u8 = 3;
+
+/// Test if a check leaves work to do once changes have been applied: changes
+/// which are staged but not saved, or problems which kick doesn't fix, of which
+/// `problems` are those returned by [`entry`].
+pub(crate) fn leaves_work(cx: &Ctxt<'_>, problems: usize) -> bool {
+    cx.can_save() || problems + changes::unfixed_problems(cx) > 0
 }
 
 /// Get the latest versions of the actions used by the repos which are checked
@@ -253,8 +269,8 @@ fn version_group_mismatches(
     ))
 }
 
-/// Perform url checks.
-async fn url_checks<O>(o: &mut O, paths: Paths<'_>, urls: Urls) -> Result<()>
+/// Perform url checks, returning the number of URLs which failed.
+async fn url_checks<O>(o: &mut O, paths: Paths<'_>, urls: Urls) -> Result<usize>
 where
     O: Write,
 {
@@ -265,6 +281,7 @@ where
     tokio::pin!(checks);
     let mut count = 1;
     let mut completed = false;
+    let mut failed = 0;
 
     loop {
         tokio::select! {
@@ -281,6 +298,7 @@ where
                 match result {
                     Ok(_) => {}
                     Err(UrlError { url, status, tests }) => {
+                        failed += 1;
                         writeln!(o, "{count:>3}/{total} {url}: {status}")?;
 
                         for test in tests {
@@ -296,7 +314,7 @@ where
         }
     }
 
-    Ok(())
+    Ok(failed)
 }
 
 #[cfg(test)]

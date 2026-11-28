@@ -97,7 +97,8 @@ Run the check again:
 kick check
 ```
 
-When there is nothing left to report, it prints nothing. Commit the result.
+When there is nothing left to report, it prints nothing and exits successfully.
+Commit the result.
 
 ## Keeping the README in step
 
@@ -117,8 +118,23 @@ Edit the documentation, never the README, and let kick regenerate it. Change
 ```
 
 `kick check --save` brings the README back in step. Running `kick check` before
-you commit keeps the two from drifting apart. Note that it exits successfully
-even when it proposes changes, so read its output rather than its exit status.
+you commit keeps the two from drifting apart.
+
+## Checking in CI
+
+`kick check` only exits successfully when it leaves nothing to do. It exits
+with status 3 when it staged changes you didn't save, or reported something it
+can't fix for you, like a missing description. Errors exit with status 1, and
+mistakes on the command line with status 2. So a CI step which runs
+
+```sh
+kick check
+```
+
+fails whenever the repository has drifted from what kick expects, such as a
+README which is out of step with the crate documentation. `kick check --save`
+exits successfully once it saved every change, as long as nothing is left to fix
+by hand.
 
 ## When kick gets it wrong for you
 
