@@ -570,7 +570,7 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 "const"
-                    if ["fn", "unsafe", "async", "extern"]
+                    if ["fn", "unsafe", "async", "extern", "trait", "impl"]
                         .iter()
                         .any(|s| self.nth_is(1, s)) =>
                 {
@@ -1384,12 +1384,20 @@ impl<'a> Item<'a> {
     }
 
     /// Whether the item carries `#[doc(no_inline)]`.
-    pub(super) fn is_no_inline(self) -> bool {
-        self.attributes().any(|a| {
-            a.strip_prefix("doc")
+    /// Whether the item has `#[doc(inline)]`, `Some(true)`, or
+    /// `#[doc(no_inline)]`, `Some(false)`.
+    pub(super) fn doc_inline(self) -> Option<bool> {
+        self.attributes().find_map(|a| {
+            let args = a
+                .strip_prefix("doc")
                 .map(str::trim_start)
-                .and_then(|a| a.strip_prefix('('))
-                .is_some_and(|args| args.split([',', ')']).any(|arg| arg.trim() == "no_inline"))
+                .and_then(|a| a.strip_prefix('('))?;
+
+            args.split([',', ')']).find_map(|arg| match arg.trim() {
+                "inline" => Some(true),
+                "no_inline" => Some(false),
+                _ => None,
+            })
         })
     }
 

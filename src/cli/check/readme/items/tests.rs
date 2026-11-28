@@ -56,6 +56,28 @@ macro_rules! m { () => {} }
     );
 }
 
+/// The standard library declares `const` traits and impls.
+#[test]
+fn const_traits_and_impls() {
+    let file = file(
+        r#"
+pub const trait A { fn a(&self); }
+const impl<T: [const] Default> Default for B<T> {}
+pub struct B<T>(T);
+"#,
+    );
+
+    let root = file.scope::<&str>(&[]).unwrap();
+
+    assert_eq!(
+        names(root),
+        [
+            (Trait, "A".to_owned(), true),
+            (Struct, "B".to_owned(), true),
+        ]
+    );
+}
+
 #[test]
 fn nested_inline_modules() {
     let file = file(

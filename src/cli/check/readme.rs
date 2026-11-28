@@ -1,9 +1,11 @@
 use std::cell::RefCell;
+use std::env;
 use std::iter::Peekable;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, anyhow, bail};
 use pulldown_cmark::{Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
@@ -91,6 +93,7 @@ pub(crate) fn build(
         entry: &entry,
         deps: dependency_crates(cx, crates, manifest)?,
         features: Some(Rc::new(manifest.docs_rs_features())),
+        std: rust_src().cloned(),
     };
 
     let mut readme = Readme {
@@ -109,6 +112,38 @@ pub(crate) fn build(
 
     validate(cx, &mut readme).with_context(|| anyhow!("{readme_path}: readme change"))?;
     Ok(())
+}
+
+/// The `library` directory of the `rust-src` component of the active
+/// toolchain, holding the sources of `std`, `core` and `alloc`, if it is
+/// installed. Found once, by asking `rustc` for its sysroot.
+fn rust_src() -> Option<&'static PathBuf> {
+    static LIBRARY: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+    LIBRARY
+        .get_or_init(|| {
+            let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+
+            let output = Command::new(rustc)
+                .args(["--print", "sysroot"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+
+            if !output.status.success() {
+                return None;
+            }
+
+            let sysroot = String::from_utf8(output.stdout).ok()?;
+            let library = Path::new(sysroot.trim()).join("lib/rustlib/src/rust/library");
+
+            ["std", "core", "alloc"]
+                .iter()
+                .all(|name| library.join(name).join("src/lib.rs").is_file())
+                .then_some(library)
+        })
+        .as_ref()
 }
 
 /// The crate name of the library of a package.
@@ -1061,6 +1096,7 @@ macro_rules! nested {}
             entry: RelativePath::new("my-crate/src/lib.rs"),
             deps: Vec::new(),
             features: None,
+            std: None,
         }
     }
 
@@ -1180,6 +1216,238 @@ macro_rules! nested {}
                 "[`Vec`]\n\n[`Vec`]: {STD}std/vec/struct.Vec.html\n"
             ))
         );
+    }
+
+    const SYSROOT: MapSources = MapSources(&[
+        (
+            "my-crate/src/lib.rs",
+            "use std::collections::HashMap;\nuse std::task::{Context, Poll};\n",
+        ),
+        (
+            "sysroot/core/src/lib.rs",
+            "\
+pub mod ptr {
+    pub struct NonNull<T>(T);
+    impl<T> NonNull<T> { pub const fn dangling() -> Self {} }
+}
+pub mod alloc;
+pub mod task { mod poll; pub use self::poll::Poll; pub struct Context; }
+pub mod pin {}
+",
+        ),
+        (
+            "sysroot/core/src/alloc/mod.rs",
+            "mod global;\npub use self::global::{GlobalAlloc, Layout};\n",
+        ),
+        (
+            "sysroot/core/src/alloc/global.rs",
+            "\
+pub const unsafe trait GlobalAlloc {
+    unsafe fn alloc(&self);
+    unsafe fn realloc(&self) {}
+}
+const impl Default for Layout {}
+pub struct Layout;
+",
+        ),
+        (
+            "sysroot/core/src/task/poll.rs",
+            "pub enum Poll<T> { Ready(T), Pending }\n",
+        ),
+        (
+            "sysroot/alloc/src/lib.rs",
+            "pub mod alloc { pub use core::alloc::*; }\npub mod sync { pub struct Arc<T>(T); }\n",
+        ),
+        (
+            "sysroot/std/src/lib.rs",
+            "\
+extern crate alloc as alloc_crate;
+pub use core::ptr;
+pub use core::pin;
+pub mod task { pub use core::task::*; }
+pub mod alloc { pub use alloc_crate::alloc::*; }
+pub mod sync { pub use alloc_crate::sync::Arc; }
+pub mod collections;
+",
+        ),
+        (
+            "sysroot/std/src/collections/mod.rs",
+            "\
+mod hash;
+pub mod hash_map { pub use super::hash::map::*; }
+#[doc(inline)]
+pub use self::hash_map::HashMap;
+",
+        ),
+        (
+            "sysroot/std/src/collections/hash/mod.rs",
+            "pub(crate) mod map;\n",
+        ),
+        (
+            "sysroot/std/src/collections/hash/map.rs",
+            "pub struct HashMap<K, V>;\nimpl<K, V> HashMap<K, V> { pub fn entry(&mut self) {} }\n",
+        ),
+    ]);
+
+    fn std_docs(std: Option<&str>) -> links::DocsRs<'static> {
+        links::DocsRs {
+            std: std.map(PathBuf::from),
+            ..docs(true)
+        }
+    }
+
+    #[test]
+    fn rewrites_std_items_from_sources() {
+        const STD: &str = "https://doc.rust-lang.org/";
+
+        let docs = std_docs(Some("sysroot"));
+
+        for (input, page) in [
+            (
+                "std::alloc::GlobalAlloc::realloc",
+                "std/alloc/trait.GlobalAlloc.html#method.realloc",
+            ),
+            (
+                "std::alloc::GlobalAlloc::alloc",
+                "std/alloc/trait.GlobalAlloc.html#tymethod.alloc",
+            ),
+            (
+                "std::alloc::GlobalAlloc",
+                "std/alloc/trait.GlobalAlloc.html",
+            ),
+            (
+                "core::alloc::GlobalAlloc",
+                "core/alloc/trait.GlobalAlloc.html",
+            ),
+            ("alloc::alloc::Layout", "alloc/alloc/struct.Layout.html"),
+            ("std::pin", "std/pin/index.html"),
+            (
+                "std::task::Poll::Ready",
+                "std/task/enum.Poll.html#variant.Ready",
+            ),
+            ("std::sync::Arc", "std/sync/struct.Arc.html"),
+            ("alloc::sync::Arc", "alloc/sync/struct.Arc.html"),
+            ("core::ptr::NonNull", "core/ptr/struct.NonNull.html"),
+            (
+                "std::ptr::NonNull::dangling",
+                "std/ptr/struct.NonNull.html#method.dangling",
+            ),
+            // `#[doc(inline)]` documents a re-export where it is.
+            (
+                "std::collections::HashMap::entry",
+                "std/collections/struct.HashMap.html#method.entry",
+            ),
+            (
+                "std::collections::hash_map::HashMap",
+                "std/collections/hash_map/struct.HashMap.html",
+            ),
+            // Private imports in the crate root.
+            ("HashMap", "std/collections/struct.HashMap.html"),
+            ("Context", "std/task/struct.Context.html"),
+            ("Poll::Ready", "std/task/enum.Poll.html#variant.Ready"),
+            // What the sources do not have comes from the static table.
+            ("Vec", "std/vec/struct.Vec.html"),
+            (
+                "std::collections::BTreeMap",
+                "std/collections/struct.BTreeMap.html",
+            ),
+        ] {
+            assert_eq!(
+                links::rewrite(&format!("[`{input}`]\n"), &docs, &SYSROOT),
+                Ok(format!("[`{input}`]\n\n[`{input}`]: {STD}{page}\n")),
+                "{input}"
+            );
+        }
+
+        // Without the sources only the static table is there.
+        let docs = std_docs(None);
+
+        assert_eq!(
+            links::rewrite("[`std::collections::HashMap`]\n", &docs, &SYSROOT),
+            Ok(format!(
+                "[`std::collections::HashMap`]\n\n[`std::collections::HashMap`]: {STD}std/collections/struct.HashMap.html\n"
+            ))
+        );
+
+        for input in ["std::alloc::GlobalAlloc", "Poll::Ready"] {
+            assert!(
+                links::rewrite(&format!("[`{input}`]\n"), &docs, &SYSROOT).is_err(),
+                "{input}"
+            );
+        }
+    }
+
+    /// Links into the `rust-src` component of the toolchain, if it is
+    /// installed.
+    #[test]
+    fn rewrites_std_items_from_rust_src() {
+        struct Fs;
+
+        impl links::Sources for Fs {
+            fn read(&self, root: Option<&Path>, path: &RelativePath) -> Result<Option<String>> {
+                if root.is_none() {
+                    return Ok(Some("use std::task::{Context, Poll};\n".to_owned()));
+                }
+
+                let path = path.to_path(root.unwrap_or(Path::new("")));
+
+                match std::fs::read_to_string(path) {
+                    Ok(source) => Ok(Some(source)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(e.into()),
+                }
+            }
+
+            fn dependencies(&self, _: &links::Dep) -> Result<Vec<links::Dep>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let Some(library) = rust_src() else {
+            return;
+        };
+
+        let docs = links::DocsRs {
+            std: Some(library.clone()),
+            ..docs(true)
+        };
+
+        const STD: &str = "https://doc.rust-lang.org/";
+
+        for (input, page) in [
+            (
+                "std::alloc::GlobalAlloc::realloc",
+                "std/alloc/trait.GlobalAlloc.html#method.realloc",
+            ),
+            (
+                "std::alloc::GlobalAlloc",
+                "std/alloc/trait.GlobalAlloc.html",
+            ),
+            (
+                "std::collections::HashMap::entry",
+                "std/collections/struct.HashMap.html#method.entry",
+            ),
+            ("std::sync::Arc", "std/sync/struct.Arc.html"),
+            ("std::sync::Mutex", "std/sync/struct.Mutex.html"),
+            ("core::ptr::NonNull", "core/ptr/struct.NonNull.html"),
+            ("std::pin", "std/pin/index.html"),
+            (
+                "std::task::Poll::Ready",
+                "std/task/enum.Poll.html#variant.Ready",
+            ),
+            ("Poll::Ready", "std/task/enum.Poll.html#variant.Ready"),
+            (
+                "std::iter::Iterator::map",
+                "std/iter/trait.Iterator.html#method.map",
+            ),
+            ("std::vec!", "std/macro.vec.html"),
+        ] {
+            assert_eq!(
+                links::rewrite(&format!("[`{input}`]\n"), &docs, &Fs),
+                Ok(format!("[`{input}`]\n\n[`{input}`]: {STD}{page}\n")),
+                "{input}"
+            );
+        }
     }
 
     #[test]

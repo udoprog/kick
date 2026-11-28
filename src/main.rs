@@ -246,9 +246,13 @@
 //! to links to the latest version of the item on docs.rs. The links stay in
 //! reference form in the text, with their definitions added to the bottom of
 //! the README. Prelude types such as [`String`] and [`Option`], primitives such
-//! as [`u8`] or [`&str`], and common standard library items named by their path
-//! such as [`std::collections::HashMap`] link to the standard library
-//! documentation, unless an item of the crate has the same name. Items of
+//! as [`u8`] or [`&str`], and standard library items named by their path such
+//! as [`std::collections::HashMap`] link to the standard library
+//! documentation, unless an item of the crate has the same name. With the
+//! `rust-src` component installed, any item of `std`, `core` or `alloc` and its
+//! members can be linked to, such as `[std::alloc::GlobalAlloc::realloc]`, and
+//! `use std::..` in the crate root brings them into scope; without it, only
+//! common items are known. Items of
 //! dependencies, named by their path such as `[serde::Serialize]` or brought
 //! into scope with a `use` in the crate root, link to the dependency's own
 //! docs.rs page. Their sources are read from the workspace for workspace

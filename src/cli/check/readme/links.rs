@@ -54,6 +54,9 @@ pub(super) struct DocsRs<'a> {
     /// `#[cfg(..)]` attributes in it are evaluated. `None` leaves them
     /// unevaluated.
     pub(super) features: Option<Rc<HashSet<String>>>,
+    /// The `library` directory of the `rust-src` component, holding the
+    /// sources of `std`, `core` and `alloc`, if it is installed.
+    pub(super) std: Option<PathBuf>,
 }
 
 /// A dependency whose sources are available, such as a workspace member, a
@@ -524,6 +527,27 @@ struct Found {
     target: Option<Result<Module, String>>,
 }
 
+impl Place {
+    /// The module an inline module is declared in. The parents of modules in
+    /// files of their own are not known.
+    fn parent(&self) -> Option<Place> {
+        let mut module = self.module.clone();
+        module.inline.pop()?;
+
+        let url = self.url.strip_suffix('/')?;
+        let url = match url.rsplit_once('/') {
+            Some((parent, _)) => format!("{parent}/"),
+            None => String::new(),
+        };
+
+        Some(Place {
+            module,
+            url,
+            public: self.public,
+        })
+    }
+}
+
 impl Found {
     fn enter(&self) -> Result<Place, Unresolved> {
         let module = match &self.target {
@@ -549,14 +573,20 @@ struct Crate {
     /// The dependencies of the crate by the name it uses for them, and their
     /// crate numbers, once read.
     deps: Option<Vec<(String, usize)>>,
+    /// Where the crate is documented, if not on docs.rs.
+    url: Option<String>,
 }
 
 struct Resolver<'a> {
     docs: &'a DocsRs<'a>,
     sources: &'a dyn Sources,
-    /// The dependencies of the documented crate, followed by the
+    /// The dependencies of the documented crate, then the crates of the
+    /// standard library whose sources are available, followed by the
     /// dependencies of dependencies which have been read.
     crates: Vec<Crate>,
+    /// How many of [`Resolver::crates`] the documented crate can name
+    /// directly: its dependencies and the standard library.
+    direct: usize,
     cache: HashMap<(usize, RelativePathBuf), Option<Rc<File>>>,
     /// The lookups in progress, by module and name.
     active: Vec<(Module, String)>,
@@ -643,8 +673,15 @@ impl Resolver<'_> {
     fn crate_place(&self, krate: usize) -> Option<Place> {
         let url = match krate.checked_sub(1) {
             Some(index) => {
-                let dep = &self.crates.get(index)?.dep;
-                format!("https://docs.rs/{}/latest/{}/", dep.package, dep.crate_name)
+                let c = self.crates.get(index)?;
+
+                match &c.url {
+                    Some(url) => url.clone(),
+                    None => format!(
+                        "https://docs.rs/{}/latest/{}/",
+                        c.dep.package, c.dep.crate_name
+                    ),
+                }
             }
             None => String::new(),
         };
@@ -656,9 +693,15 @@ impl Resolver<'_> {
         })
     }
 
-    /// The root of the dependency `ident` of the documented crate.
+    /// The root of the dependency `ident` of the documented crate, or of the
+    /// crate of the standard library of that name.
     fn direct_place(&self, ident: &str) -> Option<Place> {
-        let index = self.docs.deps.iter().position(|dep| dep.ident == ident)?;
+        let index = self
+            .crates
+            .iter()
+            .take(self.direct)
+            .position(|c| c.dep.ident == ident)?;
+
         self.crate_place(index.checked_add(1)?)
     }
 
@@ -714,6 +757,7 @@ impl Resolver<'_> {
                             dep: dep.clone(),
                             level,
                             deps: None,
+                            url: None,
                         });
 
                         self.crates.len().saturating_sub(1)
@@ -848,7 +892,11 @@ impl Resolver<'_> {
         {
             if item.kind() == Syntax::Use {
                 if item.is_public() {
-                    let inline = !item.is_no_inline();
+                    let inline = match item.doc_inline() {
+                        Some(true) => Inline::Always,
+                        Some(false) => Inline::Never,
+                        None => Inline::Default,
+                    };
 
                     for tree in item.use_trees() {
                         let path = tree
@@ -1086,6 +1134,19 @@ impl Resolver<'_> {
             },
             Some((first, rest)) if first == "crate" => self.crate_place(krate).map(|p| (p, rest)),
             Some((first, rest)) if first == "self" => Some((place.clone(), rest)),
+            Some((first, rest)) if first == "super" => {
+                let mut current = place.parent();
+                let mut rest = rest;
+
+                while let Some((first, tail)) = rest.split_first()
+                    && first == "super"
+                {
+                    current = current.and_then(|p| p.parent());
+                    rest = tail;
+                }
+
+                current.map(|p| (p, rest))
+            }
             Some((first, _)) if self.declares_mod(place, first)? => Some((place.clone(), path)),
             Some((first, rest)) => self.dep_place(krate, first)?.map(|p| (p, rest)),
             None => None,
@@ -1179,26 +1240,40 @@ impl Resolver<'_> {
         let mut found = Vec::new();
 
         for path in paths {
-            let Some((last, modules)) = path.split_last() else {
-                continue;
-            };
+            let std = path.first().is_some_and(|first| self.is_std_crate(first));
 
-            let Some(current) = self.module_at(&root, modules, 0)? else {
-                continue;
-            };
-
-            // Only items of dependencies; the crate's own items are found by
-            // their public paths.
-            if current.module.krate == 0 {
-                continue;
+            match self.find_through(&root, &path) {
+                Ok(targets) => found.extend(targets),
+                // Imports from the standard library are followed on a best
+                // effort basis.
+                Err(..) if std => {}
+                Err(e) => return Err(e),
             }
-
-            let mut targets = self.find_imported(&current, last, 0)?;
-            targets.retain(|t| t.public);
-            found.extend(targets);
         }
 
         Ok(found)
+    }
+
+    /// The public items of dependencies which the private `use` of `path` in
+    /// the module at `place` imports.
+    fn find_through(&mut self, place: &Place, path: &[String]) -> Result<Vec<Found>, Unresolved> {
+        let Some((last, modules)) = path.split_last() else {
+            return Ok(Vec::new());
+        };
+
+        let Some(current) = self.module_at(place, modules, 0)? else {
+            return Ok(Vec::new());
+        };
+
+        // Only items of dependencies; the crate's own items are found by
+        // their public paths.
+        if current.module.krate == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut targets = self.find_imported(&current, last, 0)?;
+        targets.retain(|t| t.public);
+        Ok(targets)
     }
 
     /// Whether the crate `krate` declares a `#[macro_export]` macro named
@@ -1207,6 +1282,10 @@ impl Resolver<'_> {
         let Some(root) = self.crate_root(krate) else {
             return Ok(false);
         };
+
+        // The standard library is too big to look through, and defines its
+        // exported macros in `#[macro_use]` modules.
+        let macro_use_only = self.is_std_krate(krate);
 
         let mut queue = vec![root];
         let mut seen = HashSet::new();
@@ -1238,6 +1317,10 @@ impl Resolver<'_> {
                             let Some(child) = item.name() else {
                                 continue;
                             };
+
+                            if macro_use_only && !item.is_macro_use() {
+                                continue;
+                            }
 
                             if let Some(block) = item.block() {
                                 scopes.push((block, module.inline(child)));
@@ -1293,6 +1376,13 @@ impl Resolver<'_> {
                     return Err(Unresolved::NotFound(reason));
                 }
             },
+            // The sources of the standard library are followed on a best
+            // effort basis, so the static table still covers what they do
+            // not.
+            Err(e) if self.is_std_path(link) => match self.resolve_std(link) {
+                Some(url) => url,
+                None => return Err(e),
+            },
             Err(e) => return Err(e),
         };
 
@@ -1307,6 +1397,31 @@ impl Resolver<'_> {
         }
 
         Ok(format!("{url}#{fragment}"))
+    }
+
+    /// Whether the link names an item by a path into the sources of the
+    /// standard library.
+    fn is_std_path(&self, link: &ItemLink<'_>) -> bool {
+        link.path
+            .first()
+            .is_some_and(|first| self.is_std_crate(first))
+    }
+
+    /// Whether the crate `krate` is a crate of the standard library.
+    fn is_std_krate(&self, krate: usize) -> bool {
+        krate
+            .checked_sub(1)
+            .and_then(|index| self.crates.get(index))
+            .is_some_and(|c| c.url.is_some())
+    }
+
+    /// Whether `ident` names a crate of the standard library whose sources
+    /// are available.
+    fn is_std_crate(&self, ident: &str) -> bool {
+        self.crates
+            .iter()
+            .take(self.direct)
+            .any(|c| c.url.is_some() && c.dep.ident == ident)
     }
 
     /// Resolve a link to a prelude type or primitive of the standard library,
@@ -1699,16 +1814,28 @@ impl Resolver<'_> {
 /// The path of a `pub use` declaration.
 struct Import {
     path: Vec<String>,
-    /// Whether items of other crates are inlined, which `#[doc(no_inline)]`
-    /// prevents.
-    inline: bool,
+    inline: Inline,
+}
+
+/// Whether rustdoc documents what a `pub use` re-exports where it is
+/// re-exported.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Inline {
+    /// Items of other crates, and items which are not reachable where they
+    /// are defined.
+    Default,
+    /// Only items which are not reachable where they are defined, as with
+    /// `#[doc(no_inline)]`.
+    Never,
+    /// Everything, as with `#[doc(inline)]`.
+    Always,
 }
 
 /// Items found through a re-export in the module at `place` under `name`.
-/// Items which are not reachable where they are defined, and items of other
-/// crates which rustdoc inlines unless `inline` is false, are documented
-/// where they are re-exported.
-fn reexported(place: &Place, name: &str, targets: Vec<Found>, inline: bool) -> Vec<Found> {
+/// Items which are not reachable where they are defined, and items which
+/// rustdoc inlines as `inline` says, are documented where they are
+/// re-exported.
+fn reexported(place: &Place, name: &str, targets: Vec<Found>, inline: Inline) -> Vec<Found> {
     targets
         .into_iter()
         .map(|target| {
@@ -1717,7 +1844,13 @@ fn reexported(place: &Place, name: &str, targets: Vec<Found>, inline: bool) -> V
                 ..target
             };
 
-            if target.public && (target.def.krate == place.module.krate || !inline) {
+            let inlined = match inline {
+                Inline::Default => target.def.krate != place.module.krate,
+                Inline::Never => false,
+                Inline::Always => true,
+            };
+
+            if target.public && !inlined {
                 return target;
             }
 
@@ -1794,24 +1927,90 @@ fn item_callback(link: BrokenLink<'_>) -> Option<(CowStr<'_>, CowStr<'_>)> {
     Some((link.reference, CowStr::Borrowed("")))
 }
 
+/// Where the crates of the standard library are documented.
+const STD_DOCS: &str = "https://doc.rust-lang.org";
+
+/// Add the crates of the standard library in the `rust-src` directory
+/// `library` to `crates`, unless a dependency already goes by its name. Each
+/// knows the others by the names its sources use for them: `std` names
+/// `alloc` as `alloc_crate`.
+fn std_crates(crates: &mut Vec<Crate>, library: &Path) {
+    const CRATES: &[(&str, &[(&str, &str)])] = &[
+        ("core", &[]),
+        ("alloc", &[("core", "core")]),
+        ("std", &[("core", "core"), ("alloc_crate", "alloc")]),
+    ];
+
+    let start = crates.len();
+
+    for (name, _) in CRATES {
+        if crates.iter().any(|c| c.dep.ident == *name) {
+            continue;
+        }
+
+        crates.push(Crate {
+            dep: Dep {
+                ident: (*name).to_owned(),
+                package: (*name).to_owned(),
+                crate_name: (*name).to_owned(),
+                root: Some(library.join(name)),
+                entry: RelativePathBuf::from("src/lib.rs"),
+                manifest: None,
+            },
+            level: 1,
+            deps: None,
+            url: Some(format!("{STD_DOCS}/{name}/")),
+        });
+    }
+
+    let numbers = crates
+        .iter()
+        .enumerate()
+        .skip(start)
+        .filter_map(|(index, c)| Some((c.dep.ident.clone(), index.checked_add(1)?)))
+        .collect::<Vec<_>>();
+
+    for (name, deps) in CRATES {
+        let known = deps
+            .iter()
+            .filter_map(|(ident, name)| {
+                let (_, krate) = numbers.iter().find(|(n, _)| n == name)?;
+                Some(((*ident).to_owned(), *krate))
+            })
+            .collect();
+
+        if let Some(c) = crates.iter_mut().skip(start).find(|c| c.dep.ident == *name) {
+            c.deps = Some(known);
+        }
+    }
+}
+
 /// Rewrite intra-doc links in `markdown` into absolute docs.rs links.
 pub(super) fn rewrite(
     markdown: &str,
     docs: &DocsRs<'_>,
     sources: &dyn Sources,
 ) -> Result<String, Vec<LinkError>> {
+    let mut crates = docs
+        .deps
+        .iter()
+        .map(|dep| Crate {
+            dep: dep.clone(),
+            level: 1,
+            deps: None,
+            url: None,
+        })
+        .collect::<Vec<_>>();
+
+    if let Some(library) = &docs.std {
+        std_crates(&mut crates, library);
+    }
+
     let mut resolver = Resolver {
         docs,
         sources,
-        crates: docs
-            .deps
-            .iter()
-            .map(|dep| Crate {
-                dep: dep.clone(),
-                level: 1,
-                deps: None,
-            })
-            .collect(),
+        direct: crates.len(),
+        crates,
         cache: HashMap::new(),
         active: Vec::new(),
     };
