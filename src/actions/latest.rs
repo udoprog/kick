@@ -201,6 +201,26 @@ impl Latest {
         }
     }
 
+    /// The version a use of the action at `current` should be upgraded to,
+    /// keeping the style of the ref: a major ref like `v4` is upgraded to the
+    /// latest major and a semver ref like `v4.1.2` to the latest semver.
+    ///
+    /// Other refs, such as branches and commit hashes, and refs which are
+    /// already at or past the latest version give `None`.
+    pub(crate) fn upgrade(&self, current: &str) -> Option<&str> {
+        if let Some(current) = parse_major(current) {
+            let latest = self.major.as_deref()?;
+            return (parse_major(latest)? > current).then_some(latest);
+        }
+
+        if let Some(current) = parse_semver(current) {
+            let latest = self.semver.as_deref()?;
+            return (parse_semver(latest)? > current).then_some(latest);
+        }
+
+        None
+    }
+
     fn describe(&self) -> String {
         match (&self.major, &self.semver) {
             (Some(major), Some(semver)) => format!("{major}, {semver}"),
@@ -262,6 +282,35 @@ pub(crate) struct LatestVersions {
     pub(crate) failed: BTreeMap<String, String>,
     /// The actions which were looked up this time.
     pub(crate) refreshed: BTreeSet<String>,
+}
+
+/// Warnings for the actions in `versions` whose lookup failed, one per action,
+/// saying what is used instead.
+pub(crate) fn failure_warnings(versions: &LatestVersions) -> Vec<String> {
+    versions
+        .failed
+        .iter()
+        .map(|(name, error)| match versions.entries.get(name) {
+            Some(entry) => {
+                let at = entry.fetched_at.format("%Y-%m-%d %H:%M UTC");
+                format!(
+                    "{name}: Failed to look up the latest version, using the one cached at {at}: {error}"
+                )
+            }
+            None => format!(
+                "{name}: Failed to look up the latest version, not upgrading it: {error}"
+            ),
+        })
+        .collect()
+}
+
+/// The warning for a configuration file which uses the deprecated
+/// `[actions.latest]`.
+pub(crate) fn deprecation_warning(path: &Path) -> String {
+    format!(
+        "{}: `[actions.latest]` is deprecated, the latest versions of actions now come from the cache (see `kick actions latest`); versions set here are still used while present",
+        path.display()
+    )
 }
 
 /// Tally the actions used by `repos` and get their latest versions, looking up
@@ -335,7 +384,9 @@ fn refresh(options: &Options<'_>, tally: Tally) -> Result<LatestVersions> {
                     );
                 }
                 Err(error) => {
-                    tracing::warn!("Failed to look up latest version of {name}: {error:#}");
+                    // Callers decide how to report failures, since they
+                    // know what falls back to the cached entry.
+                    tracing::debug!("Failed to look up latest version of {name}: {error:#}");
                     out.failed.insert(name.clone(), format!("{error:#}"));
                 }
             }

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 
+use crate::actions::latest::{Latest, LatestVersions, parse_uses};
 use crate::changes::WorkflowError;
 use crate::edits::{self, Edits};
 use crate::workflows::{Step, StepMapping};
@@ -24,6 +25,7 @@ pub(crate) trait ActionsCheck {
 #[derive(Default)]
 pub(crate) struct Actions<'a> {
     latest: HashMap<String, String>,
+    cached: Option<&'a LatestVersions>,
     deny: HashMap<String, Option<Box<str>>>,
     checks: HashMap<String, &'a dyn ActionsCheck>,
 }
@@ -32,6 +34,43 @@ impl<'a> Actions<'a> {
     /// Insert an expected use.
     pub(crate) fn latest(&mut self, name: &str, latest: &str) {
         self.latest.insert(name.into(), latest.into());
+    }
+
+    /// Use the latest versions of actions found through the cache for those
+    /// actions which have no version set with [`Actions::latest`].
+    pub(crate) fn cached(&mut self, versions: &'a LatestVersions) {
+        self.cached = Some(versions);
+    }
+
+    /// The version `uses` (`owner/repo[/path]@ref`) should be changed to, if
+    /// any, with a description of why.
+    ///
+    /// A version set with [`Actions::latest`] for `owner/repo[/path]` is
+    /// required as it is. Otherwise the latest version from the cache is used
+    /// if it is newer, keeping the style of the ref (see
+    /// [`Latest::upgrade`]).
+    pub(crate) fn outdated(&self, uses: &str) -> Option<(String, String)> {
+        let (base, version) = uses.split_once('@')?;
+
+        if let Some(expected) = self.get_latest(base) {
+            if expected == version {
+                return None;
+            }
+
+            return Some((
+                format!("Outdated action: got `{version}` but expected `{expected}`"),
+                format!("{base}@{expected}"),
+            ));
+        }
+
+        let (name, _) = parse_uses(uses)?;
+        let latest: &Latest = &self.cached?.entries.get(name)?.latest;
+        let upgrade = latest.upgrade(version)?;
+
+        Some((
+            format!("Outdated action: got `{version}` but the latest is `{upgrade}`"),
+            format!("{base}@{upgrade}"),
+        ))
     }
 
     /// Deny the use of an action.
@@ -114,5 +153,98 @@ impl ActionsCheck for ActionsRsToolchainActionsCheck {
         );
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+
+    use super::Actions;
+    use crate::actions::latest::{Entry, Latest, LatestVersions};
+
+    fn versions(entries: &[(&str, Option<&str>, Option<&str>)]) -> LatestVersions {
+        let mut versions = LatestVersions::default();
+
+        for &(name, major, semver) in entries {
+            versions.entries.insert(
+                name.to_owned(),
+                Entry {
+                    latest: Latest {
+                        major: major.map(str::to_owned),
+                        semver: semver.map(str::to_owned),
+                    },
+                    fetched_at: Utc::now(),
+                },
+            );
+        }
+
+        versions
+    }
+
+    fn outdated(actions: &Actions<'_>, uses: &str) -> Option<String> {
+        Some(actions.outdated(uses)?.1)
+    }
+
+    #[test]
+    fn cached_versions_keep_ref_style() {
+        let versions = versions(&[
+            ("actions/checkout", Some("v5"), Some("v5.0.1")),
+            ("github/codeql-action", Some("v4"), Some("v4.3.0")),
+        ]);
+
+        let mut actions = Actions::default();
+        actions.cached(&versions);
+
+        assert_eq!(
+            outdated(&actions, "actions/checkout@v4").as_deref(),
+            Some("actions/checkout@v5")
+        );
+        assert_eq!(
+            outdated(&actions, "actions/checkout@v4.2.2").as_deref(),
+            Some("actions/checkout@v5.0.1")
+        );
+        assert_eq!(outdated(&actions, "actions/checkout@v5"), None);
+        assert_eq!(outdated(&actions, "actions/checkout@main"), None);
+        assert_eq!(
+            outdated(
+                &actions,
+                "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683"
+            ),
+            None
+        );
+        // Actions in a subdirectory of the repo.
+        assert_eq!(
+            outdated(&actions, "github/codeql-action/init@v3").as_deref(),
+            Some("github/codeql-action/init@v4")
+        );
+        // Not in the cache.
+        assert_eq!(outdated(&actions, "actions/cache@v1"), None);
+
+        let (reason, _) = actions.outdated("actions/checkout@v4").unwrap();
+        assert_eq!(reason, "Outdated action: got `v4` but the latest is `v5`");
+    }
+
+    #[test]
+    fn configured_latest_wins_over_cache() {
+        let versions = versions(&[("actions/checkout", Some("v5"), Some("v5.0.1"))]);
+
+        let mut actions = Actions::default();
+        actions.latest("actions/checkout", "v4");
+        actions.cached(&versions);
+
+        assert_eq!(outdated(&actions, "actions/checkout@v4"), None);
+        assert_eq!(
+            outdated(&actions, "actions/checkout@v3").as_deref(),
+            Some("actions/checkout@v4")
+        );
+        // Even downgrades and other ref styles, as before.
+        assert_eq!(
+            outdated(&actions, "actions/checkout@main").as_deref(),
+            Some("actions/checkout@v4")
+        );
+
+        let (reason, _) = actions.outdated("actions/checkout@v3").unwrap();
+        assert_eq!(reason, "Outdated action: got `v3` but expected `v4`");
     }
 }

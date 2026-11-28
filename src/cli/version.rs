@@ -472,7 +472,9 @@ fn version(
         let crates = repo.require_workspace(cx)?;
         let mut urls = Urls::default();
 
-        check::check_crates(cx, repo, &crates, &mut urls)
+        // Actions are only upgraded by `kick check`, which looks up their
+        // latest versions.
+        check::check_crates(cx, repo, &crates, &mut urls, None)
             .context("Checking with the changed versions")?;
     }
 

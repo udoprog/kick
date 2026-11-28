@@ -1,10 +1,46 @@
 Maintain actions.
 
-### `[actions.latest]`
+### The latest versions of actions
 
-Define the latest version of an action that should be used.
+`kick check` upgrades the actions used by workflows to their latest versions,
+which it keeps in a cache in kick's cache directory, such as
+`~/.cache/kick/actions/latest.json` on Linux. They are found by listing the
+tags and branches of each action's repo on GitHub, `https://github.com/<owner>/<repo>`,
+without fetching anything else, and are looked up again once they are more than
+a day old.
 
-This lints that any actions uses this version. 
+From those refs two versions are picked for each action:
+
+* The latest major version, the highest `vN` among refs named like `v4`.
+* The latest version, the highest among refs named like `v4.2.2` or `4.2.2`.
+  Pre-releases are not considered.
+
+A use keeps the style of its ref. A major version such as
+`actions/checkout@v4` is upgraded to the latest major version, and a full
+version such as `actions/checkout@v4.1.2` to the latest version. Any other ref,
+such as a branch like `@main` or a commit hash, is left alone, and actions are
+never downgraded.
+
+If an action can't be looked up, for example when offline, when its repo is gone
+or when rate limited, `kick check` warns about it and uses the version cached
+for it, or doesn't upgrade it if there is none. Failing to look up actions never
+fails the check.
+
+`kick actions latest` prints the latest versions of the actions used by each
+repo, looking them up through the cache like `kick check` does. With `--refresh`
+every action is looked up again however recently it was cached.
+
+### `[actions.latest]` (deprecated)
+
+> **Deprecated:** the latest versions of actions now come from the cache
+> described above. `kick check` warns about every configuration file in use
+> which sets `[actions.latest]`.
+
+Define the version of an action that should be used.
+
+While it is present, any use of the action is changed to this version instead
+of the latest version from the cache, so remove it to have the action upgraded
+from the cache.
 
 <br>
 

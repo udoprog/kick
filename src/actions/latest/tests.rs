@@ -6,8 +6,8 @@ use chrono::{TimeDelta, TimeZone, Utc};
 use nondestructive::yaml;
 
 use super::{
-    CACHE_FILE, CACHE_VERSION, CacheFile, Entry, Latest, Options, Tally, parse_uses, read_cache,
-    refresh, write_cache,
+    CACHE_FILE, CACHE_VERSION, CacheFile, Entry, Latest, Options, Tally, failure_warnings,
+    parse_uses, read_cache, refresh, write_cache,
 };
 
 fn latest(refs: &[&str]) -> Latest {
@@ -120,6 +120,35 @@ fn latest_semver_prefers_tags_and_v_prefix() {
     assert_eq!(l.semver, some("v1.0.0"));
     let l = latest(&["refs/heads/v1.0.0", "refs/tags/1.0.0"]);
     assert_eq!(l.semver, some("1.0.0"));
+}
+
+#[test]
+fn upgrade_keeps_ref_style() {
+    let l = latest(&["refs/tags/v5", "refs/tags/v5.1.0", "refs/tags/v4.2.2"]);
+
+    assert_eq!(l.upgrade("v4"), Some("v5"));
+    assert_eq!(l.upgrade("v4.1.2"), Some("v5.1.0"));
+    assert_eq!(l.upgrade("4.1.2"), Some("v5.1.0"));
+    assert_eq!(l.upgrade("v5"), None);
+    assert_eq!(l.upgrade("v5.1.0"), None);
+    // Never downgraded.
+    assert_eq!(l.upgrade("v6"), None);
+    assert_eq!(l.upgrade("v5.2.0"), None);
+    // Neither majors nor full semver.
+    assert_eq!(l.upgrade("main"), None);
+    assert_eq!(l.upgrade("stable"), None);
+    assert_eq!(l.upgrade("v4.1"), None);
+    assert_eq!(l.upgrade("v5.2.0-rc.1"), None);
+    assert_eq!(l.upgrade("8e5e7e5ab8b370d6c329ec480221332ada57f0ab"), None);
+
+    // Only the kind of version the ref names is used.
+    let majors = latest(&["refs/tags/v5"]);
+    assert_eq!(majors.upgrade("v4"), Some("v5"));
+    assert_eq!(majors.upgrade("v4.1.2"), None);
+
+    let semvers = latest(&["refs/tags/v5.1.0"]);
+    assert_eq!(semvers.upgrade("v4"), None);
+    assert_eq!(semvers.upgrade("v4.1.2"), Some("v5.1.0"));
 }
 
 #[test]
@@ -308,6 +337,72 @@ fn refresh_keeps_cached_entry_on_failure() {
     assert!(out.failed.contains_key("acme/gone"));
     assert_eq!(out.entries.get("acme/gone"), Some(&old));
     assert_eq!(read_cache(&dir.join(CACHE_FILE)).actions["acme/gone"], old);
+}
+
+/// Offline, actions fall back to what is cached, and those never cached are
+/// left alone.
+#[test]
+fn offline_falls_back_to_cache() {
+    let remotes = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let dir = cache.path().join("actions");
+    let now = Utc.with_ymd_and_hms(2026, 11, 28, 12, 0, 0).unwrap();
+
+    let mut file = CacheFile {
+        version: CACHE_VERSION,
+        ..CacheFile::default()
+    };
+
+    file.actions.insert(
+        String::from("acme/cached"),
+        Entry {
+            latest: Latest {
+                major: some("v4"),
+                semver: some("v4.2.2"),
+            },
+            fetched_at: now - TimeDelta::days(3),
+        },
+    );
+
+    write_cache(&dir.join(CACHE_FILE), &file).unwrap();
+
+    // Neither exists, so both lookups fail like they would offline.
+    let base = format!("file://{}", remotes.path().display());
+
+    let options = Options {
+        dir,
+        base: &base,
+        now,
+        force: false,
+    };
+
+    let out = refresh(&options, names(&["acme/cached", "acme/never"])).unwrap();
+    assert_eq!(out.failed.len(), 2);
+
+    let warnings = failure_warnings(&out);
+    assert_eq!(warnings.len(), 2);
+    assert!(
+        warnings[0].starts_with(
+            "acme/cached: Failed to look up the latest version, using the one cached at 2026-11-25 12:00 UTC: "
+        ),
+        "{}",
+        warnings[0]
+    );
+    assert!(
+        warnings[1]
+            .starts_with("acme/never: Failed to look up the latest version, not upgrading it: "),
+        "{}",
+        warnings[1]
+    );
+
+    let mut actions = crate::actions::Actions::default();
+    actions.cached(&out);
+
+    assert_eq!(
+        actions.outdated("acme/cached@v3").map(|(_, uses)| uses),
+        Some(String::from("acme/cached@v4"))
+    );
+    assert_eq!(actions.outdated("acme/never@v1"), None);
 }
 
 #[test]

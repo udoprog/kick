@@ -62,8 +62,8 @@ fn latest(with_repos: &mut WithRepos<'_>, opts: &LatestOpts) -> Result<()> {
             }
         }
 
-        if versions.failed.contains_key(name) {
-            write!(o, ", lookup failed")?;
+        if let Some(error) = versions.failed.get(name) {
+            write!(o, ", lookup failed: {error}")?;
         }
 
         writeln!(o, ", used at {used}")?;

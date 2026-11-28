@@ -5,6 +5,7 @@ use std::mem::take;
 use anyhow::{Result, anyhow};
 use nondestructive::yaml::{self, Id};
 
+use crate::actions::latest::LatestVersions;
 use crate::actions::{self, Actions};
 use crate::cargo::{Manifest, RustVersion};
 use crate::changes::{Change, Warning, WorkflowError};
@@ -67,11 +68,24 @@ enum CargoFeatures {
 }
 
 /// Build ci change.
-pub(crate) fn build(cx: &Ctxt<'_>, package: &Manifest, repo: &Repo, crates: &Crates) -> Result<()> {
+///
+/// Actions are upgraded to the versions in `latest`, unless `[actions.latest]`
+/// sets their version.
+pub(crate) fn build(
+    cx: &Ctxt<'_>,
+    package: &Manifest,
+    repo: &Repo,
+    crates: &Crates,
+    latest: Option<&LatestVersions>,
+) -> Result<()> {
     let mut actions = Actions::default();
 
     for latest in cx.config.action_latest(repo) {
         actions.latest(&latest.name, &latest.version);
+    }
+
+    if let Some(latest) = latest {
+        actions.cached(latest);
     }
 
     for deny in cx.config.action_deny(repo) {
@@ -222,18 +236,12 @@ fn check_action(
 ) -> Result<()> {
     let name = name.to_exposed();
 
-    let Some((base, version)) = name.split_once('@') else {
+    let Some((base, _)) = name.split_once('@') else {
         return Ok(());
     };
 
-    if let Some(expected) = ci.actions.get_latest(base)
-        && expected != version
-    {
-        ci.edits.set(
-            at,
-            format!("Outdated action: got `{version}` but expected `{expected}`"),
-            format_args!("{base}@{expected}"),
-        );
+    if let Some((reason, uses)) = ci.actions.outdated(&name) {
+        ci.edits.set(at, reason, uses);
     }
 
     if ci.actions.is_denied(base) {

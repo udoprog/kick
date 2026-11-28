@@ -457,6 +457,30 @@ env:
   KICK_VERSION: "${{github.event.inputs.version}} || %date"
 ```
 
+### Keeping actions up to date
+
+`kick check` upgrades the actions used by workflows to their latest versions.
+The latest versions are found by listing the tags and branches of each
+action's repo on GitHub, and are kept in a cache such as
+`~/.cache/kick/actions/latest.json` on Linux, where they are looked up again
+once they are more than a day old. A use keeps the style of its ref: `@v4` is
+upgraded to the latest major version, like `@v5`, and `@v4.1.2` to the latest
+version, like `@v5.0.1`. Branches such as `@main` and commit hashes are left
+alone.
+
+If an action can't be looked up, for example when offline, the version cached
+for it is used, and if there is none it is not upgraded.
+
+To see the latest versions of the actions used, or to look them all up again:
+
+```text
+> kick actions latest --refresh
+actions/checkout: major v5, semver v5.0.1 (as of 2026-11-28 12:00 UTC), used at v4
+```
+
+The versions in `[actions.latest]` are still used where they are set, but it is
+deprecated and `kick check` warns about every configuration file which uses it.
+
 <br>
 
 ## Staged changes

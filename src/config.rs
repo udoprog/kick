@@ -658,6 +658,8 @@ pub(crate) struct LatestAction {
     pub(crate) name: String,
     /// The latest version available of the given action.
     pub(crate) version: String,
+    /// The configuration file which declared it.
+    pub(crate) source: PathBuf,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -2937,6 +2939,7 @@ impl<'a> Cx<'a> {
             Ok(LatestAction {
                 name: name?,
                 version: version?,
+                source: cx.config_file(),
             })
         })
     }
@@ -3549,6 +3552,42 @@ mod tests {
         let deploy = cx.target(value, section).ok();
         let errors = cx.errors.borrow().len();
         (deploy, errors)
+    }
+
+    #[test]
+    fn latest_actions_record_their_source() {
+        let templating = Templating::new().unwrap();
+        let root = Path::new("/project");
+
+        let paths = Paths {
+            root,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+        };
+
+        let mut cx = Cx::new(paths, RelativePath::new(""), &templating);
+
+        for source in [
+            r#"latest = [{ name = "actions/checkout", version = "v4" }]"#,
+            r#"latest = { "actions/checkout" = "v4" }"#,
+        ] {
+            let value: toml::Value = toml::from_str(source).unwrap();
+            let actions = cx.actions(value).ok().unwrap();
+            assert_eq!(actions.latest.len(), 1, "{source}");
+            let latest = &actions.latest[0];
+            assert_eq!(latest.name, "actions/checkout");
+            assert_eq!(latest.version, "v4");
+            assert_eq!(latest.source, root.join("Kick.toml"), "{source}");
+        }
+
+        // A repo's own configuration.
+        cx.config_path = relative_path::RelativePathBuf::from("repos/a/Kick.toml");
+        let value: toml::Value =
+            toml::from_str(r#"latest = { "actions/checkout" = "v4" }"#).unwrap();
+        let actions = cx.actions(value).ok().unwrap();
+        assert_eq!(actions.latest[0].source, root.join("repos/a/Kick.toml"));
     }
 
     #[test]

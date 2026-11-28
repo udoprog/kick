@@ -4,11 +4,13 @@ pub(crate) mod readme;
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use semver::Version;
 
+use crate::actions::latest::{self, LatestVersions};
 use crate::changes;
 use crate::ctxt::{Ctxt, Paths};
 use crate::model::{Repo, UpdateParams};
@@ -28,9 +30,10 @@ pub(crate) struct Opts {
 
 pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
     let mut urls = Urls::default();
+    let latest = latest_actions(&with_repos.cx);
 
     with_repos.run("check", format_args!("check: {opts:?}"), |cx, repo| {
-        check(cx, repo, &mut urls)
+        check(cx, repo, &mut urls, latest.as_ref())
     })?;
 
     let paths = with_repos.cx.paths;
@@ -58,19 +61,70 @@ pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts)
     Ok(())
 }
 
+/// Get the latest versions of the actions used by the repos which are checked
+/// for ci, through the cache, warning about each configuration file which
+/// still uses `[actions.latest]` and about failed lookups.
+///
+/// Failing to get them never fails the check, actions are then not upgraded
+/// beyond what `[actions.latest]` says.
+fn latest_actions(cx: &Ctxt<'_>) -> Option<LatestVersions> {
+    let repos = cx
+        .repos()
+        .filter(|repo| cx.config.is_enabled(repo, "ci"))
+        .collect::<Vec<_>>();
+
+    if repos.is_empty() {
+        return None;
+    }
+
+    let deprecated = repos
+        .iter()
+        .flat_map(|repo| cx.config.action_latest(repo))
+        .map(|latest| latest.source.as_path())
+        .collect::<BTreeSet<&Path>>();
+
+    for path in deprecated {
+        tracing::warn!("{}", latest::deprecation_warning(path));
+    }
+
+    match latest::latest_versions(cx, repos, false) {
+        Ok(versions) => {
+            for warning in latest::failure_warnings(&versions) {
+                tracing::warn!("{warning}");
+            }
+
+            Some(versions)
+        }
+        Err(error) => {
+            tracing::warn!(
+                "Failed to get the latest versions of actions, not upgrading them: {error:#}"
+            );
+            None
+        }
+    }
+}
+
 #[tracing::instrument(skip_all)]
-fn check(cx: &Ctxt<'_>, repo: &Repo, urls: &mut Urls) -> Result<()> {
+fn check(
+    cx: &Ctxt<'_>,
+    repo: &Repo,
+    urls: &mut Urls,
+    latest: Option<&LatestVersions>,
+) -> Result<()> {
     let crates = repo.workspace(cx)?;
-    check_crates(cx, repo, crates, urls)
+    check_crates(cx, repo, crates, urls, latest)
 }
 
 /// Check a repo with the given workspace, staging changes for what needs
 /// fixing.
+///
+/// Actions are upgraded to the versions in `latest`, see [`ci::build`].
 pub(crate) fn check_crates(
     cx: &Ctxt<'_>,
     repo: &Repo,
     crates: &Crates,
     urls: &mut Urls,
+    latest: Option<&LatestVersions>,
 ) -> Result<()> {
     let primary_manifest = crates.primary_package()?;
     let primary_package = primary_manifest.ensure_package()?;
@@ -112,7 +166,7 @@ pub(crate) fn check_crates(
     }
 
     if cx.config.is_enabled(repo, "ci") {
-        ci::build(cx, primary_manifest, repo, crates).context("ci change")?;
+        ci::build(cx, primary_manifest, repo, crates, latest).context("ci change")?;
     }
 
     if cx.config.is_enabled(repo, "readme") {
@@ -330,6 +384,6 @@ mod tests {
         let primary = crates.primary_package().unwrap();
         assert_eq!(primary.ensure_package().unwrap().name().unwrap(), "beta");
 
-        super::check(&cx, repo, &mut Urls::default()).unwrap();
+        super::check(&cx, repo, &mut Urls::default(), None).unwrap();
     }
 }
