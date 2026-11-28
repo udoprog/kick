@@ -947,10 +947,17 @@ pub(super) fn rewrite(
     let parser =
         Parser::new_with_broken_link_callback(markdown, Options::empty(), Some(item_callback));
 
+    // Labels which must not be given a new definition at the bottom of the
+    // document, since that would change what other text means.
+    let mut reserved = HashSet::new();
+
     let mut defs = parser
         .reference_definitions()
         .iter()
-        .map(|(_, def)| (def.span.clone(), def.dest.to_string()))
+        .map(|(label, def)| {
+            reserved.insert(normalize_label(label));
+            (def.span.clone(), def.dest.to_string())
+        })
         .collect::<Vec<_>>();
 
     defs.sort_by_key(|(span, _)| span.start);
@@ -999,6 +1006,8 @@ pub(super) fn rewrite(
         }
     }
 
+    let mut pending = Vec::new();
+
     for (event, range) in parser.into_offset_iter() {
         let Event::Start(Tag::Link {
             link_type,
@@ -1035,6 +1044,12 @@ pub(super) fn rewrite(
         let url = match resolver.resolve(&link) {
             Ok(url) => url,
             Err(Unresolved::NotFound(..)) if !link.explicit && link_type != LinkType::Inline => {
+                // The link stays plain text, so its label must not be
+                // defined at the bottom.
+                if let Some(label) = reference_label(link_type, source) {
+                    reserved.insert(normalize_label(label));
+                }
+
                 continue;
             }
             Err(e) => {
@@ -1047,31 +1062,43 @@ pub(super) fn rewrite(
             }
         };
 
-        let edit = match link_type {
-            LinkType::Inline => source.rfind("](").and_then(|index| {
-                let token = dest_token(markdown, range.start.checked_add(index)?.checked_add(2)?)?;
-                (markdown.get(token.clone()).map(strip_angle) == Some(&*dest_url))
-                    .then_some((token, url))
-            }),
-            LinkType::ShortcutUnknown => Some((range.end..range.end, format!("({url})"))),
-            // The range of a collapsed link might not include the trailing `[]`.
-            LinkType::CollapsedUnknown => match source.strip_suffix("[]") {
-                Some(rest) => Some(range.start.saturating_add(rest.len())..range.end),
-                None => markdown
-                    .get(range.end..)
-                    .is_some_and(|rest| rest.starts_with("[]"))
-                    .then(|| range.end..range.end.saturating_add(2)),
+        let inline = inline_edit(markdown, link_type, &range, source, &dest_url, &url);
+        let lifted = lifted_edit(markdown, link_type, &range, source, &dest_url);
+        pending.push((range, source, url, inline, lifted));
+    }
+
+    // Definitions to add to the bottom of the document, in order of first
+    // use, by normalized label.
+    let mut lifted_defs = Vec::<(String, String)>::new();
+    let mut lifted_urls = HashMap::<String, String>::new();
+
+    for (range, source, url, inline, lifted) in pending {
+        let lifted = lifted.filter(|(label, _)| {
+            let normalized = normalize_label(label);
+
+            if reserved.contains(&normalized) {
+                return false;
             }
-            .map(|range| (range, format!("({url})"))),
-            _ => source.rfind("][").map(|index| {
-                let start = range.start.saturating_add(index).saturating_add(1);
-                (start..range.end, format!("({url})"))
-            }),
+
+            match lifted_urls.get(&normalized) {
+                Some(existing) => *existing == url,
+                None => {
+                    lifted_urls.insert(normalized, url.clone());
+                    lifted_defs.push((label.clone(), url.clone()));
+                    true
+                }
+            }
+        });
+
+        let edit = match lifted {
+            Some((_, edit)) => Ok(edit),
+            None => inline.map(Some).ok_or(()),
         };
 
         match edit {
-            Some(edit) => edits.push(edit),
-            None => errors.push(LinkError {
+            Ok(Some(edit)) => edits.push(edit),
+            Ok(None) => {}
+            Err(()) => errors.push(LinkError {
                 offset: range.start,
                 link: source.to_owned(),
                 reason: "the link is too complicated to rewrite".to_owned(),
@@ -1100,5 +1127,109 @@ pub(super) fn rewrite(
     }
 
     out.push_str(markdown.get(at..).unwrap_or_default());
+
+    if !lifted_defs.is_empty() {
+        out.truncate(out.trim_end().len());
+        out.push_str("\n\n");
+
+        for (label, url) in lifted_defs {
+            out.push_str(&format!("[{label}]: {url}\n"));
+        }
+    }
+
     Ok(out)
+}
+
+/// Normalize a link label the way CommonMark matches them: case-insensitive
+/// with consecutive whitespace collapsed.
+fn normalize_label(label: &str) -> String {
+    label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// The label of a reference link with an unknown reference, as written.
+fn reference_label(link_type: LinkType, source: &str) -> Option<&str> {
+    let label = match link_type {
+        LinkType::ShortcutUnknown => source.strip_prefix('[')?.strip_suffix(']')?,
+        LinkType::CollapsedUnknown => {
+            let source = source.strip_suffix("[]").unwrap_or(source);
+            source.strip_prefix('[')?.strip_suffix(']')?
+        }
+        LinkType::ReferenceUnknown => {
+            let index = source.rfind("][")?;
+            source.get(index.checked_add(2)?..)?.strip_suffix(']')?
+        }
+        _ => return None,
+    };
+
+    let valid = !label.trim().is_empty() && !label.contains(['[', ']']);
+    valid.then_some(label)
+}
+
+/// The edit which puts the docs.rs URL in place of the link destination.
+fn inline_edit(
+    markdown: &str,
+    link_type: LinkType,
+    range: &Range<usize>,
+    source: &str,
+    dest_url: &str,
+    url: &str,
+) -> Option<(Range<usize>, String)> {
+    match link_type {
+        LinkType::Inline => source.rfind("](").and_then(|index| {
+            let token = dest_token(markdown, range.start.checked_add(index)?.checked_add(2)?)?;
+            (markdown.get(token.clone()).map(strip_angle) == Some(dest_url))
+                .then(|| (token, url.to_owned()))
+        }),
+        LinkType::ShortcutUnknown => Some((range.end..range.end, format!("({url})"))),
+        // The range of a collapsed link might not include the trailing `[]`.
+        LinkType::CollapsedUnknown => match source.strip_suffix("[]") {
+            Some(rest) => Some(range.start.saturating_add(rest.len())..range.end),
+            None => markdown
+                .get(range.end..)
+                .is_some_and(|rest| rest.starts_with("[]"))
+                .then(|| range.end..range.end.saturating_add(2)),
+        }
+        .map(|range| (range, format!("({url})"))),
+        _ => source.rfind("][").map(|index| {
+            let start = range.start.saturating_add(index).saturating_add(1);
+            (start..range.end, format!("({url})"))
+        }),
+    }
+}
+
+/// The label for a link which keeps its reference form with a definition
+/// at the bottom of the document, and the edit needed to put it in reference
+/// form, if any.
+fn lifted_edit(
+    markdown: &str,
+    link_type: LinkType,
+    range: &Range<usize>,
+    source: &str,
+    dest_url: &str,
+) -> Option<(String, Option<(Range<usize>, String)>)> {
+    if link_type != LinkType::Inline {
+        return Some((reference_label(link_type, source)?.to_owned(), None));
+    }
+
+    let index = source.rfind("](")?;
+    let token = dest_token(markdown, range.start.checked_add(index)?.checked_add(2)?)?;
+    let label = markdown.get(token.clone()).map(strip_angle)?;
+
+    // Only lift links where the destination is all there is, so that a
+    // title is not lost.
+    let rest = markdown.get(token.end..range.end)?;
+
+    if label != dest_url || rest.trim_start() != ")" || label.contains(['[', ']']) {
+        return None;
+    }
+
+    let start = range.start.checked_add(index)?.checked_add(1)?;
+    Some((
+        label.to_owned(),
+        Some((start..range.end, format!("[{label}]"))),
+    ))
 }

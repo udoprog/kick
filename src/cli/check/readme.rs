@@ -835,7 +835,7 @@ macro_rules! nested {}
             let text = input.trim_start_matches('[').trim_end_matches(']');
             assert_eq!(
                 rewrite(&format!("See {input}.\n")),
-                format!("See [{text}]({BASE}{page}).\n"),
+                format!("See {input}.\n\n[{text}]: {BASE}{page}\n"),
                 "{input}"
             );
         }
@@ -867,7 +867,7 @@ macro_rules! nested {}
         ] {
             assert_eq!(
                 rewrite(&format!("[`{input}`]\n")),
-                format!("[`{input}`]({BASE}{page})\n"),
+                format!("[`{input}`]\n\n[`{input}`]: {BASE}{page}\n"),
                 "{input}"
             );
         }
@@ -875,14 +875,24 @@ macro_rules! nested {}
 
     #[test]
     fn rewrites_link_forms() {
+        // A title keeps the link inline.
         assert_eq!(
             rewrite("[text](Foo) and [text](<crate::Foo> \"title\")\n"),
-            format!("[text]({BASE}struct.Foo.html) and [text]({BASE}struct.Foo.html \"title\")\n")
+            format!(
+                "[text][Foo] and [text]({BASE}struct.Foo.html \"title\")\n\n[Foo]: {BASE}struct.Foo.html\n"
+            )
         );
 
         assert_eq!(
-            rewrite("[text][Foo] and [Foo][]\n"),
-            format!("[text]({BASE}struct.Foo.html) and [Foo]({BASE}struct.Foo.html)\n")
+            rewrite("[text](<crate::Foo>)\n"),
+            format!("[text][crate::Foo]\n\n[crate::Foo]: {BASE}struct.Foo.html\n")
+        );
+
+        assert_eq!(
+            rewrite("[text][Foo] and [`Color`][]\n"),
+            format!(
+                "[text][Foo] and [`Color`][]\n\n[Foo]: {BASE}struct.Foo.html\n[`Color`]: {BASE}enum.Color.html\n"
+            )
         );
 
         assert_eq!(
@@ -894,7 +904,45 @@ macro_rules! nested {}
 
         assert_eq!(
             rewrite_with(&B_WITH_NESTED, "[`nested!`]\n"),
-            format!("[`nested!`]({BASE}macro.nested.html)\n")
+            format!("[`nested!`]\n\n[`nested!`]: {BASE}macro.nested.html\n")
+        );
+    }
+
+    #[test]
+    fn deduplicates_lifted_links() {
+        assert_eq!(
+            rewrite("[Foo], [text][Foo], [Foo][], [text](Foo) and [`a`] [Foo]\n\n"),
+            format!(
+                "[Foo], [text][Foo], [Foo][], [text][Foo] and [`a`] [Foo]\n\n[Foo]: {BASE}struct.Foo.html\n[`a`]: {BASE}a/index.html\n"
+            )
+        );
+    }
+
+    const CLASHING: MapSources = MapSources(&[(
+        "my-crate/src/lib.rs",
+        "pub struct Foo;\npub fn foo() {}\npub fn bar() {}\n",
+    )]);
+
+    #[test]
+    fn keeps_clashing_links_inline() {
+        // Clashes with an existing definition.
+        assert_eq!(
+            rewrite("[text](Foo)\n\n[foo]: https://example.com\n"),
+            format!("[text]({BASE}struct.Foo.html)\n\n[foo]: https://example.com\n")
+        );
+
+        // Clashes with a label which points somewhere else.
+        assert_eq!(
+            rewrite_with(&CLASHING, "[Foo] and [text](foo) and [foo]\n"),
+            format!(
+                "[Foo] and [text]({BASE}fn.foo.html) and [foo]({BASE}fn.foo.html)\n\n[Foo]: {BASE}struct.Foo.html\n"
+            )
+        );
+
+        // Clashes with text which is not a link.
+        assert_eq!(
+            rewrite_with(&CLASHING, "[Bar] and [text](bar)\n"),
+            format!("[Bar] and [text]({BASE}fn.bar.html)\n")
         );
     }
 
@@ -1024,7 +1072,7 @@ impl Other {
         ] {
             assert_eq!(
                 rewrite_with(&STRUCTURED, &format!("[`{input}`]\n")),
-                format!("[`{input}`]({BASE}{page})\n"),
+                format!("[`{input}`]\n\n[`{input}`]: {BASE}{page}\n"),
                 "{input}"
             );
         }
