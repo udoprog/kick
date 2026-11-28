@@ -51,6 +51,14 @@ impl<'a> Dependency<'a> {
         Ok(self.lookup(DependencyItem::version)?.is_some())
     }
 
+    /// The version requirement of the dependency, either declared directly
+    /// or through the workspace.
+    pub(crate) fn version(&self) -> Result<Option<&'a str>> {
+        Ok(self
+            .lookup(DependencyItem::version)?
+            .map(PackageValue::into_value))
+    }
+
     /// Get the package name of the dependency.
     pub(crate) fn package(&self) -> Result<PackageValue<&'a str>> {
         let optional = self.lookup(DependencyItem::package)?;

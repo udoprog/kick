@@ -425,14 +425,14 @@ impl fmt::Display for Outdated<'_> {
 
 /// A registry package resolved in a `Cargo.lock`.
 #[derive(Debug, PartialEq, Eq)]
-struct LockedPackage {
-    name: String,
-    version: Version,
+pub(crate) struct LockedPackage {
+    pub(crate) name: String,
+    pub(crate) version: Version,
     /// The locked packages which depend on this one.
     dependents: Vec<String>,
 }
 
-fn read_lock(path: &std::path::Path) -> Result<Option<Vec<LockedPackage>>> {
+pub(crate) fn read_lock(path: &std::path::Path) -> Result<Option<Vec<LockedPackage>>> {
     let input = match fs::read_to_string(path) {
         Ok(input) => input,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),

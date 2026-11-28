@@ -1,15 +1,18 @@
 use std::iter::Peekable;
 use std::ops::Range;
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use pulldown_cmark::{Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
 use relative_path::RelativePath;
 use reqwest::Url;
+use semver::VersionReq;
 use serde::Serialize;
 
 use crate::cargo::{self, DEPENDENCIES, Manifest};
 use crate::changes::{Change, Warning};
+use crate::cli::deps::{self, LockedPackage};
 use crate::ctxt::Ctxt;
 use crate::file::{File, Lines};
 use crate::model::{Repo, RepoParams};
@@ -18,6 +21,7 @@ use crate::workspace::Crates;
 
 mod items;
 mod links;
+mod registry;
 
 /// Name of README to generate.
 pub(crate) const README_MD: &str = "README.md";
@@ -114,8 +118,9 @@ fn lib_ident(manifest: &Manifest) -> Option<String> {
     Some(name.replace('-', "_"))
 }
 
-/// The dependencies of a package whose sources are in the repository:
-/// workspace members and `path` dependencies.
+/// The dependencies of a package whose sources are available: workspace
+/// members, `path` dependencies, and registry dependencies unpacked in the
+/// cargo registry cache. The dependencies of dependencies are not included.
 fn dependency_crates(
     cx: &Ctxt<'_>,
     crates: &Crates,
@@ -131,6 +136,7 @@ fn dependency_crates(
     );
 
     let mut deps = Vec::<links::Dep>::new();
+    let mut lock = None;
 
     for set in sets {
         for dep in set.iter() {
@@ -147,6 +153,11 @@ fn dependency_crates(
                         Some(member) => Some(member),
                         None => {
                             opened = cargo::open(cx, &path)?;
+
+                            if opened.is_none() {
+                                continue;
+                            }
+
                             opened.as_ref()
                         }
                     }
@@ -158,36 +169,97 @@ fn dependency_crates(
                 }),
             };
 
-            let Some(member) = member else {
-                continue;
+            let (crate_name, root, entry) = match member {
+                Some(member) => {
+                    let Some(crate_name) = lib_ident(member) else {
+                        continue;
+                    };
+
+                    let Some(entry) = member.entries().into_iter().find(|entry| {
+                        (entry.file_name() == Some("lib.rs") || member.lib().is_some())
+                            && cx.to_path(entry).is_file()
+                    }) else {
+                        continue;
+                    };
+
+                    (crate_name, None, entry)
+                }
+                None => {
+                    let lock = match &mut lock {
+                        Some(lock) => lock,
+                        None => lock.insert(read_lock(cx, manifest)?),
+                    };
+
+                    let Some(source) = registry_source(lock, package, dep.version()?)? else {
+                        continue;
+                    };
+
+                    (source.crate_name, Some(source.root), source.entry)
+                }
             };
 
             // A renamed dependency is known by the key it is declared under.
             let ident = if dep.key() != package {
                 dep.key().replace('-', "_")
             } else {
-                match lib_ident(member) {
-                    Some(ident) => ident,
-                    None => continue,
-                }
-            };
-
-            let Some(entry) = member.entries().into_iter().find(|entry| {
-                (entry.file_name() == Some("lib.rs") || member.lib().is_some())
-                    && cx.to_path(entry).is_file()
-            }) else {
-                continue;
+                crate_name.clone()
             };
 
             if deps.iter().any(|d| d.ident == ident) {
                 continue;
             }
 
-            deps.push(links::Dep { ident, entry });
+            deps.push(links::Dep {
+                ident,
+                package: package.to_owned(),
+                crate_name,
+                root,
+                entry,
+            });
         }
     }
 
     Ok(deps)
+}
+
+/// The registry packages of the `Cargo.lock` of the workspace a manifest
+/// belongs to, found in its directory or the closest parent with one.
+fn read_lock(cx: &Ctxt<'_>, manifest: &Manifest) -> Result<Vec<LockedPackage>> {
+    let mut dir = Some(manifest.dir());
+
+    while let Some(current) = dir {
+        let path = cx.to_path(current.join("Cargo.lock"));
+
+        if path.is_file() {
+            return Ok(deps::read_lock(&path)?.unwrap_or_default());
+        }
+
+        dir = current.parent();
+    }
+
+    Ok(Vec::new())
+}
+
+/// Find the sources of the registry package `name` in the cargo registry
+/// cache, preferring the version locked in `lock`.
+fn registry_source(
+    lock: &[LockedPackage],
+    name: &str,
+    requirement: Option<&str>,
+) -> Result<Option<registry::Source>> {
+    let Some(home) = registry::cargo_home() else {
+        return Ok(None);
+    };
+
+    let requirement = requirement.and_then(|r| VersionReq::parse(r).ok());
+
+    let locked = lock
+        .iter()
+        .filter(|p| p.name == name)
+        .map(|p| &p.version)
+        .collect::<Vec<_>>();
+
+    registry::find(&home, name, requirement.as_ref(), &locked)
 }
 
 #[derive(Default)]
@@ -610,8 +682,11 @@ fn visit_url(
 struct CtxtSources<'a, 'cx>(&'a Ctxt<'cx>);
 
 impl links::Sources for CtxtSources<'_, '_> {
-    fn read(&self, path: &RelativePath) -> Result<Option<String>> {
-        self.0.read_path_to_string(&self.0.to_path(path))
+    fn read(&self, root: Option<&Path>, path: &RelativePath) -> Result<Option<String>> {
+        match root {
+            Some(root) => self.0.read_path_to_string(&path.to_path(root)),
+            None => self.0.read_path_to_string(&self.0.to_path(path)),
+        }
     }
 }
 
@@ -806,11 +881,16 @@ mod tests {
     struct MapSources(&'static [(&'static str, &'static str)]);
 
     impl links::Sources for MapSources {
-        fn read(&self, path: &RelativePath) -> Result<Option<String>> {
+        fn read(&self, root: Option<&Path>, path: &RelativePath) -> Result<Option<String>> {
+            let path = match root {
+                Some(root) => path.to_logical_path(root).display().to_string(),
+                None => path.as_str().to_owned(),
+            };
+
             Ok(self
                 .0
                 .iter()
-                .find(|(p, _)| *p == path.as_str())
+                .find(|(p, _)| *p == path)
                 .map(|(_, s)| (*s).to_owned()))
         }
     }
@@ -1895,10 +1975,16 @@ macro_rules! rules { () => {} }
             deps: vec![
                 links::Dep {
                     ident: "my_crate_macros".to_owned(),
+                    package: "my-crate-macros".to_owned(),
+                    crate_name: "my_crate_macros".to_owned(),
+                    root: None,
                     entry: "my-crate-macros/src/lib.rs".into(),
                 },
                 links::Dep {
                     ident: "renamed".to_owned(),
+                    package: "renamed-package".to_owned(),
+                    crate_name: "renamed_package".to_owned(),
+                    root: None,
                     entry: "renamed/src/lib.rs".into(),
                 },
             ],
@@ -1967,6 +2053,152 @@ macro_rules! rules { () => {} }
                 .reason
                 .contains("no matching public item `Provider`")
         );
+    }
+
+    const REGISTRY: MapSources = MapSources(&[
+        (
+            "my-crate/src/lib.rs",
+            r#"
+use serde::Serialize;
+use json::{json, Value as JsonValue};
+use crate::private::Local;
+pub use serde::Deserialize;
+#[doc(no_inline)]
+pub use serde::de::Error;
+pub use json::Value;
+mod private { pub struct Local; }
+"#,
+        ),
+        (
+            "/registry/serde-1.0.0/src/lib.rs",
+            r#"
+pub mod de;
+mod private;
+mod spawn;
+pub use crate::private::Hidden;
+pub use spawn::spawn;
+pub use serde_derive::Derived;
+pub trait Serialize { fn serialize(&self); }
+pub trait Deserialize {}
+#[macro_export]
+macro_rules! forward { () => {} }
+"#,
+        ),
+        (
+            "/registry/serde-1.0.0/src/de.rs",
+            "pub trait Error {}\npub struct Deserializer;\nimpl Deserializer { pub fn new() {} }\n",
+        ),
+        (
+            "/registry/serde-1.0.0/src/private.rs",
+            "pub struct Hidden;\n",
+        ),
+        ("/registry/serde-1.0.0/src/spawn.rs", "pub fn spawn() {}\n"),
+        (
+            "/registry/serde_json-1.0.0/src/lib.rs",
+            "pub enum Value { Null }\n#[macro_export]\nmacro_rules! json { () => {} }\n",
+        ),
+    ]);
+
+    fn registry_docs() -> links::DocsRs<'static> {
+        links::DocsRs {
+            deps: vec![
+                links::Dep {
+                    ident: "serde".to_owned(),
+                    package: "serde".to_owned(),
+                    crate_name: "serde".to_owned(),
+                    root: Some("/registry/serde-1.0.0".into()),
+                    entry: "src/lib.rs".into(),
+                },
+                links::Dep {
+                    ident: "json".to_owned(),
+                    package: "serde_json".to_owned(),
+                    crate_name: "serde_json".to_owned(),
+                    root: Some("/registry/serde_json-1.0.0".into()),
+                    entry: "src/lib.rs".into(),
+                },
+            ],
+            ..docs(true)
+        }
+    }
+
+    #[test]
+    fn rewrites_links_to_dependencies() {
+        const SERDE: &str = "https://docs.rs/serde/latest/serde/";
+        const JSON: &str = "https://docs.rs/serde_json/latest/serde_json/";
+
+        for (input, url) in [
+            ("serde::Serialize", format!("{SERDE}trait.Serialize.html")),
+            (
+                "serde::Serialize::serialize",
+                format!("{SERDE}trait.Serialize.html#tymethod.serialize"),
+            ),
+            ("Serialize", format!("{SERDE}trait.Serialize.html")),
+            ("trait@Serialize", format!("{SERDE}trait.Serialize.html")),
+            ("serde", format!("{SERDE}index.html")),
+            ("serde#derive", format!("{SERDE}index.html#derive")),
+            ("serde::de", format!("{SERDE}de/index.html")),
+            (
+                "serde::de::Deserializer::new",
+                format!("{SERDE}de/struct.Deserializer.html#method.new"),
+            ),
+            ("serde::Hidden", format!("{SERDE}struct.Hidden.html")),
+            ("serde::forward!", format!("{SERDE}macro.forward.html")),
+            ("serde::spawn", format!("{SERDE}fn.spawn.html")),
+            ("Deserialize", format!("{BASE}trait.Deserialize.html")),
+            ("Error", format!("{SERDE}de/trait.Error.html")),
+            ("Value", format!("{BASE}enum.Value.html")),
+            ("JsonValue", format!("{JSON}enum.Value.html")),
+            (
+                "JsonValue::Null",
+                format!("{JSON}enum.Value.html#variant.Null"),
+            ),
+            ("json::Value", format!("{JSON}enum.Value.html")),
+            ("json::json!", format!("{JSON}macro.json.html")),
+            ("json!", format!("{JSON}macro.json.html")),
+            (
+                "Option",
+                "https://doc.rust-lang.org/std/option/enum.Option.html".to_owned(),
+            ),
+        ] {
+            let output =
+                match links::rewrite(&format!("[`{input}`]\n"), &registry_docs(), &REGISTRY) {
+                    Ok(output) => output,
+                    Err(errors) => panic!("{input}: {errors:?}"),
+                };
+
+            assert_eq!(
+                output,
+                format!("[`{input}`]\n\n[`{input}`]: {url}\n"),
+                "{input}"
+            );
+        }
+
+        for (input, reason) in [
+            ("[`serde::Missing`]", "no matching public item `Missing`"),
+            ("[`serde::Derived`]", "no matching public item `Derived`"),
+            (
+                "[`serde_json::Value`]",
+                "no public module or type `serde_json`",
+            ),
+            (
+                "[`serde_derive::Derived`]",
+                "no public module or type `serde_derive`",
+            ),
+            ("[`Local`]", "no matching public item `Local`"),
+            (
+                "[`serde::de::forward!`]",
+                "exported macros live at the crate root",
+            ),
+            ("[`missing::forward!`]", "no dependency `missing`"),
+        ] {
+            let errors = match links::rewrite(&format!("{input}\n"), &registry_docs(), &REGISTRY) {
+                Ok(output) => panic!("{input}: expected error, got {output}"),
+                Err(errors) => errors.into_iter().map(|e| e.reason).collect::<Vec<_>>(),
+            };
+
+            assert_eq!(errors.len(), 1, "{input}: {errors:?}");
+            assert!(errors[0].contains(reason), "{input}: {errors:?}");
+        }
     }
 
     #[test]

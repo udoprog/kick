@@ -1243,6 +1243,16 @@ impl<'a> Item<'a> {
         })
     }
 
+    /// Whether the item carries `#[doc(no_inline)]`.
+    pub(super) fn is_no_inline(self) -> bool {
+        self.attributes().any(|a| {
+            a.strip_prefix("doc")
+                .map(str::trim_start)
+                .and_then(|a| a.strip_prefix('('))
+                .is_some_and(|args| args.split([',', ')']).any(|arg| arg.trim() == "no_inline"))
+        })
+    }
+
     pub(super) fn is_macro_export(self) -> bool {
         self.attribute("macro_export").is_some()
     }
