@@ -109,13 +109,13 @@ const ENTRIES: &[Entry] = entries! {
     path STD Struct ["sync"] "RwLock";
     path CORE_STD Struct ["cell"] "Cell";
     path CORE_STD Struct ["cell"] "RefCell";
-    path ALL Trait ["fmt"] "Debug";
+    prelude ALL Trait ["fmt"] "Debug";
     path ALL Trait ["fmt"] "Display";
     path ALL Trait ["fmt"] "Write";
     path ALL Struct ["fmt"] "Formatter";
     path ALL Struct ["fmt"] "Error";
     path CORE_STD Trait ["error"] "Error";
-    path CORE_STD Trait ["hash"] "Hash";
+    prelude CORE_STD Trait ["hash"] "Hash";
     path CORE_STD Trait ["hash"] "Hasher";
     path CORE_STD Trait ["future"] "Future";
     path CORE_STD Trait ["future"] "IntoFuture";
@@ -164,6 +164,17 @@ const ENTRIES: &[Entry] = entries! {
     path CORE_STD Struct ["sync", "atomic"] "AtomicU32";
     path CORE_STD Struct ["sync", "atomic"] "AtomicU64";
     path CORE_STD Struct ["sync", "atomic"] "AtomicUsize";
+    // The built-in derive macros of the prelude, after the traits of the
+    // same name which a link without a disambiguator names.
+    prelude CORE_STD Derive ["clone"] "Clone";
+    prelude CORE_STD Derive ["marker"] "Copy";
+    prelude CORE_STD Derive ["fmt"] "Debug";
+    prelude CORE_STD Derive ["default"] "Default";
+    prelude CORE_STD Derive ["cmp"] "Eq";
+    prelude CORE_STD Derive ["hash"] "Hash";
+    prelude CORE_STD Derive ["cmp"] "Ord";
+    prelude CORE_STD Derive ["cmp"] "PartialEq";
+    prelude CORE_STD Derive ["cmp"] "PartialOrd";
 };
 
 /// Primitive types which links may name without a disambiguator.
@@ -184,6 +195,15 @@ const PRIM_ONLY: &[&str] = &[
     "fn",
     "never",
 ];
+
+/// The module of `core` which defines the built-in derive macro of the
+/// prelude `name` and the trait it implements, such as `fmt` for `Debug`.
+pub(super) fn derive_module(name: &str) -> Option<&'static str> {
+    ENTRIES
+        .iter()
+        .find(|e| e.prelude && e.kind == Kind::Derive && e.name == name)
+        .and_then(|e| e.module.first().copied())
+}
 
 /// Test if `name` is a primitive type which can be linked to by name alone.
 pub(super) fn is_primitive(name: &str) -> bool {

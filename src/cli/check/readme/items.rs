@@ -58,6 +58,10 @@ pub(super) enum Syntax {
     Mod,
     Impl,
     MacroRules,
+    /// A declarative macro of the unstable `macro name(..) { .. }` form, as
+    /// the standard library declares its built-in derive and attribute
+    /// macros with.
+    Macro,
     Use,
     ExternCrate,
     /// An item-position macro invocation, whose `{ .. }` body is parsed as
@@ -588,6 +592,7 @@ impl<'a> Parser<'a> {
                 "use" => Some(Use),
                 "union" if self.nth(1).is_some_and(|t| t.syntax == Ident) => Some(Union),
                 "macro_rules" if self.nth_is(1, "!") => Some(MacroRules),
+                "macro" if self.nth(1).is_some_and(|t| t.syntax == Ident) => Some(Macro),
                 _ if self.macro_call().is_some() => Some(MacroCall),
                 _ => return Ok(Other),
             };
@@ -713,6 +718,20 @@ impl<'a> Parser<'a> {
 
                 if self.is(";") {
                     self.bump()?;
+                }
+            }
+            Macro => {
+                self.bump()?;
+                self.name()?;
+
+                // The arguments of a single rule, then its body or the
+                // rules.
+                if self.peek() == Some(OpenParen) {
+                    self.group()?;
+                }
+
+                if self.peek().is_some_and(is_open) {
+                    self.group()?;
                 }
             }
             Use => {
@@ -1420,6 +1439,51 @@ impl<'a> Item<'a> {
         }
 
         None
+    }
+
+    /// The macro a `macro name(..) { .. }` item defines. Built into the
+    /// compiler with `#[rustc_builtin_macro]` and taking an item, as with
+    /// `macro Debug($item:item)`, it is a derive macro when its name starts
+    /// in upper case and an attribute macro otherwise, as with `test`. The
+    /// rest are function-like.
+    pub(super) fn decl_macro(self) -> Option<ProcMacro<'a>> {
+        if self.kind() != Macro {
+            return None;
+        }
+
+        let args = self
+            .node
+            .children()
+            .filter_map(|e| e.into_node())
+            .find(|n| n.value() == Group)
+            .map(|n| self.file.text(n))
+            .unwrap_or_default();
+
+        let takes_item = args
+            .strip_prefix('(')
+            .and_then(|a| a.strip_suffix(')'))
+            .is_some_and(|a| {
+                let a = a.split_whitespace().collect::<String>();
+                a.strip_prefix('$')
+                    .and_then(|a| a.split_once(':'))
+                    .is_some_and(|(var, frag)| {
+                        var.starts_with(is_ident_start)
+                            && var.chars().all(is_ident_continue)
+                            && frag == "item"
+                    })
+            });
+
+        if self.attribute("rustc_builtin_macro").is_some() && takes_item {
+            let name = self.name()?;
+
+            if name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                return Some(ProcMacro::Derive(name));
+            }
+
+            return Some(ProcMacro::Attr);
+        }
+
+        Some(ProcMacro::Bang)
     }
 
     /// The value of a `#[path = ".."]` attribute.

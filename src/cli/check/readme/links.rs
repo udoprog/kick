@@ -961,10 +961,15 @@ impl Resolver<'_> {
             }
 
             // Procedural macros live in the macro namespace, under the name
-            // they are used by, rather than as functions.
-            if item.kind() == Syntax::Fn
-                && let Some(proc_macro) = item.proc_macro()
-            {
+            // they are used by, rather than as functions, as do the
+            // `macro name(..)` items of the standard library.
+            let proc_macro = match item.kind() {
+                Syntax::Fn => item.proc_macro(),
+                Syntax::Macro => item.decl_macro(),
+                _ => None,
+            };
+
+            if let Some(proc_macro) = proc_macro {
                 let (kind, macro_name) = match proc_macro {
                     ProcMacro::Derive(derive) => (Kind::Derive, Some(derive)),
                     ProcMacro::Attr => (Kind::Attr, item.name()),
@@ -1614,6 +1619,42 @@ impl Resolver<'_> {
             return None;
         }
 
+        // The prelude names the built-in derive macros, such as `Debug`,
+        // together with the traits they implement, which it doesn't always
+        // re-export. Like rustdoc, the link is to the trait unless it asks for
+        // a macro, so both are looked up where `core` defines them.
+        if link.suffix != Suffix::Bang
+            && let Some(module) = prelude::derive_module(first)
+        {
+            let url = if link.filter == Filter::Kinds(MACRO_NS)
+                || link.filter == Filter::Kinds(&[Kind::Derive])
+            {
+                let [name] = link.path.as_slice() else {
+                    return None;
+                };
+
+                let link = ItemLink {
+                    filter: Filter::Kinds(&[Kind::Derive]),
+                    global: false,
+                    path: Vec::new(),
+                    suffix: link.suffix,
+                    fragment: None,
+                };
+
+                self.resolve_quiet(&link, vec![krate, module, name])?
+            } else {
+                let mut path = vec![krate, module];
+                path.extend(link.path.iter().copied());
+                self.resolve_quiet(link, path)?
+            };
+
+            if krate == "std" {
+                return Some(self.std_page(&url).unwrap_or(url));
+            }
+
+            return Some(url);
+        }
+
         let url = if link.suffix == Suffix::Bang || link.filter == Filter::Kinds(MACRO_NS) {
             let [name] = link.path.as_slice() else {
                 return None;
@@ -1677,12 +1718,19 @@ impl Resolver<'_> {
             Suffix::None
         };
 
+        // A derive macro shares its name with the trait it implements.
+        let filter = if kind == "derive" {
+            Filter::Kinds(&[Kind::Derive])
+        } else {
+            Filter::Any
+        };
+
         let mut path = vec!["std"];
         path.extend(dir.split('/').filter(|s| !s.is_empty()));
         path.push(name);
 
         let link = ItemLink {
-            filter: Filter::Any,
+            filter,
             global: false,
             path: Vec::new(),
             suffix,

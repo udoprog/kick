@@ -297,6 +297,51 @@ pub fn other() {}
 }
 
 #[test]
+fn decl_macros() {
+    let file = file(
+        r#"
+/// Derive macro generating an impl of the trait `Debug`.
+#[rustc_builtin_macro]
+pub macro Debug($item:item) {
+    /* compiler built-in */
+}
+
+#[rustc_builtin_macro]
+pub macro test($item: item) { /* compiler built-in */ }
+
+#[rustc_builtin_macro]
+pub macro cfg_eval($($tt:tt)*) { /* compiler built-in */ }
+
+pub macro pin($value:expr $(,)?) { $value }
+
+pub macro rules {
+    () => {},
+}
+
+pub struct After;
+"#,
+    );
+
+    let root = file.scope::<&str>(&[]).unwrap();
+    let kinds = root
+        .items()
+        .map(|item| (item.kind(), item.name(), item.decl_macro()))
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        kinds,
+        [
+            (Macro, Some("Debug"), Some(ProcMacro::Derive("Debug"))),
+            (Macro, Some("test"), Some(ProcMacro::Attr)),
+            (Macro, Some("cfg_eval"), Some(ProcMacro::Bang)),
+            (Macro, Some("pin"), Some(ProcMacro::Bang)),
+            (Macro, Some("rules"), Some(ProcMacro::Bang)),
+            (Struct, Some("After"), None),
+        ]
+    );
+}
+
+#[test]
 fn literals_and_comments() {
     let file = file(
         r####"

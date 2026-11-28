@@ -1472,6 +1472,20 @@ pub mod option {
 }
 pub mod mem { pub const fn size_of<T>() -> usize {} }
 pub mod convert { pub trait Fresh2021 {} }
+pub mod fmt {
+    pub trait Debug { fn fmt(&self); }
+    pub(crate) mod macros {
+        #[rustc_builtin_macro]
+        pub macro Debug($item:item) { /* compiler built-in */ }
+    }
+    #[doc(inline)]
+    pub use macros::Debug;
+}
+pub mod clone {
+    pub trait Clone {}
+    #[rustc_builtin_macro]
+    pub macro Clone($item:item) { /* compiler built-in */ }
+}
 pub mod prelude;
 #[macro_use]
 mod macros {
@@ -1501,6 +1515,10 @@ pub mod rust_2021 {
 pub use crate::option::Option::{self, None, Some};
 #[doc(no_inline)]
 pub use crate::mem::size_of;
+#[doc(no_inline)]
+pub use crate::clone::Clone;
+#[doc(no_inline)]
+pub use crate::fmt::macros::Debug;
 ",
         ),
         (
@@ -1514,6 +1532,8 @@ extern crate alloc as alloc_crate;
 pub use core::option;
 pub use core::mem;
 pub use core::convert;
+pub use core::fmt;
+pub use core::clone;
 pub use alloc_crate::vec;
 pub mod prelude;
 pub use core::assert_eq;
@@ -1550,6 +1570,8 @@ pub use crate::option::Option::{self, None, Some};
 pub use crate::mem::size_of;
 #[doc(no_inline)]
 pub use crate::vec::Vec;
+#[doc(no_inline)]
+pub use core::prelude::v1::{Clone, Debug};
 ",
         ),
     ]);
@@ -1590,6 +1612,15 @@ pub use crate::vec::Vec;
             ("Fresh2021", "std/convert/trait.Fresh2021.html"),
             ("println!", "std/macro.println.html"),
             ("assert_eq!", "std/macro.assert_eq.html"),
+            // The prelude has the derive macro `Debug` without its trait,
+            // and `Clone` as both, but links are to the trait.
+            ("Debug", "std/fmt/trait.Debug.html"),
+            ("trait@Debug", "std/fmt/trait.Debug.html"),
+            ("Debug::fmt", "std/fmt/trait.Debug.html#tymethod.fmt"),
+            ("Clone", "std/clone/trait.Clone.html"),
+            ("derive@Debug", "std/fmt/derive.Debug.html"),
+            ("macro@Debug", "std/fmt/derive.Debug.html"),
+            ("derive@Clone", "std/clone/derive.Clone.html"),
             // Items of the crate shadow the prelude.
             (
                 "String",
@@ -1636,9 +1667,13 @@ pub use crate::vec::Vec;
             ("assert_eq!", "core/macro.assert_eq.html"),
             ("str::len", "core/primitive.str.html#method.len"),
             ("Clone", "core/clone/trait.Clone.html"),
+            ("Debug", "core/fmt/trait.Debug.html"),
+            ("derive@Debug", "core/fmt/derive.Debug.html"),
         ] {
             assert_eq!(rewrite(&no_std, input).as_deref(), Ok(page), "{input}");
         }
+
+        assert!(rewrite(&edition_2021, "Debug!").is_err());
 
         for input in ["Vec", "String", "println!"] {
             assert!(rewrite(&no_std, input).is_err(), "{input}");
@@ -1669,6 +1704,34 @@ pub use crate::vec::Vec;
             rewrite(&no_std, "Option").as_deref(),
             Ok("core/option/enum.Option.html")
         );
+
+        // As do the traits and derive macros of the prelude, from the table.
+        for (docs, krate) in [
+            (&no_std, "core"),
+            (
+                &links::DocsRs {
+                    std: None,
+                    ..docs("my-crate/src/lib.rs", Some("2021"))
+                },
+                "std",
+            ),
+        ] {
+            for (input, page) in [
+                ("Debug", "fmt/trait.Debug.html"),
+                ("Hash", "hash/trait.Hash.html"),
+                ("Clone", "clone/trait.Clone.html"),
+                ("trait@Debug", "fmt/trait.Debug.html"),
+                ("derive@Debug", "fmt/derive.Debug.html"),
+                ("macro@Hash", "hash/derive.Hash.html"),
+                ("derive@PartialOrd", "cmp/derive.PartialOrd.html"),
+            ] {
+                assert_eq!(
+                    rewrite(docs, input),
+                    Ok(format!("{krate}/{page}")),
+                    "{input}"
+                );
+            }
+        }
     }
 
     /// Links which the sources of the standard library could have resolved
@@ -1901,6 +1964,20 @@ pub use crate::vec::Vec;
             ("write!", "std/macro.write.html"),
             ("panic!", "std/macro.panic.html"),
             ("Copy", "std/marker/trait.Copy.html"),
+            // Traits the prelude re-exports beside their derive macros.
+            ("Debug", "std/fmt/trait.Debug.html"),
+            ("Hash", "std/hash/trait.Hash.html"),
+            ("Eq", "std/cmp/trait.Eq.html"),
+            ("Ord", "std/cmp/trait.Ord.html"),
+            ("PartialOrd", "std/cmp/trait.PartialOrd.html"),
+            ("trait@Debug", "std/fmt/trait.Debug.html"),
+            ("trait@Clone", "std/clone/trait.Clone.html"),
+            ("derive@Debug", "std/fmt/derive.Debug.html"),
+            ("macro@Hash", "std/hash/derive.Hash.html"),
+            ("derive@Clone", "std/clone/derive.Clone.html"),
+            ("derive@Copy", "std/marker/derive.Copy.html"),
+            ("derive@PartialEq", "std/cmp/derive.PartialEq.html"),
+            ("Debug::fmt", "std/fmt/trait.Debug.html#tymethod.fmt"),
         ] {
             let expected = Ok(format!("[`{input}`]\n\n[`{input}`]: {STD}{page}\n"));
             let actual = links::rewrite(&format!("[`{input}`]\n"), &docs, &Fs);
@@ -2327,7 +2404,7 @@ impl Other {
                 "[`outer::private::Hidden`]",
                 "no public module or type `private`",
             ),
-            ("[`Debug`]", "no matching public item `Debug`"),
+            ("[`Display`]", "no matching public item `Display`"),
             ("[`Missing`]", "no matching public item `Missing`"),
             ("[`Epsilon`]", "no matching public item `Epsilon`"),
         ] {
