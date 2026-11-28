@@ -372,7 +372,7 @@ pub struct After { a: u32
     );
 
     let root = file.scope::<&str>(&[]).unwrap();
-    assert!(names(root).is_empty(), "{:?}", names(root));
+    assert_eq!(names(root), [(Fn, "inside".to_owned(), true)]);
 
     let file = self::file("pub struct A { pub a: Vec<u32, }\npub fn b() {}\n");
     let root = file.scope::<&str>(&[]).unwrap();
@@ -383,4 +383,49 @@ pub struct After { a: u32
     ] {
         parse(source.to_owned()).unwrap();
     }
+}
+
+#[test]
+fn macro_invocation_bodies() {
+    let file = file(
+        "
+cfg_a! {
+    /// Docs.
+    pub type A<T> = Vec<T>;
+    pub use crate::b::{C, D as E};
+    nested::inner! {
+        pub struct F { pub field: u32 }
+    }
+    const fn new valid by is_valid;
+    case upper, lower;
+}
+paren!(pub struct NotAnItem;);
+bracket![pub struct NotEither;];
+pub fn after() {}
+impl F { pub fn method(&self) {} }
+",
+    );
+
+    let root = file.scope::<&str>(&[]).unwrap();
+
+    assert_eq!(
+        names(root),
+        [
+            (TypeAlias, "A".to_owned(), true),
+            (Struct, "F".to_owned(), true),
+            (Fn, "new".to_owned(), false),
+            (Fn, "after".to_owned(), true),
+        ]
+    );
+
+    let uses = root
+        .items()
+        .filter(|item| item.kind() == Use)
+        .flat_map(|item| item.use_trees())
+        .filter_map(|tree| tree.name())
+        .collect::<Vec<_>>();
+
+    assert_eq!(uses, ["C", "E"]);
+    assert_eq!(root.members("F", "field"), [Member::Field]);
+    assert_eq!(root.members("F", "method"), [Member::Method]);
 }

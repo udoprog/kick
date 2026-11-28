@@ -1192,6 +1192,7 @@ impl Other {
             ("Delta", "struct.Delta.html"),
             ("Gamma", "struct.Gamma.html"),
             ("Zeta", "struct.Zeta.html"),
+            ("Deep", "outer/inner/struct.Deep.html"),
         ] {
             assert_eq!(
                 rewrite_with(&STRUCTURED, &format!("[`{input}`]\n")),
@@ -1214,7 +1215,6 @@ impl Other {
                 "no public module or type `private`",
             ),
             ("[`Debug`]", "no matching public item `Debug`"),
-            ("[`Deep`]", "no matching public item `Deep`"),
             ("[`Missing`]", "no matching public item `Missing`"),
             ("[`Epsilon`]", "no matching public item `Epsilon`"),
         ] {
@@ -1226,6 +1226,182 @@ impl Other {
             assert_eq!(errors.len(), 1, "{input}: {errors:?}");
             assert!(errors[0].contains(reason), "{input}: {errors:?}");
         }
+    }
+
+    const GLOBS_LIB_RS: &str = r#"
+mod sync;
+#[doc(inline)]
+#[cfg(all(feature = "trace", feature = "parking_lot"))]
+pub use self::sync::*;
+#[cfg(all(not(feature = "trace"), feature = "parking_lot"))]
+pub use parking_lot::{Mutex, RwLock};
+
+mod platform;
+pub use crate::platform::processes;
+pub use platform::Process;
+
+mod args;
+pub use self::args::{Args, Value, args};
+
+mod flavor;
+pub use self::flavor::{Flavor, FlavorDefault, Storage};
+
+cfg_futures! {
+    /// Sentinel type for streams.
+    pub type Streams<T> = Unordered<T, Streams>;
+}
+
+mod float;
+
+cfg_float! {
+    pub use crate::float::{to_key, OrderedFloat};
+}
+
+pub fn shadowed() {}
+pub mod shadow;
+pub use self::shadow::*;
+
+pub use self::missing::*;
+pub use std::collections::*;
+"#;
+
+    const GLOBS_PLATFORM_RS: &str = r#"
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use self::windows::*;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use self::linux::*;
+"#;
+
+    const GLOBS_PROCESSES: &str = "pub mod processes { pub fn list() {} }
+pub struct Process;
+";
+
+    const GLOBS: MapSources = MapSources(&[
+        ("my-crate/src/lib.rs", GLOBS_LIB_RS),
+        (
+            "my-crate/src/sync.rs",
+            "pub struct RwLock;
+pub struct Mutex;
+pub(crate) struct Internal;
+struct Private;
+",
+        ),
+        ("my-crate/src/platform/mod.rs", GLOBS_PLATFORM_RS),
+        ("my-crate/src/platform/linux.rs", GLOBS_PROCESSES),
+        ("my-crate/src/platform/windows.rs", GLOBS_PROCESSES),
+        (
+            "my-crate/src/args.rs",
+            "pub struct Args;
+pub enum Value {}
+#[macro_export]
+macro_rules! args { () => {} }
+",
+        ),
+        (
+            "my-crate/src/flavor.rs",
+            "pub trait Flavor {}
+pub trait Storage {}
+flavor! {
+    /// The default flavor.
+    pub struct FlavorDefault {
+        type Index = u32;
+    }
+}
+",
+        ),
+        (
+            "my-crate/src/float.rs",
+            "pub struct OrderedFloat;
+pub fn to_key() {}
+",
+        ),
+        (
+            "my-crate/src/shadow.rs",
+            "pub fn shadowed() {}
+pub struct Shadow;
+",
+        ),
+    ]);
+
+    #[test]
+    fn rewrites_glob_and_macro_items() {
+        for (input, page) in [
+            // A glob of a private module, next to a cfg'd external re-export.
+            ("RwLock", "struct.RwLock.html"),
+            ("Mutex", "struct.Mutex.html"),
+            // Through a re-export of an item imported by cfg'd globs.
+            ("processes", "processes/index.html"),
+            ("crate::processes::list", "processes/fn.list.html"),
+            ("Process", "struct.Process.html"),
+            // A module with a re-exported macro of the same name.
+            ("Args", "struct.Args.html"),
+            ("crate::Args", "struct.Args.html"),
+            ("Value", "enum.Value.html"),
+            ("args!", "macro.args.html"),
+            // Items inside item-position macro invocations.
+            ("FlavorDefault", "struct.FlavorDefault.html"),
+            ("Streams", "type.Streams.html"),
+            ("OrderedFloat", "struct.OrderedFloat.html"),
+            ("to_key", "fn.to_key.html"),
+            // A declared item shadows a glob import of the same name.
+            ("shadowed", "fn.shadowed.html"),
+            ("Shadow", "shadow/struct.Shadow.html"),
+        ] {
+            assert_eq!(
+                rewrite_with(&GLOBS, &format!("[`{input}`]\n")),
+                format!("[`{input}`]\n\n[`{input}`]: {BASE}{page}\n"),
+                "{input}"
+            );
+        }
+
+        for (input, reason) in [
+            ("[`Internal`]", "no matching public item `Internal`"),
+            ("[`Private`]", "no matching public item `Private`"),
+            ("[`HashMap`]", "no matching public item `HashMap`"),
+        ] {
+            let errors = match links::rewrite(&format!("{input}\n"), &docs(true), &GLOBS) {
+                Ok(output) => panic!("{input}: expected error, got {output}"),
+                Err(errors) => errors.into_iter().map(|e| e.reason).collect::<Vec<_>>(),
+            };
+
+            assert_eq!(errors.len(), 1, "{input}: {errors:?}");
+            assert!(errors[0].contains(reason), "{input}: {errors:?}");
+        }
+    }
+
+    const CYCLES: MapSources = MapSources(&[
+        (
+            "my-crate/src/lib.rs",
+            "mod a;\nmod b;\npub use self::a::*;\npub use self::b::*;\n",
+        ),
+        (
+            "my-crate/src/a.rs",
+            "pub use crate::b::*;\npub use crate::*;\npub struct A;\n",
+        ),
+        (
+            "my-crate/src/b.rs",
+            "pub use crate::a::*;\npub use crate::*;\npub struct B;\n",
+        ),
+    ]);
+
+    #[test]
+    fn stops_at_glob_cycles() {
+        assert_eq!(
+            rewrite_with(&CYCLES, "[`A`] [`B`]\n"),
+            format!("[`A`] [`B`]\n\n[`A`]: {BASE}struct.A.html\n[`B`]: {BASE}struct.B.html\n")
+        );
+
+        let errors = links::rewrite("[`C`]\n", &docs(true), &CYCLES).unwrap_err();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].reason.contains("no matching public item `C`"),
+            "{errors:?}"
+        );
     }
 
     #[test]

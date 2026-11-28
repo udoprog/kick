@@ -53,6 +53,9 @@ pub(super) enum Syntax {
     MacroRules,
     Use,
     ExternCrate,
+    /// An item-position macro invocation with a `{ .. }` body, whose body is
+    /// parsed as items.
+    MacroCall,
     /// Anything else, such as macro invocations.
     Other,
 }
@@ -564,6 +567,7 @@ impl<'a> Parser<'a> {
                 "use" => Some(Use),
                 "union" if self.nth(1).is_some_and(|t| t.syntax == Ident) => Some(Union),
                 "macro_rules" if self.nth_is(1, "!") => Some(MacroRules),
+                _ if self.macro_call().is_some() => Some(MacroCall),
                 _ => return Ok(Other),
             };
 
@@ -571,6 +575,31 @@ impl<'a> Parser<'a> {
                 Some(kind) => return Ok(kind),
                 None => self.bump()?,
             }
+        }
+    }
+
+    /// The number of tokens of the path and `!` of a macro invocation with
+    /// a `{ .. }` body, such as `path::name! { .. }`.
+    fn macro_call(&self) -> Option<usize> {
+        let mut n = 0usize;
+
+        loop {
+            if self.nth(n)?.syntax != Ident {
+                return None;
+            }
+
+            if self.nth_is(n.checked_add(1)?, "::") {
+                n = n.checked_add(2)?;
+                continue;
+            }
+
+            let bang = n.checked_add(1)?;
+
+            if self.nth_is(bang, "!") && self.nth(bang.checked_add(1)?)?.syntax == OpenBrace {
+                return bang.checked_add(1);
+            }
+
+            return None;
         }
     }
 
@@ -656,6 +685,17 @@ impl<'a> Parser<'a> {
                 self.use_rest()?;
             }
             ExternCrate => self.skip_to_semi()?,
+            MacroCall => {
+                for _ in 0..self.macro_call().unwrap_or_default() {
+                    self.bump()?;
+                }
+
+                if self.peek() == Some(OpenBrace) {
+                    self.block(depth)?;
+                } else {
+                    self.skip_rest()?;
+                }
+            }
             _ => self.skip_rest()?,
         }
 
@@ -985,13 +1025,37 @@ pub(super) struct Scope<'a> {
 }
 
 impl<'a> Scope<'a> {
+    /// The items of the module, including those inside the bodies of
+    /// item-position macro invocations.
     pub(super) fn items(self) -> impl Iterator<Item = Item<'a>> {
-        self.node.children().filter_map(move |e| {
-            let node = e.into_node()?;
-            (!matches!(node.value(), Group)).then_some(Item {
-                file: self.file,
-                node,
-            })
+        let file = self.file;
+        let mut stack = vec![self.node.children()];
+
+        std::iter::from_fn(move || {
+            loop {
+                let children = stack.last_mut()?;
+
+                let Some(e) = children.next() else {
+                    stack.pop();
+                    continue;
+                };
+
+                let Some(node) = e.into_node() else {
+                    continue;
+                };
+
+                match node.value() {
+                    Group => {}
+                    MacroCall => {
+                        let item = Item { file, node };
+
+                        if let Some(block) = item.child(Block) {
+                            stack.push(block.children());
+                        }
+                    }
+                    _ => return Some(Item { file, node }),
+                }
+            }
         })
     }
 
