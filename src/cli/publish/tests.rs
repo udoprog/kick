@@ -31,6 +31,7 @@ fn paths() -> Paths<'static> {
         config: None,
         cache: None,
         redirect: None,
+        home: None,
     }
 }
 

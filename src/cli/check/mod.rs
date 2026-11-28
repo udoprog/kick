@@ -348,6 +348,7 @@ mod tests {
             config: None,
             cache: None,
             redirect: None,
+            home: None,
         };
 
         let loaded = config::load_all_with(paths, &templating, &defaults, None);

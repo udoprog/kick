@@ -239,7 +239,8 @@ enum Command {
     /// selection includes it, and the effective configuration of selected
     /// repos.
     Inspect(SharedAction<cli::inspect::Opts>),
-    /// Install a project locally by running its install commands.
+    /// Build a project as described by its `[build]` section and install it on
+    /// this machine.
     Install(SharedAction<cli::install::Opts>),
     /// Configure github authentication.
     ///
@@ -819,6 +820,7 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
         config: project_dirs.as_ref().map(|p| p.config_dir()),
         cache: project_dirs.as_ref().map(|p| p.cache_dir()),
         redirect: None,
+        home: home.as_deref(),
     };
 
     tracing::trace!(?paths, "Using paths");
@@ -2118,6 +2120,7 @@ fn repo_names(
         config: None,
         cache: None,
         redirect: None,
+        home: None,
     };
 
     let loaded = config::load_all_with(paths, templating, defaults, Some(global));
@@ -2254,6 +2257,7 @@ mod tests {
             config: None,
             cache: None,
             redirect: None,
+            home: None,
         };
 
         let config = config::load(paths, &templating, &defaults).unwrap();
@@ -2356,6 +2360,7 @@ mod tests {
             config: None,
             cache: None,
             redirect: None,
+            home: None,
         };
 
         let config = config::load(paths, &templating, &defaults).unwrap();
@@ -2695,6 +2700,7 @@ mod tests {
             config: None,
             cache: None,
             redirect: None,
+            home: None,
         };
 
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
@@ -2772,6 +2778,7 @@ mod tests {
             config: None,
             cache: None,
             redirect: None,
+            home: None,
         };
 
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
@@ -2849,6 +2856,7 @@ mod tests {
             config: None,
             cache: None,
             redirect: None,
+            home: None,
         };
 
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
@@ -2922,6 +2930,7 @@ mod tests {
             config: None,
             cache: None,
             redirect: None,
+            home: None,
         };
 
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
@@ -2959,6 +2968,7 @@ mod tests {
             config: None,
             cache: None,
             redirect: None,
+            home: None,
         };
 
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
@@ -3012,6 +3022,7 @@ mod tests {
             config: None,
             cache: None,
             redirect: None,
+            home: None,
         };
 
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
@@ -3078,6 +3089,7 @@ mod tests {
             config: None,
             cache: None,
             redirect: None,
+            home: None,
         };
 
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
@@ -3155,6 +3167,7 @@ mod tests {
             config: None,
             cache: None,
             redirect: None,
+            home: None,
         };
 
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
@@ -3209,6 +3222,7 @@ mod tests {
             config: None,
             cache: None,
             redirect: None,
+            home: None,
         };
 
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
@@ -3268,6 +3282,7 @@ mod tests {
             config: None,
             cache: None,
             redirect: None,
+            home: None,
         };
 
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
@@ -3549,6 +3564,7 @@ mod tests {
             config: None,
             cache: None,
             redirect: None,
+            home: None,
         };
 
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
@@ -3678,6 +3694,7 @@ mod tests {
             config: None,
             cache: None,
             redirect: None,
+            home: None,
         };
 
         let loaded = config::load_all(paths, &templating, &defaults);
@@ -3816,6 +3833,7 @@ mod tests {
             config: None,
             cache: None,
             redirect: None,
+            home: None,
         };
 
         let plain = RepoOptions::default();

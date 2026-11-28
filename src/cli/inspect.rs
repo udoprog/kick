@@ -1471,6 +1471,7 @@ mod tests {
             config: None,
             cache: None,
             redirect: None,
+            home: None,
         }
     }
 

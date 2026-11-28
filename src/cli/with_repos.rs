@@ -38,7 +38,7 @@ async fn with_repos_async<'repo, T>(
                 let span = ::tracing::info_span!(
                     "repo",
                     sources = repo.sources().to_string(),
-                    path = cx.to_path(repo.path()).display().to_string()
+                    path = cx.display(repo.path()).to_string()
                 );
 
                 futures.push(async move {
@@ -116,7 +116,7 @@ fn with_repos<'repo, T>(
         let span = tracing::info_span!(
             "repo",
             sources = repo.sources().to_string(),
-            path = cx.to_path(repo.path()).display().to_string()
+            path = cx.display(repo.path()).to_string()
         );
         let _span = span.enter();
 

@@ -76,7 +76,7 @@ impl BatchOptions {
 
         let shell = self.shell.unwrap_or_else(|| cx.os.shell());
 
-        let mut c = SessionConfig::new(cx, repo_path, shell);
+        let mut c = SessionConfig::new(cx, repo_path, cx.display(repo.path()), shell);
 
         for &run_on in &self.run_on {
             c.add_run_on(run_on.to_run_on(), run_on.to_os(&cx.os))?;

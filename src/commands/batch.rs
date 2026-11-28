@@ -133,7 +133,11 @@ impl Batch {
             write!(o, "# In ")?;
 
             o.set_color(&c.colors.title)?;
-            write!(o, "{}", c.path.display())?;
+            if c.display_path.is_empty() {
+                write!(o, ".")?;
+            } else {
+                write!(o, "{}", c.display_path)?;
+            }
             o.reset()?;
 
             if let RunOn::Wsl(dist) = run_on {

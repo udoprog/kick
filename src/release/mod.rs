@@ -2,6 +2,7 @@ use self::parser::Vars;
 #[macro_use]
 mod parser;
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt;
@@ -173,9 +174,8 @@ impl ReleaseOpts {
 
         if self.full_version
             && let VersionKind::SemanticVersion(version) = &mut version.kind
-            && version.patch.is_none()
         {
-            version.patch = Some(0);
+            version.pad();
         }
 
         for append in &self.append {
@@ -483,11 +483,22 @@ impl fmt::Display for Version<'_> {
 #[derive(Debug, PartialEq, Serialize)]
 pub(super) struct SemanticVersion<'a> {
     #[serde(skip)]
-    original: &'a str,
+    original: Cow<'a, str>,
     major: u32,
     minor: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     patch: Option<u32>,
+}
+
+impl SemanticVersion<'_> {
+    /// Pad a version without a patch component with a zero, so that `1.0`
+    /// becomes `1.0.0`.
+    fn pad(&mut self) {
+        if self.patch.is_none() {
+            self.patch = Some(0);
+            self.original = Cow::Owned(format!("{}.0", self.original));
+        }
+    }
 }
 
 impl fmt::Display for SemanticVersion<'_> {
@@ -507,7 +518,7 @@ impl AsRef<[u8]> for SemanticVersion<'_> {
 impl AsRef<OsStr> for SemanticVersion<'_> {
     #[inline]
     fn as_ref(&self) -> &OsStr {
-        OsStr::new(self.original)
+        OsStr::new(self.original.as_ref())
     }
 }
 
@@ -583,5 +594,33 @@ where
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Date, ReleaseOpts};
+    use crate::env::Env;
+
+    fn version(version: &str, full_version: bool) -> String {
+        let opts = ReleaseOpts {
+            full_version,
+            ..ReleaseOpts::default()
+        };
+
+        let env = Env::new();
+        let today = Date::today().unwrap();
+        opts.parse_version(&env, today, version)
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn full_version_pads() {
+        assert_eq!(version("1.0", false), "1.0");
+        assert_eq!(version("1.0", true), "1.0.0");
+        assert_eq!(version("v1.2", true), "v1.2.0");
+        assert_eq!(version("1.2.3", true), "1.2.3");
+        assert_eq!(version("1.2-beta1", true), "1.2.0-beta1");
     }
 }

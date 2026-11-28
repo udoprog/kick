@@ -3032,6 +3032,7 @@ pub(crate) fn validate_global_repo(global: &Global, table: toml::Table) -> Resul
         config: None,
         cache: None,
         redirect: None,
+        home: None,
     };
 
     let mut cx = Cx::new(paths, RelativePath::new(""), &templating);
@@ -3519,6 +3520,7 @@ mod tests {
             config: None,
             cache: None,
             redirect: None,
+            home: None,
         };
 
         let cx = Cx::new(paths, RelativePath::new(""), &templating);
@@ -3545,6 +3547,7 @@ mod tests {
             config: None,
             cache: None,
             redirect: None,
+            home: None,
         };
 
         let cx = Cx::new(paths, RelativePath::new(""), &templating);
@@ -3565,6 +3568,7 @@ mod tests {
             config: None,
             cache: None,
             redirect: None,
+            home: None,
         };
 
         let mut cx = Cx::new(paths, RelativePath::new(""), &templating);
@@ -3600,6 +3604,7 @@ mod tests {
             config: None,
             cache: None,
             redirect: None,
+            home: None,
         };
 
         let cx = Cx::new(paths, RelativePath::new(""), &templating);
@@ -4220,6 +4225,7 @@ host = \"moore\"",
             config: None,
             cache: None,
             redirect: None,
+            home: None,
         };
 
         let mut cx = Cx::new(paths, RelativePath::new(""), &templating);

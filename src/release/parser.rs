@@ -1,5 +1,6 @@
 #![allow(clippy::manual_is_ascii_check)]
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::str;
 
@@ -240,7 +241,7 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
         };
 
         Ok(Outcome::Some(SemanticVersion {
-            original: &self.data[start..end],
+            original: Cow::Borrowed(&self.data[start..end]),
             major: propagate!(major).context("Expected major")?,
             minor: propagate!(minor).context("Expected minor")?,
             patch,
@@ -572,7 +573,7 @@ fn parsing() {
     macro_rules! semver {
         ($major:expr, $minor:expr) => {
             SemanticVersion {
-                original: concat!($major, ".", $minor),
+                original: Cow::Borrowed(concat!($major, ".", $minor)),
                 major: $major,
                 minor: $minor,
                 patch: None,
@@ -581,7 +582,7 @@ fn parsing() {
 
         ($major:expr, $minor:expr, $patch:expr) => {
             SemanticVersion {
-                original: concat!($major, ".", $minor, ".", $patch),
+                original: Cow::Borrowed(concat!($major, ".", $minor, ".", $patch)),
                 major: $major,
                 minor: $minor,
                 patch: Some($patch),
@@ -682,7 +683,7 @@ fn parsing() {
         Some(Version {
             prefix: None,
             kind: VersionKind::SemanticVersion(SemanticVersion {
-                original: "0000001.000000000.000003",
+                original: Cow::Borrowed("0000001.000000000.000003"),
                 ..semver!(1, 0, 3)
             }),
             names: Vec::new(),

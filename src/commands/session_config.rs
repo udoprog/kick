@@ -5,7 +5,7 @@ use std::str;
 use anyhow::{Result, bail};
 
 use crate::config::{Distribution, Os};
-use crate::ctxt::Ctxt;
+use crate::ctxt::{Ctxt, DisplayPath};
 use crate::model::Repo;
 use crate::rstr::{RStr, RString};
 use crate::shell::Shell;
@@ -20,6 +20,8 @@ pub(crate) struct SessionConfig<'a, 'cx> {
     pub(super) cx: &'a Ctxt<'cx>,
     pub(super) process_id: u32,
     pub(super) path: PathBuf,
+    /// The path of the repo as it is shown to the user.
+    pub(super) display_path: DisplayPath,
     pub(super) shell: Shell,
     pub(super) colors: Colors,
     pub(super) env: BTreeMap<String, String>,
@@ -39,10 +41,16 @@ pub(crate) struct SessionConfig<'a, 'cx> {
 
 impl<'a, 'cx> SessionConfig<'a, 'cx> {
     /// Construct a new batch configuration.
-    pub(crate) fn new(cx: &'a Ctxt<'cx>, path: PathBuf, shell: Shell) -> Self {
+    pub(crate) fn new(
+        cx: &'a Ctxt<'cx>,
+        path: PathBuf,
+        display_path: DisplayPath,
+        shell: Shell,
+    ) -> Self {
         Self {
             cx,
             path,
+            display_path,
             shell,
             process_id: std::process::id(),
             colors: Colors::new(),

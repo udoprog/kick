@@ -19,7 +19,7 @@ use crate::model::{RenderRustVersions, Repo, RepoParams, RepoRef, State};
 use crate::overlay::Overlay;
 use crate::process::Command;
 use crate::repo_sets::RepoSets;
-use crate::{octokit, system};
+use crate::{global, octokit, system};
 
 /// Paths being used.
 #[derive(Debug, Clone, Copy)]
@@ -30,6 +30,9 @@ pub(crate) struct Paths<'a> {
     pub(crate) cache: Option<&'a Path>,
     /// Redirect paths under a repo to a git worktree of it.
     pub(crate) redirect: Option<Redirect<'a>>,
+    /// The home directory of the user, abbreviated to `~` when displaying
+    /// paths outside of the current directory.
+    pub(crate) home: Option<&'a Path>,
 }
 
 /// A registered repo whose working directory is a git worktree of it located
@@ -102,14 +105,24 @@ impl Paths<'_> {
     /// Display a root-relative path relative to the current directory.
     ///
     /// From the root the path is shown as written. When the current directory
-    /// is outside of the root the path is joined onto the root.
+    /// is outside of the root the path is joined onto the root and
+    /// normalized, with the home directory abbreviated to `~`.
     pub(crate) fn display(self, path: impl AsRef<RelativePath>) -> DisplayPath {
         let path = path.as_ref();
         let rewritten = self.redirect.and_then(|r| r.rewrite(path));
         let path = rewritten.as_deref().unwrap_or(path);
 
         let Some(current) = self.current else {
-            return DisplayPath(path.to_path(self.root));
+            let path = global::normalize(&path.to_path(self.root));
+
+            if let Some(home) = self.home {
+                return DisplayPath(PathBuf::from(global::display(
+                    &global::normalize(home),
+                    &path,
+                )));
+            }
+
+            return DisplayPath(path);
         };
 
         if current.components().next().is_none() {
@@ -145,6 +158,14 @@ impl Paths<'_> {
 /// A path for display, see [`Paths::display`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DisplayPath(PathBuf);
+
+impl DisplayPath {
+    /// Test if the path is empty, which is the case for the root shown from
+    /// the root.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.as_os_str().is_empty()
+    }
+}
 
 impl fmt::Display for DisplayPath {
     #[inline]
@@ -401,6 +422,7 @@ mod tests {
             config: None,
             cache: None,
             redirect,
+            home: None,
         }
     }
 
@@ -412,6 +434,7 @@ mod tests {
             config: None,
             cache: None,
             redirect: None,
+            home: None,
         };
 
         assert_eq!(p.to_path(""), PathBuf::from("."));
@@ -484,6 +507,7 @@ mod tests {
                 repo: RelativePath::new(""),
                 worktree: RelativePath::new(".claude/worktrees/wt"),
             }),
+            home: None,
         };
 
         assert_eq!(p.to_path("Kick.toml"), PathBuf::from("../Kick.toml"));
@@ -543,6 +567,33 @@ mod tests {
             p.display("repos/kick/Cargo.toml").to_string(),
             expected("repos/kick/Cargo.toml")
         );
+    }
+
+    #[test]
+    fn display_global_repos() {
+        // Global repos are relative to the home directory, which is the root.
+        let home = if cfg!(windows) {
+            Path::new("C:\\Users\\me")
+        } else {
+            Path::new("/home/me")
+        };
+
+        let p = Paths {
+            root: home,
+            home: Some(home),
+            ..paths(None, None)
+        };
+
+        assert_eq!(p.display("projects/kick").to_string(), "~/projects/kick");
+        assert_eq!(p.display("").to_string(), "~");
+
+        let outside = if cfg!(windows) {
+            "C:\\tmp\\x\\hello"
+        } else {
+            "/tmp/x/hello"
+        };
+
+        assert_eq!(p.display("../../tmp/x/hello").to_string(), outside);
     }
 
     #[test]
