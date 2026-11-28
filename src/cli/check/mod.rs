@@ -261,7 +261,11 @@ fn version_group_mismatches(
         versions.push((name, version.version().cloned()));
     }
 
-    let groups = ResolvedGroups::resolve(groups, &known)?;
+    let releasable = versions
+        .iter()
+        .map(|(name, _)| *name)
+        .collect::<BTreeSet<_>>();
+    let groups = ResolvedGroups::resolve(groups, &known, &releasable)?;
 
     Ok(version_groups::mismatches(
         &groups,

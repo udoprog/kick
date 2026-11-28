@@ -38,7 +38,7 @@ pub(crate) struct Opts {
     /// versions, the message names every crate whose version changes, like
     /// `Release foo-1.2.0, bar-0.3.0`, and each of them is tagged
     /// `<crate>-<version>`. The crates of a `[[version_group]]` are one entry,
-    /// named after the group's `name` or else its first crate.
+    /// named after the group's `name` or else its first published crate.
     #[arg(long)]
     commit: bool,
     /// Print the planned version changes, the files which would be saved and
@@ -123,7 +123,7 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
 /// the workspace version, ordered by name.
 ///
 /// The members of a version group are one entry, named after the group or
-/// else the first crate listed in it.
+/// else the first published crate listed in it.
 fn release_packages(
     versions: &HashMap<String, VersionChange>,
     groups: &ResolvedGroups,
@@ -369,7 +369,11 @@ fn version(
     let groups = if opts.no_group {
         ResolvedGroups::default()
     } else {
-        ResolvedGroups::resolve(cx.config.version_groups(repo), &known)?
+        let releasable = candidates
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<BTreeSet<_>>();
+        ResolvedGroups::resolve(cx.config.version_groups(repo), &known, &releasable)?
     };
 
     if !opts.is_change() {
@@ -821,7 +825,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        ResolvedGroups::resolve(&groups, &known).unwrap()
+        ResolvedGroups::resolve(&groups, &known, &known).unwrap()
     }
 
     fn package(name: &str, version: &str) -> ReleasePackage {
@@ -881,6 +885,29 @@ mod tests {
 
         assert_eq!(versions.len(), 2);
         assert!(is_per_crate_release(&filter, &versions));
+        assert_eq!(
+            release_packages(&versions, &groups),
+            [package("foo-macros", "1.2.1")]
+        );
+    }
+
+    #[test]
+    fn release_packages_skip_unpublished_first_crate() {
+        let candidates = [explicit("foo", "1.0.0"), explicit("foo-macros", "1.2.0")];
+        // `foo-internal` is known but not published, so it isn't a candidate.
+        let known = BTreeSet::from(["foo", "foo-internal", "foo-macros"]);
+        let releasable = BTreeSet::from(["foo", "foo-macros"]);
+        let config = [VersionGroup {
+            name: None,
+            crates: ["foo-internal", "foo-macros", "foo"]
+                .map(str::to_owned)
+                .to_vec(),
+        }];
+        let groups = ResolvedGroups::resolve(&config, &known, &releasable).unwrap();
+        let filter = HashSet::from(["foo"]);
+
+        let Plan { versions, .. } = plan(&candidates, &groups, &filter, &patch()).unwrap();
+
         assert_eq!(
             release_packages(&versions, &groups),
             [package("foo-macros", "1.2.1")]

@@ -86,7 +86,7 @@ own. When they all end up on one version, the commit and tag are the bare
 
 The crates of a [version group](#version-several-crates-together) are one
 entry in the message and get one tag, named after the group's `name`, or else
-the first crate listed in it. With `crates = ["hello", "hello-macros"]`:
+the first published crate listed in it. With `crates = ["hello", "hello-macros"]`:
 
 ```sh
 kick version --patch hello-macros --commit --save

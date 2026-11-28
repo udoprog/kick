@@ -47,8 +47,8 @@ Available fields are:
 When the release commit of `kick version --commit` names its crates, which it
 does when crates are named or when the changed crates end up with different
 versions, the crates of a group are one entry `<entry>-<version>` with one tag,
-where `<entry>` is the group's `name`, or else the first crate listed in
-`crates`.
+where `<entry>` is the group's `name`, or else the first published crate
+listed in `crates`.
 
 When a crate in a group is selected with `kick version`, every crate in the
 group is changed to the same version:

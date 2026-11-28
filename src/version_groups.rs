@@ -27,7 +27,7 @@ pub(crate) struct ResolvedGroups {
     /// Groups of crate names, each sorted and de-duplicated.
     groups: Vec<Vec<String>>,
     /// The name each group is released as: its configured name, or else the
-    /// first crate listed in it.
+    /// first releasable crate listed in it.
     entries: Vec<String>,
     /// Map from crate name to the index of the group it belongs to.
     by_crate: HashMap<String, usize>,
@@ -36,10 +36,18 @@ pub(crate) struct ResolvedGroups {
 impl ResolvedGroups {
     /// Resolve groups against the set of known crate names.
     ///
+    /// The `releasable` crates are the known crates which can be released,
+    /// such as those which are published. An unnamed group is released as
+    /// the first of them listed in it, in configuration order.
+    ///
     /// Errors if a group names an unknown crate, if a crate belongs to more
     /// than one group, if two groups share a name, or if a group is named
     /// after a crate which is not one of its members.
-    pub(crate) fn resolve<'a, I>(groups: I, known: &BTreeSet<&str>) -> Result<Self>
+    pub(crate) fn resolve<'a, I>(
+        groups: I,
+        known: &BTreeSet<&str>,
+        releasable: &BTreeSet<&str>,
+    ) -> Result<Self>
     where
         I: IntoIterator<Item = &'a VersionGroup>,
     {
@@ -75,24 +83,35 @@ impl ResolvedGroups {
                         );
                     }
 
-                    if let Some(existing) = out.entries.iter().position(|e| e == name) {
+                    let existing = out
+                        .groups
+                        .iter()
+                        .zip(&out.entries)
+                        .find(|(_, e)| *e == name);
+
+                    if let Some((existing, _)) = existing {
                         bail!(
                             "[[version_group]]: groups [{}] and [{}] are both named `{name}`",
-                            out.groups[existing].join(", "),
+                            existing.join(", "),
                             group.crates.join(", ")
                         );
                     }
 
                     name.clone()
                 }
-                None => first.clone(),
+                None => group
+                    .crates
+                    .iter()
+                    .find(|c| releasable.contains(c.as_str()))
+                    .unwrap_or(first)
+                    .clone(),
             };
 
             for name in &members {
-                if let Some(&existing) = out.by_crate.get(name) {
+                if let Some(existing) = out.by_crate.get(name).and_then(|&i| out.groups.get(i)) {
                     bail!(
                         "[[version_group]]: crate `{name}` is in more than one group: [{}] and [{}]",
-                        out.groups[existing].join(", "),
+                        existing.join(", "),
                         members.iter().cloned().collect::<Vec<_>>().join(", ")
                     );
                 }
@@ -110,14 +129,14 @@ impl ResolvedGroups {
     /// Get the members of the group the given crate belongs to, if any.
     pub(crate) fn group_of(&self, name: &str) -> Option<&[String]> {
         let index = *self.by_crate.get(name)?;
-        Some(&self.groups[index])
+        self.groups.get(index).map(Vec::as_slice)
     }
 
     /// Get the name the group the given crate belongs to is released as, if
     /// it is in a group.
     pub(crate) fn entry_of(&self, name: &str) -> Option<&str> {
         let index = *self.by_crate.get(name)?;
-        Some(&self.entries[index])
+        self.entries.get(index).map(String::as_str)
     }
 
     /// Iterate over all groups.
@@ -251,7 +270,7 @@ mod tests {
     fn resolve_groups() {
         let known = BTreeSet::from(["a", "b", "c", "d"]);
         let groups = [group(&["b", "a"]), group(&["c"])];
-        let resolved = ResolvedGroups::resolve(&groups, &known).unwrap();
+        let resolved = ResolvedGroups::resolve(&groups, &known, &known).unwrap();
 
         assert_eq!(
             resolved.group_of("a"),
@@ -271,7 +290,7 @@ mod tests {
             named("cd", &["c", "d"]),
             named("e", &["e"]),
         ];
-        let resolved = ResolvedGroups::resolve(&groups, &known).unwrap();
+        let resolved = ResolvedGroups::resolve(&groups, &known, &known).unwrap();
 
         assert_eq!(resolved.entry_of("a"), Some("b"));
         assert_eq!(resolved.entry_of("b"), Some("b"));
@@ -281,10 +300,24 @@ mod tests {
     }
 
     #[test]
+    fn resolve_entry_skips_unreleasable() {
+        let known = BTreeSet::from(["a", "b", "c"]);
+        let releasable = BTreeSet::from(["a", "b"]);
+        let groups = [group(&["c", "b", "a"]), group(&["c"])];
+        let resolved = ResolvedGroups::resolve(&groups[..1], &known, &releasable).unwrap();
+
+        assert_eq!(resolved.entry_of("a"), Some("b"));
+        assert_eq!(resolved.entry_of("c"), Some("b"));
+
+        let resolved = ResolvedGroups::resolve(&groups[1..], &known, &releasable).unwrap();
+        assert_eq!(resolved.entry_of("c"), Some("c"));
+    }
+
+    #[test]
     fn resolve_duplicate_names() {
         let known = BTreeSet::from(["a", "b"]);
         let groups = [named("x", &["a"]), named("x", &["b"])];
-        let error = ResolvedGroups::resolve(&groups, &known).unwrap_err();
+        let error = ResolvedGroups::resolve(&groups, &known, &known).unwrap_err();
         assert!(error.to_string().contains("both named `x`"), "{error}");
     }
 
@@ -292,7 +325,7 @@ mod tests {
     fn resolve_name_of_outside_crate() {
         let known = BTreeSet::from(["a", "b"]);
         let groups = [named("b", &["a"])];
-        let error = ResolvedGroups::resolve(&groups, &known).unwrap_err();
+        let error = ResolvedGroups::resolve(&groups, &known, &known).unwrap_err();
         assert!(
             error.to_string().contains("outside of the group"),
             "{error}"
@@ -303,7 +336,7 @@ mod tests {
     fn resolve_unknown_crate() {
         let known = BTreeSet::from(["a"]);
         let groups = [group(&["a", "nope"])];
-        let error = ResolvedGroups::resolve(&groups, &known).unwrap_err();
+        let error = ResolvedGroups::resolve(&groups, &known, &known).unwrap_err();
         assert!(
             error.to_string().contains("unknown crate `nope`"),
             "{error}"
@@ -314,7 +347,7 @@ mod tests {
     fn resolve_crate_in_two_groups() {
         let known = BTreeSet::from(["a", "b", "c"]);
         let groups = [group(&["a", "b"]), group(&["b", "c"])];
-        let error = ResolvedGroups::resolve(&groups, &known).unwrap_err();
+        let error = ResolvedGroups::resolve(&groups, &known, &known).unwrap_err();
         assert!(error.to_string().contains("more than one group"), "{error}");
     }
 
@@ -322,7 +355,7 @@ mod tests {
     fn duplicate_within_group_is_fine() {
         let known = BTreeSet::from(["a", "b"]);
         let groups = [group(&["a", "b", "a"])];
-        let resolved = ResolvedGroups::resolve(&groups, &known).unwrap();
+        let resolved = ResolvedGroups::resolve(&groups, &known, &known).unwrap();
         assert_eq!(resolved.group_of("a").unwrap().len(), 2);
     }
 
@@ -330,7 +363,7 @@ mod tests {
     fn mismatches() {
         let known = BTreeSet::from(["a", "b", "c", "d", "e"]);
         let groups = [group(&["a", "b", "c"]), group(&["d", "e"])];
-        let resolved = ResolvedGroups::resolve(&groups, &known).unwrap();
+        let resolved = ResolvedGroups::resolve(&groups, &known, &known).unwrap();
 
         let v1 = Version::new(1, 0, 0);
         let v2 = Version::new(1, 2, 0);
