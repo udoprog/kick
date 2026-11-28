@@ -418,7 +418,14 @@ their definitions added to the bottom of the README.
 * With the `rust-src` component installed, any item of `std`, `core` or `alloc`
   and its members can be linked to, such as `[std::alloc::GlobalAlloc::realloc]`,
   and `use std::..` in the crate root brings them into scope. Without it, only
-  common items are known.
+  common items are known, and a link which the sources could have resolved
+  fails with a hint, given once per README, to install the component with
+  `rustup component add rust-src --toolchain <toolchain>` for the toolchain
+  `rustc --print sysroot` reports. The sources are parsed as each `kick check`
+  needs them, which takes a few milliseconds per link, so nothing is cached.
+* Members of primitive types, such as `` [`str::len`] `` or `` [`u32::MAX`] ``,
+  link into the page of the primitive type as a method or, when named in upper
+  case, an associated constant. They are not checked against the sources.
 * Items of dependencies, named by their path such as `[serde::Serialize]` or
   brought into scope with a `use` in the crate root, link to the dependency's
   own docs.rs page. Their sources are read from the workspace for workspace

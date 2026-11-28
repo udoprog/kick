@@ -117,34 +117,80 @@ pub(crate) fn build(
 
 /// The `library` directory of the `rust-src` component of the active
 /// toolchain, holding the sources of `std`, `core` and `alloc`, if it is
-/// installed. Found once, by asking `rustc` for its sysroot.
+/// installed.
 fn rust_src() -> Option<&'static PathBuf> {
-    static LIBRARY: OnceLock<Option<PathBuf>> = OnceLock::new();
+    toolchain().library.as_ref()
+}
 
-    LIBRARY
-        .get_or_init(|| {
-            let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+/// What is known of the active toolchain.
+struct Toolchain {
+    /// The sysroot which `rustc` reported.
+    sysroot: Option<PathBuf>,
+    /// The `library` directory of its `rust-src` component, if installed.
+    library: Option<PathBuf>,
+}
 
-            let output = Command::new(rustc)
-                .args(["--print", "sysroot"])
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-                .ok()?;
+/// The active toolchain. Found once, by asking `rustc` for its sysroot.
+fn toolchain() -> &'static Toolchain {
+    static TOOLCHAIN: OnceLock<Toolchain> = OnceLock::new();
 
-            if !output.status.success() {
-                return None;
-            }
+    TOOLCHAIN.get_or_init(|| {
+        let sysroot = sysroot();
 
-            let sysroot = String::from_utf8(output.stdout).ok()?;
-            let library = Path::new(sysroot.trim()).join("lib/rustlib/src/rust/library");
+        let library = sysroot.as_ref().and_then(|sysroot| {
+            let library = sysroot.join("lib/rustlib/src/rust/library");
 
             ["std", "core", "alloc"]
                 .iter()
                 .all(|name| library.join(name).join("src/lib.rs").is_file())
                 .then_some(library)
-        })
-        .as_ref()
+        });
+
+        Toolchain { sysroot, library }
+    })
+}
+
+/// The sysroot of the active toolchain, as `rustc --print sysroot` reports it.
+fn sysroot() -> Option<PathBuf> {
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+
+    let output = Command::new(rustc)
+        .args(["--print", "sysroot"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    let sysroot = String::from_utf8(output.stdout).ok()?;
+    Some(PathBuf::from(sysroot.trim()))
+}
+
+/// How to install the `rust-src` component for the toolchain at `sysroot`.
+/// A rustup toolchain lives in a directory named after it under
+/// `toolchains`, which names it to `rustup`.
+fn rust_src_hint(sysroot: Option<&Path>) -> String {
+    let toolchain = sysroot.and_then(|sysroot| {
+        let parent = sysroot.parent()?;
+
+        if parent.file_name()? != "toolchains" {
+            return None;
+        }
+
+        sysroot.file_name()?.to_str()
+    });
+
+    let command = match toolchain {
+        Some(name) => format!("rustup component add rust-src --toolchain {name}"),
+        None => "rustup component add rust-src".to_owned(),
+    };
+
+    format!(
+        "the `rust-src` component of the toolchain is not installed, so links into `std`, `core` and `alloc` beyond the prelude and common types cannot be resolved; install it with `{command}`"
+    )
 }
 
 /// The crate name of the library of a package.
@@ -845,6 +891,7 @@ fn rewrite_links(
     let skip = comment_lines.len().saturating_sub(comments.lines().count());
 
     let mut message = String::from("cannot rewrite intra-doc links for the README:");
+    let rust_src = errors.iter().any(|error| error.rust_src);
 
     for error in errors {
         let (position, _) = comments.line_column(error.offset)?;
@@ -857,6 +904,12 @@ fn rewrite_links(
             "\n  {}:{line}: `{}`: {}",
             rm.entry, error.link, error.reason
         ));
+    }
+
+    // Said once rather than for each link it would have resolved.
+    if rust_src {
+        message.push_str("\n  hint: ");
+        message.push_str(&rust_src_hint(toolchain().sysroot.as_deref()));
     }
 
     bail!(message)
@@ -1189,6 +1242,18 @@ macro_rules! nested {}
             ),
             ("core::fmt::Display", "core/fmt/trait.Display.html"),
             ("std::u8", "std/primitive.u8.html"),
+            ("str::len", "std/primitive.str.html#method.len"),
+            ("str::len()", "std/primitive.str.html#method.len"),
+            (
+                "u32::checked_add",
+                "std/primitive.u32.html#method.checked_add",
+            ),
+            ("u32::MAX", "std/primitive.u32.html#associatedconstant.MAX"),
+            ("std::num::NonZeroU32", "std/num/type.NonZeroU32.html"),
+            (
+                "std::sync::atomic::AtomicUsize",
+                "std/sync/atomic/struct.AtomicUsize.html",
+            ),
         ] {
             assert_eq!(
                 rewrite(&format!("[`{input}`]\n")),
@@ -1378,6 +1443,60 @@ pub use self::hash_map::HashMap;
         }
     }
 
+    /// Links which the sources of the standard library could have resolved
+    /// say so when the `rust-src` component is missing.
+    #[test]
+    fn flags_links_needing_rust_src() {
+        let flags =
+            |docs: &links::DocsRs<'_>, input: &str| match links::rewrite(input, docs, &SYSROOT) {
+                Ok(output) => panic!("{input}: expected error, got {output}"),
+                Err(errors) => errors.iter().map(|e| e.rust_src).collect::<Vec<_>>(),
+            };
+
+        let docs = std_docs(None);
+
+        for input in [
+            "[`std::alloc::GlobalAlloc`]\n",
+            "[`core::ptr::NonNull`]\n",
+            "[`alloc::alloc::Layout`]\n",
+            "[`::std::alloc::GlobalAlloc`]\n",
+            // Followed through a private import from `std`.
+            "[`Poll::Ready`]\n",
+            "[x]\n\n[x]: std::alloc::GlobalAlloc\n",
+        ] {
+            assert_eq!(flags(&docs, input), [true], "{input}");
+        }
+
+        for input in ["[`Missing`]\n", "[`Missing::std`]\n", "[`u8::Missing!`]\n"] {
+            assert_eq!(flags(&docs, input), [false], "{input}");
+        }
+
+        // With the sources, what still fails is not for want of them.
+        let docs = std_docs(Some("sysroot"));
+        assert_eq!(flags(&docs, "[`std::collections::Nope`]\n"), [false]);
+    }
+
+    #[test]
+    fn rust_src_hint_names_the_toolchain() {
+        let hint = rust_src_hint(Some(Path::new(
+            "/home/me/.rustup/toolchains/nightly-x86_64-unknown-linux-gnu",
+        )));
+        assert!(
+            hint.ends_with(
+                "install it with `rustup component add rust-src --toolchain nightly-x86_64-unknown-linux-gnu`"
+            ),
+            "{hint}"
+        );
+
+        for sysroot in [None, Some(Path::new("/usr"))] {
+            let hint = rust_src_hint(sysroot);
+            assert!(
+                hint.ends_with("install it with `rustup component add rust-src`"),
+                "{hint}"
+            );
+        }
+    }
+
     /// Links into the `rust-src` component of the toolchain, if it is
     /// installed.
     #[test]
@@ -1415,6 +1534,8 @@ pub use self::hash_map::HashMap;
 
         const STD: &str = "https://doc.rust-lang.org/";
 
+        let mut failures = Vec::new();
+
         for (input, page) in [
             (
                 "std::alloc::GlobalAlloc::realloc",
@@ -1442,13 +1563,89 @@ pub use self::hash_map::HashMap;
                 "std/iter/trait.Iterator.html#method.map",
             ),
             ("std::vec!", "std/macro.vec.html"),
+            (
+                "std::collections::HashMap::insert",
+                "std/collections/struct.HashMap.html#method.insert",
+            ),
+            ("std::io::Read", "std/io/trait.Read.html"),
+            (
+                "std::io::Read::read_to_string",
+                "std/io/trait.Read.html#method.read_to_string",
+            ),
+            ("std::io::Write", "std/io/trait.Write.html"),
+            ("std::io::Error", "std/io/struct.Error.html"),
+            ("std::io::Result", "std/io/type.Result.html"),
+            ("core::fmt::Display", "core/fmt/trait.Display.html"),
+            ("std::fmt::Display", "std/fmt/trait.Display.html"),
+            ("std::fmt::Debug", "std/fmt/trait.Debug.html"),
+            ("std::fmt::Formatter", "std/fmt/struct.Formatter.html"),
+            ("alloc::vec::Vec", "alloc/vec/struct.Vec.html"),
+            ("std::vec::Vec", "std/vec/struct.Vec.html"),
+            ("std::vec::Vec::push", "std/vec/struct.Vec.html#method.push"),
+            ("alloc::string::String", "alloc/string/struct.String.html"),
+            ("std::rc::Rc", "std/rc/struct.Rc.html"),
+            ("std::cell::RefCell", "std/cell/struct.RefCell.html"),
+            ("std::path::Path", "std/path/struct.Path.html"),
+            ("std::path::PathBuf", "std/path/struct.PathBuf.html"),
+            ("core::ops::Deref", "core/ops/trait.Deref.html"),
+            ("std::ops::Deref", "std/ops/trait.Deref.html"),
+            ("std::ops::Add", "std/ops/trait.Add.html"),
+            ("std::fs::File", "std/fs/struct.File.html"),
+            ("std::fs::read_to_string", "std/fs/fn.read_to_string.html"),
+            ("std::thread::spawn", "std/thread/fn.spawn.html"),
+            ("std::time::Duration", "std/time/struct.Duration.html"),
+            ("std::time::Instant", "std/time/struct.Instant.html"),
+            ("std::net::TcpStream", "std/net/struct.TcpStream.html"),
+            ("std::env::var", "std/env/fn.var.html"),
+            ("std::process::Command", "std/process/struct.Command.html"),
+            ("std::error::Error", "std/error/trait.Error.html"),
+            ("std::any::Any", "std/any/trait.Any.html"),
+            ("std::borrow::Cow", "std/borrow/enum.Cow.html"),
+            (
+                "std::marker::PhantomData",
+                "std/marker/struct.PhantomData.html",
+            ),
+            ("std::marker::Send", "std/marker/trait.Send.html"),
+            ("std::mem::replace", "std/mem/fn.replace.html"),
+            ("std::num::NonZeroU32", "std/num/type.NonZeroU32.html"),
+            ("std::hash::Hash", "std/hash/trait.Hash.html"),
+            ("std::cmp::Ordering", "std/cmp/enum.Ordering.html"),
+            ("std::sync::mpsc::channel", "std/sync/mpsc/fn.channel.html"),
+            (
+                "std::sync::atomic::AtomicUsize",
+                "std/sync/atomic/struct.AtomicUsize.html",
+            ),
+            ("std::ffi::OsStr", "std/ffi/struct.OsStr.html"),
+            ("std::ffi::CString", "std/ffi/struct.CString.html"),
+            ("std::future::Future", "std/future/trait.Future.html"),
+            ("std::str::FromStr", "std/str/trait.FromStr.html"),
+            ("std::string::ToString", "std/string/trait.ToString.html"),
+            ("std::convert::From", "std/convert/trait.From.html"),
+            ("std::iter::once", "std/iter/fn.once.html"),
+            ("std::println!", "std/macro.println.html"),
+            ("std::format!", "std/macro.format.html"),
+            ("std::assert_eq!", "std/macro.assert_eq.html"),
+            ("core::panic!", "core/macro.panic.html"),
+            ("std::write!", "std/macro.write.html"),
+            ("alloc::vec!", "alloc/macro.vec.html"),
+            ("std::u32", "std/primitive.u32.html"),
+            ("str::len", "std/primitive.str.html#method.len"),
+            (
+                "u32::checked_add",
+                "std/primitive.u32.html#method.checked_add",
+            ),
+            ("prim@str", "std/primitive.str.html"),
+            ("bool", "std/primitive.bool.html"),
         ] {
-            assert_eq!(
-                links::rewrite(&format!("[`{input}`]\n"), &docs, &Fs),
-                Ok(format!("[`{input}`]\n\n[`{input}`]: {STD}{page}\n")),
-                "{input}"
-            );
+            let expected = Ok(format!("[`{input}`]\n\n[`{input}`]: {STD}{page}\n"));
+            let actual = links::rewrite(&format!("[`{input}`]\n"), &docs, &Fs);
+
+            if actual != expected {
+                failures.push(format!("{input}: {actual:?}"));
+            }
         }
+
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]

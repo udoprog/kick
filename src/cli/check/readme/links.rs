@@ -85,6 +85,9 @@ pub(super) struct LinkError {
     pub(super) offset: usize,
     pub(super) link: String,
     pub(super) reason: String,
+    /// Whether the link names an item of the standard library which could
+    /// have resolved had the `rust-src` component been installed.
+    pub(super) rust_src: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -610,6 +613,9 @@ struct Resolver<'a> {
     cache: HashMap<(usize, RelativePathBuf), Option<Rc<File>>>,
     /// The lookups in progress, by module and name.
     active: Vec<(Module, String)>,
+    /// Whether the link being resolved followed an import from the standard
+    /// library.
+    std_import: bool,
 }
 
 impl Resolver<'_> {
@@ -1309,6 +1315,14 @@ impl Resolver<'_> {
                 .find(|segment| *segment != "::")
                 .is_some_and(|first| self.is_std_crate(first));
 
+            if path
+                .iter()
+                .find(|segment| *segment != "::")
+                .is_some_and(|first| is_std_name(first))
+            {
+                self.std_import = true;
+            }
+
             match self.find_through(&root, &path) {
                 Ok(targets) => found.extend(targets),
                 // Imports from the standard library are followed on a best
@@ -1424,6 +1438,8 @@ impl Resolver<'_> {
     }
 
     fn resolve(&mut self, link: &ItemLink<'_>) -> Result<String, Unresolved> {
+        self.std_import = false;
+
         let url = match self.resolve_path(link) {
             // Items of dependencies are linked on their own docs.rs pages.
             Ok(path) if path.starts_with("https://") => path,
@@ -1468,6 +1484,14 @@ impl Resolver<'_> {
         }
 
         Ok(format!("{url}#{fragment}"))
+    }
+
+    /// Whether the link which failed to resolve names an item of the standard
+    /// library, by its path or through an import, which the sources of the
+    /// standard library might have resolved had they been installed.
+    fn needs_rust_src(&self, link: &ItemLink<'_>) -> bool {
+        self.docs.std.is_none()
+            && (self.std_import || link.path.first().is_some_and(|first| is_std_name(first)))
     }
 
     /// Whether the link names an item by a path into the sources of the
@@ -2242,6 +2266,11 @@ fn item_callback(link: BrokenLink<'_>) -> Option<(CowStr<'_>, CowStr<'_>)> {
     Some((link.reference, CowStr::Borrowed("")))
 }
 
+/// Whether `ident` is the name of a crate of the standard library.
+fn is_std_name(ident: &str) -> bool {
+    matches!(ident, "std" | "core" | "alloc")
+}
+
 /// Where the crates of the standard library are documented.
 const STD_DOCS: &str = "https://doc.rust-lang.org";
 
@@ -2328,6 +2357,7 @@ pub(super) fn rewrite(
         crates,
         cache: HashMap::new(),
         active: Vec::new(),
+        std_import: false,
     };
 
     let mut edits = Vec::<(Range<usize>, String)>::new();
@@ -2364,15 +2394,21 @@ pub(super) fn rewrite(
                     offset: span.start,
                     link: dest,
                     reason: reason.to_owned(),
+                    rust_src: false,
                 });
                 continue;
             }
             Dest::Other => continue,
         };
 
+        let mut rust_src = false;
+
         let result = resolver
             .resolve(&link)
-            .map_err(Unresolved::into_reason)
+            .map_err(|e| {
+                rust_src = resolver.needs_rust_src(&link);
+                e.into_reason()
+            })
             .and_then(|url| {
                 let token = markdown
                     .get(span.clone())
@@ -2396,6 +2432,7 @@ pub(super) fn rewrite(
                 offset: span.start,
                 link: dest,
                 reason,
+                rust_src,
             });
         }
     }
@@ -2429,6 +2466,7 @@ pub(super) fn rewrite(
                     offset: range.start,
                     link: dest_url.to_string(),
                     reason: reason.to_owned(),
+                    rust_src: false,
                 });
                 continue;
             }
@@ -2445,6 +2483,7 @@ pub(super) fn rewrite(
                     offset: range.start,
                     link: source.to_owned(),
                     reason: e.into_reason(),
+                    rust_src: resolver.needs_rust_src(&link),
                 });
                 continue;
             }
@@ -2490,6 +2529,7 @@ pub(super) fn rewrite(
                 offset: range.start,
                 link: source.to_owned(),
                 reason: "the link is too complicated to rewrite".to_owned(),
+                rust_src: false,
             }),
         }
     }
@@ -2679,6 +2719,7 @@ fn duplicate_definitions<'a>(
                 offset: start,
                 link: line.trim().to_owned(),
                 reason: format!("the label [{label}] is already defined above, so this definition is ignored (labels are case-insensitive), use an inline link instead"),
+                rust_src: false,
             });
         }
     }
