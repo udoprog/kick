@@ -2291,6 +2291,131 @@ mod nested;
         }
     }
 
+    /// Inherent impls in sibling modules of the module a type is defined
+    /// in, as evalite has them.
+    const SIBLING_IMPLS: MapSources = MapSources(&[
+        (
+            "my-crate/src/lib.rs",
+            "mod types;
+mod literal;
+mod structure;
+mod complete;
+mod rewrite;
+mod other;
+mod shadow;
+mod unknown;
+mod inline {
+    impl crate::Structure { pub fn inline(&self) {} }
+}
+pub use self::types::Type;
+pub use self::structure::Structure;
+",
+        ),
+        ("my-crate/src/types.rs", "pub struct Type;\n"),
+        (
+            "my-crate/src/literal.rs",
+            "use crate::types::Type;
+impl Type { pub fn parse(s: &str) -> Self { todo!() } fn private(&self) {} }
+",
+        ),
+        ("my-crate/src/structure.rs", "pub struct Structure;\n"),
+        (
+            "my-crate/src/complete.rs",
+            "use super::*;
+impl Structure { pub fn complete(&self) {} pub fn apply(&self) {} }
+",
+        ),
+        (
+            "my-crate/src/rewrite.rs",
+            "impl super::structure::Structure { pub fn rewrite(&self) {} }\n",
+        ),
+        (
+            "my-crate/src/other.rs",
+            "pub struct Type;
+impl Type { pub fn other(&self) {} }
+",
+        ),
+        (
+            "my-crate/src/shadow.rs",
+            "use super::*;
+use crate::other::Type;
+impl Type { pub fn shadowed(&self) {} }
+",
+        ),
+        (
+            "my-crate/src/unknown.rs",
+            "impl Type { pub fn unknown(&self) {} }\n",
+        ),
+    ]);
+
+    #[test]
+    fn rewrites_members_from_impls_in_sibling_modules() {
+        for (input, page) in [
+            ("Type::parse", "struct.Type.html#method.parse"),
+            (
+                "Structure::complete",
+                "struct.Structure.html#method.complete",
+            ),
+            ("Structure::apply", "struct.Structure.html#method.apply"),
+            ("Structure::rewrite", "struct.Structure.html#method.rewrite"),
+            ("Structure::inline", "struct.Structure.html#method.inline"),
+        ] {
+            assert_eq!(
+                rewrite_with(&SIBLING_IMPLS, &format!("[`{input}`]\n")),
+                format!("[`{input}`]\n\n[`{input}`]: {BASE}{page}\n"),
+                "{input}"
+            );
+        }
+
+        // Impls of another type of the same name, or whose type cannot be
+        // told to be this one, are not looked into.
+        for input in [
+            "[`Type::private`]",
+            "[`Type::other`]",
+            "[`Type::shadowed`]",
+            "[`Type::unknown`]",
+        ] {
+            let errors = match links::rewrite(&format!("{input}\n"), &docs(true), &SIBLING_IMPLS) {
+                Ok(output) => panic!("{input}: expected error, got {output}"),
+                Err(errors) => errors.into_iter().map(|e| e.reason).collect::<Vec<_>>(),
+            };
+
+            assert_eq!(errors.len(), 1, "{input}: {errors:?}");
+            assert!(
+                errors[0].contains("cannot tell what kind of member"),
+                "{input}: {errors:?}"
+            );
+        }
+    }
+
+    /// A type of the same name in a sibling module has the member, the
+    /// re-exported type does not.
+    const SAME_NAME_IMPLS: MapSources = MapSources(&[
+        (
+            "my-crate/src/lib.rs",
+            "mod types;\nmod other;\npub use self::types::Type;\n",
+        ),
+        ("my-crate/src/types.rs", "pub struct Type;\n"),
+        (
+            "my-crate/src/other.rs",
+            "pub struct Type;\nimpl Type { pub fn parse(s: &str) -> Self { todo!() } }\n",
+        ),
+    ]);
+
+    #[test]
+    fn ignores_members_of_same_named_types_in_sibling_modules() {
+        let errors = match links::rewrite("[`Type::parse`]\n", &docs(true), &SAME_NAME_IMPLS) {
+            Ok(output) => panic!("expected error, got {output}"),
+            Err(errors) => errors.into_iter().map(|e| e.reason).collect::<Vec<_>>(),
+        };
+
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("cannot tell what kind of member"),
+            "{errors:?}"
+        );
+    }
+
     const COMPONENTS: MapSources = MapSources(&[(
         "my-crate/src/lib.rs",
         r#"

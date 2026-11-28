@@ -1098,24 +1098,7 @@ impl File {
         let mut members = Vec::new();
 
         for imp in self.impls(ty) {
-            let is_trait = imp.child(ImplTrait).is_some();
-
-            let Some(block) = imp.block() else {
-                continue;
-            };
-
-            for item in block.items().filter(|item| item.name() == Some(name)) {
-                let member = match item.kind() {
-                    Fn if is_trait || item.is_public() => Member::Method,
-                    Const if is_trait || item.is_public() => Member::Const,
-                    TypeAlias => Member::Type,
-                    _ => continue,
-                };
-
-                if !members.contains(&member) {
-                    members.push(member);
-                }
-            }
+            imp.impl_members(name, &mut members);
         }
 
         members
@@ -1460,6 +1443,58 @@ impl<'a> Item<'a> {
             file: self.file,
             node: self.child(Block)?,
         })
+    }
+
+    /// Add the members named `name` of an impl block to `members`: its
+    /// functions and constants which are public or implement a trait, and
+    /// its associated types.
+    pub(super) fn impl_members(self, name: &str, members: &mut Vec<Member>) {
+        let is_trait = self.child(ImplTrait).is_some();
+
+        let Some(block) = self.block() else {
+            return;
+        };
+
+        for item in block.items().filter(|item| item.name() == Some(name)) {
+            let member = match item.kind() {
+                Fn if is_trait || item.is_public() => Member::Method,
+                Const if is_trait || item.is_public() => Member::Const,
+                TypeAlias => Member::Type,
+                _ => continue,
+            };
+
+            if !members.contains(&member) {
+                members.push(member);
+            }
+        }
+    }
+
+    /// The path of the type of an impl block, such as `["crate", "ty",
+    /// "Type"]` for `impl crate::ty::Type<T>`, without its generic
+    /// arguments. A path starting with `::` starts with a `"::"` segment.
+    pub(super) fn self_type_path(self) -> Vec<&'a str> {
+        let mut path = Vec::new();
+
+        let Some(node) = self.child(SelfType) else {
+            return path;
+        };
+
+        for e in node.children() {
+            let Some(token) = e.into_token() else {
+                break;
+            };
+
+            let text = self.file.source.get(token.range()).unwrap_or_default();
+
+            match token.value() {
+                Ident if !matches!(text, "mut" | "dyn" | "const") => path.push(strip_raw(text)),
+                Punct if text == "::" && path.is_empty() => path.push("::"),
+                Punct if text == "<" => break,
+                _ => {}
+            }
+        }
+
+        path
     }
 
     /// The name of the type of an impl block.

@@ -1771,8 +1771,21 @@ impl Resolver<'_> {
     /// The members named `name` of the item `parent`: those declared with
     /// it, and those of its impl blocks in the file it is defined in and in
     /// the files of the modules below the module it is defined in, where
-    /// impl blocks for a type are commonly split out to.
+    /// impl blocks for a type are commonly split out to. Failing that, those
+    /// of impl blocks anywhere in its crate whose type resolves to it.
     fn members(&mut self, parent: &Found, name: &str) -> Result<Vec<Member>, Unresolved> {
+        let members = self.nested_members(parent, name)?;
+
+        if !members.is_empty() {
+            return Ok(members);
+        }
+
+        self.crate_members(parent, name)
+    }
+
+    /// The members named `name` of the item `parent` declared with it, or in
+    /// impl blocks in the files of its module and the modules below it.
+    fn nested_members(&mut self, parent: &Found, name: &str) -> Result<Vec<Member>, Unresolved> {
         let mut members = Vec::new();
         let mut queue = vec![parent.def.clone()];
         let mut seen = HashSet::new();
@@ -1824,6 +1837,169 @@ impl Resolver<'_> {
         }
 
         Ok(members)
+    }
+
+    /// The members named `name` of the item `parent` in impl blocks in any
+    /// module of its crate, as rustdoc finds inherent impls anywhere in the
+    /// crate. Only impl blocks whose type resolves to `parent` where they
+    /// are count, so that a type of the same name elsewhere is not mistaken
+    /// for it.
+    fn crate_members(&mut self, parent: &Found, name: &str) -> Result<Vec<Member>, Unresolved> {
+        let mut members = Vec::new();
+
+        let Some(root) = self.crate_place(parent.def.krate) else {
+            return Ok(members);
+        };
+
+        let mut queue = vec![root];
+        let mut seen = HashSet::new();
+
+        while let Some(place) = queue.pop() {
+            let key = (place.module.path.clone(), place.module.inline.clone());
+
+            if seen.len() >= MAX_MODULES || !seen.insert(key) {
+                continue;
+            }
+
+            let Some(file) = self.file(place.module.krate, &place.module.path)? else {
+                continue;
+            };
+
+            let Some(scope) = file.scope(&place.module.inline) else {
+                continue;
+            };
+
+            let parent_place = Rc::new(place.clone());
+
+            for item in scope.items() {
+                match item.kind() {
+                    Syntax::Impl if item.self_type() == Some(parent.def_name.as_str()) => {
+                        let path = item.self_type_path();
+
+                        if self.names_item(&place, &path, parent) {
+                            item.impl_members(name, &mut members);
+                        }
+                    }
+                    Syntax::Mod => {
+                        let Some(child) = item.name() else {
+                            continue;
+                        };
+
+                        let module = match item.block() {
+                            Some(..) => place.module.inline(child),
+                            None => match self.child(&place.module, child, item.path_attribute()) {
+                                Ok(module) => module,
+                                Err(..) => continue,
+                            },
+                        };
+
+                        queue.push(Place {
+                            module,
+                            url: format!("{}{child}/", place.url),
+                            public: place.public && item.is_public(),
+                            parent: Some(parent_place.clone()),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        Ok(members)
+    }
+
+    /// Whether the type path `path` in the module at `place` names the item
+    /// `target`, through the items declared in the module, its imports and
+    /// the paths of modules. Paths which cannot be followed name nothing.
+    fn names_item(&mut self, place: &Place, path: &[&str], target: &Found) -> bool {
+        let is_target = |found: &Found| {
+            found.kind.namespace() == 0
+                && found.def == target.def
+                && found.def_name == target.def_name
+        };
+
+        let Some((last, modules)) = path.split_last() else {
+            return false;
+        };
+
+        if !modules.is_empty() {
+            let modules = modules.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+            let Ok(Some(module)) = self.module_at(place, &modules, 0) else {
+                return false;
+            };
+
+            return self
+                .find_imported(&module, last, 0)
+                .is_ok_and(|found| found.iter().any(is_target));
+        }
+
+        // A type declared or imported by name, which shadows glob imports.
+        if let Ok(found) = self.find_declared(place, last)
+            && found.iter().any(|f| f.kind.namespace() == 0)
+        {
+            return found.iter().any(is_target);
+        }
+
+        let Ok(file) = self.module_file(&place.module) else {
+            return false;
+        };
+
+        let Some(scope) = file.scope(&place.module.inline) else {
+            return false;
+        };
+
+        let mut named = Vec::new();
+        let mut globs = Vec::new();
+
+        for item in scope.items() {
+            if item.kind() != Syntax::Use {
+                continue;
+            }
+
+            for tree in item.use_trees() {
+                let path = tree
+                    .path
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect::<Vec<_>>();
+
+                if tree.glob {
+                    globs.push(path);
+                } else if tree.name() == Some(*last) {
+                    named.push(path);
+                }
+            }
+        }
+
+        let mut imported = Vec::new();
+
+        for path in &named {
+            let Some((name, modules)) = path.split_last() else {
+                continue;
+            };
+
+            if let Ok(Some(module)) = self.module_at(place, modules, 0)
+                && let Ok(found) = self.find_imported(&module, name, 0)
+            {
+                imported.extend(found.into_iter().filter(|f| f.kind.namespace() == 0));
+            }
+        }
+
+        if !named.is_empty() {
+            return imported.iter().any(is_target);
+        }
+
+        for path in &globs {
+            if let Ok(Some(module)) = self.module_at(place, path, 0)
+                && let Ok(found) = self.find_imported(&module, last, 0)
+                && found.iter().any(is_target)
+            {
+                return true;
+            }
+        }
+
+        false
     }
 
     fn member(
