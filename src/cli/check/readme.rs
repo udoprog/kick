@@ -983,7 +983,7 @@ macro_rules! nested {}
             ("[`Missing`]", "no matching public item `Missing`"),
             ("[text](Missing)", "no matching public item `Missing`"),
             ("[`std::fmt::Debug`]", "no public module or type `std`"),
-            ("[`Vec<T>`]", "generic parameters"),
+            ("[`Vec<T>`]", "no matching public item `Vec`"),
             ("[`twice`]", "ambiguous"),
             ("[`inline::Item`]", "no matching public item `Item`"),
             (
@@ -999,7 +999,10 @@ macro_rules! nested {}
             ("[`field@Run::run`]", "unsupported member disambiguator"),
             ("[`Foo::missing`]", "cannot tell what kind of member"),
             ("[`super::Foo`]", "relative paths"),
-            ("[`nested!`]", "no `#[macro_export]` macro named `nested`"),
+            (
+                "[`nested!`]",
+                "no `#[macro_export]` or procedural macro named `nested`",
+            ),
             ("[`prim@str`]", "not supported"),
             ("[guide](config.md)", "relative links"),
             ("[guide]\n\n[guide]: ./config.md", "relative links"),
@@ -1148,6 +1151,216 @@ impl Other {
 
             assert_eq!(errors.len(), 1, "{input}: {errors:?}");
             assert!(errors[0].contains(reason), "{input}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn rewrites_disambiguators() {
+        for (input, page) in [
+            ("struct@Foo", "struct.Foo.html"),
+            ("enum@Color", "enum.Color.html"),
+            ("trait@Run", "trait.Run.html"),
+            ("union@Bits", "union.Bits.html"),
+            ("mod@a", "a/index.html"),
+            ("module@a::b", "a/b/index.html"),
+            ("const@LIMIT", "constant.LIMIT.html"),
+            ("constant@LIMIT", "constant.LIMIT.html"),
+            ("fn@make", "fn.make.html"),
+            ("function@make", "fn.make.html"),
+            ("method@Foo::method", "struct.Foo.html#method.method"),
+            ("tyalias@Alias", "type.Alias.html"),
+            ("static@STATE", "static.STATE.html"),
+            ("type@Foo", "struct.Foo.html"),
+            ("type@Alias", "type.Alias.html"),
+            ("type@twice", "twice/index.html"),
+            ("value@twice", "fn.twice.html"),
+            ("value@LIMIT", "constant.LIMIT.html"),
+            ("macro@root", "macro.root.html"),
+            ("field@a::Bar::field", "a/struct.Bar.html#structfield.field"),
+            ("variant@Color::Red", "enum.Color.html#variant.Red"),
+        ] {
+            assert_eq!(
+                rewrite(&format!("[`{input}`]\n")),
+                format!("[`{input}`]\n\n[`{input}`]: {BASE}{page}\n"),
+                "{input}"
+            );
+        }
+    }
+
+    const PROC_MACROS: MapSources = MapSources(&[(
+        "my-crate/src/lib.rs",
+        r#"
+pub struct Connection;
+
+impl Connection {
+    pub fn open() {}
+}
+
+#[proc_macro_derive(Row, attributes(sql))]
+pub fn derive_row(input: TokenStream) -> TokenStream { input }
+
+#[proc_macro_attribute]
+pub fn test(args: TokenStream, input: TokenStream) -> TokenStream { input }
+
+#[proc_macro]
+pub fn quote(input: TokenStream) -> TokenStream { input }
+
+#[proc_macro_derive(Key)]
+pub fn derive_key(input: TokenStream) -> TokenStream { input }
+
+/// Not something a proc-macro crate can export, but it clashes.
+pub trait Key {}
+
+#[proc_macro_derive(Hidden)]
+fn derive_hidden(input: TokenStream) -> TokenStream { input }
+
+#[macro_export]
+macro_rules! test { () => {} }
+"#,
+    )]);
+
+    #[test]
+    fn rewrites_proc_macros() {
+        for (input, page) in [
+            ("Row", "derive.Row.html"),
+            ("derive@Row", "derive.Row.html"),
+            ("macro@Row", "derive.Row.html"),
+            ("attr@test", "attr.test.html"),
+            ("quote!", "macro.quote.html"),
+            ("macro@quote", "macro.quote.html"),
+            ("crate::quote!", "macro.quote.html"),
+            ("derive@Key", "derive.Key.html"),
+            ("trait@Key", "trait.Key.html"),
+            ("type@Key", "trait.Key.html"),
+            ("test!", "macro.test.html"),
+        ] {
+            assert_eq!(
+                rewrite_with(&PROC_MACROS, &format!("[`{input}`]\n")),
+                format!("[`{input}`]\n\n[`{input}`]: {BASE}{page}\n"),
+                "{input}"
+            );
+        }
+
+        for (input, reason) in [
+            ("[`Key`]", "`Key` is ambiguous"),
+            ("[`macro@test`]", "`test` is ambiguous"),
+            ("[`derive@Hidden`]", "no matching public item `Hidden`"),
+            ("[`derive@quote`]", "no matching public item `quote`"),
+            ("[`attr@Row`]", "no matching public item `Row`"),
+            (
+                "[`Row!`]",
+                "no `#[macro_export]` or procedural macro named `Row`",
+            ),
+            ("[`derive_row`]", "no matching public item `derive_row`"),
+            ("[`fn@test`]", "no matching public item `test`"),
+        ] {
+            let errors = match links::rewrite(&format!("{input}\n"), &docs(true), &PROC_MACROS) {
+                Ok(output) => panic!("{input}: expected error, got {output}"),
+                Err(errors) => errors.into_iter().map(|e| e.reason).collect::<Vec<_>>(),
+            };
+
+            assert_eq!(errors.len(), 1, "{input}: {errors:?}");
+            assert!(errors[0].contains(reason), "{input}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn rewrites_fragments() {
+        for (input, page) in [
+            ("Foo#thread-safety", "struct.Foo.html#thread-safety"),
+            ("struct@Foo#thread-safety", "struct.Foo.html#thread-safety"),
+            ("crate::a::Bar#fields", "a/struct.Bar.html#fields"),
+            (
+                "crate::a#why-isnt-this-a-derive",
+                "a/index.html#why-isnt-this-a-derive",
+            ),
+            ("mod@a::b#section", "a/b/index.html#section"),
+            ("macro@crate::root#imports", "macro.root.html#imports"),
+            ("root!#imports", "macro.root.html#imports"),
+            ("make()#example", "fn.make.html#example"),
+            ("crate#top", "index.html#top"),
+            ("Foo<T>#x", "struct.Foo.html#x"),
+        ] {
+            assert_eq!(
+                rewrite(&format!("[`{input}`]\n")),
+                format!("[`{input}`]\n\n[`{input}`]: {BASE}{page}\n"),
+                "{input}"
+            );
+        }
+
+        assert_eq!(
+            rewrite(
+                "[`Connection`] and [text](Foo#thread-safety)\n\n[`Connection`]: Foo#thread-safety\n"
+            ),
+            format!(
+                "[`Connection`] and [text][Foo#thread-safety]\n\n[`Connection`]: {BASE}struct.Foo.html#thread-safety\n[Foo#thread-safety]: {BASE}struct.Foo.html#thread-safety\n"
+            )
+        );
+
+        assert_eq!(
+            rewrite_with(
+                &PROC_MACROS,
+                "[`Row` derive]\n\n[`Row` derive]: derive@Row#attributes\n"
+            ),
+            format!("[`Row` derive]\n\n[`Row` derive]: {BASE}derive.Row.html#attributes\n")
+        );
+
+        for input in ["[`Foo::method#x`]", "[`Color::Red#x`]"] {
+            let errors = rewrite_err(&format!("{input}\n"));
+            assert_eq!(errors.len(), 1, "{input}: {errors:?}");
+            assert!(
+                errors[0].contains("cannot have an anchor"),
+                "{input}: {errors:?}"
+            );
+        }
+
+        // Not item links.
+        for dest in ["Foo#", "Foo#a b", "#anchor", "config.md#section", "Foo#a#b"] {
+            assert!(!links::is_item_link(dest), "{dest}");
+        }
+    }
+
+    #[test]
+    fn strips_generic_parameters() {
+        for (input, page) in [
+            ("Foo<T>", "struct.Foo.html"),
+            ("Foo<'a, T: Clone>", "struct.Foo.html"),
+            ("Foo<Box<dyn Fn() -> u32>>", "struct.Foo.html"),
+            ("Foo::<T>::method", "struct.Foo.html#method.method"),
+            ("Foo::<T>", "struct.Foo.html"),
+            ("Foo<T>::method", "struct.Foo.html#method.method"),
+            ("a::Bar<'_>", "a/struct.Bar.html"),
+            ("struct@Foo<T>", "struct.Foo.html"),
+            ("Run<T>::run()", "trait.Run.html#tymethod.run"),
+        ] {
+            assert_eq!(
+                rewrite(&format!("[`{input}`]\n")),
+                format!("[`{input}`]\n\n[`{input}`]: {BASE}{page}\n"),
+                "{input}"
+            );
+        }
+
+        // Brackets cannot go in a link label, but they can go in a destination.
+        assert_eq!(
+            rewrite("[`Foo<[u32]>`][foo-u32]\n\n[foo-u32]: Foo<[u32]>\n"),
+            format!("[`Foo<[u32]>`][foo-u32]\n\n[foo-u32]: {BASE}struct.Foo.html\n")
+        );
+
+        assert_eq!(
+            rewrite("[text](Foo<T>)\n"),
+            format!("[text][Foo<T>]\n\n[Foo<T>]: {BASE}struct.Foo.html\n")
+        );
+
+        for dest in [
+            "Foo<T",
+            "Foo<T>>",
+            "Foo<T>bar",
+            "Foo<T><U>",
+            "<T>",
+            "<T>::Foo",
+            "Foo->T",
+        ] {
+            assert!(!links::is_item_link(dest), "{dest}");
         }
     }
 

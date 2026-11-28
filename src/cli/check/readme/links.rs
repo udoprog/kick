@@ -11,7 +11,7 @@ use pulldown_cmark::{BrokenLink, CowStr, Event, LinkType, Options, Parser, Tag};
 use relative_path::{RelativePath, RelativePathBuf};
 use reqwest::Url;
 
-use super::items::{self, File, Member, Syntax};
+use super::items::{self, File, Member, ProcMacro, Syntax};
 
 /// Upper bound on the number of module files visited when looking for
 /// exported macros.
@@ -57,6 +57,8 @@ enum Kind {
     Type,
     Static,
     Macro,
+    Derive,
+    Attr,
     Field,
     Variant,
     Method,
@@ -74,6 +76,8 @@ impl Kind {
             Kind::Type => "type",
             Kind::Static => "static",
             Kind::Macro => "macro",
+            Kind::Derive => "derive",
+            Kind::Attr => "attr",
             Kind::Mod => return Some(format!("{name}/index.html")),
             Kind::Field | Kind::Variant | Kind::Method => return None,
         };
@@ -95,6 +99,7 @@ const TYPE_NS: &[Kind] = &[
     Kind::Mod,
 ];
 const VALUE_NS: &[Kind] = &[Kind::Fn, Kind::Const, Kind::Static];
+const MACRO_NS: &[Kind] = &[Kind::Macro, Kind::Derive, Kind::Attr];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Filter {
@@ -115,12 +120,14 @@ impl Filter {
             "fn" | "function" | "method" => &[Kind::Fn, Kind::Method],
             "tyalias" => &[Kind::Type],
             "static" => &[Kind::Static],
-            "macro" => &[Kind::Macro],
+            "macro" => MACRO_NS,
+            "derive" => &[Kind::Derive],
+            "attr" => &[Kind::Attr],
             "field" => &[Kind::Field],
             "variant" => &[Kind::Variant],
             "type" => TYPE_NS,
             "value" => VALUE_NS,
-            "derive" | "attr" | "prim" | "primitive" => return Some(Filter::Unsupported),
+            "prim" | "primitive" => return Some(Filter::Unsupported),
             _ => return None,
         };
 
@@ -149,7 +156,8 @@ struct ItemLink<'a> {
     filter: Filter,
     path: Vec<&'a str>,
     suffix: Suffix,
-    generics: bool,
+    /// The `#fragment` to add to the URL of the item.
+    fragment: Option<&'a str>,
     /// Whether the link unmistakably refers to an item, as opposed to a bare
     /// word in brackets.
     explicit: bool,
@@ -176,6 +184,17 @@ impl<'a> ItemLink<'a> {
             None => (s, false),
         };
 
+        let (s, fragment) = match s.split_once('#') {
+            Some((s, fragment))
+                if !fragment.is_empty()
+                    && !fragment.contains(|c: char| c == '#' || c.is_whitespace()) =>
+            {
+                (s, Some(fragment))
+            }
+            Some(..) => return None,
+            None => (s, None),
+        };
+
         let (filter, s) = match s.split_once('@') {
             Some((d, rest)) => (Filter::from_disambiguator(d)?, rest),
             None => (Filter::Any, s),
@@ -189,17 +208,7 @@ impl<'a> ItemLink<'a> {
             (s, Suffix::None)
         };
 
-        let (s, generics) = match s.find('<') {
-            Some(index) if s.ends_with('>') => (s.get(..index)?, true),
-            Some(..) => return None,
-            None => (s, false),
-        };
-
-        let path = s.split("::").collect::<Vec<_>>();
-
-        if !path.iter().all(|segment| is_ident(segment)) {
-            return None;
-        }
+        let (path, generics) = split_path(s)?;
 
         let explicit =
             ticks || filter != Filter::Any || suffix != Suffix::None || generics || path.len() > 1;
@@ -208,10 +217,81 @@ impl<'a> ItemLink<'a> {
             filter,
             path,
             suffix,
-            generics,
+            fragment,
             explicit,
         })
     }
+}
+
+/// Split an item path into its segments, leaving out generic parameters the
+/// way rustdoc does, so that `Vec::<T>::new` and `Ref<[T]>` link to
+/// `Vec::new` and `Ref`. Returns whether there were generic parameters.
+fn split_path(s: &str) -> Option<(Vec<&str>, bool)> {
+    fn push<'a>(segments: &mut Vec<&'a str>, segment: &'a str, generics: bool) -> Option<()> {
+        // The `<T>` of a turbofish such as `Vec::<T>::new`.
+        if segment.is_empty() && generics && !segments.is_empty() {
+            return Some(());
+        }
+
+        if !is_ident(segment) {
+            return None;
+        }
+
+        segments.push(segment);
+        Some(())
+    }
+
+    let mut segments = Vec::new();
+    let mut any_generics = false;
+    let mut depth = 0usize;
+    let mut start = 0;
+    // Where generic parameters start in the current segment.
+    let mut generics = None;
+    let mut prev = None;
+    let mut chars = s.char_indices().peekable();
+
+    while let Some((index, c)) = chars.next() {
+        match c {
+            '<' => {
+                if depth == 0 {
+                    if generics.is_some() {
+                        return None;
+                    }
+
+                    generics = Some(index);
+                    any_generics = true;
+                }
+
+                depth = depth.checked_add(1)?;
+            }
+            // The `>` of a `->` in `Fn() -> T` does not close anything.
+            '>' if prev != Some('-') => {
+                depth = depth.checked_sub(1)?;
+            }
+            ':' if depth == 0 && chars.peek().map(|&(_, c)| c) == Some(':') => {
+                chars.next();
+                let segment = s.get(start..generics.unwrap_or(index))?;
+                push(&mut segments, segment, generics.is_some())?;
+                start = index.checked_add(2)?;
+                generics = None;
+                prev = None;
+                continue;
+            }
+            // Nothing may follow the generic parameters of a segment.
+            _ if depth == 0 && generics.is_some() => return None,
+            _ => {}
+        }
+
+        prev = Some(c);
+    }
+
+    if depth != 0 {
+        return None;
+    }
+
+    let segment = s.get(start..generics.unwrap_or(s.len()))?;
+    push(&mut segments, segment, generics.is_some())?;
+    Some((segments, any_generics))
 }
 
 /// Test if the given link destination is an intra-doc link.
@@ -478,6 +558,32 @@ impl Resolver<'_> {
                 continue;
             }
 
+            // Procedural macros live in the macro namespace, under the name
+            // they are used by, rather than as functions.
+            if item.kind() == Syntax::Fn
+                && let Some(proc_macro) = item.proc_macro()
+            {
+                let (kind, macro_name) = match proc_macro {
+                    ProcMacro::Derive(derive) => (Kind::Derive, Some(derive)),
+                    ProcMacro::Attr => (Kind::Attr, item.name()),
+                    ProcMacro::Bang => (Kind::Macro, item.name()),
+                };
+
+                if macro_name == Some(name) {
+                    found.push(Found {
+                        kind,
+                        url: place.url.clone(),
+                        name: name.to_owned(),
+                        public: place.public && item.is_public(),
+                        def: place.module.clone(),
+                        def_name: name.to_owned(),
+                        target: None,
+                    });
+                }
+
+                continue;
+            }
+
             if item.name() != Some(name) {
                 continue;
             }
@@ -665,17 +771,25 @@ impl Resolver<'_> {
 
     fn resolve(&mut self, link: &ItemLink<'_>) -> Result<String, Unresolved> {
         let path = self.resolve_path(link)?;
-        Ok(format!("{}{path}", self.base()?))
+        let base = self.base()?;
+
+        let Some(fragment) = link.fragment else {
+            return Ok(format!("{base}{path}"));
+        };
+
+        if path.contains('#') {
+            return Err(other(
+                "a link to a member already points into the page of its parent and cannot have an anchor",
+            ));
+        }
+
+        Ok(format!("{base}{path}#{fragment}"))
     }
 
     /// Resolve the path of the item's page relative to the crate root.
     fn resolve_path(&mut self, link: &ItemLink<'_>) -> Result<String, Unresolved> {
         if link.filter == Filter::Unsupported {
             return Err(other("this kind of item is not supported"));
-        }
-
-        if link.generics {
-            return Err(other("links with generic parameters are not supported"));
         }
 
         let mut path = link.path.as_slice();
@@ -697,18 +811,8 @@ impl Resolver<'_> {
             return Ok("index.html".to_owned());
         };
 
-        if link.suffix == Suffix::Bang || link.filter == Filter::Kinds(&[Kind::Macro]) {
-            if !modules.is_empty() {
-                return Err(other("exported macros live at the crate root"));
-            }
-
-            if !self.find_macro(name)? {
-                return Err(Unresolved::NotFound(format!(
-                    "no `#[macro_export]` macro named `{name}` found"
-                )));
-            }
-
-            return Ok(format!("macro.{name}.html"));
+        if link.suffix == Suffix::Bang || link.filter == Filter::Kinds(MACRO_NS) {
+            return self.resolve_macro(link, modules, name);
         }
 
         let mut place = self.root_place();
@@ -775,6 +879,58 @@ impl Resolver<'_> {
             .page(&found.name)
             .ok_or_else(|| other("unsupported item kind"))?;
         Ok(format!("{}{page}", found.url))
+    }
+
+    /// Resolve a link in the macro namespace, `name!` or `macro@name`, which
+    /// is either a `#[macro_export]` macro or a procedural macro.
+    fn resolve_macro(
+        &mut self,
+        link: &ItemLink<'_>,
+        modules: &[&str],
+        name: &str,
+    ) -> Result<String, Unresolved> {
+        if !modules.is_empty() {
+            return Err(other("exported macros live at the crate root"));
+        }
+
+        // `name!` only names function-like macros.
+        let kinds = if link.suffix == Suffix::Bang {
+            &[Kind::Macro][..]
+        } else {
+            MACRO_NS
+        };
+
+        let mut pages = Vec::new();
+
+        if self.find_macro(name)? {
+            pages.push(format!("macro.{name}.html"));
+        }
+
+        for found in self.find_public(&self.root_place(), name)? {
+            if !kinds.contains(&found.kind) {
+                continue;
+            }
+
+            if let Some(page) = found.kind.page(&found.name) {
+                let page = format!("{}{page}", found.url);
+
+                if !pages.contains(&page) {
+                    pages.push(page);
+                }
+            }
+        }
+
+        let mut pages = pages.into_iter();
+
+        match (pages.next(), pages.next()) {
+            (Some(page), None) => Ok(page),
+            (None, _) => Err(Unresolved::NotFound(format!(
+                "no `#[macro_export]` or procedural macro named `{name}` found"
+            ))),
+            (Some(_), Some(_)) => Err(other(format!(
+                "`{name}` is ambiguous, add a disambiguator such as `derive@` or `attr@`"
+            ))),
+        }
     }
 
     fn member(

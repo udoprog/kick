@@ -231,6 +231,47 @@ pub fn hidden() {}
     assert!(exported.is_macro_export());
     assert!(!not_exported.is_macro_export());
     assert_eq!(hidden.attribute("doc"), Some("(hidden)"));
+    assert_eq!(hidden.proc_macro(), None);
+}
+
+#[test]
+fn proc_macro_attributes() {
+    let file = file(
+        r#"
+#[proc_macro_derive(Row, attributes(sql))]
+pub fn derive_row(input: TokenStream) -> TokenStream { input }
+
+#[proc_macro_derive( r#Bind )]
+pub fn derive_bind(input: TokenStream) -> TokenStream { input }
+
+#[proc_macro_attribute]
+pub fn test(args: TokenStream, input: TokenStream) -> TokenStream { input }
+
+/// Docs.
+#[proc_macro]
+pub fn quote(input: TokenStream) -> TokenStream { input }
+
+#[proc_macro_derivative]
+pub fn other() {}
+"#,
+    );
+
+    let root = file.scope::<&str>(&[]).unwrap();
+    let kinds = root
+        .items()
+        .map(|item| item.proc_macro())
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        kinds,
+        [
+            Some(ProcMacro::Derive("Row")),
+            Some(ProcMacro::Derive("Bind")),
+            Some(ProcMacro::Attr),
+            Some(ProcMacro::Bang),
+            None,
+        ]
+    );
 }
 
 #[test]

@@ -1069,6 +1069,17 @@ pub(super) enum Member {
     Field,
 }
 
+/// The kind of procedural macro a function defines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProcMacro<'a> {
+    /// A derive macro, with the name it is used by.
+    Derive(&'a str),
+    /// An attribute macro, named after the function.
+    Attr,
+    /// A function-like macro, named after the function.
+    Bang,
+}
+
 /// One path of a `use` declaration, with brace groups expanded.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct UseTree<'a> {
@@ -1154,6 +1165,28 @@ impl<'a> Item<'a> {
 
     pub(super) fn is_macro_export(self) -> bool {
         self.attribute("macro_export").is_some()
+    }
+
+    /// The procedural macro a function defines, from its
+    /// `#[proc_macro_derive(Name, ..)]`, `#[proc_macro_attribute]` or
+    /// `#[proc_macro]` attribute.
+    pub(super) fn proc_macro(self) -> Option<ProcMacro<'a>> {
+        if let Some(args) = self.attribute("proc_macro_derive") {
+            let args = args.strip_prefix('(')?;
+            let end = args.find([',', ')'])?;
+            let name = strip_raw(args.get(..end)?.trim());
+            return (!name.is_empty()).then_some(ProcMacro::Derive(name));
+        }
+
+        if self.attribute("proc_macro_attribute").is_some() {
+            return Some(ProcMacro::Attr);
+        }
+
+        if self.attribute("proc_macro").is_some() {
+            return Some(ProcMacro::Bang);
+        }
+
+        None
     }
 
     /// The value of a `#[path = ".."]` attribute.
