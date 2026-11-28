@@ -29,6 +29,8 @@ struct Entry {
     pending: Option<Vec<u8>>,
     /// Indexes of the changes which contributed to the pending content.
     changes: BTreeSet<usize>,
+    /// If the original content was recorded with staged changes.
+    expected: bool,
 }
 
 /// An in-memory filesystem overlay.
@@ -87,6 +89,19 @@ impl Overlay {
         entry.original = expected.original;
         entry.pending = None;
         entry.changes.clear();
+        entry.expected = true;
+    }
+
+    /// How every file with a pending write is displayed which was not
+    /// recorded with [`Overlay::expect`].
+    pub(crate) fn unexpected(&self) -> Vec<PathBuf> {
+        let files = self.files.borrow();
+
+        files
+            .values()
+            .filter(|e| e.pending.is_some() && !e.expected)
+            .map(|e| e.display.clone())
+            .collect()
     }
 
     /// Read a file through the overlay, `None` if it does not exist.

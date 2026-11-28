@@ -942,7 +942,11 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
 
     // When running from a git worktree nested inside of a registered repo, use
     // the worktree as that repo's working directory.
-    let worktree = match nested_worktree(paths, repo_opts, &repos, from_group) {
+    // `kick changes` takes no repo options, but must write into the same
+    // worktree that `kick check` staged its changes for.
+    let staged_only = matches!(opts.action, Command::Changes(..));
+
+    let worktree = match nested_worktree(paths, repo_opts, staged_only, &repos, from_group) {
         Ok(worktree) => worktree,
         Err(error) if inspecting => {
             report.selection_error = Some(error.to_string());
@@ -1047,7 +1051,15 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
         tracing::info!("using worktree {} for repo {repo}", dir.display());
     }
 
-    let changes_file = changes::ChangesFile::new(state_base, &root, global_repos, &state_dir);
+    let worktree_dir = worktree
+        .as_ref()
+        .map(|(_, checkout)| checkout.to_path(&root));
+    let changes_file = changes::ChangesFile::new(
+        state_base,
+        changes::Target::new(&root, worktree_dir.as_deref()),
+        global_repos,
+        &state_dir,
+    );
 
     let git_credentials = match system.git.first() {
         Some(git) => match git.get_credentials("github.com", "https") {
@@ -1320,6 +1332,10 @@ fn load_config<'a>(
 /// selected explicitly. `--all` (or `--set`, which implies it) disables the
 /// detection.
 ///
+/// With `staged_only`, for commands which take no repo options and only act on
+/// staged changes, a worktree is detected as if no repos were selected, but
+/// any other nested checkout is left alone.
+///
 /// Without registered repos, the repo is the git checkout at the root itself
 /// (a standalone repo with its `Kick.toml` at the checkout root). Then only a
 /// worktree of it is redirected, with the root as the repo (an empty path),
@@ -1327,16 +1343,22 @@ fn load_config<'a>(
 fn nested_worktree(
     paths: Paths<'_>,
     repo_opts: Option<&RepoOptions>,
+    staged_only: bool,
     repos: &[Repo],
     from_group: bool,
 ) -> Result<Option<(RelativePathBuf, RelativePathBuf)>> {
-    let (Some(opts), Some(current)) = (repo_opts, paths.current) else {
+    let Some(current) = paths.current else {
         return Ok(None);
     };
 
-    if opts.is_all() {
-        return Ok(None);
-    }
+    let explicit = match repo_opts {
+        Some(opts) if opts.is_all() => return Ok(None),
+        Some(opts) => !opts.repos.is_empty() || !opts.names.is_empty() || opts.has_set(),
+        // Other nested checkouts are not an error, since there is nothing to
+        // select.
+        None if staged_only => true,
+        None => return Ok(None),
+    };
 
     if !from_group {
         if !repos
@@ -1349,8 +1371,6 @@ fn nested_worktree(
         let checkout = worktree::detect_root(paths.root, current);
         return Ok(checkout.map(|checkout| (RelativePathBuf::new(), checkout)));
     }
-
-    let explicit = !opts.repos.is_empty() || !opts.names.is_empty() || opts.has_set();
 
     match worktree::detect(paths.root, current, repos.iter().map(|r| r.path())) {
         Some(worktree::Nested::Worktree { repo, checkout }) => Ok(Some((repo, checkout))),
@@ -2306,7 +2326,7 @@ mod tests {
             ..paths
         };
 
-        let worktree = nested_worktree(detect, Some(&opts), &repos, from_group).unwrap();
+        let worktree = nested_worktree(detect, Some(&opts), false, &repos, from_group).unwrap();
 
         let (redirect, config) = match &worktree {
             Some((repo, checkout)) => {
@@ -3857,7 +3877,7 @@ mod tests {
 
         let plain = RepoOptions::default();
         assert!(
-            nested_worktree(paths, Some(&plain), &repos, false)
+            nested_worktree(paths, Some(&plain), false, &repos, false)
                 .unwrap()
                 .is_some()
         );
@@ -3868,7 +3888,7 @@ mod tests {
         };
         assert!(with_set.is_all());
         assert_eq!(
-            nested_worktree(paths, Some(&with_set), &repos, false).unwrap(),
+            nested_worktree(paths, Some(&with_set), false, &repos, false).unwrap(),
             None
         );
     }

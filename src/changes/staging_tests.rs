@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicBool;
 
 use anyhow::Result;
 use clap::Parser;
+use relative_path::RelativePath;
 use termcolor::NoColor;
 
 use crate::cli::WithRepos;
@@ -97,6 +98,44 @@ impl Project {
 
     /// Run with a context for the project.
     fn with_cx<T>(&self, f: impl FnOnce(&mut WithRepos<'_>) -> Result<T>) -> (T, Ctxt<'_>) {
+        self.with_cx_in(None, f)
+    }
+
+    /// The directory of the worktree `wt` of the project.
+    fn worktree(&self) -> PathBuf {
+        self.home.join("wt")
+    }
+
+    /// Copy the project into the worktree `wt`, as a git worktree of it would
+    /// be.
+    fn add_worktree(&self) {
+        let wt = self.worktree();
+        fs::create_dir_all(wt.join("src")).unwrap();
+
+        for path in ["Kick.toml", "Cargo.toml", "src/lib.rs", "README.md"] {
+            fs::copy(self.path(path), wt.join(path)).unwrap();
+        }
+    }
+
+    /// The staged changes of the project, for its worktree `wt` if
+    /// `worktree` is set.
+    fn changes_file(&self, worktree: bool) -> super::ChangesFile {
+        let worktree = worktree.then(|| self.worktree());
+
+        super::ChangesFile {
+            path: self.dir.path().join("changes.gz"),
+            legacy: None,
+            target: super::Target::new(&self.home, worktree.as_deref()),
+        }
+    }
+
+    /// Run with a context for the project, with the project redirected to
+    /// its worktree `wt` if `worktree` is set.
+    fn with_cx_in<T>(
+        &self,
+        worktree: Option<&'static str>,
+        f: impl FnOnce(&mut WithRepos<'_>) -> Result<T>,
+    ) -> (T, Ctxt<'_>) {
         // Leaked so the context can outlive this function in tests.
         let templating = Box::leak(Box::new(Templating::new().unwrap()));
         let defaults = Box::leak(Box::new(config::defaults()));
@@ -108,7 +147,10 @@ impl Project {
             current: None,
             config: None,
             cache: None,
-            redirect: None,
+            redirect: worktree.map(|worktree| crate::ctxt::Redirect {
+                repo: RelativePath::new("proj"),
+                worktree: RelativePath::new(worktree),
+            }),
             home: None,
         };
 
@@ -269,13 +311,12 @@ fn save_refuses_files_changed_since_staged() {
 #[test]
 fn staged_changes_are_verified_when_loaded() {
     let project = Project::new();
-    let changes_file = super::ChangesFile {
-        path: project.dir.path().join("changes.gz"),
-        legacy: None,
-    };
+    let changes_file = project.changes_file(false);
 
     let ((), cx) = project.with_cx(|r| crate::cli::version::entry(r, &version(&["--minor"])));
-    super::save_changes(&cx.changes(), &cx.overlay.expected(), &changes_file.path).unwrap();
+    changes_file
+        .save(&cx.changes(), &cx.overlay.expected())
+        .unwrap();
     drop(cx);
 
     // Loading staged changes shows the same diff.
@@ -300,10 +341,7 @@ fn upgrade_is_staged() {
     use crate::changes::{Change, UpgradedFile};
 
     let project = Project::new();
-    let changes_file = super::ChangesFile {
-        path: project.dir.path().join("changes.gz"),
-        legacy: None,
-    };
+    let changes_file = project.changes_file(false);
     let original = project.read("Cargo.toml");
     let upgraded = original.replace(
         "edition = \"2024\"",
@@ -325,7 +363,9 @@ fn upgrade_is_staged() {
     assert_eq!(failed, 0);
     assert!(output.contains("+serde = \"1.0.200\""), "{output}");
     assert_eq!(project.read("Cargo.toml"), original);
-    super::save_changes(&cx.changes(), &cx.overlay.expected(), &changes_file.path).unwrap();
+    changes_file
+        .save(&cx.changes(), &cx.overlay.expected())
+        .unwrap();
     drop(cx);
 
     let ((), cx) = project.with_cx(|r| crate::cli::changes::entry(&r.cx, &changes_file));
@@ -425,4 +465,109 @@ fn check_generating_missing_readme_leaves_no_work() {
     assert!(!check_leaves_work(&project, true));
     assert!(project.path("README.md").is_file());
     assert!(!check_leaves_work(&project, false));
+}
+
+/// Stage a minor version bump in the worktree of the project.
+fn stage_in_worktree(project: &Project) -> super::Staged {
+    project.add_worktree();
+
+    let ((), cx) = project.with_cx_in(Some("wt"), |r| {
+        crate::cli::version::entry(r, &version(&["--minor"]))
+    });
+
+    super::Staged {
+        changes: cx.changes().to_vec(),
+        expected: cx.overlay.expected(),
+        target: None,
+        verified: true,
+    }
+}
+
+/// Load staged changes from `changes_file` with the project redirected to
+/// its worktree if `worktree` is set, and save them.
+fn save_staged(
+    project: &Project,
+    worktree: bool,
+    changes_file: &super::ChangesFile,
+) -> Result<String, String> {
+    let worktree = worktree.then_some("wt");
+    let (result, cx) = project.with_cx_in(worktree, |r| {
+        Ok(crate::cli::changes::entry(&r.cx, changes_file).map_err(|e| format!("{e:#}")))
+    });
+
+    result?;
+    let (output, failed) = apply(&cx, true, false);
+    assert_eq!(failed, 0, "{output}");
+    Ok(output)
+}
+
+fn assert_main_unchanged(project: &Project) {
+    assert!(project.read("Cargo.toml").contains("version = \"0.1.0\""));
+    assert_eq!(project.read("src/lib.rs"), LIB_RS);
+    assert_eq!(project.read("README.md"), README);
+}
+
+#[test]
+fn worktree_changes_are_saved_into_the_worktree() {
+    let project = Project::new();
+    let staged = stage_in_worktree(&project);
+
+    // The worktree diverges from the main checkout after staging.
+    let readme = project.worktree().join("README.md");
+    fs::write(project.path("README.md"), "# proj\nnewer in main\n").unwrap();
+
+    let changes_file = project.changes_file(true);
+    changes_file
+        .save(&staged.changes, &staged.expected)
+        .unwrap();
+
+    let output = save_staged(&project, true, &changes_file).unwrap();
+    assert!(output.contains("Saved"), "{output}");
+
+    let wt = |path: &str| fs::read_to_string(project.worktree().join(path)).unwrap();
+    assert!(wt("Cargo.toml").contains("version = \"0.2.0\""));
+    assert!(wt("src/lib.rs").contains("proj = \"0.2.0\""));
+    assert!(fs::read_to_string(readme).unwrap().contains("0.2.0"));
+
+    assert_eq!(project.read("README.md"), "# proj\nnewer in main\n");
+    assert!(project.read("Cargo.toml").contains("version = \"0.1.0\""));
+    assert_eq!(project.read("src/lib.rs"), LIB_RS);
+}
+
+#[test]
+fn worktree_changes_are_refused_in_another_checkout() {
+    let project = Project::new();
+    let staged = stage_in_worktree(&project);
+
+    project
+        .changes_file(true)
+        .save(&staged.changes, &staged.expected)
+        .unwrap();
+
+    // The same file read for the main checkout, as if it was keyed by it.
+    let error = save_staged(&project, false, &project.changes_file(false)).unwrap_err();
+    assert!(error.contains("Changes were staged for"), "{error}");
+    assert!(error.contains("wt"), "{error}");
+    assert_main_unchanged(&project);
+}
+
+#[test]
+fn older_worktree_changes_are_refused_in_another_checkout() {
+    let project = Project::new();
+    let staged = stage_in_worktree(&project);
+
+    // Staged by an older version of kick, which recorded the files of the
+    // worktree but not the checkout, under the key of the main checkout.
+    let changes_file = project.changes_file(false);
+    super::save_changes_v2(&staged.changes, &staged.expected, &changes_file.path).unwrap();
+
+    let error = save_staged(&project, false, &changes_file).unwrap_err();
+    assert!(error.contains("Changes were not staged against"), "{error}");
+    assert_main_unchanged(&project);
+
+    // From the worktree they are still saved.
+    save_staged(&project, true, &project.changes_file(true)).unwrap();
+    let wt = fs::read_to_string(project.worktree().join("Cargo.toml")).unwrap();
+    assert!(wt.contains("version = \"0.2.0\""), "{wt}");
+    assert_main_unchanged(&project);
 }

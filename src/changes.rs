@@ -32,18 +32,59 @@ use crate::process::Command;
 
 const ENCODING: Encoding = Encoding::new();
 
-/// Prefix of staged changes which record the files they expect, which can
-/// never start a file holding only a list of changes as written by older
-/// versions of kick.
-const MAGIC: &[u8] = b"\0kick\x02";
+/// Prefix of staged changes which record the checkout they were staged for
+/// and the files they expect, which can never start a file holding only a
+/// list of changes as written by older versions of kick.
+const MAGIC: &[u8] = b"\0kick\x03";
+
+/// Prefix of staged changes written by older versions of kick which record
+/// the files they expect but not the checkout they were staged for.
+const MAGIC_V2: &[u8] = b"\0kick\x02";
 
 /// Changes staged in `changes.gz`.
-#[derive(Default, Encode, Decode)]
+#[derive(Default)]
 pub(crate) struct Staged {
     /// The staged changes.
     pub(crate) changes: Vec<ChangeWrapper>,
     /// The content each file written by the changes is expected to have.
     pub(crate) expected: Vec<Expected>,
+    /// The checkout the changes were staged for, `None` if staged by an older
+    /// version of kick.
+    pub(crate) target: Option<Target>,
+    /// If the files written by the changes are verified against `expected`
+    /// when loaded, which is not the case when staged by the oldest versions
+    /// of kick.
+    pub(crate) verified: bool,
+}
+
+/// The checkout staged changes are written into.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+pub(crate) struct Target {
+    /// The canonical project root that paths of the changes are relative to.
+    pub(crate) root: PathBuf,
+    /// The canonical git worktree that the repo the changes were computed in
+    /// is redirected to, if any.
+    pub(crate) worktree: Option<PathBuf>,
+}
+
+impl Target {
+    /// The target for the project at `root`, with paths of the repo being
+    /// worked on redirected to the git worktree at `worktree`.
+    pub(crate) fn new(root: &Path, worktree: Option<&Path>) -> Self {
+        Self {
+            root: canonicalize(root),
+            worktree: worktree.map(canonicalize),
+        }
+    }
+
+    /// The directory files are written into.
+    fn checkout(&self) -> &Path {
+        self.worktree.as_deref().unwrap_or(&self.root)
+    }
+}
+
+fn canonicalize(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_owned())
 }
 
 /// Where staged changes are kept for a project.
@@ -53,45 +94,80 @@ pub(crate) struct ChangesFile {
     /// Where older versions of kick kept them, read while `path` does not
     /// exist and removed once kick next saves or clears staged changes.
     pub(crate) legacy: Option<PathBuf>,
+    /// The checkout the changes are staged for.
+    pub(crate) target: Target,
 }
 
 impl ChangesFile {
-    /// Locate the staged changes for the project at `root` under the user's
-    /// state directory `state`, or the global repos' when `global` is set.
-    /// `legacy` is the directory older versions of kick wrote them to.
-    pub(crate) fn new(state: Option<&Path>, root: &Path, global: bool, legacy: &Path) -> Self {
+    /// Locate the staged changes for `target` under the user's state directory
+    /// `state`, or the global repos' when `global` is set. `legacy` is the
+    /// directory older versions of kick wrote them to.
+    ///
+    /// Changes staged in a git worktree are kept apart from those of the
+    /// checkout it is a worktree of, since they are written into it.
+    pub(crate) fn new(state: Option<&Path>, target: Target, global: bool, legacy: &Path) -> Self {
         let legacy = legacy.join("changes.gz");
 
         let Some(state) = state else {
             return Self {
                 path: legacy,
                 legacy: None,
+                target,
             };
         };
 
-        let path = if global {
-            state.join("global-changes.gz")
-        } else {
-            let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
-            let mut name = escape_path(&root);
-            name.push_str(".gz");
-            state.join("projects").join(name)
+        let path = match (&target.worktree, global) {
+            (None, true) => state.join("global-changes.gz"),
+            (None, false) => state
+                .join("projects")
+                .join(format!("{}.gz", escape_path(&target.root))),
+            // NB: An escaped absolute path never starts with `global-`.
+            (Some(worktree), true) => state
+                .join("projects")
+                .join(format!("global-{}.gz", escape_path(worktree))),
+            (Some(worktree), false) => state
+                .join("projects")
+                .join(format!("{}.gz", escape_path(worktree))),
         };
+
+        // Older versions of kick never kept changes apart for a worktree.
+        let legacy = target.worktree.is_none().then_some(legacy);
 
         Self {
             path,
-            legacy: Some(legacy),
+            legacy,
+            target,
         }
     }
 
     /// Load staged changes, falling back to the legacy file.
+    ///
+    /// Errors if they were staged for a different checkout than this one, so
+    /// that they are never written into a checkout they were not computed
+    /// against.
     pub(crate) fn load(&self) -> Result<Option<Staged>> {
         let path = match &self.legacy {
             Some(legacy) if !self.path.exists() && legacy.exists() => legacy,
             _ => &self.path,
         };
 
-        load_changes(path).with_context(|| anyhow!("{}", path.display()))
+        let Some(staged) = load_changes(path).with_context(|| anyhow!("{}", path.display()))?
+        else {
+            return Ok(None);
+        };
+
+        if let Some(target) = &staged.target
+            && *target != self.target
+        {
+            bail!(
+                "{}: Changes were staged for {} but this is {}, run `kick changes` from there or `kick check` again here",
+                path.display(),
+                target.checkout().display(),
+                self.target.checkout().display()
+            );
+        }
+
+        Ok(Some(staged))
     }
 
     /// Save staged changes, removing the legacy file.
@@ -100,7 +176,7 @@ impl ChangesFile {
             fs::create_dir_all(parent).with_context(|| anyhow!("{}", parent.display()))?;
         }
 
-        save_changes(changes, expected, &self.path)
+        save_changes(changes, expected, &self.target, &self.path)
             .with_context(|| anyhow!("{}", self.path.display()))?;
         self.remove_legacy()
     }
@@ -164,7 +240,29 @@ pub(crate) fn load_changes(path: &Path) -> Result<Option<Staged>> {
     encoder.read_to_end(&mut buf)?;
 
     if let Some(rest) = buf.strip_prefix(MAGIC) {
-        return Ok(Some(ENCODING.from_slice_traced(rest)?));
+        let StagedV3 {
+            changes,
+            expected,
+            target,
+        } = ENCODING.from_slice_traced(rest)?;
+
+        return Ok(Some(Staged {
+            changes,
+            expected,
+            target: Some(target),
+            verified: true,
+        }));
+    }
+
+    if let Some(rest) = buf.strip_prefix(MAGIC_V2) {
+        let StagedV2 { changes, expected } = ENCODING.from_slice_traced(rest)?;
+
+        return Ok(Some(Staged {
+            changes,
+            expected,
+            target: None,
+            verified: true,
+        }));
     }
 
     let changes: Vec<ChangeWrapper> = ENCODING.from_slice_traced(&buf)?;
@@ -177,11 +275,63 @@ pub(crate) fn load_changes(path: &Path) -> Result<Option<Staged>> {
     Ok(Some(Staged {
         changes,
         expected: Vec::new(),
+        target: None,
+        verified: false,
     }))
+}
+
+/// Staged changes as stored after [`MAGIC`].
+#[derive(Decode)]
+struct StagedV3 {
+    changes: Vec<ChangeWrapper>,
+    expected: Vec<Expected>,
+    target: Target,
+}
+
+/// Staged changes as stored after [`MAGIC_V2`].
+#[derive(Decode)]
+struct StagedV2 {
+    changes: Vec<ChangeWrapper>,
+    expected: Vec<Expected>,
 }
 
 /// Save staged changes to the given path.
 pub(crate) fn save_changes(
+    changes: &[ChangeWrapper],
+    expected: &[Expected],
+    target: &Target,
+    path: &Path,
+) -> Result<()> {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    #[derive(Encode)]
+    struct StagedRef<'a> {
+        changes: &'a [ChangeWrapper],
+        expected: &'a [Expected],
+        target: &'a Target,
+    }
+
+    let f = fs::File::create(path)?;
+    let mut w = GzEncoder::new(f, Compression::default());
+    w.write_all(MAGIC)?;
+    ENCODING.to_writer(
+        &mut w,
+        &StagedRef {
+            changes,
+            expected,
+            target,
+        },
+    )?;
+    let mut f = w.finish()?;
+    f.flush()?;
+    Ok(())
+}
+
+/// Save staged changes as older versions of kick did, without the checkout
+/// they were staged for.
+#[cfg(test)]
+pub(crate) fn save_changes_v2(
     changes: &[ChangeWrapper],
     expected: &[Expected],
     path: &Path,
@@ -195,12 +345,10 @@ pub(crate) fn save_changes(
         expected: &'a [Expected],
     }
 
-    let f = fs::File::create(path)?;
-    let mut w = GzEncoder::new(f, Compression::default());
-    w.write_all(MAGIC)?;
+    let mut w = GzEncoder::new(fs::File::create(path)?, Compression::default());
+    w.write_all(MAGIC_V2)?;
     ENCODING.to_writer(&mut w, &StagedRef { changes, expected })?;
-    let mut f = w.finish()?;
-    f.flush()?;
+    w.finish()?;
     Ok(())
 }
 
@@ -1279,8 +1427,8 @@ mod tests {
     use semver::Version;
 
     use super::{
-        AllowDirty, Change, ChangeWrapper, ChangesFile, ENCODING, Expected, NoVerify, apply_all,
-        escape_path, load_changes, save_changes,
+        AllowDirty, Change, ChangeWrapper, ChangesFile, ENCODING, Expected, NoVerify, Target,
+        apply_all, escape_path, load_changes, save_changes, save_changes_v2,
     };
     use crate::cargo::Manifest;
 
@@ -1579,10 +1727,19 @@ mod tests {
             },
         ];
 
-        save_changes(&sample_changes(), &expected, &path).unwrap();
+        let target = Target::new(dir.path(), None);
+        save_changes(&sample_changes(), &expected, &target, &path).unwrap();
 
         let staged = load_changes(&path).unwrap().unwrap();
         assert_eq!(staged.expected, expected);
+        assert_eq!(staged.target, Some(target));
+        assert!(staged.verified);
+
+        save_changes_v2(&sample_changes(), &expected, &path).unwrap();
+        let staged = load_changes(&path).unwrap().unwrap();
+        assert_eq!(staged.expected, expected);
+        assert_eq!(staged.target, None);
+        assert!(staged.verified);
         assert_eq!(ENCODING.to_vec(&staged.changes).unwrap(), FIXTURE);
     }
 
@@ -1604,18 +1761,55 @@ mod tests {
         fs::create_dir_all(&a).unwrap();
         fs::create_dir_all(&b).unwrap();
 
-        let fa = ChangesFile::new(Some(&state), &a, false, &a);
-        let fb = ChangesFile::new(Some(&state), &b, false, &b);
-        let global = ChangesFile::new(Some(&state), &a, true, &state);
+        let wt = a.join("wt");
+        fs::create_dir_all(&wt).unwrap();
+
+        let target = |root: &Path| Target::new(root, None);
+        let fa = ChangesFile::new(Some(&state), target(&a), false, &a);
+        let fb = ChangesFile::new(Some(&state), target(&b), false, &b);
+        let global = ChangesFile::new(Some(&state), target(&a), true, &state);
 
         assert_eq!(fa.path.parent().unwrap(), state.join("projects"));
         assert_ne!(fa.path, fb.path);
         assert_eq!(global.path, state.join("global-changes.gz"));
         assert_eq!(fa.legacy.as_deref(), Some(&*a.join("changes.gz")));
 
-        let without = ChangesFile::new(None, &a, false, &a);
+        // Changes staged in a worktree are kept apart from its main checkout.
+        let in_wt = Target::new(&a, Some(&wt));
+        let fw = ChangesFile::new(Some(&state), in_wt.clone(), false, &a);
+        let global_wt = ChangesFile::new(Some(&state), in_wt, true, &state);
+
+        assert_eq!(fw.path.parent().unwrap(), state.join("projects"));
+        assert_ne!(fw.path, fa.path);
+        assert_ne!(fw.path, global_wt.path);
+        assert_ne!(global_wt.path, global.path);
+        assert!(fw.legacy.is_none());
+        assert!(global_wt.legacy.is_none());
+
+        let without = ChangesFile::new(None, target(&a), false, &a);
         assert_eq!(without.path, a.join("changes.gz"));
         assert!(without.legacy.is_none());
+    }
+
+    #[test]
+    fn changes_staged_for_another_checkout_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let root = dir.path().join("project");
+        let wt = root.join("wt");
+        fs::create_dir_all(&wt).unwrap();
+
+        let in_wt = ChangesFile::new(Some(&state), Target::new(&root, Some(&wt)), false, &root);
+        in_wt.save(&sample_changes(), &[]).unwrap();
+        assert!(in_wt.load().unwrap().is_some());
+
+        // Moved to where the main checkout keeps its changes.
+        let main = ChangesFile::new(Some(&state), Target::new(&root, None), false, &root);
+        fs::create_dir_all(main.path.parent().unwrap()).unwrap();
+        fs::rename(&in_wt.path, &main.path).unwrap();
+
+        let error = main.load().err().unwrap().to_string();
+        assert!(error.contains("Changes were staged for"), "{error}");
     }
 
     #[test]
@@ -1627,7 +1821,7 @@ mod tests {
         let legacy = root.join("changes.gz");
         write_gz(&legacy, FIXTURE);
 
-        let file = ChangesFile::new(Some(&state), &root, false, &root);
+        let file = ChangesFile::new(Some(&state), Target::new(&root, None), false, &root);
         let staged = file.load().unwrap().unwrap();
         assert_eq!(ENCODING.to_vec(&staged.changes).unwrap(), FIXTURE);
 

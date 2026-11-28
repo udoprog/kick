@@ -72,6 +72,12 @@ change waiting to be applied. If you run a command over only some repos of a
 project (as in [Managing many repositories](many-repos.md)), what it proposes
 replaces everything that was staged for that project.
 
+A git worktree of a repo counts as its own checkout: changes staged by
+`kick check` in a worktree are kept apart from those of the main checkout, and
+`kick changes --save` run from the worktree writes them into it. Staged changes
+are never saved into a checkout other than the one they were staged in, kick
+refuses instead.
+
 ## Fix the findings
 
 kick can't know your crate's description, keywords or categories, so it only
