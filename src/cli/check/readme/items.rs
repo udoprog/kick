@@ -1069,19 +1069,21 @@ pub(super) enum Member {
     Field,
 }
 
-/// A simple `use` path.
+/// One path of a `use` declaration, with brace groups expanded.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct UseTree<'a> {
+    /// The segments of the path. A path starting with `::` starts with a
+    /// `"::"` segment.
     pub(super) path: Vec<&'a str>,
     pub(super) rename: Option<&'a str>,
-    /// Whether the path ends in `*` or a `{ .. }` group.
-    pub(super) nested: bool,
+    /// Whether the path ends in `*`.
+    pub(super) glob: bool,
 }
 
 impl<'a> UseTree<'a> {
-    /// The name the use declaration binds, if it is a simple one.
+    /// The name the use path binds, if it binds one.
     pub(super) fn name(&self) -> Option<&'a str> {
-        if self.nested {
+        if self.glob {
             return None;
         }
 
@@ -1223,21 +1225,110 @@ impl<'a> Item<'a> {
             })
     }
 
-    pub(super) fn use_tree(self) -> Option<UseTree<'a>> {
-        let path = self.idents(self.child(UsePath)?).collect();
+    /// The paths of a use declaration, one per name it binds or glob it
+    /// imports, with `{ .. }` groups expanded.
+    pub(super) fn use_trees(self) -> Vec<UseTree<'a>> {
+        let mut trees = Vec::new();
+
+        let Some(use_path) = self.child(UsePath) else {
+            return trees;
+        };
+
+        let mut path = Vec::new();
+
+        if use_path
+            .children()
+            .find(|e| !matches!(e.value(), Whitespace | Comment))
+            .is_some_and(|e| self.file.source.get(e.range()) == Some("::"))
+        {
+            path.push("::");
+        }
+
+        path.extend(self.idents(use_path));
+
+        if let Some(group) = self.child(Group) {
+            self.use_group(group, &path, &mut trees);
+            return trees;
+        }
+
+        let glob = self
+            .node
+            .children()
+            .any(|e| e.value() == Punct && self.file.source.get(e.range()) == Some("*"));
 
         let rename = self.child(Rename).map(|n| strip_raw(self.file.text(n)));
 
-        let nested = self.node.children().any(|e| {
-            e.value() == Group
-                || (e.value() == Punct && self.file.source.get(e.range()) == Some("*"))
-        });
+        trees.push(UseTree { path, rename, glob });
+        trees
+    }
 
-        Some(UseTree {
-            path,
-            rename,
-            nested,
-        })
+    /// Expand the `{ .. }` group of a use declaration under `prefix`. The
+    /// group is a flat sequence of tokens, nested braces included.
+    fn use_group(self, group: N<'a>, prefix: &[&'a str], trees: &mut Vec<UseTree<'a>>) {
+        let mut path = prefix.to_vec();
+        let mut rename = None;
+        let mut glob = false;
+        let mut after_as = false;
+        // The length of the prefix of each open brace group.
+        let mut stack = Vec::new();
+
+        let mut emit = |path: &mut Vec<&'a str>,
+                        rename: &mut Option<&'a str>,
+                        glob: &mut bool,
+                        base: usize| {
+            if path.len() > base || *glob {
+                let mut tree = path.clone();
+
+                // `self` in a group names the prefix itself.
+                if tree.len() == base.saturating_add(1) && tree.last() == Some(&"self") {
+                    tree.pop();
+                }
+
+                trees.push(UseTree {
+                    path: tree,
+                    rename: rename.take(),
+                    glob: std::mem::take(glob),
+                });
+            }
+
+            *rename = None;
+            *glob = false;
+        };
+
+        for e in group.walk() {
+            let text = self.file.source.get(e.range()).unwrap_or_default();
+
+            match e.value() {
+                OpenBrace => stack.push(path.len()),
+                CloseBrace => {
+                    let Some(base) = stack.pop() else {
+                        break;
+                    };
+
+                    emit(&mut path, &mut rename, &mut glob, base);
+                    path.truncate(stack.last().copied().unwrap_or(base));
+                    after_as = false;
+
+                    if stack.is_empty() {
+                        break;
+                    }
+                }
+                Punct if text == "," => {
+                    let base = stack.last().copied().unwrap_or(prefix.len());
+                    emit(&mut path, &mut rename, &mut glob, base);
+                    path.truncate(base);
+                    after_as = false;
+                }
+                Punct if text == "*" => glob = true,
+                Ident if text == "as" => after_as = true,
+                Ident if after_as => {
+                    rename = Some(strip_raw(text));
+                    after_as = false;
+                }
+                Ident => path.push(strip_raw(text)),
+                _ => {}
+            }
+        }
     }
 }
 

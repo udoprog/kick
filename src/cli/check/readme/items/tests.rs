@@ -278,22 +278,43 @@ pub use crate::c::D as E;
 pub use f::*;
 pub use g::{H, I};
 use j::K as _;
+pub use l::{m::{N, O as P}, self, Q as r#R, s::*, /* c */ T};
+pub use ::u::V;
 ",
     );
 
     let root = file.scope::<&str>(&[]).unwrap();
     let trees = root
         .items()
-        .filter_map(|item| item.use_tree())
+        .flat_map(|item| item.use_trees())
+        .collect::<Vec<_>>();
+
+    let flat = trees
+        .iter()
+        .map(|t| (t.path.join("::"), t.name()))
         .collect::<Vec<_>>();
 
     assert_eq!(
-        trees.iter().map(UseTree::name).collect::<Vec<_>>(),
-        [Some("B"), Some("E"), None, None, None]
+        flat,
+        [
+            ("self::a::B".to_owned(), Some("B")),
+            ("crate::c::D".to_owned(), Some("E")),
+            ("f".to_owned(), None),
+            ("g::H".to_owned(), Some("H")),
+            ("g::I".to_owned(), Some("I")),
+            ("j::K".to_owned(), None),
+            ("l::m::N".to_owned(), Some("N")),
+            ("l::m::O".to_owned(), Some("P")),
+            ("l".to_owned(), Some("l")),
+            ("l::Q".to_owned(), Some("R")),
+            ("l::s".to_owned(), None),
+            ("l::T".to_owned(), Some("T")),
+            ("::::u::V".to_owned(), Some("V")),
+        ]
     );
 
-    assert_eq!(trees[1].path, ["crate", "c", "D"]);
     assert_eq!(trees[1].rename, Some("E"));
+    assert!(trees[2].glob);
 }
 
 #[test]

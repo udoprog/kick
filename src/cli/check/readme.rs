@@ -909,6 +909,31 @@ macro_rules! nested {}
     }
 
     #[test]
+    fn merges_lifted_links_into_definitions() {
+        // Into an existing block, sorted among its definitions.
+        assert_eq!(
+            rewrite(
+                "[`Foo`] and [`a`] and [zed]\n\n[`b`]: https://example.com/b\n[zed]: https://example.com/z\n"
+            ),
+            format!(
+                "[`Foo`] and [`a`] and [zed]\n\n[`a`]: {BASE}a/index.html\n[`b`]: https://example.com/b\n[`Foo`]: {BASE}struct.Foo.html\n[zed]: https://example.com/z\n"
+            )
+        );
+
+        // An existing definition rewritten in place stays where it is.
+        assert_eq!(
+            rewrite("[`Foo`] and [x]\n\n[x]: crate::a\n"),
+            format!("[`Foo`] and [x]\n\n[`Foo`]: {BASE}struct.Foo.html\n[x]: {BASE}a/index.html\n")
+        );
+
+        // Text which is not a definition block gets a new block.
+        assert_eq!(
+            rewrite("[`Foo`]\n\nSee [x]: here\n"),
+            format!("[`Foo`]\n\nSee [x]: here\n\n[`Foo`]: {BASE}struct.Foo.html\n")
+        );
+    }
+
+    #[test]
     fn deduplicates_lifted_links() {
         assert_eq!(
             rewrite("[Foo], [text][Foo], [Foo][], [text](Foo) and [`a`] [Foo]\n\n"),
@@ -1020,6 +1045,21 @@ pub use crate::outer::inner::Deep as Renamed;
 pub use self::outer::Shown;
 pub use std::fmt::Debug;
 pub use outer::inner::*;
+pub use grouped::{Alpha, nested::{Beta, Gamma as Delta}, self as regrouped};
+pub use self::grouped::{Epsilon as Zeta};
+pub use crate::grouped::nested::{Gamma};
+pub use undeclared::Missing;
+
+mod grouped {
+    pub struct Alpha;
+    pub struct Epsilon;
+    impl Alpha { pub fn run(&self) {} }
+
+    pub mod nested {
+        pub struct Beta;
+        pub struct Gamma;
+    }
+}
 
 pub struct Foo { pub field: u32, private: u32, pub both: u32 }
 pub struct Other;
@@ -1069,6 +1109,12 @@ impl Other {
             ("Other::Item", "struct.Other.html#associatedtype.Item"),
             ("Kind::Lower", "enum.Kind.html#variant.Lower"),
             ("Kind::Upper", "enum.Kind.html#variant.Upper"),
+            ("Alpha", "struct.Alpha.html"),
+            ("crate::Alpha::run", "struct.Alpha.html#method.run"),
+            ("Beta", "struct.Beta.html"),
+            ("Delta", "struct.Delta.html"),
+            ("Gamma", "struct.Gamma.html"),
+            ("Zeta", "struct.Zeta.html"),
         ] {
             assert_eq!(
                 rewrite_with(&STRUCTURED, &format!("[`{input}`]\n")),
@@ -1092,6 +1138,8 @@ impl Other {
             ),
             ("[`Debug`]", "no matching public item `Debug`"),
             ("[`Deep`]", "no matching public item `Deep`"),
+            ("[`Missing`]", "no matching public item `Missing`"),
+            ("[`Epsilon`]", "no matching public item `Epsilon`"),
         ] {
             let errors = match links::rewrite(&format!("{input}\n"), &docs(true), &STRUCTURED) {
                 Ok(output) => panic!("{input}: expected error, got {output}"),

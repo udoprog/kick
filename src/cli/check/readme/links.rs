@@ -20,7 +20,7 @@ const MAX_MODULES: usize = 1024;
 /// Upper bound on the number of re-exports followed to find an item.
 const MAX_REEXPORTS: usize = 16;
 
-const UNSUPPORTED: &str = "re-exports other than `pub use self::..` or `pub use crate::..`, external crates and items defined by macros are not supported";
+const UNSUPPORTED: &str = "glob re-exports, re-exports from external crates and items defined by macros are not supported";
 
 /// Access to the crate sources.
 pub(super) trait Sources {
@@ -462,16 +462,17 @@ impl Resolver<'_> {
 
         for item in scope.items() {
             if item.kind() == Syntax::Use {
-                if item.is_public()
-                    && let Some(tree) = item.use_tree()
-                    && tree.name() == Some(name)
-                {
-                    reexports.push(
-                        tree.path
-                            .iter()
-                            .map(|s| (*s).to_owned())
-                            .collect::<Vec<_>>(),
-                    );
+                if item.is_public() {
+                    for tree in item.use_trees() {
+                        if tree.name() == Some(name) {
+                            reexports.push(
+                                tree.path
+                                    .iter()
+                                    .map(|s| (*s).to_owned())
+                                    .collect::<Vec<_>>(),
+                            );
+                        }
+                    }
                 }
 
                 continue;
@@ -514,7 +515,8 @@ impl Resolver<'_> {
         Ok(found)
     }
 
-    /// Follow a `pub use self::..` or `pub use crate::..` re-export.
+    /// Follow a `pub use self::..`, `pub use crate::..` or `pub use m::..`
+    /// re-export, where `m` is a module declared in the same module.
     fn reexport(
         &mut self,
         place: &Place,
@@ -533,6 +535,7 @@ impl Resolver<'_> {
         let (mut current, rest) = match path.split_first() {
             Some((first, rest)) if first == "crate" => (self.root_place(), rest),
             Some((first, rest)) if first == "self" => (place.clone(), rest),
+            Some((first, _)) if self.declares_mod(place, first)? => (place.clone(), path),
             _ => return Ok(Vec::new()),
         };
 
@@ -569,6 +572,20 @@ impl Resolver<'_> {
                 }
             })
             .collect())
+    }
+
+    /// Whether a module named `name` is declared (not re-exported) in the
+    /// module at `place`.
+    fn declares_mod(&mut self, place: &Place, name: &str) -> Result<bool, Unresolved> {
+        let file = self.module_file(&place.module)?;
+
+        let scope = file
+            .scope(&place.module.inline)
+            .ok_or_else(|| other(format!("cannot find {}", place.module)))?;
+
+        Ok(scope
+            .items()
+            .any(|item| item.kind() == Syntax::Mod && item.name() == Some(name)))
     }
 
     fn find_public(&mut self, place: &Place, name: &str) -> Result<Vec<Found>, Unresolved> {
@@ -1128,16 +1145,110 @@ pub(super) fn rewrite(
 
     out.push_str(markdown.get(at..).unwrap_or_default());
 
-    if !lifted_defs.is_empty() {
-        out.truncate(out.trim_end().len());
-        out.push_str("\n\n");
+    append_definitions(&mut out, lifted_defs);
+    Ok(out)
+}
 
-        for (label, url) in lifted_defs {
-            out.push_str(&format!("[{label}]: {url}\n"));
-        }
+/// The label of a line which is a whole one-line link reference definition.
+fn definition_label(line: &str) -> Option<&str> {
+    let indent = line
+        .len()
+        .saturating_sub(line.trim_start_matches(' ').len());
+
+    if indent > 3 {
+        return None;
     }
 
-    Ok(out)
+    let rest = line.trim_start().strip_prefix('[')?;
+    let (label, rest) = rest.split_once("]:")?;
+
+    if label.trim().is_empty() || label.contains(['[', ']']) || rest.trim().is_empty() {
+        return None;
+    }
+
+    Some(label)
+}
+
+/// Add definitions at the bottom of the document. When it already ends in a
+/// block of definitions, each one goes into it before the first definition
+/// whose label sorts after it, otherwise they make a new block in order.
+fn append_definitions(out: &mut String, defs: Vec<(String, String)>) {
+    if defs.is_empty() {
+        return;
+    }
+
+    out.truncate(out.trim_end().len());
+
+    let lines = out.split('\n').collect::<Vec<_>>();
+    let block = lines
+        .iter()
+        .rev()
+        .take_while(|line| definition_label(line).is_some())
+        .count();
+
+    let start = lines.len().saturating_sub(block);
+
+    // The block must stand on its own, after a blank line or at the start.
+    let block = if start == 0
+        || lines
+            .get(start.saturating_sub(1))
+            .is_some_and(|l| l.trim().is_empty())
+    {
+        block
+    } else {
+        0
+    };
+
+    if block == 0 {
+        out.push_str("\n\n");
+
+        for (label, url) in defs {
+            out.push_str(&format!("[{label}]: {url}\n"));
+        }
+
+        return;
+    }
+
+    let start = lines.len().saturating_sub(block);
+
+    let mut entries = lines
+        .get(start..)
+        .unwrap_or_default()
+        .iter()
+        .map(|line| {
+            let key = definition_label(line)
+                .map(normalize_label)
+                .unwrap_or_default();
+            (key, (*line).to_owned())
+        })
+        .collect::<Vec<_>>();
+
+    let mut defs = defs
+        .into_iter()
+        .map(|(label, url)| (normalize_label(&label), format!("[{label}]: {url}")))
+        .collect::<Vec<_>>();
+
+    defs.sort();
+
+    for (key, line) in defs {
+        let at = entries
+            .iter()
+            .position(|(existing, _)| *existing > key)
+            .unwrap_or(entries.len());
+
+        entries.insert(at, (key, line));
+    }
+
+    let head = lines.get(..start).unwrap_or_default().join("\n");
+    let mut text = head;
+    text.push('\n');
+
+    for (_, line) in entries {
+        text.push_str(&line);
+        text.push('\n');
+    }
+
+    *out = text;
 }
 
 /// Normalize a link label the way CommonMark matches them: case-insensitive
