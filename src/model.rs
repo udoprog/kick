@@ -15,6 +15,7 @@ use url::Url;
 use crate::cargo::RustVersion;
 use crate::ctxt::Ctxt;
 use crate::system::Git;
+use crate::tilde::Tilde;
 use crate::workspace::Crates;
 
 /// Parameters particular to a given package.
@@ -389,7 +390,7 @@ impl Deref for Repo {
     }
 }
 
-#[tracing::instrument(skip_all, fields(root = ?root.display()))]
+#[tracing::instrument(skip_all, fields(root = ?root.tilde()))]
 pub(crate) fn load_from_git(
     root: &Path,
     git: Option<&Git>,
@@ -400,10 +401,10 @@ pub(crate) fn load_from_git(
 
     if git_path.exists() {
         let git = git.context("no working git command available")?;
-        tracing::trace!("Using repository: {}", root.display());
+        tracing::trace!("Using repository: {}", root.tilde());
         return Ok(Some(from_git(git, root).with_context(|| {
             let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
-            format!("Loading repository from git: {}", root.display())
+            format!("Loading repository from git: {}", root.tilde())
         })?));
     }
 

@@ -6,6 +6,7 @@ use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 use std::str::FromStr;
 
+use crate::tilde::Tilde;
 use anyhow::{Context, Result};
 
 #[derive(Debug, Clone)]
@@ -126,7 +127,7 @@ impl FromStr for SecretString {
 /// Helper to optionally read a secret string without leaking it.
 pub(crate) fn read_secret_string(path: impl AsRef<Path>) -> Result<Option<SecretString>> {
     let path = path.as_ref();
-    read_secret_string_inner(path).with_context(|| path.display().to_string())
+    read_secret_string_inner(path).with_context(|| path.tilde().to_string())
 }
 
 fn read_secret_string_inner(path: &Path) -> Result<Option<SecretString>> {

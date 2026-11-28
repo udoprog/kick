@@ -20,6 +20,7 @@ use crate::cargo::{
 use crate::cli::WithRepos;
 use crate::ctxt::Ctxt;
 use crate::model::Repo;
+use crate::tilde::Tilde;
 use crate::workspace::{self, Crates};
 
 #[derive(Debug, Parser)]
@@ -436,10 +437,10 @@ pub(crate) fn read_lock(path: &std::path::Path) -> Result<Option<Vec<LockedPacka
     let input = match fs::read_to_string(path) {
         Ok(input) => input,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| anyhow!("Reading {}", path.display())),
+        Err(e) => return Err(e).with_context(|| anyhow!("Reading {}", path.tilde())),
     };
 
-    let lock = parse_lock(&input).with_context(|| anyhow!("Parsing {}", path.display()))?;
+    let lock = parse_lock(&input).with_context(|| anyhow!("Parsing {}", path.tilde()))?;
     Ok(Some(lock))
 }
 
@@ -811,7 +812,7 @@ impl Index {
                     Ok(input) => input,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
                     Err(e) => {
-                        return Err(e).with_context(|| anyhow!("Reading {}", path.display()));
+                        return Err(e).with_context(|| anyhow!("Reading {}", path.tilde()));
                     }
                 }
             }

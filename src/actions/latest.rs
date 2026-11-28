@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ctxt::Ctxt;
 use crate::model::Repo;
+use crate::tilde::Tilde;
 use crate::workflows::WorkflowManifests;
 
 /// Where action repos are looked up.
@@ -309,7 +310,7 @@ pub(crate) fn failure_warnings(versions: &LatestVersions) -> Vec<String> {
 pub(crate) fn deprecation_warning(path: &Path) -> String {
     format!(
         "{}: `[actions.latest]` is deprecated, the latest versions of actions now come from the cache (see `kick actions latest`); versions set here are still used while present",
-        path.display()
+        path.tilde()
     )
 }
 
@@ -414,7 +415,7 @@ fn read_cache(path: &Path) -> CacheFile {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return CacheFile::default(),
         Err(error) => {
-            tracing::warn!("{}: Failed to read: {error}", path.display());
+            tracing::warn!("{}: Failed to read: {error}", path.tilde());
             return CacheFile::default();
         }
     };
@@ -424,13 +425,13 @@ fn read_cache(path: &Path) -> CacheFile {
         Ok(cache) => {
             tracing::debug!(
                 "{}: Ignoring cache of version {}",
-                path.display(),
+                path.tilde(),
                 cache.version
             );
             CacheFile::default()
         }
         Err(error) => {
-            tracing::warn!("{}: Ignoring unreadable cache: {error}", path.display());
+            tracing::warn!("{}: Ignoring unreadable cache: {error}", path.tilde());
             CacheFile::default()
         }
     }
@@ -441,18 +442,18 @@ fn read_cache(path: &Path) -> CacheFile {
 fn write_cache(path: &Path, cache: &CacheFile) -> Result<()> {
     let dir = path
         .parent()
-        .ok_or_else(|| anyhow!("{}: Missing parent directory", path.display()))?;
+        .ok_or_else(|| anyhow!("{}: Missing parent directory", path.tilde()))?;
 
-    fs::create_dir_all(dir).with_context(|| anyhow!("{}: Failed to create", dir.display()))?;
+    fs::create_dir_all(dir).with_context(|| anyhow!("{}: Failed to create", dir.tilde()))?;
 
     let mut file = tempfile::NamedTempFile::new_in(dir)
-        .with_context(|| anyhow!("{}: Failed to create temporary file", dir.display()))?;
+        .with_context(|| anyhow!("{}: Failed to create temporary file", dir.tilde()))?;
 
     serde_json::to_writer_pretty(&mut file, cache)?;
     file.write_all(b"\n")?;
 
     file.persist(path)
-        .with_context(|| anyhow!("{}: Failed to write", path.display()))?;
+        .with_context(|| anyhow!("{}: Failed to write", path.tilde()))?;
 
     Ok(())
 }
@@ -467,18 +468,18 @@ fn open_ls_refs_repo(dir: &Path) -> Result<gix::ThreadSafeRepository> {
     };
 
     if !error.is_not_found() {
-        return Err(error).context(anyhow!("{}: Failed to open", git_dir.display()));
+        return Err(error).context(anyhow!("{}: Failed to open", git_dir.tilde()));
     }
 
     fs::create_dir_all(&git_dir)
-        .with_context(|| anyhow!("{}: Failed to create", git_dir.display()))?;
+        .with_context(|| anyhow!("{}: Failed to create", git_dir.tilde()))?;
 
     match gix::init_bare(&git_dir) {
         Ok(r) => Ok(r.into_sync()),
         // Another process might have initialized it first.
         Err(init) => match gix::open(&git_dir) {
             Ok(r) => Ok(r.into_sync()),
-            Err(_) => Err(init).context(anyhow!("{}: Failed to initialize", git_dir.display())),
+            Err(_) => Err(init).context(anyhow!("{}: Failed to initialize", git_dir.tilde())),
         },
     }
 }

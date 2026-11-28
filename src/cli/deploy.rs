@@ -24,6 +24,7 @@ use crate::systemd::{self, UnitKind};
 #[cfg(test)]
 use self::plan::expand_home;
 use self::plan::{Builtins, Dirs, Plan, local_home};
+use crate::tilde::Tilde;
 
 pub(crate) mod plan;
 
@@ -543,13 +544,13 @@ pub(crate) fn deploy(
                 let dir = temp.path().join(index.to_string());
 
                 std::fs::create_dir_all(&dir)
-                    .with_context(|| anyhow!("Creating {}", dir.display()))?;
+                    .with_context(|| anyhow!("Creating {}", dir.tilde()))?;
 
                 for unit in units.socket.iter().chain([&units.service]) {
                     let path = dir.join(&unit.file_name);
 
                     std::fs::write(&path, &unit.contents)
-                        .with_context(|| anyhow!("Writing {}", path.display()))?;
+                        .with_context(|| anyhow!("Writing {}", path.tilde()))?;
 
                     uploads.push((path, unit.file_name.clone()));
                 }
@@ -559,7 +560,7 @@ pub(crate) fn deploy(
                     let path = dir.join(&conf.file_name);
 
                     std::fs::write(&path, &conf.contents)
-                        .with_context(|| anyhow!("Writing {}", path.display()))?;
+                        .with_context(|| anyhow!("Writing {}", path.tilde()))?;
 
                     uploads.push((path, conf.file_name.clone()));
                     sysusers = Some(conf);
@@ -824,10 +825,10 @@ fn built_binary(opts: &Opts, plan: &Plan, manifest_dir: &Path, binary: &str) -> 
         if opts.dry_run && !opts.no_build {
             tracing::warn!(
                 "Missing binary to install: {} (it would be built first)",
-                path.display()
+                path.tilde()
             );
         } else {
-            bail!("Missing binary to install: {}", path.display());
+            bail!("Missing binary to install: {}", path.tilde());
         }
     }
 
@@ -900,7 +901,7 @@ fn collect_files(
     if plan.kind == DeployKind::Local {
         for (path, _) in &mut uploads {
             *path = std::path::absolute(&*path)
-                .with_context(|| anyhow!("Making {} absolute", path.display()))?;
+                .with_context(|| anyhow!("Making {} absolute", path.tilde()))?;
         }
     }
 
@@ -921,8 +922,8 @@ fn check_staged(
         if let Some(existing) = staged.insert(name.clone(), path.clone()) {
             bail!(
                 "Multiple files would be staged as `{name}`: {} and {}",
-                existing.display(),
-                path.display()
+                existing.tilde(),
+                path.tilde()
             );
         }
     }
@@ -935,7 +936,7 @@ fn check_staged(
         if let Some(existing) = staged.get(&file_name) {
             bail!(
                 "The systemd unit and {} would both be staged as `{file_name}`",
-                existing.display()
+                existing.tilde()
             );
         }
     }
@@ -946,7 +947,7 @@ fn check_staged(
         if let Some(existing) = staged.get(&file_name) {
             bail!(
                 "The systemd socket unit and {} would both be staged as `{file_name}`",
-                existing.display()
+                existing.tilde()
             );
         }
     }
@@ -955,7 +956,7 @@ fn check_staged(
         if let Some(existing) = staged.get(file_name) {
             bail!(
                 "The sysusers.d file and {} would both be staged as `{file_name}`",
-                existing.display()
+                existing.tilde()
             );
         }
 
@@ -1448,7 +1449,7 @@ fn print_details(
         let uploaded = host
             .uploads
             .iter()
-            .map(|(path, name)| format!("{} -> {staging_dir}/{name}", path.display()))
+            .map(|(path, name)| format!("{} -> {staging_dir}/{name}", path.tilde()))
             .collect::<Vec<_>>();
 
         details(
@@ -2775,11 +2776,11 @@ where
 
     for (path, name) in files {
         let file =
-            std::fs::File::open(path).with_context(|| anyhow!("Opening {}", path.display()))?;
+            std::fs::File::open(path).with_context(|| anyhow!("Opening {}", path.tilde()))?;
 
         let len = file
             .metadata()
-            .with_context(|| anyhow!("Reading metadata of {}", path.display()))?
+            .with_context(|| anyhow!("Reading metadata of {}", path.tilde()))?
             .len();
 
         let mut header = tar::Header::new_gnu();
@@ -2792,7 +2793,7 @@ where
 
         builder
             .append_data(&mut header, name, std::io::Read::take(file, len))
-            .with_context(|| anyhow!("Sending {}", path.display()))?;
+            .with_context(|| anyhow!("Sending {}", path.tilde()))?;
     }
 
     Ok(builder.into_inner()?)

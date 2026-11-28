@@ -26,6 +26,7 @@ pub(crate) use self::git::Git;
 pub(crate) use self::node::Node;
 use self::node::NodeVersion;
 pub(crate) use self::wsl::Wsl;
+use crate::tilde::Tilde;
 
 type ProbeFn = fn(&mut System, &Path) -> Result<()>;
 
@@ -156,17 +157,17 @@ impl System {
             // Non-existant files will be I/O ignored, avoid
             // spamming log entries for it.
             if reason != IgnoreReason::Io {
-                tracing::debug!(path = ?path.display(), "Ignored: {reason}");
+                tracing::debug!(path = ?path.tilde(), "Ignored: {reason}");
             }
 
             ignored = true;
         }
 
         if !ignored {
-            tracing::trace!(path = ?path.display(), "testing");
+            tracing::trace!(path = ?path.tilde(), "testing");
 
             if let Err(error) = test_fn(self, path) {
-                tracing::trace!(path = ?path.display(), %error, "Failed test");
+                tracing::trace!(path = ?path.tilde(), %error, "Failed test");
             }
         }
 
@@ -194,7 +195,7 @@ impl System {
                     let iter = match fs::read_dir(&canonical) {
                         Ok(iter) => iter,
                         Err(e) => {
-                            tracing::debug!(path = ?canonical.display(), error = ?e, "Failed to read directory");
+                            tracing::debug!(path = ?canonical.tilde(), error = ?e, "Failed to read directory");
                             continue;
                         }
                     };
@@ -203,7 +204,7 @@ impl System {
                         let e = match e {
                             Ok(e) => e,
                             Err(e) => {
-                                tracing::debug!(path = ?canonical.display(), error = ?e, "Failed to read directory");
+                                tracing::debug!(path = ?canonical.tilde(), error = ?e, "Failed to read directory");
                                 break;
                             }
                         };

@@ -12,6 +12,7 @@ use crate::Repo;
 use crate::cli::WithRepos;
 use crate::ctxt::Ctxt;
 use crate::release::ReleaseOpts;
+use crate::tilde::Tilde;
 
 #[derive(Default, Debug, Clone, Copy, ValueEnum)]
 enum Format {
@@ -38,7 +39,7 @@ impl fmt::Display for Name<'_> {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            Name::Path(path) => path.display().fmt(f),
+            Name::Path(path) => path.tilde().fmt(f),
             Name::Env(env) => env.to_string_lossy().fmt(f),
         }
     }
@@ -154,7 +155,7 @@ fn define(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
                 .append(true)
                 .create(true)
                 .open(path)
-                .with_context(|| path.display().to_string())?;
+                .with_context(|| path.tilde().to_string())?;
 
             tracing::info!("Writing information on version `{version}` to {name}",);
             &mut output_file

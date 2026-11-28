@@ -29,6 +29,7 @@ use relative_path::RelativePathBuf;
 use toml_edit::{DocumentMut, Item, Key, Table, Value};
 
 use crate::interpolate;
+use crate::tilde::Tilde;
 
 /// The directory next to the global `Kick.toml` holding further global
 /// configuration files.
@@ -331,7 +332,7 @@ pub(crate) fn user_d_files(dir: &Path) -> Vec<PathBuf> {
             Ok(entries) => entries,
             Err(e) => {
                 if e.kind() != io::ErrorKind::NotFound {
-                    tracing::warn!("Reading {}: {e}", dir.display());
+                    tracing::warn!("Reading {}: {e}", dir.tilde());
                 }
 
                 return;
@@ -342,7 +343,7 @@ pub(crate) fn user_d_files(dir: &Path) -> Vec<PathBuf> {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(e) => {
-                    tracing::warn!("Reading {}: {e}", dir.display());
+                    tracing::warn!("Reading {}: {e}", dir.tilde());
                     continue;
                 }
             };
@@ -425,9 +426,9 @@ impl Projects {
         let doc = match fs::read_to_string(path) {
             Ok(string) => string
                 .parse::<DocumentMut>()
-                .with_context(|| format!("Parsing {}", path.display()))?,
+                .with_context(|| format!("Parsing {}", path.tilde()))?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => DocumentMut::new(),
-            Err(e) => return Err(e).with_context(|| format!("Reading {}", path.display())),
+            Err(e) => return Err(e).with_context(|| format!("Reading {}", path.tilde())),
         };
 
         Ok(Self {
@@ -483,9 +484,9 @@ impl Projects {
         if let Some(existing) = self.find(None, path) {
             bail!(
                 "{} is already registered as [repo.\"{}\"] in {}",
-                path.display(),
+                path.tilde(),
                 existing.key,
-                self.path.display()
+                self.path.tilde()
             );
         }
 
@@ -514,8 +515,8 @@ impl Projects {
         let Some(project) = self.find(Some(raw), path) else {
             bail!(
                 "No project registered at {} in {}",
-                path.display(),
-                self.path.display()
+                path.tilde(),
+                self.path.tilde()
             );
         };
 
@@ -535,9 +536,9 @@ impl Projects {
         if let Some(existing) = self.find(None, path) {
             bail!(
                 "{} is already registered as [repo.\"{}\"] in {}",
-                path.display(),
+                path.tilde(),
                 existing.key,
-                self.path.display()
+                self.path.tilde()
             );
         }
 
@@ -562,7 +563,7 @@ impl Projects {
                 table.insert_formatted(&renamed(&old, &new), value);
                 table.sort_values_by(|a, _, b, _| rank(a).cmp(&rank(b)));
             }
-            _ => bail!("`repo` in {} is not a table", self.path.display()),
+            _ => bail!("`repo` in {} is not a table", self.path.tilde()),
         }
 
         Ok(new)
@@ -576,8 +577,8 @@ impl Projects {
             Some(project) => Ok(project),
             None => bail!(
                 "No project registered at {} in {}, register it with `kick project add`",
-                path.display(),
-                self.path.display()
+                path.tilde(),
+                self.path.tilde()
             ),
         }
     }
@@ -588,7 +589,7 @@ impl Projects {
         let table = match self.repo_item(key)? {
             Item::Table(table) => table.clone(),
             Item::Value(Value::InlineTable(table)) => table.clone().into_table(),
-            _ => bail!("[repo.\"{key}\"] in {} is not a table", self.path.display()),
+            _ => bail!("[repo.\"{key}\"] in {} is not a table", self.path.tilde()),
         };
 
         let mut doc = DocumentMut::new();
@@ -626,7 +627,7 @@ impl Projects {
                 *table.decor_mut() = old.decor().clone();
                 *old = table;
             }
-            _ => bail!("[repo.\"{key}\"] in {} is not a table", path.display()),
+            _ => bail!("[repo.\"{key}\"] in {} is not a table", path.tilde()),
         }
 
         Ok(())
@@ -640,7 +641,7 @@ impl Projects {
             .with_context(|| {
                 format!(
                     "No project registered as [repo.\"{key}\"] in {}",
-                    self.path.display()
+                    self.path.tilde()
                 )
             })
     }
@@ -655,7 +656,7 @@ impl Projects {
             .with_context(|| {
                 format!(
                     "No project registered as [repo.\"{key}\"] in {}",
-                    path.display()
+                    path.tilde()
                 )
             })
     }
@@ -664,11 +665,11 @@ impl Projects {
     /// needed.
     pub(crate) fn save(&self) -> Result<()> {
         if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("Creating {}", parent.display()))?;
+            fs::create_dir_all(parent).with_context(|| format!("Creating {}", parent.tilde()))?;
         }
 
         fs::write(&self.path, self.doc.to_string())
-            .with_context(|| format!("Writing {}", self.path.display()))
+            .with_context(|| format!("Writing {}", self.path.tilde()))
     }
 }
 

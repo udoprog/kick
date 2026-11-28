@@ -8,6 +8,7 @@ use crate::cli::WithRepos;
 use crate::ctxt::Ctxt;
 use crate::model::Repo;
 use crate::release::ReleaseOpts;
+use crate::tilde::Tilde;
 use crate::wix::Wix;
 
 #[derive(Default, Debug, Parser)]
@@ -46,7 +47,7 @@ fn msi(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
     let wsx_path = root.join("wix").join(format!("{name}.wxs"));
 
     if !wsx_path.is_file() {
-        bail!("Missing: {}", wsx_path.display());
+        bail!("Missing: {}", wsx_path.tilde());
     }
 
     let output = match &opts.output {
@@ -64,7 +65,7 @@ fn msi(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
     let installer_path = output.join(format!("{base}.msi"));
 
     let Some(binary_name) = binary_path.file_name().and_then(|name| name.to_str()) else {
-        bail!("Missing or invalid file name: {}", binary_path.display());
+        bail!("Missing or invalid file name: {}", binary_path.tilde());
     };
 
     let builder = Wix::find()?;

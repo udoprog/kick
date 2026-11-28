@@ -18,6 +18,7 @@ use crate::packaging::{self, Mode, Packager, infer};
 use crate::release::ReleaseOpts;
 
 use super::output::OutputOpts;
+use crate::tilde::Tilde;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Kind {
@@ -112,7 +113,7 @@ fn compress(cx: &Ctxt<'_>, ty: Kind, opts: &Opts, repo: &Repo) -> Result<()> {
     let mut f = output.create_file(format!("{archive_name}.{}", ty.extension()))?;
 
     f.write_all(&contents)
-        .with_context(|| anyhow!("Writing contents to {}", f.path().display()))?;
+        .with_context(|| anyhow!("Writing contents to {}", f.path().tilde()))?;
     Ok(())
 }
 

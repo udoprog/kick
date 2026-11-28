@@ -12,6 +12,7 @@ use crate::glob::Glob;
 use crate::model::Repo;
 use crate::octokit;
 use crate::release::ReleaseOpts;
+use crate::tilde::Tilde;
 
 #[derive(Default, Debug, Clone, Parser)]
 pub(super) struct Opts {
@@ -267,25 +268,25 @@ async fn run(
 
             let meta = tokio::fs::metadata(&m)
                 .await
-                .with_context(|| m.display().to_string())?;
+                .with_context(|| m.tilde().to_string())?;
 
             let f = File::open(&m)
                 .await
-                .with_context(|| m.display().to_string())?;
+                .with_context(|| m.tilde().to_string())?;
 
             if let Some(&asset_id) = existing.get(name) {
-                tracing::info!("Deleting existing asset {}", m.display());
+                tracing::info!("Deleting existing asset {}", m.tilde());
                 client
                     .delete_release_asset(path.owner, path.name, asset_id)
                     .await?;
             }
 
-            tracing::info!("Uploading new asset {}", m.display());
+            tracing::info!("Uploading new asset {}", m.tilde());
 
             client
                 .upload_release_asset(path.owner, path.name, release.id, name, f, meta.len())
                 .await
-                .with_context(|| anyhow!("Uploading asset {}", m.display()))?;
+                .with_context(|| anyhow!("Uploading asset {}", m.tilde()))?;
         }
     }
 

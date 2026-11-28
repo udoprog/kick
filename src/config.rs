@@ -30,6 +30,7 @@ use crate::process;
 use crate::shell::Shell;
 use crate::systemd;
 use crate::templates::{Template, Templating};
+use crate::tilde::Tilde;
 use crate::version_groups::VersionGroup;
 
 /// Default job name.
@@ -795,7 +796,7 @@ impl Replacement {
                 let content = match overlay.read(&output_path) {
                     Ok(Some(content)) => content,
                     Ok(None) => {
-                        tracing::warn!("{}: failed to read", output_path.display());
+                        tracing::warn!("{}: failed to read", output_path.tilde());
                         continue;
                     }
                     Err(e) => return Err(Error::from(e)).context(path),
@@ -1645,7 +1646,7 @@ pub(crate) fn describe_sources(sources: &[ConfigSource]) -> String {
         };
 
         let layer = if source.global { "global " } else { "" };
-        _ = writeln!(out, "config: {layer}{} ({state})", source.path.display());
+        _ = writeln!(out, "config: {layer}{} ({state})", source.path.tilde());
 
         for repo in &source.repos {
             let applied = if repo.ignored { "ignored" } else { "applied" };
@@ -1740,7 +1741,7 @@ impl<'a> Cx<'a> {
             global::relative_to(&base, &path)
         } else {
             RelativePathBuf::from_path(&path).map_err(|error| {
-                self.capture(format_args!("in `{key}`: {}: {error}", path.display()))
+                self.capture(format_args!("in `{key}`: {}: {error}", path.tilde()))
             })?
         };
 
@@ -1819,9 +1820,7 @@ impl<'a> Cx<'a> {
                 Ok(string) => Some(string),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                 Err(e) => {
-                    return Err(
-                        self.capture(format_args!("reading {}: {e}", global.path.display()))
-                    );
+                    return Err(self.capture(format_args!("reading {}: {e}", global.path.tilde())));
                 }
             },
             None => self
@@ -1858,7 +1857,7 @@ impl<'a> Cx<'a> {
         self.errors.borrow_mut().push(anyhow!(
             "{path}: {}: {error}",
             self.keys,
-            path = self.config_file().display()
+            path = self.config_file().tilde()
         ));
 
         ErrorMarker
@@ -1926,14 +1925,14 @@ impl<'a> Cx<'a> {
             match RelativePathBuf::from_path(&path) {
                 Ok(path) => self.paths.to_path(self.current.join(path)),
                 Err(error) => {
-                    return Err(self.capture(format_args!("{}: {error}", path.display())));
+                    return Err(self.capture(format_args!("{}: {error}", path.tilde())));
                 }
             }
         };
 
         match fs::read_to_string(&path) {
             Ok(template) => Ok((path, template)),
-            Err(err) => Err(self.capture(format_args!("reading {}: {}", path.display(), err))),
+            Err(err) => Err(self.capture(format_args!("reading {}: {}", path.tilde(), err))),
         }
     }
 
@@ -1973,12 +1972,12 @@ impl<'a> Cx<'a> {
         if path.has_root() || path.is_absolute() {
             return Err(self.capture(format_args!(
                 "path must be relative, but got {}",
-                path.display()
+                path.tilde()
             )));
         }
 
         RelativePathBuf::from_path(&path)
-            .map_err(|error| self.capture(format_args!("{}: {error}", path.display())))
+            .map_err(|error| self.capture(format_args!("{}: {error}", path.tilde())))
     }
 
     fn boolean(&self, value: toml::Value) -> Result<bool, ErrorMarker> {
@@ -3039,7 +3038,7 @@ pub(crate) fn validate_global_repo(global: &Global, table: toml::Table) -> Resul
     cx.global = Some(global.clone());
     let _ = cx.repo(toml::Value::Table(table));
 
-    let prefix = format!("{}: ", global.path.display());
+    let prefix = format!("{}: ", global.path.tilde());
 
     let errors = cx
         .errors

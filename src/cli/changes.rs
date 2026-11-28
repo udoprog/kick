@@ -2,6 +2,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::changes::ChangesFile;
 use crate::ctxt::Ctxt;
+use crate::tilde::Tilde;
 
 pub(crate) fn entry(cx: &Ctxt<'_>, changes: &ChangesFile) -> Result<()> {
     let Some(staged) = changes.load()? else {
@@ -27,13 +28,13 @@ pub(crate) fn entry(cx: &Ctxt<'_>, changes: &ChangesFile) -> Result<()> {
     if staged.verified && !unexpected.is_empty() {
         let files = unexpected
             .iter()
-            .map(|p| p.display().to_string())
+            .map(|p| p.tilde().to_string())
             .collect::<Vec<_>>()
             .join(", ");
 
         bail!(
             "{}: Changes were not staged against {files}, run `kick check` again",
-            changes.path.display()
+            changes.path.tilde()
         );
     }
 

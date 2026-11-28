@@ -19,6 +19,7 @@ use crate::packaging::{self, Mode, Packager};
 use crate::release::ReleaseOpts;
 
 use super::output::OutputOpts;
+use crate::tilde::Tilde;
 
 const DEFAULT_LICENSE: &str = "MIT OR Apache-2.0";
 
@@ -128,7 +129,7 @@ fn rpm(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
     let mut out = BufWriter::new(File::create(&output_path)?);
 
     pkg.write(&mut out)
-        .with_context(|| anyhow!("Writing rpm to {}", output_path.display()))?;
+        .with_context(|| anyhow!("Writing rpm to {}", output_path.tilde()))?;
 
     let mut out = out.into_inner()?;
     out.flush()?;

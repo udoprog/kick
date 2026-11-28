@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::tilde::Tilde;
 use relative_path::{RelativePath, RelativePathBuf};
 
 /// A git checkout nested strictly below a registered repo.
@@ -164,10 +165,10 @@ pub(crate) fn nested_checkout_message(
         "The current directory is inside git checkout `{checkout_dir}`, which is nested inside repo `{repo}` of kick's {kick_toml} at `{root}` but is not a git worktree of it.\n\
          \n\
          Run kick from the main checkout `{repo_dir}` instead, or pass `--all`, `-p`/`--path` or `--set` to select repos explicitly.",
-        checkout_dir = checkout_dir.display(),
+        checkout_dir = checkout_dir.tilde(),
         kick_toml = crate::KICK_TOML,
-        root = root.display(),
-        repo_dir = repo_dir.display(),
+        root = root.tilde(),
+        repo_dir = repo_dir.tilde(),
     )
 }
 
@@ -184,11 +185,11 @@ pub(crate) fn broken_worktree_message(
         "The current directory is inside git worktree `{checkout_dir}`, which is nested inside repo `{repo}` of kick's {kick_toml} at `{root}`, but its link is broken: its .git file points to gitdir `{gitdir}`, which does not exist. This usually happens when the repo was moved.\n\
          \n\
          To fix the link, run `git worktree repair {checkout_dir}` from the main checkout `{repo_dir}`. Otherwise run kick from the main checkout, or pass `--all`, `-p`/`--path` or `--set` to select repos explicitly.",
-        checkout_dir = checkout_dir.display(),
-        gitdir = gitdir.display(),
+        checkout_dir = checkout_dir.tilde(),
+        gitdir = gitdir.tilde(),
         kick_toml = crate::KICK_TOML,
-        root = root.display(),
-        repo_dir = repo_dir.display(),
+        root = root.tilde(),
+        repo_dir = repo_dir.tilde(),
     )
 }
 

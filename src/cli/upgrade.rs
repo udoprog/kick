@@ -12,6 +12,7 @@ use crate::ctxt::Ctxt;
 use crate::model::Repo;
 use crate::overlay::{self, Overlay};
 use crate::process::Command;
+use crate::tilde::Tilde;
 use crate::workspace::CARGO_TOML;
 
 const CARGO_LOCK: &str = "Cargo.lock";
@@ -119,17 +120,17 @@ fn run_staged(
         if overlay.is_pending(path) {
             bail!(
                 "{}: has unsaved changes, save them before upgrading",
-                path.display()
+                path.tilde()
             );
         }
 
         let seen = overlay
             .read(path)
-            .with_context(|| path.display().to_string())?;
+            .with_context(|| path.tilde().to_string())?;
         let original = read(path)?;
 
         if seen != original {
-            bail!("{}: changed while kick was running", path.display());
+            bail!("{}: changed while kick was running", path.tilde());
         }
 
         snapshot.files.push((path.clone(), original));
@@ -145,7 +146,7 @@ fn run_staged(
             Ok(current) if current == *original => {}
             Ok(Some(current)) => changed.push((index, current)),
             Ok(None) => {
-                tracing::warn!("{}: Removed by the upgrade, keeping it", path.display());
+                tracing::warn!("{}: Removed by the upgrade, keeping it", path.tilde());
             }
             Err(error) => {
                 read_error.get_or_insert(error);
@@ -175,7 +176,7 @@ impl Snapshot {
 
         for (path, original) in self.files.drain(..) {
             if let Err(error) = restore(&path, original.as_deref()) {
-                tracing::error!("{}: Failed to restore: {error:#}", path.display());
+                tracing::error!("{}: Failed to restore: {error:#}", path.tilde());
                 first.get_or_insert(error);
             }
         }
@@ -206,11 +207,11 @@ fn restore(path: &Path, original: Option<&[u8]>) -> Result<()> {
             Err(e) => Err(e.into()),
         },
     }
-    .with_context(|| path.display().to_string())
+    .with_context(|| path.tilde().to_string())
 }
 
 fn read(path: &Path) -> Result<Option<Vec<u8>>> {
-    overlay::read_original(path).with_context(|| path.display().to_string())
+    overlay::read_original(path).with_context(|| path.tilde().to_string())
 }
 
 #[cfg(test)]

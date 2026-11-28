@@ -21,6 +21,7 @@ use crate::rstr::RStr;
 use crate::workflows::Eval;
 
 use super::{ActionRunner, ActionRunners};
+use crate::tilde::Tilde;
 
 const GITHUB_BASE: &str = "https://github.com";
 const WORKDIR: &str = "workdir";
@@ -280,7 +281,7 @@ fn open_repo(repo_dir: &Path) -> Result<(gix::ThreadSafeRepository, bool)> {
 
     if !git_dir.is_dir() {
         fs::create_dir_all(&git_dir)
-            .with_context(|| anyhow!("Failed to create repo directory: {}", git_dir.display()))?;
+            .with_context(|| anyhow!("Failed to create repo directory: {}", git_dir.tilde()))?;
     }
 
     let _lock = lock_repo(repo_dir)?;
@@ -303,7 +304,7 @@ fn lock_repo(repo_dir: &Path) -> Result<Option<File>> {
         .truncate(false)
         .write(true)
         .open(&path)
-        .with_context(|| anyhow!("Failed to open lock file: {}", path.display()))?;
+        .with_context(|| anyhow!("Failed to open lock file: {}", path.tilde()))?;
 
     match file.lock() {
         Ok(()) => Ok(Some(file)),
@@ -311,7 +312,7 @@ fn lock_repo(repo_dir: &Path) -> Result<Option<File>> {
             tracing::warn!(?path, "File locking is not supported");
             Ok(None)
         }
-        Err(error) => Err(error).with_context(|| anyhow!("Failed to lock: {}", path.display())),
+        Err(error) => Err(error).with_context(|| anyhow!("Failed to lock: {}", path.tilde())),
     }
 }
 
@@ -482,7 +483,7 @@ fn load_action(
         tracing::debug!(?remote_name, ?id, ?kind, "Found action");
 
         fs::create_dir_all(&work_dir)
-            .with_context(|| anyhow!("Failed to create work directory: {}", work_dir.display()))?;
+            .with_context(|| anyhow!("Failed to create work directory: {}", work_dir.tilde()))?;
 
         let meta = match load_meta(&meta_path)? {
             Some(meta) => KickMeta {
@@ -503,7 +504,7 @@ fn load_action(
     // Try to read out remaining versions from the workdir cache.
     if found.is_none() {
         let Some(meta) = load_meta(&meta_path)? else {
-            bail!("Could not find meta: {}", meta_path.display());
+            bail!("Could not find meta: {}", meta_path.tilde());
         };
 
         // Load an action runner directly out of a repository without checking it out.
@@ -550,13 +551,13 @@ fn load_action(
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => {
                 return Err(e).with_context(|| {
-                    anyhow!("Failed to clear work directory: {}", work_dir.display())
+                    anyhow!("Failed to clear work directory: {}", work_dir.tilde())
                 });
             }
         }
 
         fs::create_dir_all(&work_dir)
-            .with_context(|| anyhow!("Failed to create work directory: {}", work_dir.display()))?;
+            .with_context(|| anyhow!("Failed to create work directory: {}", work_dir.tilde()))?;
     }
 
     let action = action.load(kind, &work_dir, export)?;
@@ -592,11 +593,11 @@ fn load_meta(path: &Path) -> Result<Option<KickMeta>> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).context(path.display().to_string()),
+        Err(e) => return Err(e).context(path.tilde().to_string()),
     };
 
     let value: serde_json::Value = serde_json::from_slice(&bytes)
-        .with_context(|| anyhow!("{}: Failed to parse JSON", path.display()))?;
+        .with_context(|| anyhow!("{}: Failed to parse JSON", path.tilde()))?;
 
     let Some(version) = value.get("version").and_then(|version| version.as_str()) else {
         _ = fs::remove_file(path);
@@ -622,10 +623,10 @@ fn load_meta(path: &Path) -> Result<Option<KickMeta>> {
 
 fn write_meta(path: &Path, value: KickMetaRef<'_>) -> Result<()> {
     let w = File::create(path)
-        .with_context(|| anyhow!("{}: Failed to create kick meta", path.display()))?;
+        .with_context(|| anyhow!("{}: Failed to create kick meta", path.tilde()))?;
 
     serde_json::to_writer_pretty(w, &value)
-        .with_context(|| anyhow!("{}: Failed to write kick meta", path.display()))?;
+        .with_context(|| anyhow!("{}: Failed to write kick meta", path.tilde()))?;
 
     Ok(())
 }

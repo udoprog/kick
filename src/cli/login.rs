@@ -7,6 +7,7 @@ use clap::Parser;
 use crate::GITHUB_TOKEN;
 use crate::ctxt::Ctxt;
 use crate::env::GithubTokenSource;
+use crate::tilde::Tilde;
 
 const URL: &str = "https://github.com/settings/personal-access-tokens";
 
@@ -36,7 +37,7 @@ pub(crate) fn entry(cx: &mut Ctxt<'_>, _: &Opts) -> Result<()> {
                     writeln!(out, "Found github token from command line argument")?;
                 }
                 GithubTokenSource::Path(path) => {
-                    writeln!(out, "Found github token from path: {}", path.display())?;
+                    writeln!(out, "Found github token from path: {}", path.tilde())?;
                 }
             }
         }
@@ -56,7 +57,7 @@ pub(crate) fn entry(cx: &mut Ctxt<'_>, _: &Opts) -> Result<()> {
 
     let line = line.trim();
 
-    fs::create_dir_all(config).with_context(|| config.display().to_string())?;
+    fs::create_dir_all(config).with_context(|| config.tilde().to_string())?;
 
     let github_token = config.join(GITHUB_TOKEN);
 
@@ -68,8 +69,8 @@ pub(crate) fn entry(cx: &mut Ctxt<'_>, _: &Opts) -> Result<()> {
         f.write_all(line.as_bytes())?;
         Ok::<_, anyhow::Error>(())
     })()
-    .with_context(|| github_token.display().to_string())?;
+    .with_context(|| github_token.tilde().to_string())?;
 
-    writeln!(out, "Wrote {}", github_token.display())?;
+    writeln!(out, "Wrote {}", github_token.tilde())?;
     Ok(())
 }

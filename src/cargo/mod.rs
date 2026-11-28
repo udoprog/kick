@@ -28,6 +28,7 @@ use relative_path::{RelativePath, RelativePathBuf};
 use toml_edit::{DocumentMut, Item, Table, TableLike};
 
 use crate::ctxt::Ctxt;
+use crate::tilde::Tilde;
 use crate::workspace::Crates;
 
 /// The "workspace" field.
@@ -76,7 +77,7 @@ impl ManifestBinary {
                 let entries = match fs::read_dir(&dir) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                     Err(e) => {
-                        return Err(e).with_context(|| dir.display().to_string());
+                        return Err(e).with_context(|| dir.tilde().to_string());
                     }
                     Ok(entries) => Some(entries),
                 };
@@ -84,7 +85,7 @@ impl ManifestBinary {
                 let mut paths = Vec::new();
 
                 for entry in entries.into_iter().flatten() {
-                    let entry = entry.with_context(|| anyhow!("listing: {}", dir.display()))?;
+                    let entry = entry.with_context(|| anyhow!("listing: {}", dir.tilde()))?;
                     paths.push(entry.path());
                 }
 

@@ -8,6 +8,7 @@ use clap::Parser;
 use crate::Repo;
 use crate::cli::WithRepos;
 use crate::ctxt::Ctxt;
+use crate::tilde::Tilde;
 
 const DIRS: &[(&str, Kind)] = &[(".git", Kind::Git)];
 
@@ -63,8 +64,8 @@ fn sync(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
 
         if let Some(kind) = opts.init {
             if !path.is_dir() {
-                tracing::info!("creating directory at {}", path.display());
-                fs::create_dir_all(&path).with_context(|| path.display().to_string())?;
+                tracing::info!("creating directory at {}", path.tilde());
+                fs::create_dir_all(&path).with_context(|| path.tilde().to_string())?;
             }
 
             match kind {
@@ -86,7 +87,7 @@ fn sync(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
                         git.remote_set_push_url(&path, "origin", push_url)?;
                     }
 
-                    tracing::info!("initialized git repository at {}", path.display());
+                    tracing::info!("initialized git repository at {}", path.tilde());
                     return Ok(());
                 }
             }

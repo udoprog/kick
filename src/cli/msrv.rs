@@ -15,6 +15,7 @@ use crate::ctxt::Ctxt;
 use crate::model::Repo;
 use crate::process::Command;
 use crate::restore::Restore;
+use crate::tilde::Tilde;
 use crate::utils::move_paths;
 
 /// Oldest version where rust-version was introduced.
@@ -162,7 +163,7 @@ fn msrv(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
             let mut save = false;
 
             if !opts.no_remove_dev_dependencies {
-                tracing::debug!("{}: Removing dev-dependencies", manifest_path.display());
+                tracing::debug!("{}: Removing dev-dependencies", manifest_path.tilde());
                 save |= manifest.remove_all(cargo::DEV_DEPENDENCIES);
             }
 
@@ -170,7 +171,7 @@ fn msrv(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
                 if !package.is_publish() && version < NO_PUBLISH_VERSION_OMIT {
                     tracing::debug!(
                         "{}: Setting version = \"0.0.0\" (since publish = false and rust-version=\"{version}\" is less than {NO_PUBLISH_VERSION_OMIT})",
-                        manifest_path.display()
+                        manifest_path.tilde()
                     );
                     save |= package.set_version("0.0.0");
                 }
@@ -178,13 +179,13 @@ fn msrv(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
                 if version < RUST_VERSION_SUPPORTED {
                     tracing::debug!(
                         "{}: Removing rust-version (since rust-version=\"{version}\" is less than {RUST_VERSION_SUPPORTED})",
-                        manifest_path.display()
+                        manifest_path.tilde()
                     );
                     save |= package.remove_rust_version();
                 } else {
                     tracing::debug!(
                         "{}: Setting rust-version=\"{version}\"",
-                        manifest_path.display()
+                        manifest_path.tilde()
                     );
                     save |= package.set_rust_version(&version);
                 }
@@ -287,10 +288,10 @@ fn replace_temporarily(
 
     if let Err(error) = fs::write(path, &content) {
         if let Err(e) = move_paths(original, path) {
-            tracing::error!("Failed to restore {}: {e:#}", path.display());
+            tracing::error!("Failed to restore {}: {e:#}", path.tilde());
         }
 
-        return Err(error).with_context(|| path.display().to_string());
+        return Err(error).with_context(|| path.tilde().to_string());
     }
 
     restore.insert_written(original, path, content);
@@ -301,8 +302,8 @@ fn check_leftover(path: &Path, original: &Path) -> Result<()> {
     if original.exists() {
         bail!(
             "{}: Found what might be the original of {} kept by an interrupted kick msrv. Move it back, or remove it if it is stale, before running again",
-            original.display(),
-            path.display()
+            original.tilde(),
+            path.tilde()
         );
     }
 

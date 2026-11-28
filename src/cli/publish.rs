@@ -17,6 +17,7 @@ use crate::ctxt::{Ctxt, Paths};
 use crate::model::Repo;
 use crate::process::Command;
 use crate::restore::restore_written;
+use crate::tilde::Tilde;
 use crate::workspace::{CARGO_TOML, Crates};
 
 /// Directory, relative to the package being published, where the original
@@ -515,8 +516,8 @@ pub(crate) fn check_leftover_backup(dir: &Path) -> Result<()> {
         if path.exists() {
             bail!(
                 "{}: Found the original manifest of an interrupted publish, so {} might be modified. Move it back over {CARGO_TOML}, or remove it if it is stale, before publishing again",
-                path.display(),
-                dir.join(CARGO_TOML).display(),
+                path.tilde(),
+                dir.join(CARGO_TOML).tilde(),
             );
         }
     }
@@ -564,7 +565,7 @@ impl ManifestBackup {
 
             if !current.is_dir() {
                 fs::create_dir(&current)
-                    .with_context(|| anyhow!("Creating {}", current.display()))?;
+                    .with_context(|| anyhow!("Creating {}", current.tilde()))?;
                 this.created.push(current.clone());
             }
         }
@@ -572,15 +573,15 @@ impl ManifestBackup {
         fs::copy(&this.manifest, &this.backup).with_context(|| {
             anyhow!(
                 "Copying {} to {}",
-                this.manifest.display(),
-                this.backup.display()
+                this.manifest.tilde(),
+                this.backup.tilde()
             )
         })?;
 
         this.armed = true;
 
         fs::write(&this.manifest, &this.written)
-            .with_context(|| anyhow!("Writing {}", this.manifest.display()))?;
+            .with_context(|| anyhow!("Writing {}", this.manifest.tilde()))?;
 
         Ok(this)
     }
@@ -608,8 +609,8 @@ impl Drop for ManifestBackup {
         if let Err(error) = self.restore() {
             tracing::error!(
                 "Failed to restore {} from {}: {error:#}",
-                self.manifest.display(),
-                self.backup.display()
+                self.manifest.tilde(),
+                self.backup.tilde()
             );
         }
     }

@@ -20,6 +20,7 @@ use crate::ctxt::Paths;
 use crate::global::{Global, USER_D};
 use crate::model::{Repo, RepoSource};
 use crate::systemd::{self, Directives, UnitKind};
+use crate::tilde::Tilde;
 use crate::{Exclusion, GITHUB_TOKEN, KICK_TOML, RepoOptions};
 
 #[derive(Default, Debug, Parser)]
@@ -998,7 +999,7 @@ fn normalize(path: &Path) -> PathBuf {
 }
 
 fn write_text(o: &mut impl Write, r: &Report) -> io::Result<()> {
-    writeln!(o, "Root: {}", r.root.display())?;
+    writeln!(o, "Root: {}", r.root.tilde())?;
 
     if let Some(current) = &r.current {
         let current = if current.is_empty() { "." } else { current };
@@ -1006,7 +1007,7 @@ fn write_text(o: &mut impl Write, r: &Report) -> io::Result<()> {
     }
 
     match &r.worktree {
-        Some(w) => writeln!(o, "Worktree: repo {} uses {}", w.repo, w.path.display())?,
+        Some(w) => writeln!(o, "Worktree: repo {} uses {}", w.repo, w.path.tilde())?,
         None => writeln!(o, "Worktree: none")?,
     }
 
@@ -1017,7 +1018,7 @@ fn write_text(o: &mut impl Write, r: &Report) -> io::Result<()> {
         let n = index + 1;
 
         match &source.path {
-            Some(path) => writeln!(o, "  {n}. {} ({})", path.display(), source.state)?,
+            Some(path) => writeln!(o, "  {n}. {} ({})", path.tilde(), source.state)?,
             None => writeln!(o, "  {n}. {} ({})", source.name, source.state)?,
         }
 
@@ -1061,14 +1062,14 @@ fn write_text(o: &mut impl Write, r: &Report) -> io::Result<()> {
         Some(dir) => writeln!(
             o,
             "User configuration: {} (`{KICK_TOML}`, `{USER_D}/**/*.toml` and `{GITHUB_TOKEN}`)",
-            dir.display()
+            dir.tilde()
         )?,
         None => writeln!(o, "User configuration: no directory")?,
     }
 
     for file in &r.user_config.files {
         let state = if file.exists { "present" } else { "absent" };
-        writeln!(o, "  {} ({state})", file.path.display())?;
+        writeln!(o, "  {} ({state})", file.path.tilde())?;
     }
 
     if !r.errors.is_empty() {
@@ -1135,7 +1136,7 @@ fn write_text(o: &mut impl Write, r: &Report) -> io::Result<()> {
         ("config", _) => format!("from [repo] sections in {KICK_TOML}"),
         ("global", Some(global)) => format!(
             "outside of a project, so from [repo] sections in the global {} and {USER_D}/",
-            global.display()
+            global.tilde()
         ),
         _ => String::from("no [repo] sections, so the git checkout at the root"),
     };
@@ -1329,7 +1330,7 @@ fn write_section(o: &mut impl Write, name: &str, s: &SectionReport) -> io::Resul
             "    file: {} -> {} ({})",
             file.source,
             file.dest,
-            file.resolved.display()
+            file.resolved.tilde()
         )?;
 
         if let Some(mode) = &file.mode {
@@ -1350,7 +1351,7 @@ fn write_section(o: &mut impl Write, name: &str, s: &SectionReport) -> io::Resul
     match &s.systemd {
         Some(systemd) => {
             let template = match &systemd.template {
-                Some(path) => path.display().to_string(),
+                Some(path) => path.tilde().to_string(),
                 None => String::from("built-in template"),
             };
 
@@ -1368,7 +1369,7 @@ fn write_section(o: &mut impl Write, name: &str, s: &SectionReport) -> io::Resul
 
             if let Some(socket) = &systemd.socket {
                 let template = match &socket.template {
-                    Some(path) => path.display().to_string(),
+                    Some(path) => path.tilde().to_string(),
                     None => String::from("built-in template"),
                 };
 
@@ -1383,7 +1384,7 @@ fn write_section(o: &mut impl Write, name: &str, s: &SectionReport) -> io::Resul
 
             if let Some(sysusers) = &systemd.sysusers {
                 let file = match &sysusers.file {
-                    Some(path) => path.display().to_string(),
+                    Some(path) => path.tilde().to_string(),
                     None => String::from("generated"),
                 };
 

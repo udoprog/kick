@@ -9,6 +9,7 @@ use chrono::{DateTime, Local, NaiveDateTime};
 use relative_path::{RelativePath, RelativePathBuf};
 
 use crate::model::Repo;
+use crate::tilde::Tilde;
 
 /// Date format for temporary set snapshots.
 const DATE_FORMAT: &str = "%y%m%d%H%M%S";
@@ -141,11 +142,11 @@ impl RepoSets {
         let dir = match fs::read_dir(&self.persistent_dir) {
             Ok(dir) => dir,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e).context(self.persistent_dir.display().to_string()),
+            Err(e) => return Err(e).context(self.persistent_dir.tilde().to_string()),
         };
 
         for e in dir {
-            let e = e.with_context(|| anyhow!("{}", self.persistent_dir.display()))?;
+            let e = e.with_context(|| anyhow!("{}", self.persistent_dir.tilde()))?;
             let path = e.path();
 
             if !e.file_type().is_ok_and(|ft| ft.is_file()) {
@@ -170,11 +171,11 @@ impl RepoSets {
         let dir = match fs::read_dir(&self.temporary_dir) {
             Ok(dir) => dir,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e).context(self.temporary_dir.display().to_string()),
+            Err(e) => return Err(e).context(self.temporary_dir.tilde().to_string()),
         };
 
         for e in dir {
-            let e = e.with_context(|| anyhow!("{}", self.temporary_dir.display()))?;
+            let e = e.with_context(|| anyhow!("{}", self.temporary_dir.tilde()))?;
             let path = e.path();
 
             if !e.file_type().is_ok_and(|ft| ft.is_file()) {
@@ -425,7 +426,7 @@ impl RepoSets {
         }
 
         fs::rename(&old_path, &new_path)
-            .with_context(|| anyhow!("{} -> {}", old_path.display(), new_path.display()))?;
+            .with_context(|| anyhow!("{} -> {}", old_path.tilde(), new_path.tilde()))?;
         self.persistent.remove(old);
         self.persistent.insert(new.to_owned(), new_path.clone());
         Ok(new_path)
@@ -438,7 +439,7 @@ impl RepoSets {
 
         if !self.persistent_dir.is_dir() {
             fs::create_dir_all(&self.persistent_dir)
-                .with_context(|| anyhow!("{}", self.persistent_dir.display()))?;
+                .with_context(|| anyhow!("{}", self.persistent_dir.tilde()))?;
         }
 
         Ok(self.persistent_dir.join(name))
@@ -493,15 +494,15 @@ impl RepoSets {
             for path in paths {
                 if !self.temporary_dir.is_dir() {
                     fs::create_dir_all(&self.temporary_dir)
-                        .with_context(|| anyhow!("{}", self.temporary_dir.display()))?;
+                        .with_context(|| anyhow!("{}", self.temporary_dir.tilde()))?;
                 }
 
                 let f = match File::create(&path) {
                     Ok(file) => file,
-                    Err(e) => return Err(e).context(anyhow!("{}", path.display())),
+                    Err(e) => return Err(e).context(anyhow!("{}", path.tilde())),
                 };
 
-                write_set(&set, &hint, now, f).context(anyhow!("{}", path.display()))?;
+                write_set(&set, &hint, now, f).context(anyhow!("{}", path.tilde()))?;
             }
         }
 
@@ -516,7 +517,7 @@ impl RepoSets {
                     .temporary_dir
                     .join(format!("{id}-{}", date.format(DATE_FORMAT)));
                 tracing::trace!(
-                    path = path.display().to_string(),
+                    path = path.tilde().to_string(),
                     "Removing old temporary set"
                 );
                 let _ = fs::remove_file(&path);
@@ -546,14 +547,14 @@ fn load_file(path: &Path) -> Result<Option<RepoSet>> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).context(path.display().to_string()),
+        Err(e) => return Err(e).context(path.tilde().to_string()),
     };
 
     let mut set = RepoSet::default();
     let reader = BufReader::new(file);
 
     for (n, line) in reader.lines().enumerate() {
-        let line = line.with_context(|| path.display().to_string())?;
+        let line = line.with_context(|| path.tilde().to_string())?;
         set.raw.push(line.clone());
 
         let trimmed = line.trim();
@@ -572,16 +573,16 @@ fn load_file(path: &Path) -> Result<Option<RepoSet>> {
 
 fn write_lines(dir: &Path, path: &Path, lines: &[String]) -> Result<()> {
     if !dir.is_dir() {
-        fs::create_dir_all(dir).with_context(|| anyhow!("{}", dir.display()))?;
+        fs::create_dir_all(dir).with_context(|| anyhow!("{}", dir.tilde()))?;
     }
 
-    let mut f = File::create(path).with_context(|| anyhow!("{}", path.display()))?;
+    let mut f = File::create(path).with_context(|| anyhow!("{}", path.tilde()))?;
 
     for line in lines {
-        writeln!(f, "{line}").with_context(|| anyhow!("{}", path.display()))?;
+        writeln!(f, "{line}").with_context(|| anyhow!("{}", path.tilde()))?;
     }
 
-    f.flush().with_context(|| anyhow!("{}", path.display()))?;
+    f.flush().with_context(|| anyhow!("{}", path.tilde()))?;
     Ok(())
 }
 
@@ -589,7 +590,7 @@ fn remove_if_exists(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).context(path.display().to_string()),
+        Err(e) => Err(e).context(path.tilde().to_string()),
     }
 }
 

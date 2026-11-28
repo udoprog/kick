@@ -15,6 +15,7 @@ use crate::config::PackageFile;
 use crate::ctxt::Ctxt;
 use crate::glob::Glob;
 use crate::model::Repo;
+use crate::tilde::Tilde;
 
 /// Filesystem mode for regular files.
 const REGULAR_FILE: u16 = 0o100000;
@@ -67,16 +68,16 @@ pub(crate) fn install_files(
                     let path = cx.to_path(b);
 
                     if !path.is_file() {
-                        tracing::error!("Binary not found: {}", path.display());
+                        tracing::error!("Binary not found: {}", path.tilde());
                         errors += 1;
                         continue;
                     }
 
-                    tracing::info!("Adding binary `{name}`: {}", path.display());
+                    tracing::info!("Adding binary `{name}`: {}", path.tilde());
 
                     packager
                         .add_binary(&name, &path)
-                        .with_context(|| path.display().to_string())?;
+                        .with_context(|| path.tilde().to_string())?;
                 }
             }
         }
@@ -99,10 +100,10 @@ pub(crate) fn install_files(
             let path = cx.to_path(repo.path().join(&relative));
             let dest = dest.join(file_name);
 
-            tracing::info!("Adding regular file {} to {dest}", path.display());
+            tracing::info!("Adding regular file {} to {dest}", path.tilde());
             packager
                 .add_file(file, &path, &dest)
-                .with_context(|| path.display().to_string())?;
+                .with_context(|| path.tilde().to_string())?;
         }
     }
 
@@ -181,7 +182,7 @@ fn infer_mode_from_meta(_: &Metadata, path: &Path) -> Result<(Mode, bool)> {
 
 /// Infer mode from path.
 pub(crate) fn infer(path: &Path) -> Result<Infer> {
-    infer_mode_inner(path).with_context(|| path.display().to_string())
+    infer_mode_inner(path).with_context(|| path.tilde().to_string())
 }
 
 fn infer_mode_inner(path: &Path) -> Result<Infer> {

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use crate::tilde::Tilde;
 use crate::utils::move_paths;
 
 struct Entry {
@@ -57,7 +58,7 @@ impl Restore {
             };
 
             if let Err(error) = result {
-                tracing::error!("Failed to restore {}: {error:#}", e.to.display());
+                tracing::error!("Failed to restore {}: {error:#}", e.to.tilde());
                 first.get_or_insert(error);
             }
         }
@@ -87,13 +88,13 @@ pub(crate) fn restore_written(kept: &Path, path: &Path, written: &[u8]) -> Resul
         Ok(current) if current != written => {
             bail!(
                 "{}: changed while kick had temporarily modified it, so it was kept as it is; its original content is in {}",
-                path.display(),
-                kept.display()
+                path.tilde(),
+                kept.tilde()
             );
         }
         Ok(..) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).context(path.display().to_string()),
+        Err(e) => return Err(e).context(path.tilde().to_string()),
     }
 
     move_paths(kept, path)

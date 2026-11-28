@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::process::Command;
+use crate::tilde::Tilde;
 
 pub(crate) struct Wix {
     candle_bin: PathBuf,
@@ -31,19 +32,19 @@ impl Wix {
         ensure!(
             wix_path.is_dir(),
             "Missing: {} (from WIX environment)",
-            wix_path.display()
+            wix_path.tilde()
         );
 
         ensure!(
             candle_bin.is_file(),
             "Missing: {} (from WIX environment)",
-            candle_bin.display()
+            candle_bin.tilde()
         );
 
         ensure!(
             light_bin.is_file(),
             "Missing: {} (from WIX environment)",
-            light_bin.display()
+            light_bin.tilde()
         );
 
         Ok(Self {
@@ -71,12 +72,12 @@ impl Wix {
             && !parent.is_dir()
         {
             fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create: {}", parent.display()))?;
+                .with_context(|| format!("Failed to create: {}", parent.tilde()))?;
         }
 
         if target_wixobj.is_file() {
             fs::remove_file(target_wixobj)
-                .with_context(|| format!("Failed to remove: {}", target_wixobj.display()))?;
+                .with_context(|| format!("Failed to remove: {}", target_wixobj.tilde()))?;
         }
 
         let (win64, platform, program_files_folder) = match consts::ARCH {
@@ -101,7 +102,7 @@ impl Wix {
             .arg(source)
             .status()?;
 
-        ensure!(status.success(), "Failed to build: {}", source.display());
+        ensure!(status.success(), "Failed to build: {}", source.tilde());
         Ok(())
     }
 
@@ -114,7 +115,7 @@ impl Wix {
         let target_wixobj = target_wixobj.as_ref();
 
         if !target_wixobj.is_file() {
-            bail!("Missing: {}", target_wixobj.display());
+            bail!("Missing: {}", target_wixobj.tilde());
         }
 
         let installer_path = installer_path.as_ref();
@@ -123,12 +124,12 @@ impl Wix {
             && !parent.is_dir()
         {
             fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create: {}", parent.display()))?;
+                .with_context(|| format!("Failed to create: {}", parent.tilde()))?;
         }
 
         if installer_path.is_file() {
             fs::remove_file(installer_path)
-                .with_context(|| format!("Failed to remove: {}", installer_path.display()))?;
+                .with_context(|| format!("Failed to remove: {}", installer_path.tilde()))?;
         }
 
         let mut command = Command::new(&self.light_bin);
@@ -146,7 +147,7 @@ impl Wix {
         ensure!(
             status.success(),
             "Failed to link: {}",
-            installer_path.display()
+            installer_path.tilde()
         );
 
         Ok(())

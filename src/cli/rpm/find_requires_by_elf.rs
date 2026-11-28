@@ -11,6 +11,7 @@ use elf::endian::AnyEndian;
 use elf::file::Class;
 
 use crate::process::Command;
+use crate::tilde::Tilde;
 
 pub(crate) fn find(exe: impl AsRef<Path>) -> Result<Vec<String>> {
     let exe = exe.as_ref();
@@ -34,7 +35,7 @@ where
     P: AsRef<Path>,
 {
     let path = path.as_ref();
-    let f = File::open(path).with_context(|| path.display().to_string())?;
+    let f = File::open(path).with_context(|| path.tilde().to_string())?;
     let stream = ElfStream::<AnyEndian, _>::open_stream(f).context("Open ELF stream")?;
     let headers = stream.section_headers();
 

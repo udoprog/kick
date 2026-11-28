@@ -15,6 +15,7 @@ use nondestructive::yaml;
 use relative_path::{RelativePath, RelativePathBuf};
 
 use crate::commands::StringObjectId;
+use crate::tilde::Tilde;
 use crate::workflows::{self, Eval, Step};
 
 /// Configuration of an action.
@@ -300,7 +301,7 @@ fn export_tree(
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => {
                 return Err(e)
-                    .with_context(|| anyhow!("Failed to create directory: {}", path.display()));
+                    .with_context(|| anyhow!("Failed to create directory: {}", path.tilde()));
             }
         }
     }
@@ -310,10 +311,10 @@ fn export_tree(
         let object = id.object()?;
 
         let mut f = File::create(&path)
-            .with_context(|| anyhow!("Failed to create file: {}", path.display()))?;
+            .with_context(|| anyhow!("Failed to create file: {}", path.tilde()))?;
 
         f.write_all(&object.data[..])
-            .with_context(|| anyhow!("Failed to write file: {}", path.display()))?;
+            .with_context(|| anyhow!("Failed to write file: {}", path.tilde()))?;
 
         #[cfg(unix)]
         {
@@ -323,9 +324,8 @@ fn export_tree(
             let mut perm = meta.permissions();
             perm.set_mode(mode.value() as u32);
 
-            f.set_permissions(perm).with_context(|| {
-                anyhow!("Failed to set permissions on file: {}", path.display())
-            })?;
+            f.set_permissions(perm)
+                .with_context(|| anyhow!("Failed to set permissions on file: {}", path.tilde()))?;
         }
 
         #[cfg(not(unix))]

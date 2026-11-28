@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use crate::SharedOptions;
 use crate::ctxt::Ctxt;
 use crate::octokit::Asset;
+use crate::tilde::Tilde;
 
 pub(crate) async fn entry(cx: &mut Ctxt<'_>, _: &SharedOptions) -> Result<()> {
     let current = crate::VERSION;
@@ -35,7 +36,7 @@ pub(crate) async fn entry(cx: &mut Ctxt<'_>, _: &SharedOptions) -> Result<()> {
 
     let work = dir.join(format!(".kick-update{}", std::process::id()));
     _ = fs::remove_dir_all(&work);
-    fs::create_dir_all(&work).with_context(|| work.display().to_string())?;
+    fs::create_dir_all(&work).with_context(|| work.tilde().to_string())?;
 
     println!("Downloading {}", asset.name);
 
@@ -45,7 +46,7 @@ pub(crate) async fn entry(cx: &mut Ctxt<'_>, _: &SharedOptions) -> Result<()> {
             .await
             .with_context(|| asset.browser_download_url.clone())?;
         let archive = work.join(&asset.name);
-        fs::write(&archive, &bytes).with_context(|| archive.display().to_string())?;
+        fs::write(&archive, &bytes).with_context(|| archive.tilde().to_string())?;
         let new = work.join(format!("kick{EXE_SUFFIX}"));
         extract_binary(&archive, &new)?;
         replace(&new, &exe)
@@ -100,16 +101,16 @@ fn select_asset<'a>(assets: &'a [Asset], arch: &str, os: &str) -> Result<&'a Ass
 
 fn extract_binary(archive: &Path, to: &Path) -> Result<()> {
     let name = format!("kick{EXE_SUFFIX}");
-    let context = || archive.display().to_string();
+    let context = || archive.tilde().to_string();
     let file = File::open(archive).with_context(context)?;
 
-    let out = || File::create(to).with_context(|| to.display().to_string());
+    let out = || File::create(to).with_context(|| to.tilde().to_string());
 
     if archive.extension().is_some_and(|e| e == "zip") {
         let mut zip = zip::ZipArchive::new(io::BufReader::new(file)).with_context(context)?;
         let mut entry = zip
             .by_name(&name)
-            .with_context(|| format!("{}: {name}", archive.display()))?;
+            .with_context(|| format!("{}: {name}", archive.tilde()))?;
         io::copy(&mut entry, &mut out()?).with_context(context)?;
         return Ok(());
     }
@@ -126,7 +127,7 @@ fn extract_binary(archive: &Path, to: &Path) -> Result<()> {
         }
     }
 
-    bail!("{}: No {name} in the archive", archive.display())
+    bail!("{}: No {name} in the archive", archive.tilde())
 }
 
 /// Renames `new` over `exe`. On Windows the running exe is first moved aside
@@ -136,10 +137,10 @@ fn replace(new: &Path, exe: &Path) -> Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(new, fs::Permissions::from_mode(0o755))
-            .with_context(|| new.display().to_string())?;
+            .with_context(|| new.tilde().to_string())?;
     }
 
-    let context = || format!("Replacing {}", exe.display());
+    let context = || format!("Replacing {}", exe.tilde());
 
     if cfg!(windows) {
         let old: PathBuf = exe.with_file_name("kick.old.exe");

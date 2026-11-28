@@ -18,6 +18,7 @@ use crate::packaging::{self, Mode, Packager};
 use crate::release::ReleaseOpts;
 
 use super::output::OutputOpts;
+use crate::tilde::Tilde;
 
 #[derive(Default, Debug, Parser)]
 pub(crate) struct Opts {
@@ -78,7 +79,7 @@ fn deb(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
     let mut f = output.create_file(format_args!("{name}-{debian_version}-{arch}.deb"))?;
     builder
         .write_to(&mut f)
-        .with_context(|| anyhow!("Writing deb to {}", f.path().display()))?;
+        .with_context(|| anyhow!("Writing deb to {}", f.path().tilde()))?;
     Ok(())
 }
 

@@ -12,6 +12,7 @@ use reqwest::Url;
 
 use crate::env::SecretString;
 use crate::process::{Command, OsArg};
+use crate::tilde::Tilde;
 
 /// The outcome of a merge operation.
 pub(crate) struct MergeOutcome {
@@ -250,7 +251,7 @@ impl Git {
         let Some(Upstream { local, remote }) = self.upstream(dir)? else {
             tracing::debug!(
                 "{}: No upstream branch to compare against, not outdated",
-                absolute(dir).display()
+                absolute(dir).tilde()
             );
             return Ok(false);
         };
@@ -401,7 +402,7 @@ impl Git {
         let Some(url) = self.remote_url(dir, remote)? else {
             bail!(
                 "Repository at {} has no `{remote}` remote; kick uses it to identify the project. Add one with `git remote add {remote} <url>`",
-                absolute(dir).display()
+                absolute(dir).tilde()
             );
         };
 
@@ -539,7 +540,7 @@ fn running(dir: &Path, args: &[&str]) -> String {
     format!(
         "Running `git {}` in {}",
         args.join(" "),
-        absolute(dir).display()
+        absolute(dir).tilde()
     )
 }
 

@@ -5,6 +5,7 @@ use relative_path::RelativePathBuf;
 use crate::RepoOptions;
 use crate::ctxt::Ctxt;
 use crate::repo_sets::{SetKind, validate_name};
+use crate::tilde::Tilde;
 
 #[derive(Debug, Parser)]
 pub(crate) struct Opts {
@@ -151,7 +152,7 @@ pub(crate) fn entry(cx: &mut Ctxt<'_>, opts: &Opts) -> Result<()> {
             let count = plural(repos.len(), "repo", "repos");
             println!(
                 "Created persistent set `{name}` with {count} ({})",
-                path.display()
+                path.tilde()
             );
         }
         Action::Add { name, create, .. } => {
@@ -160,7 +161,7 @@ pub(crate) fn entry(cx: &mut Ctxt<'_>, opts: &Opts) -> Result<()> {
             let count = plural(added, "repo", "repos");
             println!(
                 "Added {count} to persistent set `{name}` ({})",
-                path.display()
+                path.tilde()
             );
         }
         Action::Remove { name, .. } => {
@@ -169,7 +170,7 @@ pub(crate) fn entry(cx: &mut Ctxt<'_>, opts: &Opts) -> Result<()> {
             let count = plural(removed, "repo", "repos");
             println!(
                 "Removed {count} from persistent set `{name}` ({})",
-                path.display()
+                path.tilde()
             );
         }
         Action::Delete { name } => {
@@ -180,7 +181,7 @@ pub(crate) fn entry(cx: &mut Ctxt<'_>, opts: &Opts) -> Result<()> {
             let path = cx.sets.rename_persistent(old, new)?;
             println!(
                 "Renamed persistent set `{old}` to `{new}` ({})",
-                path.display()
+                path.tilde()
             );
         }
         Action::Edit { name } => {

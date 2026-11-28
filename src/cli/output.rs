@@ -9,6 +9,7 @@ use relative_path::RelativePathBuf;
 
 use crate::ctxt::{Ctxt, Paths};
 use crate::model::RepoRef;
+use crate::tilde::Tilde;
 
 #[derive(Debug, Default, Parser)]
 pub(super) struct OutputOpts {
@@ -57,12 +58,12 @@ impl OutputDirectory<'_> {
 
         if !path.is_dir() {
             fs::create_dir_all(&path)
-                .with_context(|| anyhow!("Creating directory: {}", path.display()))?;
+                .with_context(|| anyhow!("Creating directory: {}", path.tilde()))?;
         }
 
         path.push(name.to_string());
 
-        tracing::info!("Writing {}", path.display());
+        tracing::info!("Writing {}", path.tilde());
         Ok(path)
     }
 
@@ -71,7 +72,7 @@ impl OutputDirectory<'_> {
         let path = self.make_path(name)?;
 
         let file =
-            File::create(&path).with_context(|| anyhow!("Creating file: {}", path.display()))?;
+            File::create(&path).with_context(|| anyhow!("Creating file: {}", path.tilde()))?;
 
         Ok(CreatedFile { path, file })
     }

@@ -13,6 +13,7 @@ use clap::{Parser, Subcommand};
 use crate::config;
 use crate::global::{self, Global, Project, Projects, USER_D};
 use crate::system::Git;
+use crate::tilde::Tilde;
 
 #[derive(Debug, Parser)]
 pub(crate) struct Opts {
@@ -113,8 +114,8 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
             if list.is_empty() {
                 println!(
                     "No projects registered in {} or {}",
-                    cx.config.display(),
-                    global.dir().join(USER_D).display()
+                    cx.config.tilde(),
+                    global.dir().join(USER_D).tilde()
                 );
                 println!("Register one with `kick project add <path>`");
                 return Ok(());
@@ -128,7 +129,7 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
                         println!("{}{exists}", project.key);
 
                         if project.key != global::display(cx.home, path) {
-                            println!("  path: {}", path.display());
+                            println!("  path: {}", path.tilde());
                         }
                     }
                     Err(error) => {
@@ -167,9 +168,9 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
                 if let Some(existing) = Projects::open(path, cx.home)?.find(None, &dir) {
                     bail!(
                         "{} is already registered as [repo.\"{}\"] in {}",
-                        dir.display(),
+                        dir.tilde(),
                         existing.key,
-                        path.display()
+                        path.tilde()
                     );
                 }
             }
@@ -205,9 +206,9 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
                 if let Some(existing) = Projects::open(path, cx.home)?.find(None, &new_dir) {
                     bail!(
                         "{} is already registered as [repo.\"{}\"] in {}",
-                        new_dir.display(),
+                        new_dir.tilde(),
                         existing.key,
-                        path.display()
+                        path.tilde()
                     );
                 }
             }
@@ -242,9 +243,9 @@ fn config_file(cx: &Cx<'_>, global: &Global, config: &Path) -> Result<PathBuf> {
     if !global.loads(&path) {
         bail!(
             "{} is not a global configuration file, use {} or a `*.toml` file under {}",
-            path.display(),
-            cx.config.display(),
-            global.dir().join(USER_D).display()
+            path.tilde(),
+            cx.config.tilde(),
+            global.dir().join(USER_D).tilde()
         );
     }
 
@@ -284,7 +285,7 @@ fn declaring(
 
         bail!(
             "{} is registered in more than one global configuration file ({}), pick one with --config",
-            dir.display(),
+            dir.tilde(),
             files.join(", ")
         );
     }
@@ -293,9 +294,9 @@ fn declaring(
         Some(found) => Ok(found),
         None => bail!(
             "No project registered at {} in {} or {}, register it with `kick project add`",
-            dir.display(),
-            cx.config.display(),
-            global.dir().join(USER_D).display()
+            dir.tilde(),
+            cx.config.tilde(),
+            global.dir().join(USER_D).tilde()
         ),
     }
 }
@@ -312,12 +313,11 @@ fn edit(cx: &Cx<'_>, global: &Global, mut projects: Projects, project: Project) 
         .context("Creating a temporary file")?
         .into_temp_path();
 
-    fs::write(&file, &original).with_context(|| format!("Writing {}", file.display()))?;
+    fs::write(&file, &original).with_context(|| format!("Writing {}", file.tilde()))?;
 
     run_editor(&file)?;
 
-    let edited =
-        fs::read_to_string(&file).with_context(|| format!("Reading {}", file.display()))?;
+    let edited = fs::read_to_string(&file).with_context(|| format!("Reading {}", file.tilde()))?;
 
     if edited == original {
         println!("No changes made to {}", project.key);
@@ -334,7 +334,7 @@ fn edit(cx: &Cx<'_>, global: &Global, mut projects: Projects, project: Project) 
         return Err(error.context(format!(
             "Edits to {} not saved, they are kept in {}",
             project.key,
-            kept.display()
+            kept.tilde()
         )));
     }
 
@@ -460,7 +460,7 @@ fn detect_url(git: Option<&Git>, dir: &Path) -> Result<String> {
     let url = git.get_url(dir, "origin").with_context(|| {
         format!(
             "Detecting the url of the `origin` remote in {}, specify one with --url",
-            dir.display()
+            dir.tilde()
         )
     })?;
 

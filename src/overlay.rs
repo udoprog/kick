@@ -11,6 +11,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
+use crate::tilde::Tilde;
 use anyhow::{Context, Result, anyhow};
 use musli::{Decode, Encode};
 use tempfile::NamedTempFile;
@@ -176,7 +177,7 @@ impl Overlay {
         let entry = match files.entry(key) {
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::btree_map::Entry::Vacant(e) => {
-                let original = read_original(path).with_context(|| path.display().to_string())?;
+                let original = read_original(path).with_context(|| path.tilde().to_string())?;
 
                 e.insert(Entry {
                     display: path.to_owned(),
@@ -246,7 +247,7 @@ pub(crate) struct Conflict {
 
 impl fmt::Display for Conflict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.display.display(), self.reason)
+        write!(f, "{}: {}", self.display.tilde(), self.reason)
     }
 }
 
@@ -321,7 +322,7 @@ fn commit_with(
             }
         };
 
-        match write(&w.path, &w.content).with_context(|| w.display.display().to_string()) {
+        match write(&w.path, &w.content).with_context(|| w.display.tilde().to_string()) {
             Ok(()) => {
                 commit.written.push(w.path.clone());
                 done.push((w, created));
@@ -406,7 +407,7 @@ fn create_parents(path: &Path) -> Result<Vec<PathBuf>> {
     for (n, dir) in missing.iter().enumerate() {
         if let Err(error) = fs::create_dir(dir) {
             remove_dirs(&missing[..n]);
-            return Err(error).with_context(|| dir.display().to_string());
+            return Err(error).with_context(|| dir.tilde().to_string());
         }
     }
 

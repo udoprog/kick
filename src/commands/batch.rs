@@ -26,6 +26,7 @@ use super::{
     ActionConfig, Env, Run, RunKind, RunOn, Schedule, ScheduleBasicCommand, ScheduleUse, Scheduler,
     Session, SessionConfig,
 };
+use crate::tilde::Tilde;
 
 const WINDOWS_BASH_MESSAGE: &str = r#"Bash is not installed by default on Windows!
 
@@ -450,7 +451,7 @@ impl Batch {
                         tracing::trace!(?p, "Writing temporary script");
 
                         fs::write(&p, contents.to_exposed().as_bytes()).with_context(|| {
-                            anyhow!("Failed to write script file: {}", p.display())
+                            anyhow!("Failed to write script file: {}", p.tilde())
                         })?;
 
                         session.remove_path(&p);
@@ -555,11 +556,11 @@ where
 
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
-                .with_context(|| anyhow!("Failed to create directory: {}", parent.display()))?;
+                .with_context(|| anyhow!("Failed to create directory: {}", parent.tilde()))?;
         }
 
         File::create(path)
-            .with_context(|| anyhow!("Failed to truncate temporary file: {}", path.display()))?;
+            .with_context(|| anyhow!("Failed to truncate temporary file: {}", path.tilde()))?;
     }
 
     Ok(())
@@ -574,7 +575,7 @@ where
         let path = path.as_ref();
 
         fs::create_dir_all(path)
-            .with_context(|| anyhow!("Failed to create directory: {}", path.display()))?;
+            .with_context(|| anyhow!("Failed to create directory: {}", path.tilde()))?;
     }
 
     Ok(())
@@ -595,7 +596,7 @@ where
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 return Err(e)
-                    .with_context(|| anyhow!("Failed to remove directory: {}", path.display()));
+                    .with_context(|| anyhow!("Failed to remove directory: {}", path.tilde()));
             }
         }
     }
