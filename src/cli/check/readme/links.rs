@@ -13,6 +13,8 @@ use reqwest::Url;
 
 use super::items::{self, File, Member, ProcMacro, Syntax};
 
+mod prelude;
+
 /// Upper bound on the number of module files visited when looking for
 /// exported macros.
 const MAX_MODULES: usize = 1024;
@@ -62,6 +64,7 @@ enum Kind {
     Field,
     Variant,
     Method,
+    Primitive,
 }
 
 impl Kind {
@@ -78,6 +81,7 @@ impl Kind {
             Kind::Macro => "macro",
             Kind::Derive => "derive",
             Kind::Attr => "attr",
+            Kind::Primitive => "primitive",
             Kind::Mod => return Some(format!("{name}/index.html")),
             Kind::Field | Kind::Variant | Kind::Method => return None,
         };
@@ -103,15 +107,16 @@ const TYPE_NS: &[Kind] = &[
     Kind::Union,
     Kind::Type,
     Kind::Mod,
+    Kind::Primitive,
 ];
 const VALUE_NS: &[Kind] = &[Kind::Fn, Kind::Const, Kind::Static];
 const MACRO_NS: &[Kind] = &[Kind::Macro, Kind::Derive, Kind::Attr];
+const PRIM: &[Kind] = &[Kind::Primitive];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Filter {
     Any,
     Kinds(&'static [Kind]),
-    Unsupported,
 }
 
 impl Filter {
@@ -133,7 +138,7 @@ impl Filter {
             "variant" => &[Kind::Variant],
             "type" => TYPE_NS,
             "value" => VALUE_NS,
-            "prim" | "primitive" => return Some(Filter::Unsupported),
+            "prim" | "primitive" => PRIM,
             _ => return None,
         };
 
@@ -144,7 +149,6 @@ impl Filter {
         match self {
             Filter::Any => true,
             Filter::Kinds(kinds) => kinds.contains(&kind),
-            Filter::Unsupported => false,
         }
     }
 }
@@ -211,7 +215,17 @@ impl<'a> ItemLink<'a> {
             (s, Suffix::None)
         };
 
-        let (path, _) = split_path(s)?;
+        // A reference to a primitive type such as `&str` or `&mut str` links
+        // to the primitive type, as with rustdoc.
+        let reference = s
+            .strip_prefix('&')
+            .map(|s| s.strip_prefix("mut ").unwrap_or(s).trim_start());
+
+        let path = match reference {
+            Some(name) if prelude::is_primitive(name) => vec![name],
+            Some(..) => return None,
+            None => split_path(s)?.0,
+        };
 
         Some(Self {
             filter,
@@ -873,27 +887,51 @@ impl Resolver<'_> {
     }
 
     fn resolve(&mut self, link: &ItemLink<'_>) -> Result<String, Unresolved> {
-        let base = self.base()?;
-        let path = self.resolve_path(link)?;
-        let Some(fragment) = link.fragment else {
-            return Ok(format!("{base}{path}"));
+        let url = match self.resolve_path(link) {
+            Ok(path) => format!("{}{path}", self.base()?),
+            // Like rustdoc, items of the crate shadow those of the standard
+            // library.
+            Err(Unresolved::NotFound(reason)) => match self.resolve_std(link) {
+                Some(url) => url,
+                None => {
+                    // Without docs.rs pages to link to, say so rather than
+                    // that the item was not found.
+                    self.base()?;
+                    return Err(Unresolved::NotFound(reason));
+                }
+            },
+            Err(e) => return Err(e),
         };
 
-        if path.contains('#') {
+        let Some(fragment) = link.fragment else {
+            return Ok(url);
+        };
+
+        if url.contains('#') {
             return Err(other(
                 "a link to a member already points into the page of its parent and cannot have an anchor",
             ));
         }
 
-        Ok(format!("{base}{path}#{fragment}"))
+        Ok(format!("{url}#{fragment}"))
+    }
+
+    /// Resolve a link to a prelude type or primitive of the standard library,
+    /// or an item of it which is named by its full path.
+    fn resolve_std(&self, link: &ItemLink<'_>) -> Option<String> {
+        if link.suffix == Suffix::Bang {
+            return None;
+        }
+
+        let prim = link.filter == Filter::Kinds(PRIM);
+
+        prelude::resolve(&link.path, prim, |kind| {
+            link.filter.allows(kind) && (link.suffix != Suffix::Parens || kind == Kind::Fn)
+        })
     }
 
     /// Resolve the path of the item's page relative to the crate root.
     fn resolve_path(&mut self, link: &ItemLink<'_>) -> Result<String, Unresolved> {
-        if link.filter == Filter::Unsupported {
-            return Err(other("this kind of item is not supported"));
-        }
-
         let mut path = link.path.as_slice();
 
         if let Some((first, rest)) = path.split_first()

@@ -840,6 +840,73 @@ macro_rules! nested {}
     }
 
     #[test]
+    fn rewrites_std_items() {
+        const STD: &str = "https://doc.rust-lang.org/";
+
+        for (input, page) in [
+            ("String", "std/string/struct.String.html"),
+            ("Vec", "std/vec/struct.Vec.html"),
+            ("Vec<T>", "std/vec/struct.Vec.html"),
+            ("Option", "std/option/enum.Option.html"),
+            ("Some", "std/option/enum.Option.html#variant.Some"),
+            ("Err", "std/result/enum.Result.html#variant.Err"),
+            ("Iterator", "std/iter/trait.Iterator.html"),
+            ("trait@Clone", "std/clone/trait.Clone.html"),
+            ("drop()", "std/mem/fn.drop.html"),
+            ("u8", "std/primitive.u8.html"),
+            ("bool", "std/primitive.bool.html"),
+            ("&str", "std/primitive.str.html"),
+            ("&mut str", "std/primitive.str.html"),
+            ("prim@str", "std/primitive.str.html"),
+            ("primitive@u16", "std/primitive.u16.html"),
+            ("prim@slice", "std/primitive.slice.html"),
+            ("type@u32", "std/primitive.u32.html"),
+            ("str#method.len", "std/primitive.str.html#method.len"),
+            ("String#examples", "std/string/struct.String.html#examples"),
+            (
+                "std::collections::HashMap",
+                "std/collections/struct.HashMap.html",
+            ),
+            ("std::string::String", "std/string/struct.String.html"),
+            ("alloc::vec::Vec", "alloc/vec/struct.Vec.html"),
+            ("core::option::Option", "core/option/enum.Option.html"),
+            (
+                "core::option::Option::None",
+                "core/option/enum.Option.html#variant.None",
+            ),
+            ("core::fmt::Display", "core/fmt/trait.Display.html"),
+            ("std::u8", "std/primitive.u8.html"),
+        ] {
+            assert_eq!(
+                rewrite(&format!("[`{input}`]\n")),
+                format!("[`{input}`]\n\n[`{input}`]: {STD}{page}\n"),
+                "{input}"
+            );
+        }
+
+        // Items of the crate shadow those of the standard library.
+        const SHADOW: MapSources = MapSources(&[(
+            "my-crate/src/lib.rs",
+            "pub struct String;\npub fn u8() {}\n",
+        )]);
+
+        assert_eq!(
+            rewrite_with(&SHADOW, "[`String`] [`u8`] [`prim@u8`]\n"),
+            format!(
+                "[`String`] [`u8`] [`prim@u8`]\n\n[`String`]: {BASE}struct.String.html\n[`u8`]: {BASE}fn.u8.html\n[`prim@u8`]: {STD}std/primitive.u8.html\n"
+            )
+        );
+
+        // Links to the standard library do not need a library target.
+        assert_eq!(
+            links::rewrite("[`Vec`]\n", &docs(false), &SOURCES).ok(),
+            Some(format!(
+                "[`Vec`]\n\n[`Vec`]: {STD}std/vec/struct.Vec.html\n"
+            ))
+        );
+    }
+
+    #[test]
     fn rewrites_members_and_modules() {
         for (input, page) in [
             ("a::Bar", "a/struct.Bar.html"),
@@ -1051,8 +1118,8 @@ macro_rules! nested {}
         for (input, reason) in [
             ("[`Missing`]", "no matching public item `Missing`"),
             ("[text](Missing)", "no matching public item `Missing`"),
-            ("[`std::fmt::Debug`]", "no public module or type `std`"),
-            ("[`Vec<T>`]", "no matching public item `Vec`"),
+            ("[`std::fmt::Nope`]", "no public module or type `std`"),
+            ("[`Missing<T>`]", "no matching public item `Missing`"),
             ("[`twice`]", "ambiguous"),
             ("[`inline::Item`]", "no matching public item `Item`"),
             (
@@ -1072,7 +1139,24 @@ macro_rules! nested {}
                 "[`nested!`]",
                 "no `#[macro_export]` or procedural macro named `nested`",
             ),
-            ("[`prim@str`]", "not supported"),
+            ("[`Vec::new`]", "no public module or type `Vec`"),
+            ("[`HashMap`]", "no matching public item `HashMap`"),
+            (
+                "[`core::string::String`]",
+                "no public module or type `core`",
+            ),
+            (
+                "[`std::collections::Nope`]",
+                "no public module or type `std`",
+            ),
+            ("[`slice`]", "no matching public item `slice`"),
+            ("[`struct@u8`]", "no matching public item `u8`"),
+            ("[`fn@String`]", "no matching public item `String`"),
+            ("[`String()`]", "no matching public item `String`"),
+            (
+                "[`Some!`]",
+                "no `#[macro_export]` or procedural macro named `Some`",
+            ),
             ("[guide](config.md)", "relative links"),
             ("[guide]\n\n[guide]: ./config.md", "relative links"),
             ("[text](crate::Foo-bar)", "looks like an item path"),
