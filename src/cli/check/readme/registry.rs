@@ -10,6 +10,8 @@ use anyhow::{Context, Result, anyhow};
 use relative_path::RelativePathBuf;
 use semver::{Version, VersionReq};
 
+use crate::tilde::Tilde;
+
 /// The library of a registry package found in the cargo registry cache.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Source {
@@ -44,14 +46,14 @@ pub(super) fn find(
     let registries = match fs::read_dir(&src) {
         Ok(registries) => registries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| anyhow!("Reading {}", src.display())),
+        Err(e) => return Err(e).with_context(|| anyhow!("Reading {}", src.tilde())),
     };
 
     let prefix = format!("{name}-");
     let mut candidates = Vec::new();
 
     for registry in registries {
-        let registry = registry.with_context(|| anyhow!("Reading {}", src.display()))?;
+        let registry = registry.with_context(|| anyhow!("Reading {}", src.tilde()))?;
 
         let Ok(packages) = fs::read_dir(registry.path()) else {
             continue;
@@ -110,11 +112,11 @@ pub(super) fn dependencies(root: &Path) -> Result<Vec<Requirement>> {
     let input = match fs::read_to_string(&path) {
         Ok(input) => input,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e).with_context(|| anyhow!("Reading {}", path.display())),
+        Err(e) => return Err(e).with_context(|| anyhow!("Reading {}", path.tilde())),
     };
 
     let manifest: toml::Table =
-        toml::from_str(&input).with_context(|| anyhow!("Parsing {}", path.display()))?;
+        toml::from_str(&input).with_context(|| anyhow!("Parsing {}", path.tilde()))?;
 
     let mut tables = Vec::new();
     tables.extend(manifest.get("dependencies").and_then(|d| d.as_table()));
@@ -165,11 +167,11 @@ fn library(root: &Path, name: &str) -> Result<Option<Source>> {
     let input = match fs::read_to_string(&path) {
         Ok(input) => input,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| anyhow!("Reading {}", path.display())),
+        Err(e) => return Err(e).with_context(|| anyhow!("Reading {}", path.tilde())),
     };
 
     let manifest: toml::Table =
-        toml::from_str(&input).with_context(|| anyhow!("Parsing {}", path.display()))?;
+        toml::from_str(&input).with_context(|| anyhow!("Parsing {}", path.tilde()))?;
 
     let lib = manifest.get("lib").and_then(|lib| lib.as_table());
     let get = |key: &str| lib.and_then(|lib| lib.get(key)).and_then(|v| v.as_str());

@@ -131,6 +131,7 @@ mod shell;
 mod system;
 mod systemd;
 mod templates;
+mod tilde;
 mod urls;
 mod utils;
 mod version_groups;
@@ -166,6 +167,7 @@ use crate::git_cache::GitCache;
 use crate::glob::Fragment;
 use crate::model::Repo;
 use crate::model::{RepoSource, load_from_git};
+use crate::tilde::Tilde;
 
 /// The version of kick in use.
 ///
@@ -748,6 +750,10 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
 
     let project_dirs = ProjectDirs::from("se", "tedro", "kick");
     let home = BaseDirs::new().map(|d| d.home_dir().to_owned());
+
+    if let Some(home) = &home {
+        tilde::set_home(home);
+    }
     let global_path = project_dirs
         .as_ref()
         .map(|p| p.config_dir().join(KICK_TOML));
@@ -801,7 +807,7 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
                 {
                     tracing::trace!(
                         "Using repos from global configuration {}",
-                        global.path.display()
+                        global.path.tilde()
                     );
                     (home.clone(), None, true)
                 }
@@ -853,8 +859,8 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
         let issues = self::fs::test_secure(&p);
 
         for issue in issues {
-            if let Err(e) = issue.fix(&p).with_context(|| p.display().to_string()) {
-                tracing::error!("{}: {issue}: {e}", p.display());
+            if let Err(e) = issue.fix(&p).with_context(|| p.tilde().to_string()) {
+                tracing::error!("{}: {issue}: {e}", p.tilde());
             }
         }
     }
@@ -1048,7 +1054,7 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
         } else {
             repo.as_relative_path()
         };
-        tracing::info!("using worktree {} for repo {repo}", dir.display());
+        tracing::info!("using worktree {} for repo {repo}", dir.tilde());
     }
 
     let worktree_dir = worktree
@@ -1118,18 +1124,18 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
         Command::Info(..) => {
             println!("Os: {}", with_repos.cx.os);
             println!("Dist: {}", with_repos.cx.dist);
-            println!("Root: {}", with_repos.cx.paths.root.display());
+            println!("Root: {}", with_repos.cx.paths.root.tilde());
 
             if let Some(current) = with_repos.cx.paths.current {
                 println!("Current: {current}");
             }
 
             if let Some(config) = with_repos.cx.paths.config {
-                println!("Config: {}", config.display());
+                println!("Config: {}", config.tilde());
             }
 
             if let Some(cache) = with_repos.cx.paths.cache {
-                println!("Cache: {}", cache.display());
+                println!("Cache: {}", cache.tilde());
             }
 
             if let Some(global) = &global {
@@ -1139,10 +1145,10 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
                     "absent"
                 };
 
-                println!("Global config: {} ({state})", global.path.display());
+                println!("Global config: {} ({state})", global.path.tilde());
 
                 for path in &global.user_d {
-                    println!("Global config: {}", path.display());
+                    println!("Global config: {}", path.tilde());
                 }
 
                 if global.provides_repos {
@@ -1254,7 +1260,7 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
     } else if cx.can_save() {
         tracing::info!(
             "Writing to {}, use `kick changes` to review it later",
-            changes_file.path.display()
+            changes_file.path.tilde()
         );
         changes_file.save(&cx.changes(), &cx.overlay.expected())?;
     } else {
@@ -1658,8 +1664,8 @@ fn unmatched_path_filters_message<'a>(
          `-p` takes a directory inside of a repo, or a repo path relative to `{root}`{examples} which supports `*` wildcards.\n\
          Use `--all` to run over every repo, or `--set` to select repos by set.",
         unmatched = unmatched.join(", "),
-        kick_toml = root.join(KICK_TOML).display(),
-        root = root.display(),
+        kick_toml = root.join(KICK_TOML).tilde(),
+        root = root.tilde(),
     ))
 }
 
@@ -1688,9 +1694,9 @@ fn unregistered_checkout_message(
          \n\
          [repo.\"{checkout}\"]\n\
          url = \"{url}\"",
-        dir = dir.display(),
-        root = root.display(),
-        kick_toml = kick_toml.display(),
+        dir = dir.tilde(),
+        root = root.tilde(),
+        kick_toml = kick_toml.tilde(),
         checkout = checkout.as_str(),
     )
 }
@@ -1847,7 +1853,7 @@ fn find_from_current_dir(current_dir: &Path) -> Option<(PathBuf, RelativePathBuf
             let git = parent.join(".git");
 
             if git.exists() {
-                tracing::trace!("Found .git in {}", git.display());
+                tracing::trace!("Found .git in {}", git.tilde());
                 first_git = Some((clone_or_current(&path), relative.iter().rev().collect()));
             }
         }
@@ -1855,7 +1861,7 @@ fn find_from_current_dir(current_dir: &Path) -> Option<(PathBuf, RelativePathBuf
         let kick_toml = parent.join(KICK_TOML);
 
         if kick_toml.is_file() {
-            tracing::trace!("Found {KICK_TOML} in {}", kick_toml.display());
+            tracing::trace!("Found {KICK_TOML} in {}", kick_toml.tilde());
             last_kick_toml = Some((clone_or_current(&path), relative.iter().rev().collect()));
         }
 
@@ -2206,7 +2212,7 @@ fn find_root(
     {
         tracing::trace!(
             "Using repos from global configuration {}",
-            global.path.display()
+            global.path.tilde()
         );
         return (home.to_owned(), None, true);
     }

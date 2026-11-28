@@ -29,6 +29,7 @@ use crate::file::{File, LineColumn};
 use crate::model::RepoRef;
 use crate::overlay::{self, Expected, PendingWrite};
 use crate::process::Command;
+use crate::tilde::Tilde;
 
 const ENCODING: Encoding = Encoding::new();
 
@@ -151,8 +152,7 @@ impl ChangesFile {
             _ => &self.path,
         };
 
-        let Some(staged) = load_changes(path).with_context(|| anyhow!("{}", path.display()))?
-        else {
+        let Some(staged) = load_changes(path).with_context(|| anyhow!("{}", path.tilde()))? else {
             return Ok(None);
         };
 
@@ -161,9 +161,9 @@ impl ChangesFile {
         {
             bail!(
                 "{}: Changes were staged for {} but this is {}, run `kick changes` from there or `kick check` again here",
-                path.display(),
-                target.checkout().display(),
-                self.target.checkout().display()
+                path.tilde(),
+                target.checkout().tilde(),
+                self.target.checkout().tilde()
             );
         }
 
@@ -173,11 +173,11 @@ impl ChangesFile {
     /// Save staged changes, removing the legacy file.
     pub(crate) fn save(&self, changes: &[ChangeWrapper], expected: &[Expected]) -> Result<()> {
         if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).with_context(|| anyhow!("{}", parent.display()))?;
+            fs::create_dir_all(parent).with_context(|| anyhow!("{}", parent.tilde()))?;
         }
 
         save_changes(changes, expected, &self.target, &self.path)
-            .with_context(|| anyhow!("{}", self.path.display()))?;
+            .with_context(|| anyhow!("{}", self.path.tilde()))?;
         self.remove_legacy()
     }
 
@@ -199,7 +199,7 @@ fn remove_if_exists(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).context(path.display().to_string()),
+        Err(e) => Err(e).context(path.tilde().to_string()),
     }
 }
 
@@ -231,7 +231,7 @@ pub(crate) fn load_changes(path: &Path) -> Result<Option<Staged>> {
     let f = match fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).context(path.display().to_string()),
+        Err(e) => return Err(e).context(path.tilde().to_string()),
     };
 
     let mut encoder = GzDecoder::new(f);
@@ -269,7 +269,7 @@ pub(crate) fn load_changes(path: &Path) -> Result<Option<Staged>> {
 
     tracing::warn!(
         "{}: staged by an older version of kick, files are not verified to be unchanged since then",
-        path.display()
+        path.tilde()
     );
 
     Ok(Some(Staged {
@@ -360,7 +360,7 @@ where
     match warning {
         Warning::MissingReadme { path } => {
             let path = cx.to_path(path);
-            writeln!(o, "{}: Missing README", path.display())?;
+            writeln!(o, "{}: Missing README", path.tilde())?;
         }
         Warning::WrongWorkflowName {
             path,
@@ -371,7 +371,7 @@ where
             writeln!(
                 o,
                 "{}: Wrong workflow name: {actual} (actual) != {expected} (expected)",
-                path.display()
+                path.tilde()
             )?;
         }
         Warning::ToplevelHeadings {
@@ -385,7 +385,7 @@ where
             writeln!(
                 o,
                 "{}:{line}:{column}: doc comment has toplevel headings",
-                path.display()
+                path.tilde()
             )?;
             writeln!(o, "{string}")?;
         }
@@ -400,29 +400,29 @@ where
             writeln!(
                 o,
                 "{}:{line}:{column}: missing preceeding <br>",
-                path.display()
+                path.tilde()
             )?;
             writeln!(o, "{string}")?;
         }
         Warning::MissingFeature { path, feature } => {
             let path = cx.to_path(path);
-            writeln!(o, "{}: missing features `{feature}`", path.display())?;
+            writeln!(o, "{}: missing features `{feature}`", path.tilde())?;
         }
         Warning::NoFeatures { path } => {
             let path = cx.to_path(path);
             writeln!(
                 o,
                 "{}: trying featured build (--all-features, --no-default-features), but no features present",
-                path.display()
+                path.tilde()
             )?;
         }
         Warning::MissingEmptyFeatures { path } => {
             let path = cx.to_path(path);
-            writeln!(o, "{}: missing empty features build", path.display())?;
+            writeln!(o, "{}: missing empty features build", path.tilde())?;
         }
         Warning::MissingAllFeatures { path } => {
             let path = cx.to_path(path);
-            writeln!(o, "{}: missing all features build", path.display())?;
+            writeln!(o, "{}: missing all features build", path.tilde())?;
         }
         Warning::ActionMissingKey {
             path,
@@ -435,7 +435,7 @@ where
             writeln!(
                 o,
                 "{}: {key}: action missing key, expected {expected}",
-                path.display()
+                path.tilde()
             )?;
 
             match actual {
@@ -451,11 +451,7 @@ where
         }
         Warning::ActionExpectedEmptyMapping { path, key } => {
             let path = cx.to_path(path);
-            writeln!(
-                o,
-                "{}: {key}: action expected empty mapping",
-                path.display()
-            )?;
+            writeln!(o, "{}: {key}: action expected empty mapping", path.tilde())?;
         }
     }
 
@@ -571,12 +567,12 @@ where
         }
 
         for (path, error) in &commit.errors {
-            log_error(format_args!("{}: Failed to save", path.display()), error);
+            log_error(format_args!("{}: Failed to save", path.tilde()), error);
         }
 
         for (path, error) in &commit.rollback_errors {
             log_error(
-                format_args!("{}: Failed to restore after a failed save", path.display()),
+                format_args!("{}: Failed to restore after a failed save", path.tilde()),
                 error,
             );
         }
@@ -593,7 +589,7 @@ where
             if let Some(w) = writes.iter().find(|w| w.path == *path)
                 && !w.is_unchanged()
             {
-                writeln!(o, "{}: Saved", w.display.display())?;
+                writeln!(o, "{}: Saved", w.display.tilde())?;
             }
 
             cx.overlay.saved(path);
@@ -653,7 +649,7 @@ pub(crate) fn stage(cx: &Ctxt<'_>, change: &Change) -> Result<Vec<(PathBuf, Vec<
             let Some(string) = cx.config.workflow(repo, id, params)? else {
                 tracing::warn!(
                     "{}: workflows.{id}: Missing workflow template",
-                    path.display()
+                    path.tilde()
                 );
                 return Ok(writes);
             };
@@ -758,7 +754,7 @@ fn edited_workflow(path: &Path, doc: &yaml::Document, edits: &Edits) -> Result<y
                 if let Some(mut m) = doc.value_mut(*mapping).into_mapping_mut()
                     && !m.remove(key)
                 {
-                    bail!("{}: failed to remove key `{key}`", path.display());
+                    bail!("{}: failed to remove key `{key}`", path.tilde());
                 }
             }
         }
@@ -778,7 +774,7 @@ where
     match change {
         Change::MissingWorkflow { path, .. } => {
             let path = cx.to_path(path);
-            writeln!(o, "{}: Missing workflow", path.display())?;
+            writeln!(o, "{}: Missing workflow", path.tilde())?;
         }
         Change::BadWorkflow {
             path,
@@ -793,13 +789,13 @@ where
                 | edits::Change::Set { reason, .. }
                 | edits::Change::RemoveKey { reason, .. }) = change;
 
-                writeln!(o, "{}: {reason}", path.display())?;
+                writeln!(o, "{}: {reason}", path.tilde())?;
             }
 
             for change in errors {
                 match change {
                     WorkflowError::Error { name, reason } => {
-                        writeln!(o, "{}: {name}: {reason}", path.display())?;
+                        writeln!(o, "{}: {name}: {reason}", path.tilde())?;
                     }
                 }
             }
@@ -808,7 +804,7 @@ where
         Change::CargoTomlIssues { path, issues, .. } => {
             let path = cx.to_path(path);
 
-            writeln!(o, "{}:", path.display())?;
+            writeln!(o, "{}:", path.tilde())?;
 
             for issue in issues {
                 writeln!(o, "  {issue}")?;
@@ -851,7 +847,7 @@ where
         Change::Replace { replaced } => {
             tracing::info!(
                 "{}: version replacement: {}",
-                replaced.path().display(),
+                replaced.path().tilde(),
                 replaced.replacement()
             );
         }
@@ -1327,7 +1323,7 @@ impl fmt::Display for Change {
                 write!(f, "Save package `{}`", manifest.path())
             }
             Change::Replace { replaced } => {
-                write!(f, "Replace `{}`", replaced.path().display())
+                write!(f, "Replace `{}`", replaced.path().tilde())
             }
             Change::ReleaseCommit { path, version } => {
                 write!(f, "{path}: Release commit `{version}`")
@@ -1350,9 +1346,9 @@ where
     let original = write.original.as_deref().unwrap_or_default();
 
     if write.original.is_none() {
-        writeln!(o, "{}: New file", write.display.display())?;
+        writeln!(o, "{}: New file", write.display.tilde())?;
     } else {
-        writeln!(o, "{}:", write.display.display())?;
+        writeln!(o, "{}:", write.display.tilde())?;
     }
 
     let original = String::from_utf8_lossy(original);

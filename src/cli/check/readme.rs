@@ -20,6 +20,7 @@ use crate::cli::deps::{self, LockedPackage};
 use crate::ctxt::Ctxt;
 use crate::file::{File, Lines};
 use crate::model::{Repo, RepoParams};
+use crate::tilde::Tilde;
 use crate::urls::Urls;
 use crate::workspace::Crates;
 
@@ -506,7 +507,7 @@ fn process_lib_rs(
 
     let source = cx
         .read_path_to_string(&path)?
-        .with_context(|| anyhow!("{}: missing file", path.display()))?;
+        .with_context(|| anyhow!("{}: missing file", path.tilde()))?;
 
     let source = File::from_string(source);
     let mut lib_rs = File::new();

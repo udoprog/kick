@@ -10,6 +10,7 @@ use anyhow::{Context, Result, anyhow};
 
 use crate::rstr::{RStr, RString};
 use crate::shell::Shell;
+use crate::tilde::{self, Tilde};
 
 #[derive(Clone)]
 enum OsArgKind {
@@ -332,7 +333,7 @@ impl Command {
 
     /// Current dir representation.
     fn current_dir_repr(&self) -> Option<Cow<'_, str>> {
-        Some(self.current_dir.as_ref()?.to_string_lossy())
+        Some(Cow::Owned(self.current_dir.as_ref()?.tilde().to_string()))
     }
 }
 
@@ -426,6 +427,12 @@ impl fmt::Display for Display<'_> {
             self.inner.command.to_string_lossy()
         };
 
+        let lossy = if self.abbreviate {
+            tilde::abbreviate_str(lossy.as_ref())
+        } else {
+            lossy
+        };
+
         let escaped = self.shell.escape(lossy.as_ref());
 
         if let (Shell::Powershell, Cow::Owned(..)) = (self.shell, &escaped) {
@@ -451,6 +458,12 @@ impl fmt::Display for Display<'_> {
 
                 continue;
             }
+
+            let lossy = if self.abbreviate {
+                tilde::abbreviate_str(lossy.as_ref())
+            } else {
+                lossy
+            };
 
             let escaped = self.shell.escape(lossy.as_ref());
             f.write_str(&escaped)?;
