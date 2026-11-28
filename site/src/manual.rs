@@ -16,8 +16,14 @@ pub struct Page {
 
 pub struct Group {
     pub title: &'static str,
-    /// (route, label) of each chapter.
-    pub items: &'static [(&'static str, &'static str)],
+    pub items: &'static [Item],
+}
+
+pub struct Item {
+    pub route: &'static str,
+    pub label: &'static str,
+    /// The pages listed under this one.
+    pub children: &'static [Item],
 }
 
 include!(concat!(env!("OUT_DIR"), "/manual.rs"));
@@ -74,10 +80,7 @@ pub fn Manual(props: &ManualProps) -> Html {
                     { for NAVIGATION.iter().map(|group| html! {
                         <Stack gap={Gap::Snug}>
                             <SectionHead title={html! { group.title }} class={sockel::class::LABEL} />
-                            <NavList label={group.title} value={props.route.clone()}
-                                items={group.items.iter().map(|(route, label)| {
-                                    NavItem::new(*route, *label).href(href(route))
-                                }).collect::<Vec<_>>()} />
+                            { nav_tree(group.title, group.items, &props.route) }
                         </Stack>
                     }) }
                 </Stack>
@@ -87,4 +90,36 @@ pub fn Manual(props: &ManualProps) -> Html {
             </main>
         </div>
     }
+}
+
+/// `items` as navigation lists, the pages under an item in an indented branch
+/// after it.
+fn nav_tree(label: &'static str, items: &'static [Item], current: &AttrValue) -> Html {
+    let mut parts = Vec::new();
+    let mut run = Vec::new();
+
+    let list = |run: &mut Vec<NavItem>| {
+        html! {
+            <NavList {label} value={current.clone()} items={std::mem::take(run)} />
+        }
+    };
+
+    for item in items {
+        run.push(NavItem::new(item.route, item.label).href(href(item.route)));
+
+        if !item.children.is_empty() {
+            parts.push(list(&mut run));
+            parts.push(html! {
+                <Stack gap={Gap::Snug} class={class::NAV_BRANCH}>
+                    { nav_tree(item.label, item.children, current) }
+                </Stack>
+            });
+        }
+    }
+
+    if !run.is_empty() {
+        parts.push(list(&mut run));
+    }
+
+    html! { <Stack gap={Gap::Snug}>{ for parts }</Stack> }
 }

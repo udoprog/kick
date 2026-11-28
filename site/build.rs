@@ -30,25 +30,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         .map(|(_, source)| source.as_str())
         .ok_or("manual/README.md is missing")?;
 
-    let mut labels = HashMap::<String, (bool, String)>::new();
-
-    for (path, source) in &files {
-        let index = path.strip_suffix(".md").unwrap_or(path);
-
-        for (target, label) in manual::labels(path, source, &pages) {
-            let parent = target.rsplit_once('/').is_some_and(|(dir, _)| dir == index);
-
-            match labels.get(&target) {
-                Some((true, _)) => {}
-                Some((false, _)) if !parent => {}
-                _ => {
-                    labels.insert(target, (parent, label));
-                }
-            }
-        }
-    }
+    let mut labels = manual::page_labels(&files, &pages);
 
     let mut out = String::new();
+
+    let mut titles = HashMap::new();
 
     writeln!(out, "pub static PAGES: &[Page] = &[")?;
 
@@ -57,9 +43,11 @@ fn main() -> Result<(), Box<dyn Error>> {
 
         let (title, heading) = match (page.title, labels.remove(path)) {
             (Some(title), _) => (title, true),
-            (None, Some((_, label))) => (label, false),
+            (None, Some(label)) => (label, false),
             (None, None) => (path.clone(), false),
         };
+
+        titles.insert(path.clone(), title.clone());
 
         writeln!(
             out,
@@ -72,11 +60,14 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     writeln!(out, "pub static NAVIGATION: &[Group] = &[")?;
 
-    for group in manual::navigation(readme) {
+    let mut groups = manual::navigation(readme);
+    manual::nest(&mut groups, &files, &pages, &titles, "More pages");
+
+    for group in &groups {
         writeln!(out, "    Group {{ title: {:?}, items: &[", group.title)?;
 
-        for (route, label) in &group.items {
-            writeln!(out, "        ({route:?}, {label:?}),")?;
+        for item in &group.items {
+            write_item(&mut out, item, 2)?;
         }
 
         writeln!(out, "    ] }},")?;
@@ -87,6 +78,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     let out_dir = std::env::var("OUT_DIR")?;
     fs::write(Path::new(&out_dir).join("manual.rs"), out)?;
     Ok(())
+}
+
+fn write_item(out: &mut String, item: &manual::Item, depth: usize) -> std::fmt::Result {
+    let indent = "    ".repeat(depth);
+    writeln!(
+        out,
+        "{indent}Item {{ route: {:?}, label: {:?}, children: &[",
+        item.route, item.label
+    )?;
+
+    for child in &item.children {
+        write_item(out, child, depth + 1)?;
+    }
+
+    writeln!(out, "{indent}] }},")
 }
 
 /// Every markdown file under `dir`, by its path relative to `root`.

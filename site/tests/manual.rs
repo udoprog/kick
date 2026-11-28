@@ -5,7 +5,9 @@ use std::path::Path;
 #[path = "../manual.rs"]
 mod manual;
 
-use manual::{labels, link, navigation, render, route, slug};
+use std::collections::HashMap;
+
+use manual::{Item, labels, link, navigation, nest, render, route, slug};
 
 fn pages() -> BTreeSet<String> {
     [
@@ -95,10 +97,10 @@ fn navigation_follows_the_contents() {
     assert_eq!(
         groups,
         [
-            ("Start", vec![("fixing".into(), "Fixing".into())]),
+            ("Start", vec![Item::new("fixing", "Fixing")]),
             (
                 "Ref",
-                vec![("reference/config".into(), "The Kick.toml reference".into())]
+                vec![Item::new("reference/config", "The Kick.toml reference")]
             ),
         ]
     );
@@ -117,6 +119,124 @@ fn labels_name_whole_pages() {
             "reference/config/badges.md".to_owned(),
             "Managing [badges]".to_owned()
         )]
+    );
+}
+
+#[test]
+fn linked_pages_nest_under_their_parent() {
+    let files = [
+        (
+            "README.md",
+            "## Start\n\n* [Fixing](fixing.md)\n* [Config](reference/config.md)\n",
+        ),
+        (
+            "fixing.md",
+            "# Fix\n\nSee [badges](reference/config/badges.md) and [lost](lost.md).\n",
+        ),
+        (
+            "reference/config.md",
+            "* [Managing `[badges]`](./config/badges.md)\n",
+        ),
+        ("reference/config/badges.md", "Badges.\n"),
+        ("lost.md", "# Lost\n"),
+        ("orphan.md", "# Orphan\n"),
+    ]
+    .map(|(path, source)| (path.to_owned(), source.to_owned()));
+
+    let pages = files
+        .iter()
+        .map(|(p, _)| p.clone())
+        .collect::<BTreeSet<_>>();
+    let titles = HashMap::from([("orphan.md".to_owned(), "Orphan".to_owned())]);
+    let mut groups = navigation(&files[0].1);
+    nest(&mut groups, &files, &pages, &titles, "More");
+
+    let mut fixing = Item::new("fixing", "Fixing");
+    fixing.children.push(Item::new("lost", "lost"));
+    let mut config = Item::new("reference/config", "Config");
+    config
+        .children
+        .push(Item::new("reference/config/badges", "Managing [badges]"));
+
+    let groups = groups
+        .iter()
+        .map(|g| (g.title.as_str(), g.items.clone()))
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        groups,
+        [
+            ("Start", vec![fixing, config]),
+            ("More", vec![Item::new("orphan", "Orphan")]),
+        ]
+    );
+}
+
+/// The real manual's navigation lists every page, the configuration
+/// sections under the configuration reference.
+#[test]
+fn every_manual_page_is_in_the_navigation() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../manual");
+    let mut files = Vec::new();
+    collect(&root, &root, &mut files);
+    files.sort();
+
+    let pages = files
+        .iter()
+        .map(|(p, _)| p.clone())
+        .collect::<BTreeSet<_>>();
+    let titles = files
+        .iter()
+        .map(|(path, source)| {
+            let title = render(path, source, &pages).title.unwrap_or(path.clone());
+            (path.clone(), title)
+        })
+        .collect::<HashMap<_, _>>();
+
+    let readme = &files.iter().find(|(p, _)| p == "README.md").unwrap().1;
+    let mut groups = navigation(readme);
+    nest(&mut groups, &files, &pages, &titles, "More pages");
+
+    fn walk<'a>(items: &'a [Item], out: &mut Vec<&'a Item>) {
+        for item in items {
+            out.push(item);
+            walk(&item.children, out);
+        }
+    }
+
+    let mut listed = Vec::new();
+
+    for group in &groups {
+        walk(&group.items, &mut listed);
+    }
+
+    let mut routes = listed.iter().map(|i| i.route.as_str()).collect::<Vec<_>>();
+    routes.push("");
+    routes.sort();
+    let mut expected = pages.iter().map(|p| route(p)).collect::<Vec<_>>();
+    expected.sort();
+    assert_eq!(routes, expected);
+
+    let config = listed
+        .iter()
+        .find(|i| i.route == "reference/config")
+        .unwrap();
+    let mut children = config
+        .children
+        .iter()
+        .map(|i| i.route.clone())
+        .collect::<Vec<_>>();
+    children.sort();
+    let mut expected = pages
+        .iter()
+        .filter(|p| p.starts_with("reference/config/"))
+        .map(|p| route(p))
+        .collect::<Vec<_>>();
+    expected.sort();
+    assert_eq!(children, expected);
+    assert_eq!(
+        config.children.first().map(|i| i.route.as_str()),
+        Some("reference/config/toplevel")
     );
 }
 

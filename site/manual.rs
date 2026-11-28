@@ -21,8 +21,25 @@ pub struct Page {
 
 pub struct Group {
     pub title: String,
-    /// (route, label) of each chapter.
-    pub items: Vec<(String, String)>,
+    pub items: Vec<Item>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    pub route: String,
+    pub label: String,
+    /// The pages this one links to which are listed under it.
+    pub children: Vec<Item>,
+}
+
+impl Item {
+    pub fn new(route: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            route: route.into(),
+            label: label.into(),
+            children: Vec::new(),
+        }
+    }
 }
 
 fn options() -> Options {
@@ -225,7 +242,7 @@ pub fn labels(page: &str, source: &str, pages: &BTreeSet<String>) -> Vec<(String
 pub fn navigation(source: &str) -> Vec<Group> {
     let mut groups = Vec::<Group>::new();
     let mut heading = None::<String>;
-    let mut label = None::<(String, String)>;
+    let mut label = None::<Item>;
 
     for event in Parser::new_ext(source, options()) {
         match event {
@@ -248,7 +265,7 @@ pub fn navigation(source: &str) -> Vec<Group> {
                 dest_url,
                 ..
             }) if !dest_url.contains("://") && dest_url.ends_with(".md") => {
-                label = Some((route(&dest_url), String::new()));
+                label = Some(Item::new(route(&dest_url), ""));
             }
             Event::End(TagEnd::Link) => {
                 if let (Some(item), Some(group)) = (label.take(), groups.last_mut()) {
@@ -260,8 +277,8 @@ pub fn navigation(source: &str) -> Vec<Group> {
                     title.push_str(&text);
                 }
 
-                if let Some((_, label)) = &mut label {
-                    label.push_str(&text);
+                if let Some(item) = &mut label {
+                    item.label.push_str(&text);
                 }
             }
             _ => {}
@@ -269,4 +286,137 @@ pub fn navigation(source: &str) -> Vec<Group> {
     }
 
     groups
+}
+
+/// The label of each page some page links to: the text of a link from its
+/// parent (the page named for its directory) when there is one, else of the
+/// first link to it.
+pub fn page_labels(
+    files: &[(String, String)],
+    pages: &BTreeSet<String>,
+) -> HashMap<String, String> {
+    let mut found = HashMap::<String, (bool, String)>::new();
+
+    for (path, source) in files {
+        let index = path.strip_suffix(".md").unwrap_or(path);
+
+        for (target, label) in labels(path, source, pages) {
+            let parent = target.rsplit_once('/').is_some_and(|(dir, _)| dir == index);
+
+            match found.get(&target) {
+                Some((true, _)) => {}
+                Some((false, _)) if !parent => {}
+                _ => {
+                    found.insert(target, (parent, label));
+                }
+            }
+        }
+    }
+
+    found
+        .into_iter()
+        .map(|(target, (_, label))| (target, label))
+        .collect()
+}
+
+/// The page a route names.
+fn page_of(route: &str, pages: &BTreeSet<String>) -> Option<String> {
+    [format!("{route}.md"), format!("{route}README.md")]
+        .into_iter()
+        .find(|path| pages.contains(path))
+}
+
+/// The page named for the directory `path` is in, if there is one.
+fn directory_page(path: &str, pages: &BTreeSet<String>) -> Option<String> {
+    let (dir, _) = path.rsplit_once('/')?;
+    [format!("{dir}.md"), format!("{dir}/README.md")]
+        .into_iter()
+        .find(|page| page != path && pages.contains(page))
+}
+
+/// Puts every page of the manual into `groups`: each page a listed page
+/// links to goes under it, in the order it links them, breadth first. A page
+/// waits for the page named for its directory to claim it, so
+/// `reference/config/*.md` go under `reference/config.md`. Whatever is still
+/// left goes into a trailing group titled `rest`.
+pub fn nest(
+    groups: &mut Vec<Group>,
+    files: &[(String, String)],
+    pages: &BTreeSet<String>,
+    titles: &HashMap<String, String>,
+    rest: &str,
+) {
+    let links = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), labels(path, source, pages)))
+        .collect::<HashMap<_, _>>();
+    let names = page_labels(files, pages);
+
+    let mut placed = BTreeSet::from([String::from("README.md")]);
+
+    for group in groups.iter() {
+        for item in &group.items {
+            placed.extend(page_of(&item.route, pages));
+        }
+    }
+
+    for group in groups.iter_mut() {
+        for item in &mut group.items {
+            grow(item, &links, &names, pages, &mut placed, true);
+        }
+    }
+
+    let mut extra = Vec::new();
+
+    for path in pages {
+        if placed.insert(path.clone()) {
+            let label = titles.get(path).cloned().unwrap_or_else(|| path.clone());
+            let mut item = Item::new(route(path), label);
+            grow(&mut item, &links, &names, pages, &mut placed, false);
+            extra.push(item);
+        }
+    }
+
+    if !extra.is_empty() {
+        groups.push(Group {
+            title: rest.to_owned(),
+            items: extra,
+        });
+    }
+}
+
+/// Lists under `item` what it links to, breadth first through its subtree.
+fn grow(
+    item: &mut Item,
+    links: &HashMap<&str, Vec<(String, String)>>,
+    names: &HashMap<String, String>,
+    pages: &BTreeSet<String>,
+    placed: &mut BTreeSet<String>,
+    strict: bool,
+) {
+    let mut level = vec![item];
+
+    while !level.is_empty() {
+        let mut next = Vec::new();
+
+        for item in level {
+            let Some(path) = page_of(&item.route, pages) else {
+                continue;
+            };
+
+            for (target, _) in links.get(path.as_str()).into_iter().flatten() {
+                let claimed =
+                    !strict || directory_page(target, pages).is_none_or(|parent| parent == path);
+
+                if claimed && placed.insert(target.clone()) {
+                    let label = names.get(target).cloned().unwrap_or_else(|| target.clone());
+                    item.children.push(Item::new(route(target), label));
+                }
+            }
+
+            next.extend(item.children.iter_mut());
+        }
+
+        level = next;
+    }
 }

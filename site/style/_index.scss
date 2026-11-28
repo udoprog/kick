@@ -185,6 +185,13 @@ a {
     }
 }
 
+// The pages listed under a navigation entry, indented below it.
+.site-nav-branch {
+    margin-inline-start: var(--space-3);
+    padding-inline-start: var(--space-2);
+    border-inline-start: 1px solid var(--border);
+}
+
 .site-manual-page {
     min-width: 0;
     max-width: 48rem;
