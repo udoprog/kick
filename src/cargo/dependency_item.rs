@@ -43,6 +43,11 @@ impl DependencyItem {
             .collect()
     }
 
+    /// The `path` of a path dependency.
+    pub(crate) fn path(&self) -> Option<&str> {
+        self.value.get("path").and_then(Item::as_str)
+    }
+
     /// Test if dependency is optional
     pub(crate) fn is_optional(&self) -> Option<bool> {
         self.value.get("optional").and_then(Item::as_bool)

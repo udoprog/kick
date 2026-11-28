@@ -8,12 +8,13 @@ use relative_path::RelativePath;
 use reqwest::Url;
 use serde::Serialize;
 
-use crate::cargo::Manifest;
+use crate::cargo::{self, DEPENDENCIES, Manifest};
 use crate::changes::{Change, Warning};
 use crate::ctxt::Ctxt;
 use crate::file::{File, Lines};
 use crate::model::{Repo, RepoParams};
 use crate::urls::Urls;
+use crate::workspace::Crates;
 
 mod items;
 mod links;
@@ -41,6 +42,7 @@ pub(crate) fn build(
     cx: &Ctxt<'_>,
     manifest_dir: &RelativePath,
     repo: &Repo,
+    crates: &Crates,
     manifest: &Manifest,
     params: &RepoParams<'_>,
     urls: &mut Urls,
@@ -78,6 +80,7 @@ pub(crate) fn build(
         package: package.and_then(|p| p.name().ok()),
         crate_ident,
         entry: &entry,
+        deps: dependency_crates(cx, crates, manifest)?,
     };
 
     let mut readme = Readme {
@@ -94,6 +97,97 @@ pub(crate) fn build(
 
     validate(cx, &mut readme).with_context(|| anyhow!("{readme_path}: readme change"))?;
     Ok(())
+}
+
+/// The crate name of the library of a package.
+fn lib_ident(manifest: &Manifest) -> Option<String> {
+    let name = manifest
+        .lib()
+        .and_then(|lib| lib.get("name"))
+        .and_then(|name| name.as_str());
+
+    let name = match name {
+        Some(name) => name,
+        None => manifest.as_package()?.name().ok()?,
+    };
+
+    Some(name.replace('-', "_"))
+}
+
+/// The dependencies of a package whose sources are in the repository:
+/// workspace members and `path` dependencies.
+fn dependency_crates(
+    cx: &Ctxt<'_>,
+    crates: &Crates,
+    manifest: &Manifest,
+) -> Result<Vec<links::Dep>> {
+    let mut sets = Vec::new();
+    sets.extend(manifest.dependencies(crates));
+    sets.extend(
+        manifest
+            .target_dependencies(crates, DEPENDENCIES)
+            .into_iter()
+            .map(|(_, deps)| deps),
+    );
+
+    let mut deps = Vec::<links::Dep>::new();
+
+    for set in sets {
+        for dep in set.iter() {
+            let package = dep.package()?;
+            let package = *package;
+
+            let opened;
+
+            let member = match dep.local_path() {
+                Some(path) => {
+                    let path = manifest.dir().join_normalized(path).join("Cargo.toml");
+
+                    match crates.manifests().find(|m| m.path() == path) {
+                        Some(member) => Some(member),
+                        None => {
+                            opened = cargo::open(cx, &path)?;
+                            opened.as_ref()
+                        }
+                    }
+                }
+                None => crates.packages().find(|m| {
+                    m.as_package()
+                        .and_then(|p| p.name().ok())
+                        .is_some_and(|name| name == package)
+                }),
+            };
+
+            let Some(member) = member else {
+                continue;
+            };
+
+            // A renamed dependency is known by the key it is declared under.
+            let ident = if dep.key() != package {
+                dep.key().replace('-', "_")
+            } else {
+                match lib_ident(member) {
+                    Some(ident) => ident,
+                    None => continue,
+                }
+            };
+
+            let Some(entry) = member.entries().into_iter().find(|entry| {
+                (entry.file_name() == Some("lib.rs") || member.lib().is_some())
+                    && cx.to_path(entry).is_file()
+            }) else {
+                continue;
+            };
+
+            if deps.iter().any(|d| d.ident == ident) {
+                continue;
+            }
+
+            deps.push(links::Dep { ident, entry });
+        }
+    }
+
+    Ok(deps)
 }
 
 #[derive(Default)]
@@ -785,6 +879,7 @@ macro_rules! nested {}
             package: Some("my-crate"),
             crate_ident: lib.then(|| "my_crate".to_owned()),
             entry: RelativePath::new("my-crate/src/lib.rs"),
+            deps: Vec::new(),
         }
     }
 
@@ -1737,6 +1832,141 @@ macro_rules! test { () => {} }
             assert_eq!(errors.len(), 1, "{input}: {errors:?}");
             assert!(errors[0].contains(reason), "{input}: {errors:?}");
         }
+    }
+
+    const WORKSPACE: MapSources = MapSources(&[
+        (
+            "my-crate/src/lib.rs",
+            r#"
+pub use my_crate_macros::{Provider, test as test_attr};
+pub use ::my_crate_macros::quote;
+#[doc(inline)]
+pub use my_crate_macros::Key;
+pub use my_crate_macros::sub;
+pub use my_crate_macros::rules;
+pub use renamed::Thing;
+pub use my_crate_macros::Missing;
+pub use registry::Foreign;
+
+pub trait Key {}
+
+pub mod nested {
+    pub use my_crate_macros::Provider as Nested;
+}
+
+pub mod globbed {
+    pub use my_crate_macros::*;
+}
+"#,
+        ),
+        (
+            "my-crate-macros/src/lib.rs",
+            r#"
+mod inner;
+pub mod sub;
+pub use crate::inner::Thing;
+
+#[proc_macro_derive(Provider, attributes(dependency))]
+pub fn derive_provider(input: TokenStream) -> TokenStream { input }
+
+#[proc_macro_attribute]
+pub fn test(args: TokenStream, input: TokenStream) -> TokenStream { input }
+
+#[proc_macro]
+pub fn quote(input: TokenStream) -> TokenStream { input }
+
+#[proc_macro_derive(Key)]
+pub fn derive_key(input: TokenStream) -> TokenStream { input }
+
+#[macro_export]
+macro_rules! rules { () => {} }
+"#,
+        ),
+        (
+            "my-crate-macros/src/sub.rs",
+            "pub struct Deep;\nimpl Deep { pub fn go(&self) {} }\n",
+        ),
+        ("my-crate-macros/src/inner.rs", "pub struct Thing;\n"),
+        ("renamed/src/lib.rs", "pub struct Thing;\n"),
+    ]);
+
+    fn workspace_docs() -> links::DocsRs<'static> {
+        links::DocsRs {
+            deps: vec![
+                links::Dep {
+                    ident: "my_crate_macros".to_owned(),
+                    entry: "my-crate-macros/src/lib.rs".into(),
+                },
+                links::Dep {
+                    ident: "renamed".to_owned(),
+                    entry: "renamed/src/lib.rs".into(),
+                },
+            ],
+            ..docs(true)
+        }
+    }
+
+    #[test]
+    fn rewrites_reexports_from_dependencies() {
+        for (input, page) in [
+            ("Provider", "derive.Provider.html"),
+            ("derive@Provider", "derive.Provider.html"),
+            ("crate::Provider", "derive.Provider.html"),
+            ("attr@test_attr", "attr.test_attr.html"),
+            ("test_attr", "attr.test_attr.html"),
+            ("quote!", "macro.quote.html"),
+            ("crate::quote!", "macro.quote.html"),
+            ("macro@quote#imports", "macro.quote.html#imports"),
+            ("derive@Key", "derive.Key.html"),
+            ("trait@Key", "trait.Key.html"),
+            ("sub", "sub/index.html"),
+            ("sub::Deep", "sub/struct.Deep.html"),
+            ("sub::Deep::go", "sub/struct.Deep.html#method.go"),
+            ("rules!", "macro.rules.html"),
+            ("Thing", "struct.Thing.html"),
+            ("nested::Nested", "nested/derive.Nested.html"),
+            ("globbed::Provider", "globbed/derive.Provider.html"),
+            ("globbed::sub::Deep", "globbed/sub/struct.Deep.html"),
+        ] {
+            let output =
+                match links::rewrite(&format!("[`{input}`]\n"), &workspace_docs(), &WORKSPACE) {
+                    Ok(output) => output,
+                    Err(errors) => panic!("{input}: {errors:?}"),
+                };
+
+            assert_eq!(
+                output,
+                format!("[`{input}`]\n\n[`{input}`]: {BASE}{page}\n"),
+                "{input}"
+            );
+        }
+
+        for (input, reason) in [
+            ("[`Key`]", "`Key` is ambiguous"),
+            ("[`Missing`]", "no matching public item `Missing`"),
+            ("[`Foreign`]", "no matching public item `Foreign`"),
+            (
+                "[`derive_provider`]",
+                "no matching public item `derive_provider`",
+            ),
+        ] {
+            let errors = match links::rewrite(&format!("{input}\n"), &workspace_docs(), &WORKSPACE)
+            {
+                Ok(output) => panic!("{input}: expected error, got {output}"),
+                Err(errors) => errors.into_iter().map(|e| e.reason).collect::<Vec<_>>(),
+            };
+
+            assert_eq!(errors.len(), 1, "{input}: {errors:?}");
+            assert!(errors[0].contains(reason), "{input}: {errors:?}");
+        }
+
+        // Without the dependency, the re-export is not followed.
+        let errors = links::rewrite("[`Provider`]\n", &docs(true), &WORKSPACE).unwrap_err();
+        assert!(
+            errors[0]
+                .reason
+                .contains("no matching public item `Provider`")
+        );
     }
 
     #[test]

@@ -251,11 +251,13 @@ reference form in the text, with their definitions added to the bottom of
 the README. Prelude types such as [`String`] and [`Option`], primitives such
 as [`u8`] or [`&str`], and common standard library items named by their path
 such as [`std::collections::HashMap`] link to the standard library
-documentation, unless an item of the crate has the same name. Links that
-can't be resolved, such as items in other crates, re-exports, relative
-paths, or links to the crate's own items in a crate without a library
-target, make `check` fail instead of
-producing a README with broken links. So does defining a label twice, since
+documentation, unless an item of the crate has the same name. Items
+re-exported with `pub use` from a workspace member or `path` dependency, such
+as a derive macro from a proc-macro crate, link to where rustdoc inlines them
+in the re-exporting crate. Links that can't be resolved, such as items in
+other crates, relative paths, or links to the crate's own items in a crate
+without a library target, make `check` fail instead of producing a README
+with broken links. So does defining a label twice, since
 labels are case-insensitive and only the first definition counts, as in
 `` [`Foo`]: Foo `` followed by `` [`foo`]: foo ``.
 

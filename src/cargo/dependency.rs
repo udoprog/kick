@@ -37,6 +37,13 @@ impl<'a> Dependency<'a> {
         self.value.is_workspace().unwrap_or(false)
     }
 
+    /// The `path` of the dependency as declared in this manifest, which is
+    /// relative to the directory of the manifest. A path inherited from the
+    /// workspace is not included.
+    pub(crate) fn local_path(&self) -> Option<&'a str> {
+        self.value.path()
+    }
+
     /// Test if the dependency declares a version requirement, either directly
     /// or through the workspace. Cargo strips dependencies without one when
     /// packaging.
