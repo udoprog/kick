@@ -1,0 +1,179 @@
+# Managing many repositories
+
+**What you'll do:** tell kick about several repositories, clone the ones you
+don't have yet, pick which ones a command runs over, and run your own commands
+across all of them.
+
+Everything kick does works over a collection of repositories as easily as over
+one. That's where it saves the most time: one `kick check` keeps every project
+consistent, and one `kick run` asks the same question of all of them.
+
+## Declare your repositories
+
+kick only acts on repositories you declare. There are two places to do it.
+
+### In a projects directory
+
+Make a directory to hold your repositories, with a `Kick.toml` declaring each
+one by its path relative to the directory and its url:
+
+```toml
+# ~/projects/Kick.toml
+branch = "main"
+
+[repo."repos/alpha"]
+url = "https://github.com/example/alpha"
+
+[repo."repos/beta"]
+url = "https://github.com/example/beta"
+```
+
+Since this `Kick.toml` is the outermost one, `~/projects` is the root for any
+command run inside of it, and the settings in it apply to every repo. The
+directory itself can be a git repository too, which is a good way to keep the
+list and shared configuration, such as templates, under version control. For a
+complete example, see the owner's
+[`projects` repository](https://github.com/udoprog/projects).
+
+Git submodules are not repos to kick: a repository only becomes one by being
+declared. A root without any declared repos is a single repository, which is
+what you used in the earlier chapters.
+
+### In your global configuration
+
+If you'd rather keep your checkouts wherever they are, register them in your
+[global configuration](configuration.md#your-own-defaults-the-global-configuration)
+instead. `kick project add` does it for you from inside a checkout, taking the
+url from its `origin` remote:
+
+```sh
+cd ~/src/alpha
+kick project add
+```
+
+```text
+Registered /home/me/src/alpha (https://github.com/example/alpha) in /home/me/.config/kick/Kick.toml
+```
+
+It writes an entry like this, keeping any formatting and comments already in the
+file:
+
+```toml
+[repo."~/src/alpha"]
+url = "https://github.com/example/alpha"
+```
+
+The rest of the family manages the list:
+
+```sh
+kick project list
+kick project add ~/src/beta --url https://github.com/example/beta
+kick project move ~/src/beta ~/work/beta   # after moving the checkout yourself
+kick project edit ~/src/beta               # edit its settings in $VISUAL or $EDITOR
+kick project remove ~/src/beta
+```
+
+When you run kick *outside* of any project, that is with no `Kick.toml` or git
+checkout in the current directory or its parents, it acts on these global
+repos. Inside of a project it acts on the project's own repos, unless you ask
+for the global ones with `--all`.
+
+## Clone what's missing
+
+On a new machine, `kick sync --init` clones every declared repo which doesn't
+exist yet, from its `url`, and checks out its `branch`:
+
+```sh
+kick sync --init
+```
+
+Run without `--init`, `kick sync` fetches each repository's `branch` and
+fast-forwards to it, refusing repositories with uncommitted changes. Both need a
+`branch` to be configured, which is why the example above sets `branch = "main"`
+for every repo. A repo with a different branch overrides it in its own
+`[repo."<path>"]` section.
+
+## Run a command over every repo
+
+From the root, every kick command runs over every repo. `kick check` reports
+each file by its path from the root:
+
+```text
+repos/alpha/README.md: Missing README
+repos/beta/README.md: Missing README
+...
+```
+
+All of the changes it proposes are staged together, and `kick changes --save`
+applies them across every repository at once.
+
+Your own commands run the same way with `kick run`:
+
+```sh
+kick run git status --short
+```
+
+```text
+# In repos/alpha
+git status --short
+# In repos/beta
+git status --short
+?? notes.txt
+```
+
+Each repo is announced, then the command is run in it. Commands run with stdin
+closed, so a tool that prompts for input gets end of input instead of stalling
+the run, and with `PAGER` and `GIT_PAGER` set to `cat`, so `git log` prints
+straight through instead of opening a pager per repo. Pass `--interactive` when
+you do want to answer prompts.
+
+## Pick the repos to run over
+
+Inside of one of the repos, kick only runs over that one. Elsewhere it runs
+over all of them. To narrow it down:
+
+* `-p`/`--path` selects by directory. A path to an existing directory, such as
+  `-p .` or `-p ~/projects/repos/alpha/src`, selects the repo containing it.
+  Anything else is matched against the repo paths from the root, with `*`
+  wildcards: `-p repos/alpha` or `-p 'repos/*'`.
+* `-n`/`--repo-name` selects by name, such as `-n alpha`. A repo's name is its
+  [`alias`](reference/config/toplevel.md#alias) if it has one, else its
+  [`name`](reference/config/toplevel.md#name), else the last part of its
+  directory. A name which matches no repo, or more than one, is an error.
+* `--all` runs over every repo even from inside of one. Inside of a project
+  this means the repos in your global configuration, if it declares any.
+
+`-p` and `-n` can be repeated and combined, selecting every repo either one
+matches:
+
+```sh
+kick run -p repos/alpha -n beta git log --oneline -1
+```
+
+The options are the same for every kick command, so `kick check -n alpha` or
+`kick inspect -p 'repos/*'` work just the same. `kick inspect` lists every
+repo with whether the selection includes it and why, which is the quickest way
+to check a selection before running something over it.
+
+## Check on CI everywhere
+
+With a GitHub token [set up](installing.md#check-that-it-works), `kick gh
+status` shows the latest workflow runs of every repo:
+
+```text
+repos/alpha: https://github.com/example/alpha
+  Workflow `ci` (success):
+    git: *2ab2ad7 (main)
+    time: 2025-11-28
+repos/beta: https://github.com/example/beta
+  Workflow `ci` (success):
+    git: *4062549 (main)
+    time: 2025-11-29
+```
+
+When one fails, `kick gh logs` prints the logs of the failed jobs of the latest
+run, and `--tail <N>` keeps only the last lines of each.
+
+## Next
+
+Remember groups of repos and retry the ones that failed: [Repo sets](sets.md).

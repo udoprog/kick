@@ -49,8 +49,8 @@ from the cache.
 ```toml
 [actions]
 latest = [
-    { name = "actions/checkout", version = "v4" }
-    { name = "actions/download-artifact", version = "v4" }
+    { name = "actions/checkout", version = "v4" },
+    { name = "actions/download-artifact", version = "v4" },
     { name = "actions/upload-artifact", version = "v4" }
 ]
 ```
@@ -75,7 +75,7 @@ Deny the use of a particular action, with a reason stating why it is denied.
 ```toml
 [actions]
 deny = [
-    { name = "actions-rs/cargo", reason = "Using `run` is less verbose and faster" }
+    { name = "actions-rs/cargo", reason = "Using `run` is less verbose and faster" },
     { name = "actions-rs/toolchain", reason = "Using `run` is less verbose and faster" }
 ]
 ```

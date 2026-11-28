@@ -1,5 +1,44 @@
 The following section documents toplevel configuration available for use in
-`Kick`.
+`Kick.toml`, either at the top of the file or in a `[repo."<path>"]` section for
+a single repo.
+
+### `url`
+
+The url of the repo, such as `https://github.com/udoprog/kick`.
+
+It is what [`kick sync --init`](../../many-repos.md#clone-whats-missing) clones
+a missing repo from, and is detected from the `origin` remote of a repo which
+doesn't set it. `kick project add` writes it for you.
+
+<br>
+
+#### Examples
+
+```toml
+[repo."repos/OxidizeBot"]
+url = "https://github.com/udoprog/OxidizeBot"
+```
+
+<br>
+
+### `branch`
+
+The branch of the repo, which `kick sync` fetches and fast-forwards to, and
+`kick sync --init` checks out. There is no default, so `kick sync` needs it to
+be set.
+
+<br>
+
+#### Examples
+
+```toml
+branch = "main"
+
+[repo."repos/legacy"]
+branch = "master"
+```
+
+<br>
 
 ### `name`
 
@@ -260,12 +299,57 @@ The following is an example `readme` template stored in `data/rune.readme.md`:
 
 ### `disabled`
 
-A list of kick modules to disable.
+A list of kick [modules](#modules) to disable.
 
 #### Examples
 
 ```toml
 disabled = ["ci"]
+```
+
+<br>
+
+### `os`
+
+The operating systems a repo supports, any of `linux`, `windows` and `macos`.
+A repo which sets none supports all of them.
+
+With `--supported-os`, commands skip the repos which don't support the
+operating system kick is running on.
+
+#### Examples
+
+```toml
+[repo."repos/jpv"]
+os = ["linux", "windows"]
+```
+
+<br>
+
+### `cargo_toml`
+
+The path to the primary `Cargo.toml` of the repo, relative to the repo, for a
+repo whose crate isn't at its root.
+
+#### Examples
+
+```toml
+[repo."repos/site"]
+cargo_toml = "crates/site/Cargo.toml"
+```
+
+<br>
+
+### `[upgrade]`
+
+* `exclude` a list of crates [`kick upgrade`](../../dependencies.md#upgrade)
+  doesn't upgrade, passed to `cargo upgrade` as `--exclude <crate>`.
+
+#### Examples
+
+```toml
+[repo."repos/OxidizeBot".upgrade]
+exclude = ["libsqlite3-sys"]
 ```
 
 <br>
@@ -279,14 +363,15 @@ through the `disabled` option above.
 
 ### `ci` module
 
-This looks for the github workflow configuration matching `{{job_name}}` and
-performs some basic validation over them, such as:
+This validates the GitHub workflows in `.github/workflows`, such as:
 
-* Making sure there is a build for your `rust-version` (if defined in
-  `Cargo.toml`).
-* Updates `rust-version` if it mismatches with the build.
-* Rejects outdates actions, such as `actions-rs/cargo` in favor of simple
-  `run` commands (exact list can't be configured yet).
+* Upgrading the actions they use to their latest versions, see
+  [actions](./actions.md).
+* Reporting actions which are denied through [`[actions.deny]`](./actions.md#actionsdeny).
+* Making sure the jobs which test with a specific Rust version through a
+  `rust-toolchain` action test with your `rust-version` (if defined in
+  `Cargo.toml`), and that a `clippy` job uses `stable`.
+* Checking the `name` of a workflow configured in [`[workflows]`](./workflows.md).
 
 To disable, specify:
 
@@ -318,6 +403,43 @@ This is my crate!
 let a = 42;
 ```
 ````
+
+#### Links
+
+Rustdoc intra-doc links in the documentation, such as `[Foo]` or
+`[text](crate::module::function)`, are rewritten to links to the latest version
+of the item on docs.rs. The links stay in reference form in the text, with
+their definitions added to the bottom of the README.
+
+* Prelude types such as `` [`String`] `` and `` [`Option`] ``, primitives such
+  as `` [`u8`] `` or `` [`&str`] ``, and standard library items named by their
+  path such as `` [`std::collections::HashMap`] `` link to the standard library
+  documentation, unless an item of the crate has the same name.
+* With the `rust-src` component installed, any item of `std`, `core` or `alloc`
+  and its members can be linked to, such as `[std::alloc::GlobalAlloc::realloc]`,
+  and `use std::..` in the crate root brings them into scope. Without it, only
+  common items are known.
+* Items of dependencies, named by their path such as `[serde::Serialize]` or
+  brought into scope with a `use` in the crate root, link to the dependency's
+  own docs.rs page. Their sources are read from the workspace for workspace
+  members and `path` dependencies, and from the cargo registry cache for
+  registry dependencies, preferring the version in `Cargo.lock`. Nothing is
+  downloaded.
+* Items re-exported with `pub use` from a dependency, such as a derive macro
+  from a proc-macro crate, link to where rustdoc inlines them in the
+  re-exporting crate, unless the re-export is `#[doc(no_inline)]`. That includes
+  what a dependency re-exports from its own dependencies, such as
+  `[serde::Serialize]` from `serde_core` or `[tokio::main]` from
+  `tokio-macros`, but not from dependencies further away.
+* Like rustdoc, a link naming both a trait and a derive macro, such as
+  `[clap::Parser]`, links to the trait.
+
+Links that can't be resolved, such as items of dependencies whose sources are
+not available, relative paths, or links to the crate's own items in a crate
+without a library target, make `kick check` fail instead of producing a README
+with broken links. So does defining a label twice, since labels are
+case-insensitive and only the first definition counts, as in
+`` [`Foo`]: Foo `` followed by `` [`foo`]: foo ``.
 
 To disable, specify:
 

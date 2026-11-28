@@ -37,7 +37,7 @@ pub(crate) struct ReleaseOpts {
     ///
     /// For a full specification of the supported format, see the wobbly version
     /// specification:
-    /// https://github.com/udoprog/kick/blob/main/WOBBLY_VERSIONS.md
+    /// https://github.com/udoprog/kick/blob/main/manual/reference/wobbly-versions.md
     #[clap(long)]
     version: Option<String>,
     /// Append additional components to the version.

@@ -1,11 +1,16 @@
-## Configuring Kick
+# The `Kick.toml` reference
 
-Configuration for kick is stores in a `Kick.toml` file. Whenever you run the
-command it will look recursively for the `Kick.toml` that is in the shallowest
-possible filesystem location.
+This is the reference for every section and key of `Kick.toml`. To learn how to
+use them, start with [Configuring a project](../configuration.md) in the
+[manual](../README.md).
+
+Configuration for kick is stored in a `Kick.toml` file. Whenever you run a
+command it looks through the current directory and its parents for the
+`Kick.toml` in the shallowest filesystem location, which is the root of the
+project. Without one, the root is the git checkout of the current directory.
 
 Configuration is loaded in a hierarchy, and each option can be extended or
-overriden on a per-repo basis. This is usually done through a `[repo."<name>"]`
+overridden on a per-repo basis. This is usually done through a `[repo."<path>"]`
 section.
 
 Run `kick inspect` to see the hierarchy kick loaded from the current directory:
@@ -13,7 +18,7 @@ every `Kick.toml` in load order and what each one sets, load errors, the repos
 and whether they are selected, and the effective configuration of the selected
 repos. Use `kick inspect --json` for a machine-readable report.
 
-### Global configuration
+## Global configuration
 
 A user-global `Kick.toml` in kick's user configuration directory
 (`~/.config/kick/Kick.toml` on Linux) is loaded after the project hierarchy as
@@ -86,7 +91,7 @@ exclude = [
 ]
 ```
 
-### Paths and environment variables
+## Paths and environment variables
 
 Path-valued settings, such as `[repo."<path>"]` keys, template paths (`lib`,
 `readme`, workflow and systemd unit `template`s), `cargo_toml`, `[[version]]`

@@ -1,0 +1,225 @@
+# Running GitHub workflows locally
+
+**What you'll do:** run the jobs of a GitHub workflow on your own machine, keep
+the actions your workflows use up to date, and use kick inside of GitHub
+Actions.
+
+Waiting for CI to tell you that `cargo fmt` fails is slow. kick reads your
+`.github/workflows/*.yml` files and runs their steps locally, so you find out
+before you push.
+
+## Run a job
+
+Take a repository with this `.github/workflows/ci.yml`:
+
+```yaml
+name: CI
+
+on:
+  pull_request: {}
+  push:
+    branches:
+      - main
+
+jobs:
+  test:
+    runs-on: ${{matrix.os}}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+    - uses: actions/checkout@v4
+    - run: cargo test
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+    - run: cargo fmt --check
+```
+
+List the jobs kick found, with every combination of their matrix:
+
+```sh
+kick run --list-jobs
+```
+
+```text
+Workflow: ci
+  Job: test {os=ubuntu-latest}
+  Job: test {os=windows-latest}
+  Job: fmt
+```
+
+Run one with `--job`. Add `--dry-run` first to see what would run without
+running it:
+
+```sh
+kick run --job fmt --dry-run
+```
+
+```text
+# In .
+cargo fmt --check
+```
+
+Drop `--dry-run` and the steps run, in the repository, with your own toolchain.
+`kick run --workflow ci` runs every job of a workflow.
+
+![Running a matrix job on Windows and on Linux through WSL](../images/wsl.png)
+
+A few things to know about how jobs run:
+
+* `actions/checkout` and `rust-toolchain` steps are skipped: you are already in
+  the checkout, and kick uses the Rust toolchain you have.
+* Other `uses:` steps are real actions. kick downloads them, caches them and
+  runs them.
+* `runs-on` decides where a job runs. A job for your own operating system runs
+  directly; on Windows, a Linux job can run under WSL. A job kick can't run here
+  is skipped with a warning, such as the `windows-latest` half of `test` on
+  Linux.
+* `--same-os` ignores `runs-on` and runs every job on the current system.
+* `--matrix-filter os=ubuntu-latest` only runs the matrix combinations with
+  that value, and `--matrix-ignore <key>` drops a matrix variable.
+* `-E KEY=value` sets an environment variable for the steps, and `-E KEY` passes
+  one through from your environment.
+
+Since `kick run` works over repos like every other command, `kick run --job
+fmt` from a projects root checks formatting everywhere, and
+[`--set bad`](sets.md#retry-what-failed) reruns it where it failed.
+
+A single action can be run on its own with `kick github-action`, giving its
+inputs as `key=value`.
+
+## Keeping actions up to date
+
+`kick check` also looks after your workflows. It upgrades every action they use
+to its latest version, so nobody has to chase `actions/checkout` releases
+through every repository by hand. For the workflow above, once
+`actions/checkout` `v5` is out:
+
+```text
+./.github/workflows/ci.yml: Outdated action: got `v4` but the latest is `v5`
+./.github/workflows/ci.yml:
+13         matrix:
+14           os: [ubuntu-latest, windows-latest]
+15       steps:
+16  -    - uses: actions/checkout@v4
+    +    - uses: actions/checkout@v5
+17       - run: cargo test
+```
+
+The upgrade is a [staged change](fixing.md) like any other. A use keeps the
+style of its ref: `@v4` is upgraded to the latest major version, `@v4.1.2` to
+the latest full version, such as `@v5.0.1`, and branches such as `@main` or
+commit hashes are left alone. Actions are never downgraded.
+
+kick finds the latest versions by listing the tags and branches of each action's
+repository on GitHub, and keeps them in a cache (`~/.cache/kick/actions/latest.json` on
+Linux) which it refreshes once a day. Offline, it uses what it has cached, and
+a lookup which fails never fails the check. To see what it knows:
+
+```sh
+kick actions latest
+```
+
+```text
+actions/checkout: major v5, semver v5.0.1 (as of 2026-11-28 12:00 UTC), used at v4
+```
+
+`kick actions latest --refresh` looks every action up again right away, such as
+when a release came out an hour ago.
+
+Some actions you'd rather not see at all. Deny them, with the reason, in
+[`[actions.deny]`](reference/config/actions.md#actionsdeny):
+
+```toml
+[actions.deny]
+"actions-rs/cargo" = "Using `run` is less verbose and faster"
+```
+
+`kick check` reports every use of a denied action with your reason, since
+replacing it is up to you. Put the section in your
+[global configuration](configuration.md#your-own-defaults-the-global-configuration)
+and it applies to every repo.
+
+`kick check` also keeps the Rust version a job tests with in step with the
+`rust-version` in `Cargo.toml`. For a crate with `rust-version = "1.85"` and an
+`msrv` job using `dtolnay/rust-toolchain@1.80`, it proposes `@1.85`:
+
+```text
+./.github/workflows/ci.yml: Outdated rust version in rust-toolchain action: got `1.80` but expected `1.85`
+```
+
+## Using kick in GitHub Actions
+
+kick runs in CI too. The `udoprog/actions@kick` action installs it:
+
+```yaml
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: udoprog/actions@kick
+    - run: kick --version
+```
+
+kick's own release workflow, trimmed a little, shows what it can do there.
+Every job agrees on the version being released through `KICK_VERSION`, a
+[wobbly version](reference/wobbly-versions.md) which picks the version input of
+a manual run, or else the pushed tag. Each platform builds a package with
+[`kick gzip` or `kick zip`](packaging.md), and the last job creates the GitHub
+release and uploads them:
+
+```yaml
+env:
+  KICK_VERSION: "${{github.event.inputs.version}} || %{github.tag}"
+
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+        - {os: windows-latest, method: zip}
+        - {os: macos-latest, method: gzip}
+        - {os: ubuntu-latest, method: gzip}
+    steps:
+    - uses: udoprog/actions@kick
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@stable
+    - run: cargo build --release
+    - run: kick ${{matrix.method}} --output dist
+    - uses: actions/upload-artifact@v7
+      with:
+        name: dist-${{matrix.os}}
+        path: dist
+
+  publish:
+    permissions: write-all
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+    - uses: udoprog/actions@kick
+    - uses: actions/download-artifact@v8
+      with: {name: dist-macos-latest, path: dist}
+    - uses: actions/download-artifact@v8
+      with: {name: dist-windows-latest, path: dist}
+    - uses: actions/download-artifact@v8
+      with: {name: dist-ubuntu-latest, path: dist}
+    - run: kick gh release --upload "dist/*" --github-action
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+```
+
+To use the resolved version in other steps, `kick define --github-action`
+writes it to the step's outputs:
+
+```yaml
+    - run: kick define --github-action
+      id: release
+    - run: echo ${{steps.release.outputs.version}}  # such as 2026-11-28
+    - run: echo ${{steps.release.outputs.pre}}      # yes for a pre-release, else no
+```
+
+## Next
+
+Keep your dependencies current: [Keeping dependencies up to date](dependencies.md).

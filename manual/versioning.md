@@ -1,0 +1,178 @@
+# Versioning and publishing
+
+**What you'll do:** bump the version of a crate, make the release commit and
+tag, keep version numbers in documentation in step, version several crates
+together, and publish a workspace to crates.io in the right order.
+
+## See the current versions
+
+```sh
+kick version
+```
+
+```text
+.: hello 0.1.0
+```
+
+Without any options, `kick version` lists every publishable crate with its
+version. In a workspace, crates which inherit `workspace.package.version` are
+marked `workspace`, and crates which share a version through a
+[version group](#version-several-crates-together) name it:
+
+```text
+repos/kick: foo 0.1.0 (workspace; group: foo, foo-macros)
+repos/kick: foo-macros 0.1.0 (group: foo, foo-macros)
+```
+
+## Bump a version
+
+Pick the part to bump with `--major`, `--minor` or `--patch`, set a
+pre-release with `--pre <pre>`, or give an exact version with `--override
+<version>` (`--override <crate>=<version>` for one crate). Try it with
+`--dry-run` first:
+
+```sh
+kick version --minor --commit --dry-run
+```
+
+```text
+.: hello 0.1.0 -> 0.2.0
+./Cargo.toml:
+1    [package]
+2    name = "hello"
+3   -version = "0.1.0"
+    +version = "0.2.0"
+4    authors = ["Jane Doe <jane@example.com>"]
+5    edition = "2024"
+INFO kick::changes: Would make commit `Release 0.2.0`
+INFO kick::changes: Would make tag `0.2.0`
+```
+
+Without `--dry-run`, the new versions are [staged](fixing.md#staged-changes)
+like any other change, and saved with `kick changes --save`, or straight away
+with `--save`. With `--commit`, saving also makes the release commit and tags
+it:
+
+```sh
+kick version --minor --commit --save
+```
+
+```text
+./Cargo.toml: Saved
+INFO kick::changes: Making commit `Release 0.2.0`
+INFO kick::changes: Tagging `0.2.0`
+```
+
+Nothing is pushed. Look the commit over and push it, and the tag, yourself.
+
+After changing the versions, kick checks the repo the way
+[`kick check`](first-check.md) does, so anything that depends on the version,
+such as a README generated from documentation which mentions it, is fixed in
+the same change. Skip that with `--no-check`. Crate names given as arguments,
+like `kick version --patch hello-macros`, only change those crates.
+
+## Keep versions in documentation in step
+
+Documentation often tells people which version to depend on:
+
+```rust
+//! ```toml
+//! hello = "0.1.0"
+//! ```
+```
+
+List the files and a pattern for such references with
+[`[[version]]`](reference/config/versions.md), and `kick version` replaces them
+too. The `version` group of the regular expression is what gets replaced:
+
+```toml
+[[version]]
+paths = ["src/**/*.rs"]
+pattern = "//!\\s+[a-z-]+\\s*=\\s*.+(?P<version>[0-9]+\\.[0-9]+\\.[0-9]+).+"
+```
+
+Only matches of the version you're bumping *from* are replaced, so a version
+of some other crate in the same file is left alone.
+
+## Version several crates together
+
+A crate and its proc-macro crate are usually released together, with the same
+version. Say so with a [`[[version_group]]`](reference/config/versions.md#version_group):
+
+```toml
+[[version_group]]
+crates = ["foo", "foo-macros"]
+```
+
+Bumping either one now bumps both, to the same version, based on the highest
+of their current versions. `kick check` reports group members whose version
+has drifted from the others and proposes bringing them back in line. Pass
+`--no-group` to `kick version` to change only the crates you named.
+
+Crates which inherit their version with `version.workspace = true` always move
+together, since changing their version means changing
+`[workspace.package] version`.
+
+## Publish
+
+Publishing a workspace by hand means working out which crate has to go first.
+`kick publish` does it for you, running `cargo publish` for every publishable
+crate of the workspace so that each one is published after the crates it
+depends on:
+
+```sh
+kick publish --dry-run
+```
+
+`--dry-run` passes `--dry-run` to `cargo publish`, so you see the order and
+that each crate packages without publishing anything. Name crates to only
+publish those, `--skip <crate>` to leave one out, and pass anything else to
+`cargo publish` with `--option`, such as `--option=--locked`.
+
+A dev-dependency on a crate which is published later would make `cargo
+publish` fail, since that version isn't on the registry yet. kick removes such
+dev-dependencies from `Cargo.toml` while publishing and puts them back
+afterwards. Pass `--keep-circular-dev` to leave the manifest alone and only pass
+`--no-verify` instead.
+
+## Versions outside of Cargo.toml
+
+Packages, GitHub releases and CI builds need a version too, often one that
+isn't a crate's version, like a dated nightly. Commands which need one take
+`--version`, or the `KICK_VERSION` environment variable, which can be a plain
+version, a date or a name:
+
+```sh
+kick define --version 1.2.3
+kick define --version %date
+kick define --version nightly1
+```
+
+`kick define` prints the version it resolved and whether it is a pre-release,
+which is how you try a version out:
+
+```text
+version=2026-11-28
+pre=no
+```
+
+It can also be an expression which picks the first candidate that isn't
+empty, which is what makes it useful in CI, where a variable is often empty:
+
+```sh
+kick define --version '%custom || %date' --define custom=2.0.0
+```
+
+```text
+version=2.0.0
+pre=no
+```
+
+The full syntax is in the
+[wobbly version specification](reference/wobbly-versions.md), and
+[Running GitHub workflows locally](workflows.md#using-kick-in-github-actions)
+shows it in a release workflow.
+
+## Next
+
+Turn a release into packages: [Packaging](packaging.md).

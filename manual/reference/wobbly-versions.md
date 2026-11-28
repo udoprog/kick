@@ -10,9 +10,8 @@ But certain environments might need to pick between multiple different candidate
 sources for a version. Such as when using a variable defined in a Github Action
 which by default will simply result in an empty string.
 
-To support this well, a wobbly version expresssion is supported which are
-version candidates separated by `||`, such
-as:
+To support this well, a wobbly version expression is supported, which is
+version candidates separated by `||`, such as:
 
 ```text
 %custom || ${{github.event.inputs.release}} || %date
@@ -22,7 +21,7 @@ If used in a github action, this will evaluate the first non-empty result. If a
 variable is missing (like `%custom` above), it is considered empty. The use of
 `${{github.event.inputs.release}}` inside of a Github action is an example of a
 variable which externally might evaluate to an empty value. For a
-workflow_dispatch job it might be used define like this:
+`workflow_dispatch` job it might be defined like this:
 
 ```yaml
 on:
@@ -55,7 +54,7 @@ For the version itself, a number of formats are supported:
 Note that if a tag itself contains a variable and the variable is missing like
 `1.2.3-%custom`, only the tag will be omitted.
 
-By default, the following variables are define:
+By default, the following variables are defined:
  * `%date` - The current date.
  * `%{github.tag}` - The tag name from GITHUB_REF if available.
  * `%{github.head}` - The branch name from GITHUB_REF if available.

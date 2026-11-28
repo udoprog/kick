@@ -1,0 +1,207 @@
+# Configuring a project
+
+**What you'll do:** write a `Kick.toml` to change kick's defaults, see which
+configuration kick loaded and why, and move the settings you want everywhere
+into your global configuration.
+
+kick runs without configuration, and everything it does has a default. A
+`Kick.toml` is where you change those defaults, once, rather than on every
+command.
+
+## Your first `Kick.toml`
+
+In [Your first check](first-check.md), kick proposed `license =
+"MIT/Apache-2.0"` and an empty `authors` list. Say your projects use the SPDX
+form `MIT OR Apache-2.0`. Put a `Kick.toml` in the root of the `hello`
+repository:
+
+```toml
+license = "MIT OR Apache-2.0"
+authors = ["Jane Doe <jane@example.com>"]
+```
+
+Run `kick check`, and the proposal follows your configuration:
+
+```text
+./Cargo.toml:
+  package.license: wrong
+./Cargo.toml:
+7    description = "Says hello."
+8    readme = "README.md"
+9    repository = "https://github.com/example/hello"
+10  -license = "MIT/Apache-2.0"
+    +license = "MIT OR Apache-2.0"
+11   keywords = ["hello"]
+12   categories = ["development-tools"]
+```
+
+Every key `Kick.toml` takes is in the [reference](reference/config.md). The
+ones you're likely to reach for first are [`license`, `authors`, `name` and
+`disabled`](reference/config/toplevel.md), [badges](reference/config/badges.md)
+for the README and crate documentation, and [`[actions]`](reference/config/actions.md)
+for CI.
+
+## Adding badges
+
+Badges are a good example of configuration with templates in it. Add one to the
+`Kick.toml`:
+
+```toml
+[[badges]]
+id = "github"
+alt = "github"
+src = "https://img.shields.io/badge/github-{{dash_escape package.repo}}-8da0cb?style=for-the-badge&logo=github"
+href = "https://github.com/{{package.repo}}"
+height = "20"
+```
+
+`{{package.repo}}` is filled in for each repo, here with `example/hello` from
+the `origin` remote. `kick check` now proposes the badge both at the top of the
+crate documentation in `src/lib.rs` and in the README it generates from it:
+
+```text
+./README.md:
+1    # hello
+    +
+    +[<img alt="github" src="https://img.shields.io/badge/github-example/hello-8da0cb?style=for-the-badge&logo=github" height="20">](https://github.com/example/hello)
+    +
+2    Say hello to the world.
+```
+
+The variables available in templates, and how to define your own, are
+described under [`[variables]`](reference/config/variables.md) and
+[templates](reference/config/templates.md). To see the variables of a repo, run
+`kick cat`, which you'll meet below.
+
+## Where kick finds `Kick.toml`
+
+kick works out a *root* for every command from the directory you run it in:
+
+* It looks in the current directory and every parent, and the root is the
+  **outermost** directory which holds a `Kick.toml`.
+* Without one, the root is the git checkout you're in.
+
+This is why a `Kick.toml` can sit above a whole tree of repositories, as
+[Managing many repositories](many-repos.md) shows. It's also why a stray
+`Kick.toml` in a parent directory, such as your home directory, takes over
+every project below it.
+
+Configuration is layered, from least to most specific:
+
+1. kick's built-in defaults.
+2. Your [global configuration](#your-own-defaults-the-global-configuration).
+3. The `Kick.toml` at the root.
+4. For one repo: a `[repo."<path>"]` section naming it, or a `Kick.toml` inside
+   of it.
+
+A more specific layer wins per key, and lists such as `authors` are added to
+rather than replaced.
+
+## What did kick load?
+
+When configuration doesn't do what you expect, ask kick:
+
+```sh
+kick inspect
+```
+
+It lists every `Kick.toml` it looked for in load order, what each one sets,
+which repos it found and whether the command would run over them:
+
+```text
+Root: /home/me/hello
+Current: . (relative to the root)
+Worktree: none
+
+Configuration, in load order:
+  1. built-in defaults (built-in)
+       sets: variables.ci_name, variables.weekly_name
+  2. /home/me/hello/Kick.toml (loaded)
+       applies to every repo
+       sets: license, authors, badges
+  3. /home/me/.config/kick/Kick.toml (missing)
+       global user configuration, applies to every repo as the least specific layer
+...
+```
+
+It ends with the effective `[build]`, `[install]` and `[deploy]`
+configuration, which [Installing and deploying](deploying.md) uses.
+`kick inspect --json` prints the same for scripts. It exits with an error when
+the configuration has errors which would make other commands refuse to run,
+such as a misspelled key.
+
+To see the result of all the layers for a repo, use `kick cat`. It prints the
+repo's effective `name`, its merged configuration and the variables templates
+are rendered with:
+
+```text
+# .
+name = "hello"
+
+[config]
+license = "MIT OR Apache-2.0"
+authors = ["Jane Doe <jane@example.com>"]
+...
+
+[variables.package]
+name = "hello"
+repo = "example/hello"
+description = "Says hello."
+```
+
+For a quick trace on any command, add `-V`. It prints each configuration file
+as it is loaded, and whether each `[repo."<path>"]` section applied:
+
+```text
+config: Kick.toml (loaded)
+config: global /home/me/.config/kick/Kick.toml (missing)
+```
+
+## Your own defaults: the global configuration
+
+Your license and name are the same in every project, so they don't belong in
+each project's `Kick.toml`. Put them in your global configuration instead,
+`~/.config/kick/Kick.toml` on Linux (`kick info` prints where it is on your
+system):
+
+```toml
+# ~/.config/kick/Kick.toml
+license = "MIT OR Apache-2.0"
+authors = ["Jane Doe <jane@example.com>"]
+```
+
+It has the same schema as a project `Kick.toml`, but it is the least specific
+layer, so anything a project sets wins over it. Remove the two keys from the
+project's `Kick.toml` and `kick inspect` shows them coming from the global file
+instead:
+
+```text
+  3. /home/me/.config/kick/Kick.toml (loaded)
+       global user configuration, applies to every repo as the least specific layer
+       sets: license, authors
+```
+
+The global configuration can also hold the list of projects you work on, which
+the next chapter makes use of. If you keep `~/.config/kick` in a public git
+repository, anything private can go in `*.toml` files under
+`~/.config/kick/user.d/` instead, which are loaded after the global `Kick.toml`.
+See [global configuration](reference/config.md#global-configuration) for the
+details.
+
+## Paths and environment variables
+
+Paths in `Kick.toml`, such as template files and `[repo."<path>"]` keys, can
+start with `~/` and use environment variables:
+
+```toml
+lib = "${KICK_TEMPLATES:-$HOME/.config/kick/templates}/lib.md"
+```
+
+An unset variable without a `:-` fallback is an error rather than an empty
+string. Relative paths are relative to the `Kick.toml` they're written in. See
+[paths and environment variables](reference/config.md#paths-and-environment-variables).
+
+## Next
+
+Put kick to work on more than one repository:
+[Managing many repositories](many-repos.md).

@@ -1,0 +1,184 @@
+# Installing and deploying
+
+**What you'll do:** install a project on your own machine with `kick install`,
+deploy it to a server over ssh as a systemd service with `kick deploy`, and
+move what you typed on the command line into `Kick.toml`.
+
+Both commands build the project the same way, from the
+[`[build]`](reference/config/build.md) section, and then install the binary.
+An install is the simple case of a deployment, so everything you learn about one
+applies to the other.
+
+## Install locally
+
+In a Cargo project with a binary, with no configuration at all:
+
+```sh
+kick install
+```
+
+This builds with `cargo build --release` and installs the binary, named after
+the primary crate, into `~/.cargo/bin`, where `cargo install` would put it too.
+To see what it would do first, add `--dry-run`:
+
+```sh
+kick install --dry-run
+```
+
+```text
+cargo build --release
+# install:
+#   binary: tool
+#   cargo profile: release
+#   sudo: no
+#   bin_dir: /home/me/.cargo/bin
+# installs:
+#   /home/me/src/tool/target/release/tool -> /home/me/.cargo/bin/tool (0755)
+# local script:
+...
+```
+
+The binary is only replaced when it differs from the installed one, and the
+script it runs is printed in full.
+
+## Describe the build
+
+Most projects need a little more than `cargo build --release`. Say the binary
+embeds a web frontend built by `trunk`, behind a `bundle` feature. Pass it on
+the command line:
+
+```sh
+kick install --pre-build "trunk build --release" --features bundle
+```
+
+Once it's always the same, write it down in `Kick.toml`:
+
+```toml
+[build]
+pre_build = ["trunk build --release"]
+features = ["bundle"]
+```
+
+Now `kick install` runs `trunk build --release` and then `cargo build
+--release --features bundle`. `[build]` also takes the `binary` and `package`
+to build in a workspace, and a cargo `profile`. To run something with the
+installed binary afterwards, add it to `post_install` in
+[`[install]`](reference/config/install.md):
+
+```toml
+[install]
+post_install = ["tool --refresh"]
+```
+
+## Deploy to a server
+
+`kick deploy` builds the same way, then sends the binary to a host over ssh,
+installs it, and makes sure a systemd unit for it is installed and running:
+
+```sh
+kick deploy --host moore
+```
+
+That installs `target/release/tool` as `/usr/local/bin/tool`, and installs and
+starts a `tool.service` from a built-in unit template, again with no
+configuration.
+
+A service usually runs as its own user, with some arguments:
+
+```sh
+kick deploy --host moore --user integration --service-user tool --args "--bind 0.0.0.0:3004"
+```
+
+There are two users here, and they're rarely the same:
+
+* `--user` is who kick logs into the host as to deploy. It needs `sudo`, and
+  that `sudo` must not ask for a password, since there's no terminal to type it
+  into. Give the user a `NOPASSWD` entry in sudoers.
+* `--service-user` is who the service runs as. `--group` defaults to the same
+  name.
+
+Before building anything, kick logs into the host to check that it can, that
+the commands it needs are there, and that `sudo` works without a password, so
+you don't find out after a long build. Use `--dry-run` to see the unit it would
+install and the script it would run, without changing anything on the host:
+
+```text
+# /etc/systemd/system/tool.service:
+#   [Unit]
+#   Description=tool service
+#   After=network-online.target
+#   Wants=network-online.target
+#
+#   [Service]
+#   Type=simple
+#   User=tool
+#   Group=tool
+#   ExecStart=/usr/local/bin/tool --bind 0.0.0.0:3004
+#   Restart=always
+#   RestartSec=5
+#
+#   [Install]
+#   WantedBy=multi-user.target
+```
+
+Run it for real and kick uploads everything over the connection it already
+has and installs what changed, stopping the service while its binary is
+replaced. Then it starts the service again and checks that it's running:
+
+```text
+tool: stopping (binary changed)
+/usr/local/bin/tool: updated (changed)
+/etc/systemd/system/tool.service: unchanged
+tool: restarting (binary changed)
+tool: restarted, active
+moore: changed 1 of 2 files, tool restarted
+```
+
+Deploy again without changing anything, and nothing is installed or restarted.
+Since nothing is installed unless the upload succeeded, a failed deployment
+leaves the running service alone.
+
+## Write it down
+
+Once a deployment stops fitting on one line, it goes in
+[`[deploy]`](reference/config/deploy.md), next to the `[build]` it shares with
+`kick install`:
+
+```toml
+[build]
+pre_build = ["trunk build --release"]
+features = ["bundle"]
+
+[deploy]
+host = "moore"
+user = "integration"
+
+[deploy.systemd]
+args = ["--bind", "0.0.0.0:3004"]
+user = "tool"
+group = "tool"
+```
+
+Now a plain `kick deploy` does the same thing. Check what kick makes of the
+configuration with `kick inspect`, which ends with the effective `[build]`,
+`[install]` and `[deploy]` of the repo.
+
+From here, the [deployment reference](reference/config/deploy.md) covers what
+you'll need next:
+
+* [Several hosts](reference/config/deploy.md#deploying-to-more-than-one-host):
+  `host = ["moore", "dahl"]` builds once and deploys to each in turn.
+* [Profiles](reference/config/deploy.md#profiles): named ways of deploying the
+  same project, such as to a server or to your own machine, selected with
+  `--to <profile>`.
+* [Local deployments](reference/config/deploy.md#local-deployments): installing
+  a service on the machine you're on, as a systemd user unit.
+* [Your own unit template](reference/config/deploy.md#templates), extra
+  [files](reference/config/deploy.md#deployfiles) and
+  [commands run on the host](reference/config/deploy.md#target-commands).
+
+## Next
+
+That's the tour. For everything else, see the
+[`Kick.toml` reference](reference/config.md) and `kick <command> --help`, or go
+back to the [manual's contents](README.md).
