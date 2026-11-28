@@ -5,13 +5,14 @@ authors = ["John-John Tedro <udoprog@tedro.se>"]
 edition = "2024"
 rust-version = "1.100"
 description = "Give your projects a good 🦶!"
-documentation = "https://docs.rs/kick"
+documentation = "https://udoprog.github.io/kick/#/manual/"
 readme = "README.md"
 homepage = "https://udoprog.github.io/kick/"
 repository = "https://github.com/udoprog/kick"
 license = "MIT OR Apache-2.0"
 keywords = ["project"]
 categories = ["command-line-utilities"]
+exclude = ["/site"]
 
 [dependencies]
 anyhow = "1.0.70"
