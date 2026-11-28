@@ -423,6 +423,15 @@ their definitions added to the bottom of the README.
   `rustup component add rust-src --toolchain <toolchain>` for the toolchain
   `rustc --print sysroot` reports. The sources are parsed as each `kick check`
   needs them, which takes a few milliseconds per link, so nothing is cached.
+* With `rust-src`, names without a path, such as `` [`Vec`] ``,
+  `` [`Iterator::map`] `` or `` [`size_of`] ``, are looked up in the prelude
+  module `std` has for the crate's `edition` (`std::prelude::rust_2021` and so
+  on), and macros such as `` [`println!`] `` at the root of `std`. They link to
+  where `std` documents them, such as `std/vec/struct.Vec.html`.
+* A `#![no_std]` crate, or one with `#![cfg_attr(.., no_std)]`, names items
+  through the prelude of `core` instead and links into `core`. It reaches the
+  common items of `alloc`, such as `` [`Vec`] ``, only if it declares
+  `extern crate alloc`, and then links into `alloc`.
 * Members of primitive types, such as `` [`str::len`] `` or `` [`u32::MAX`] ``,
   link into the page of the primitive type as a method or, when named in upper
   case, an associated constant. They are not checked against the sources.

@@ -190,23 +190,33 @@ pub(super) fn is_primitive(name: &str) -> bool {
     PRIMITIVES.contains(&name)
 }
 
-/// The URL of the documentation of the standard library item at `path`, if
-/// it is in the table and of a kind `allows` accepts. `prim` is whether the
-/// link asks for a primitive type with `prim@`, which is needed to name the
-/// primitive types without a name of their own, such as `slice`.
-pub(super) fn resolve(path: &[&str], prim: bool, allows: impl Fn(Kind) -> bool) -> Option<String> {
-    let (krate, flag, rest) = match path {
-        [krate @ ("std" | "core" | "alloc"), rest @ ..] => {
-            let flag = match *krate {
-                "core" => CORE,
-                "alloc" => ALLOC,
-                _ => STD,
-            };
+fn flag(krate: &str) -> u8 {
+    match krate {
+        "core" => CORE,
+        "alloc" => ALLOC,
+        _ => STD,
+    }
+}
 
-            (*krate, flag, rest)
-        }
-        _ => ("std", STD, path),
+/// The URL of the documentation of the standard library item at `path`, if
+/// it is in the table and of a kind `allows` accepts. A path which does not
+/// start with a crate of the standard library names an item of the prelude
+/// or a primitive type of `default`, the crate the documented crate names
+/// them through. `prim` is whether the link asks for a primitive type with
+/// `prim@`, which is needed to name the primitive types without a name of
+/// their own, such as `slice`.
+pub(super) fn resolve(
+    path: &[&str],
+    default: &str,
+    prim: bool,
+    allows: impl Fn(Kind) -> bool,
+) -> Option<String> {
+    let (krate, rest) = match path {
+        [krate @ ("std" | "core" | "alloc"), rest @ ..] => (*krate, rest),
+        _ => (default, path),
     };
+
+    let flag = flag(krate);
 
     let prelude = rest.len() == path.len();
 

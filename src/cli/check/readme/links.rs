@@ -57,6 +57,10 @@ pub(super) struct DocsRs<'a> {
     /// The `library` directory of the `rust-src` component, holding the
     /// sources of `std`, `core` and `alloc`, if it is installed.
     pub(super) std: Option<PathBuf>,
+    /// The edition of the crate, such as `2021`, which picks the prelude of
+    /// the standard library its items are named through. `None` is the
+    /// 2015 edition, which is what Cargo defaults to.
+    pub(super) edition: Option<String>,
 }
 
 /// A dependency whose sources are available, such as a workspace member, a
@@ -616,6 +620,18 @@ struct Resolver<'a> {
     /// Whether the link being resolved followed an import from the standard
     /// library.
     std_import: bool,
+    /// Which prelude of the standard library the crate has, once read.
+    prelude: Option<Prelude>,
+}
+
+/// The prelude of the standard library a crate names items through.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Prelude {
+    /// That of `std`.
+    Std,
+    /// That of `core`, for a `#![no_std]` crate, with whether it declares
+    /// `extern crate alloc` and so can link to items of `alloc` by name.
+    Core { alloc: bool },
 }
 
 impl Resolver<'_> {
@@ -1446,7 +1462,10 @@ impl Resolver<'_> {
             Ok(path) => format!("{}{path}", self.base()?),
             // Like rustdoc, items of the crate shadow those of the standard
             // library.
-            Err(Unresolved::NotFound(reason)) => match self.resolve_std(link) {
+            Err(Unresolved::NotFound(reason)) => match self
+                .resolve_prelude(link)
+                .or_else(|| self.resolve_std(link))
+            {
                 Some(url) => url,
                 None => {
                     // Without docs.rs pages to link to, say so rather than
@@ -1519,9 +1538,173 @@ impl Resolver<'_> {
             .any(|c| c.url.is_some() && c.dep.ident == ident)
     }
 
+    /// The prelude of the standard library the documented crate has: that
+    /// of `core` if its root declares `#![no_std]`, else that of `std`.
+    fn prelude(&mut self) -> Prelude {
+        if let Some(prelude) = self.prelude {
+            return prelude;
+        }
+
+        let root = self.root();
+
+        let prelude = match self.file(0, &root.path) {
+            Ok(Some(file)) => file.scope::<String>(&[]).map(|scope| {
+                let mut no_std = false;
+                let mut alloc = false;
+
+                for item in scope.items() {
+                    match item.kind() {
+                        // `extern crate alloc;`, possibly renamed.
+                        Syntax::ExternCrate => {
+                            alloc |= item
+                                .use_trees()
+                                .iter()
+                                .any(|tree| tree.path.as_slice() == ["::", "alloc"]);
+                        }
+                        Syntax::Other => {
+                            no_std |= item.attribute("no_std").is_some()
+                                || item
+                                    .attribute("cfg_attr")
+                                    .is_some_and(|args| cfg_attr_has(args, "no_std"));
+                        }
+                        _ => {}
+                    }
+                }
+
+                if no_std {
+                    Prelude::Core { alloc }
+                } else {
+                    Prelude::Std
+                }
+            }),
+            _ => None,
+        };
+
+        let prelude = prelude.unwrap_or(Prelude::Std);
+        self.prelude = Some(prelude);
+        prelude
+    }
+
+    /// Resolve a link which names an item without a path, or through one
+    /// starting with such an item as with `Iterator::map`, through the
+    /// prelude of the standard library in its sources: the module
+    /// `std::prelude::rust_20xx` of the edition of the crate, or `core`'s for
+    /// a `#![no_std]` crate. A macro is looked up at the root of the crate,
+    /// whose exported macros are all in scope.
+    ///
+    /// Items which the prelude re-exports from `core` or `alloc` link to
+    /// where `std` documents them, as rustdoc does.
+    fn resolve_prelude(&mut self, link: &ItemLink<'_>) -> Option<String> {
+        if link.global || self.docs.std.is_none() {
+            return None;
+        }
+
+        let first = *link.path.first()?;
+
+        if is_std_name(first) || prelude::is_primitive(first) {
+            return None;
+        }
+
+        let krate = match self.prelude() {
+            Prelude::Std => "std",
+            Prelude::Core { .. } => "core",
+        };
+
+        if !self.is_std_crate(krate) {
+            return None;
+        }
+
+        let url = if link.suffix == Suffix::Bang || link.filter == Filter::Kinds(MACRO_NS) {
+            let [name] = link.path.as_slice() else {
+                return None;
+            };
+
+            self.resolve_quiet(link, vec![krate, name])?
+        } else {
+            let edition = format!("rust_{}", self.docs.edition.as_deref().unwrap_or("2015"));
+
+            [edition.as_str(), "v1"].into_iter().find_map(|module| {
+                let mut path = vec![krate, "prelude", module];
+                path.extend(link.path.iter().copied());
+                self.resolve_quiet(link, path)
+            })?
+        };
+
+        if krate == "std" {
+            return Some(self.std_page(&url).unwrap_or(url));
+        }
+
+        Some(url)
+    }
+
+    /// Resolve `link` as if it named `path`, without failing.
+    fn resolve_quiet(&mut self, link: &ItemLink<'_>, path: Vec<&str>) -> Option<String> {
+        let std_import = self.std_import;
+
+        let link = ItemLink {
+            filter: link.filter,
+            global: false,
+            path,
+            suffix: link.suffix,
+            fragment: None,
+        };
+
+        let url = self.resolve_path(&link).ok();
+        self.std_import = std_import;
+        url
+    }
+
+    /// The page `std` documents the item of `core` or `alloc` at `url` at,
+    /// if it re-exports it at the same path, as it does for most of them.
+    fn std_page(&mut self, url: &str) -> Option<String> {
+        let rest = url
+            .strip_prefix(STD_DOCS)?
+            .strip_prefix('/')?
+            .strip_prefix("core/")
+            .or_else(|| url.strip_prefix(STD_DOCS)?.strip_prefix("/alloc/"))?;
+
+        let (page, anchor) = match rest.split_once('#') {
+            Some((page, anchor)) => (page, Some(anchor)),
+            None => (rest, None),
+        };
+
+        let (dir, file) = page.rsplit_once('/').unwrap_or(("", page));
+        let (kind, name) = file.strip_suffix(".html")?.split_once('.')?;
+
+        let suffix = if kind == "macro" {
+            Suffix::Bang
+        } else {
+            Suffix::None
+        };
+
+        let mut path = vec!["std"];
+        path.extend(dir.split('/').filter(|s| !s.is_empty()));
+        path.push(name);
+
+        let link = ItemLink {
+            filter: Filter::Any,
+            global: false,
+            path: Vec::new(),
+            suffix,
+            fragment: None,
+        };
+
+        let std = self.resolve_quiet(&link, path)?;
+        let expected = format!("{STD_DOCS}/std/{page}");
+
+        if std != expected {
+            return None;
+        }
+
+        Some(match anchor {
+            Some(anchor) => format!("{std}#{anchor}"),
+            None => std,
+        })
+    }
+
     /// Resolve a link to a prelude type or primitive of the standard library,
     /// or an item of it which is named by its full path.
-    fn resolve_std(&self, link: &ItemLink<'_>) -> Option<String> {
+    fn resolve_std(&mut self, link: &ItemLink<'_>) -> Option<String> {
         if link.suffix == Suffix::Bang {
             return None;
         }
@@ -1539,8 +1722,16 @@ impl Resolver<'_> {
 
         let prim = link.filter == Filter::Kinds(PRIM);
 
-        prelude::resolve(&link.path, prim, |kind| {
-            link.filter.allows(kind) && (link.suffix != Suffix::Parens || kind == Kind::Fn)
+        let crates: &[&str] = match self.prelude() {
+            Prelude::Std => &["std"],
+            Prelude::Core { alloc: false } => &["core"],
+            Prelude::Core { alloc: true } => &["core", "alloc"],
+        };
+
+        crates.iter().find_map(|krate| {
+            prelude::resolve(&link.path, krate, prim, |kind| {
+                link.filter.allows(kind) && (link.suffix != Suffix::Parens || kind == Kind::Fn)
+            })
         })
     }
 
@@ -2266,6 +2457,35 @@ fn item_callback(link: BrokenLink<'_>) -> Option<(CowStr<'_>, CowStr<'_>)> {
     Some((link.reference, CowStr::Borrowed("")))
 }
 
+/// Whether the arguments `args` of a `#[cfg_attr(..)]` attribute, such as
+/// `(not(test), no_std)`, apply the attribute `name`.
+fn cfg_attr_has(args: &str, name: &str) -> bool {
+    let Some(args) = args.strip_prefix('(').and_then(|a| a.strip_suffix(')')) else {
+        return false;
+    };
+
+    // The attributes follow the predicate, after the first comma outside of
+    // parentheses.
+    let mut depth = 0usize;
+
+    for (index, c) in args.char_indices() {
+        match c {
+            '(' => depth = depth.saturating_add(1),
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                return args
+                    .get(index..)
+                    .unwrap_or_default()
+                    .split(',')
+                    .any(|attr| attr.trim() == name);
+            }
+            _ => {}
+        }
+    }
+
+    false
+}
+
 /// Whether `ident` is the name of a crate of the standard library.
 fn is_std_name(ident: &str) -> bool {
     matches!(ident, "std" | "core" | "alloc")
@@ -2358,6 +2578,7 @@ pub(super) fn rewrite(
         cache: HashMap::new(),
         active: Vec::new(),
         std_import: false,
+        prelude: None,
     };
 
     let mut edits = Vec::<(Range<usize>, String)>::new();

@@ -95,6 +95,16 @@ pub(crate) fn build(
         deps: dependency_crates(cx, crates, manifest)?,
         features: Some(Rc::new(manifest.docs_rs_features())),
         std: rust_src().cloned(),
+        edition: package.and_then(|p| {
+            if p.inherits_edition() {
+                crates
+                    .workspaces()
+                    .find_map(|(_, w)| w.package_edition())
+                    .map(str::to_owned)
+            } else {
+                p.edition().map(str::to_owned)
+            }
+        }),
     };
 
     let mut readme = Readme {
@@ -1151,6 +1161,7 @@ macro_rules! nested {}
             deps: Vec::new(),
             features: None,
             std: None,
+            edition: None,
         }
     }
 
@@ -1443,6 +1454,223 @@ pub use self::hash_map::HashMap;
         }
     }
 
+    /// A standard library whose preludes are `pub use` re-exports, as in its
+    /// sources.
+    const PRELUDE_SYSROOT: MapSources = MapSources(&[
+        ("my-crate/src/lib.rs", "pub struct String;\n"),
+        ("no-std/src/lib.rs", "#![no_std]\n//! Docs.\n"),
+        (
+            "no-std-alloc/src/lib.rs",
+            "#![cfg_attr(not(test), no_std)]\nextern crate alloc;\n",
+        ),
+        (
+            "sysroot/core/src/lib.rs",
+            "\
+pub mod option {
+    pub enum Option<T> { Some(T), None }
+    impl<T> Option<T> { pub fn map(self) {} }
+}
+pub mod mem { pub const fn size_of<T>() -> usize {} }
+pub mod convert { pub trait Fresh2021 {} }
+pub mod prelude;
+#[macro_use]
+mod macros {
+    #[macro_export]
+    macro_rules! assert_eq { () => {} }
+}
+",
+        ),
+        (
+            "sysroot/core/src/prelude/mod.rs",
+            "\
+pub mod v1;
+#[stable(feature = \"prelude_2021\", since = \"1.55.0\")]
+pub mod rust_2021 {
+    #[doc(no_inline)]
+    pub use super::v1::*;
+    #[doc(no_inline)]
+    pub use crate::convert::Fresh2021;
+}
+",
+        ),
+        (
+            "sysroot/core/src/prelude/v1.rs",
+            "\
+#[stable(feature = \"core_prelude\", since = \"1.4.0\")]
+#[doc(no_inline)]
+pub use crate::option::Option::{self, None, Some};
+#[doc(no_inline)]
+pub use crate::mem::size_of;
+",
+        ),
+        (
+            "sysroot/alloc/src/lib.rs",
+            "pub mod vec { pub struct Vec<T>(T); impl<T> Vec<T> { pub fn push(&mut self) {} } }\n",
+        ),
+        (
+            "sysroot/std/src/lib.rs",
+            "\
+extern crate alloc as alloc_crate;
+pub use core::option;
+pub use core::mem;
+pub use core::convert;
+pub use alloc_crate::vec;
+pub mod prelude;
+pub use core::assert_eq;
+#[macro_use]
+mod macros {
+    #[macro_export]
+    macro_rules! println { () => {} }
+}
+",
+        ),
+        (
+            "sysroot/std/src/prelude/mod.rs",
+            "\
+pub mod v1;
+pub mod rust_2015 {
+    #[doc(no_inline)]
+    pub use super::v1::*;
+}
+pub mod rust_2021 {
+    #[doc(no_inline)]
+    pub use super::v1::*;
+    #[doc(no_inline)]
+    pub use core::prelude::rust_2021::*;
+}
+",
+        ),
+        (
+            "sysroot/std/src/prelude/v1.rs",
+            "\
+#[stable(feature = \"rust1\", since = \"1.0.0\")]
+#[doc(no_inline)]
+pub use crate::option::Option::{self, None, Some};
+#[doc(no_inline)]
+pub use crate::mem::size_of;
+#[doc(no_inline)]
+pub use crate::vec::Vec;
+",
+        ),
+    ]);
+
+    #[test]
+    fn rewrites_names_through_the_std_prelude() {
+        const STD: &str = "https://doc.rust-lang.org/";
+
+        let docs = |entry: &'static str, edition: Option<&str>| links::DocsRs {
+            entry: RelativePath::new(entry),
+            edition: edition.map(str::to_owned),
+            ..std_docs(Some("sysroot"))
+        };
+
+        let rewrite = |docs: &links::DocsRs<'_>, input: &str| {
+            links::rewrite(&format!("[`{input}`]\n"), docs, &PRELUDE_SYSROOT)
+                .map(|output| {
+                    output
+                        .strip_prefix(&format!("[`{input}`]\n\n[`{input}`]: "))
+                        .and_then(|url| url.strip_suffix('\n'))
+                        .map(|url| url.strip_prefix(STD).unwrap_or(url).to_owned())
+                        .unwrap_or(output)
+                })
+                .map_err(|_| ())
+        };
+
+        let edition_2021 = docs("my-crate/src/lib.rs", Some("2021"));
+
+        for (input, page) in [
+            ("Option", "std/option/enum.Option.html"),
+            ("Option::map", "std/option/enum.Option.html#method.map"),
+            ("Some", "std/option/enum.Option.html#variant.Some"),
+            ("Vec", "std/vec/struct.Vec.html"),
+            ("Vec::push", "std/vec/struct.Vec.html#method.push"),
+            // Not in the static table.
+            ("size_of", "std/mem/fn.size_of.html"),
+            ("fn@size_of", "std/mem/fn.size_of.html"),
+            ("Fresh2021", "std/convert/trait.Fresh2021.html"),
+            ("println!", "std/macro.println.html"),
+            ("assert_eq!", "std/macro.assert_eq.html"),
+            // Items of the crate shadow the prelude.
+            (
+                "String",
+                "https://docs.rs/my-crate/latest/my_crate/struct.String.html",
+            ),
+            // Primitives still come from the static table.
+            ("str::len", "std/primitive.str.html#method.len"),
+            ("u8", "std/primitive.u8.html"),
+        ] {
+            assert_eq!(
+                rewrite(&edition_2021, input).as_deref(),
+                Ok(page),
+                "{input}"
+            );
+        }
+
+        assert!(rewrite(&edition_2021, "struct@size_of").is_err());
+
+        // The 2015 edition, which is the default, has no `Fresh2021`.
+        for edition in [None, Some("2015")] {
+            let docs = docs("my-crate/src/lib.rs", edition);
+            assert!(rewrite(&docs, "Fresh2021").is_err(), "{edition:?}");
+            assert_eq!(
+                rewrite(&docs, "size_of").as_deref(),
+                Ok("std/mem/fn.size_of.html")
+            );
+        }
+
+        // An edition without its own prelude module falls back to `v1`.
+        let docs_2024 = docs("my-crate/src/lib.rs", Some("2024"));
+        assert_eq!(
+            rewrite(&docs_2024, "size_of").as_deref(),
+            Ok("std/mem/fn.size_of.html")
+        );
+
+        // A `#![no_std]` crate names items through the prelude of `core`.
+        let no_std = docs("no-std/src/lib.rs", Some("2021"));
+
+        for (input, page) in [
+            ("Option", "core/option/enum.Option.html"),
+            ("Some", "core/option/enum.Option.html#variant.Some"),
+            ("size_of", "core/mem/fn.size_of.html"),
+            ("Fresh2021", "core/convert/trait.Fresh2021.html"),
+            ("assert_eq!", "core/macro.assert_eq.html"),
+            ("str::len", "core/primitive.str.html#method.len"),
+            ("Clone", "core/clone/trait.Clone.html"),
+        ] {
+            assert_eq!(rewrite(&no_std, input).as_deref(), Ok(page), "{input}");
+        }
+
+        for input in ["Vec", "String", "println!"] {
+            assert!(rewrite(&no_std, input).is_err(), "{input}");
+        }
+
+        // And reaches `alloc` if it declares `extern crate alloc`.
+        let no_std_alloc = docs("no-std-alloc/src/lib.rs", Some("2021"));
+
+        for (input, page) in [
+            ("Option", "core/option/enum.Option.html"),
+            ("Vec", "alloc/vec/struct.Vec.html"),
+            ("String", "alloc/string/struct.String.html"),
+        ] {
+            assert_eq!(
+                rewrite(&no_std_alloc, input).as_deref(),
+                Ok(page),
+                "{input}"
+            );
+        }
+
+        // Without the sources, a `#![no_std]` crate still links into `core`.
+        let no_std = links::DocsRs {
+            std: None,
+            ..docs("no-std/src/lib.rs", Some("2021"))
+        };
+
+        assert_eq!(
+            rewrite(&no_std, "Option").as_deref(),
+            Ok("core/option/enum.Option.html")
+        );
+    }
+
     /// Links which the sources of the standard library could have resolved
     /// say so when the `rust-src` component is missing.
     #[test]
@@ -1529,6 +1757,7 @@ pub use self::hash_map::HashMap;
 
         let docs = links::DocsRs {
             std: Some(library.clone()),
+            edition: Some("2021".to_owned()),
             ..docs(true)
         };
 
@@ -1636,6 +1865,42 @@ pub use self::hash_map::HashMap;
             ),
             ("prim@str", "std/primitive.str.html"),
             ("bool", "std/primitive.bool.html"),
+            // Through the prelude of the 2021 edition.
+            ("Option", "std/option/enum.Option.html"),
+            ("Option::map", "std/option/enum.Option.html#method.map"),
+            ("Some", "std/option/enum.Option.html#variant.Some"),
+            ("Result", "std/result/enum.Result.html"),
+            ("Err", "std/result/enum.Result.html#variant.Err"),
+            ("Vec", "std/vec/struct.Vec.html"),
+            ("Vec::push", "std/vec/struct.Vec.html#method.push"),
+            ("String", "std/string/struct.String.html"),
+            ("Box::new", "std/boxed/struct.Box.html#method.new"),
+            ("ToString", "std/string/trait.ToString.html"),
+            ("ToOwned", "std/borrow/trait.ToOwned.html"),
+            ("Iterator", "std/iter/trait.Iterator.html"),
+            ("Iterator::map", "std/iter/trait.Iterator.html#method.map"),
+            (
+                "Iterator::next",
+                "std/iter/trait.Iterator.html#tymethod.next",
+            ),
+            ("Clone", "std/clone/trait.Clone.html"),
+            ("Default", "std/default/trait.Default.html"),
+            ("PartialEq", "std/cmp/trait.PartialEq.html"),
+            ("Send", "std/marker/trait.Send.html"),
+            ("AsyncFn", "std/ops/trait.AsyncFn.html"),
+            ("drop", "std/mem/fn.drop.html"),
+            ("size_of", "std/mem/fn.size_of.html"),
+            ("TryFrom", "std/convert/trait.TryFrom.html"),
+            ("FromIterator", "std/iter/trait.FromIterator.html"),
+            ("println!", "std/macro.println.html"),
+            ("vec!", "std/macro.vec.html"),
+            ("format!", "std/macro.format.html"),
+            ("dbg!", "std/macro.dbg.html"),
+            ("assert_eq!", "std/macro.assert_eq.html"),
+            ("matches!", "std/macro.matches.html"),
+            ("write!", "std/macro.write.html"),
+            ("panic!", "std/macro.panic.html"),
+            ("Copy", "std/marker/trait.Copy.html"),
         ] {
             let expected = Ok(format!("[`{input}`]\n\n[`{input}`]: {STD}{page}\n"));
             let actual = links::rewrite(&format!("[`{input}`]\n"), &docs, &Fs);

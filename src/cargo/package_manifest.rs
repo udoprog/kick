@@ -128,6 +128,23 @@ impl Package {
         self.doc.get("description").and_then(Item::as_str)
     }
 
+    /// The `edition` field, unless it is inherited from the workspace.
+    #[inline]
+    pub(crate) fn edition(&self) -> Option<&str> {
+        self.doc.get("edition").and_then(Item::as_str)
+    }
+
+    /// Whether the `edition` is inherited from the workspace, as with
+    /// `edition.workspace = true`.
+    #[inline]
+    pub(crate) fn inherits_edition(&self) -> bool {
+        self.doc
+            .get("edition")
+            .and_then(|item| item.get("workspace"))
+            .and_then(Item::as_bool)
+            .unwrap_or(false)
+    }
+
     /// Rust version.
     #[inline]
     pub(crate) fn rust_version(&self) -> Option<RustVersion> {
