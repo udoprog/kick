@@ -2095,23 +2095,26 @@ fn duplicate_definitions<'a>(
     labels: &HashSet<String>,
     defs: impl IntoIterator<Item = &'a Range<usize>>,
 ) -> Vec<LinkError> {
-    // Everything which is not a definition the parser knows of or a leaf
-    // block, such as a paragraph or code block, is either whitespace, the
-    // markers of container blocks, or an ignored definition.
+    // Everything which is not a definition the parser knows of, a leaf block
+    // such as a paragraph or code block, or inline content is either
+    // whitespace, the markers of container blocks, or an ignored definition.
+    // Inline content counts on its own since the items of a tight list hold
+    // it without a paragraph, so in `* [a]: text` the `[a]` is a link.
     let mut covered = defs.into_iter().cloned().collect::<Vec<_>>();
 
     for (event, range) in Parser::new_ext(markdown, OPTIONS).into_offset_iter() {
         match event {
             Event::Start(
-                Tag::Paragraph
-                | Tag::Heading { .. }
-                | Tag::CodeBlock(..)
-                | Tag::HtmlBlock
-                | Tag::Table(..),
+                Tag::BlockQuote(..)
+                | Tag::List(..)
+                | Tag::Item
+                | Tag::FootnoteDefinition(..)
+                | Tag::DefinitionList
+                | Tag::DefinitionListTitle
+                | Tag::DefinitionListDefinition,
             )
-            | Event::Rule
-            | Event::Html(..) => covered.push(range),
-            _ => {}
+            | Event::End(..) => {}
+            _ => covered.push(range),
         }
     }
 

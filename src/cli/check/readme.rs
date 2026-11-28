@@ -1386,6 +1386,28 @@ macro_rules! nested {}
     }
 
     #[test]
+    fn list_items_with_label_and_colon_are_not_definitions() {
+        // Under CommonMark `[a]: text more` is not a definition, since the
+        // destination `text` is followed by something which is not a title.
+        for input in [
+            "* [`a`]: each channel is stored in its own heap allocation. So `[1, 2,\n  3, 4]` and `[5, 6, 7, 8]`. This may be more performant when resizing\n  freqently. Generally prefer one of the other buffer types for better CPU\n  cache locality.\n* [Interleaved]: samples of each channel are interleaved in one heap\n  allocation. So `[1, 5, 2, 6, 3, 7, 4, 8]`.\n* [Sequential]: each channel is stored one after the other in one heap\n  allocation. So `[1, 2, 3, 4, 5, 6, 7, 8]`.\n\n[`a`]: a\n[Interleaved]: crate::Foo\n[Sequential]: crate::a::Bar\n",
+            "- [`a`]: some text\n\n- [`a`]: other text\n\n[`a`]: a\n",
+            "> [`a`]: some text\n\n[`a`]: a\n",
+            "[`a`]: a\n\n* [`a`]: some text\n",
+        ] {
+            let output = match links::rewrite(input, &docs(true), &SOURCES) {
+                Ok(output) => output,
+                Err(errors) => panic!("{input}: {errors:?}"),
+            };
+
+            assert!(
+                output.contains(&format!("[`a`]: {BASE}a/index.html")),
+                "{input}: {output}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_unresolvable_links() {
         for (input, reason) in [
             ("[`Missing`]", "no matching public item `Missing`"),
