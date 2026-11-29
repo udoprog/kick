@@ -10,13 +10,18 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
 use musli::{Decode, Encode};
 
-use crate::cargo::{BUILD_DEPENDENCIES, DEPENDENCIES, DEV_DEPENDENCIES, Dependency, Manifest};
+use relative_path::{RelativePath, RelativePathBuf};
+
+use crate::cargo::{
+    BUILD_DEPENDENCIES, DEPENDENCIES, DEV_DEPENDENCIES, Dependency, Manifest, Package,
+};
 use crate::changes::{AllowDirty, Change, NoVerify};
 use crate::cli::WithRepos;
 use crate::ctxt::{Ctxt, Paths};
 use crate::model::Repo;
 use crate::process::Command;
 use crate::restore::restore_written;
+use crate::system::Git;
 use crate::tilde::Tilde;
 use crate::workspace::{CARGO_TOML, Crates};
 
@@ -24,6 +29,8 @@ use crate::workspace::{CARGO_TOML, Crates};
 /// manifest is kept while a modified one is being published. Cargo never
 /// packages the `target` directory of a package.
 const BACKUP_DIR: [&str; 2] = ["target", "kick-publish"];
+/// The target trug modules are built for.
+const WASM_TARGET: &str = "wasm32-unknown-unknown";
 /// File name of the kept manifest.
 const BACKUP_NAME: &str = "Cargo.toml.keep";
 /// Where older versions of kick kept the original manifest.
@@ -131,6 +138,12 @@ fn publish(cx: &Ctxt<'_>, opts: &Opts, repo: &Repo) -> Result<()> {
             _ => None,
         };
 
+        let trug_wasm = match planned.manifest.as_package() {
+            Some(package) => trug_module_wasm(package)
+                .with_context(|| anyhow!("{}", cx.display(planned.manifest.path())))?,
+            None => None,
+        };
+
         cx.change(Change::Publish {
             name: name.to_owned(),
             manifest_dir: planned.manifest.dir().to_owned(),
@@ -141,6 +154,7 @@ fn publish(cx: &Ctxt<'_>, opts: &Opts, repo: &Repo) -> Result<()> {
             args: opts.cargo_options.clone(),
             circular_dev,
             depends_on: planned.depends_on,
+            trug_wasm,
         })?;
     }
 
@@ -614,6 +628,237 @@ impl Drop for ManifestBackup {
             );
         }
     }
+}
+
+/// The prebuilt wasm of a trug module, from
+/// `[package.metadata.trug.module] wasm`, relative to the crate root.
+pub(crate) fn trug_module_wasm(package: &Package) -> Result<Option<RelativePathBuf>> {
+    let Some(wasm) = package
+        .as_table()
+        .get("metadata")
+        .and_then(|item| item.get("trug"))
+        .and_then(|item| item.get("module"))
+        .and_then(|item| item.get("wasm"))
+    else {
+        return Ok(None);
+    };
+
+    let Some(wasm) = wasm.as_str() else {
+        bail!("[package.metadata.trug.module] wasm: must be a string");
+    };
+
+    let mut path = RelativePathBuf::new();
+
+    for c in Path::new(wasm).components() {
+        match c {
+            std::path::Component::Normal(c) => {
+                let Some(c) = c.to_str() else {
+                    bail!("[package.metadata.trug.module] wasm: `{wasm}` is not valid UTF-8");
+                };
+
+                path.push(c);
+            }
+            std::path::Component::CurDir => {}
+            _ => {
+                bail!(
+                    "[package.metadata.trug.module] wasm: `{wasm}` must be a path inside the crate root"
+                );
+            }
+        }
+    }
+
+    if path.as_str().is_empty() {
+        bail!("[package.metadata.trug.module] wasm: `{wasm}` must name a file");
+    }
+
+    Ok(Some(path))
+}
+
+/// Arguments to `cargo` which build the trug module `name` the way trug
+/// builds modules from source.
+pub(crate) fn trug_build_args(name: &str) -> Vec<String> {
+    let mut args = vec![
+        String::from("build"),
+        String::from("-p"),
+        name.to_owned(),
+        String::from("--lib"),
+        String::from("--target"),
+        String::from(WASM_TARGET),
+        String::from("--release"),
+    ];
+
+    for config in [
+        "profile.release.opt-level=\"s\"",
+        "profile.release.lto=true",
+        "profile.release.codegen-units=1",
+    ] {
+        args.push(String::from("--config"));
+        args.push(String::from(config));
+    }
+
+    args.push(String::from("--message-format"));
+    args.push(String::from("json-render-diagnostics"));
+    args
+}
+
+/// Find the `.wasm` built for the package at `manifest` among the JSON
+/// messages cargo printed.
+fn wasm_artifact(messages: &str, manifest: &Path) -> Option<PathBuf> {
+    let manifest = fs::canonicalize(manifest).unwrap_or_else(|_| manifest.to_owned());
+    let mut found = None;
+
+    for line in messages.lines() {
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+
+        if message.get("reason").and_then(|r| r.as_str()) != Some("compiler-artifact") {
+            continue;
+        }
+
+        let Some(path) = message.get("manifest_path").and_then(|p| p.as_str()) else {
+            continue;
+        };
+
+        let path = Path::new(path);
+
+        if path != manifest && fs::canonicalize(path).ok().as_deref() != Some(&manifest) {
+            continue;
+        }
+
+        let filenames = message.get("filenames").and_then(|f| f.as_array());
+
+        for filename in filenames.into_iter().flatten() {
+            if let Some(filename) = filename.as_str()
+                && filename.ends_with(".wasm")
+            {
+                found = Some(PathBuf::from(filename));
+            }
+        }
+    }
+
+    found
+}
+
+/// Fail unless the toolchain cargo uses in `dir` has the wasm target.
+fn check_wasm_target(dir: &Path) -> Result<()> {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
+
+    let output = Command::new(rustc)
+        .args(["--print", "sysroot"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .current_dir(dir)
+        .output()?;
+
+    if !output.status.success() {
+        bail!("Failed to find the sysroot of rustc: {}", output.status);
+    }
+
+    let sysroot = String::from_utf8_lossy(&output.stdout);
+    let target = Path::new(sysroot.trim())
+        .join("lib")
+        .join("rustlib")
+        .join(WASM_TARGET);
+
+    if !target.is_dir() {
+        bail!(
+            "The `{WASM_TARGET}` target is not installed, which is needed to build the trug module. Add it with `rustup target add {WASM_TARGET}`"
+        );
+    }
+
+    Ok(())
+}
+
+/// Build the trug module `name` in `dir` and copy its wasm to `wasm` in the
+/// crate root.
+pub(crate) fn build_trug_module(dir: &Path, name: &str, wasm: &RelativePathBuf) -> Result<()> {
+    check_wasm_target(dir)?;
+
+    let output = Command::new("cargo")
+        .args(trug_build_args(name))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .current_dir(dir)
+        .output()?;
+
+    if !output.status.success() {
+        bail!("Failed to build the trug module: {}", output.status);
+    }
+
+    let messages = String::from_utf8_lossy(&output.stdout);
+
+    let Some(artifact) = wasm_artifact(&messages, &dir.join(CARGO_TOML)) else {
+        bail!(
+            "Building the trug module produced no `.wasm`, the crate needs `crate-type = [\"cdylib\", \"rlib\"]` in `[lib]`"
+        );
+    };
+
+    copy_wasm(&artifact, dir, wasm)?;
+    Ok(())
+}
+
+/// Copy a built wasm to `wasm` in the crate root `dir`, returning where it
+/// was copied to.
+fn copy_wasm(artifact: &Path, dir: &Path, wasm: &RelativePath) -> Result<PathBuf> {
+    let to = wasm.to_path(dir);
+
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent).with_context(|| anyhow!("Creating {}", parent.tilde()))?;
+    }
+
+    fs::copy(artifact, &to)
+        .with_context(|| anyhow!("Copying {} to {}", artifact.tilde(), to.tilde()))?;
+
+    Ok(to)
+}
+
+/// Test if `cargo package --list` output names `wasm`.
+fn is_packaged(list: &str, wasm: &RelativePathBuf) -> bool {
+    list.lines()
+        .any(|line| RelativePath::new(line.trim()).normalize() == wasm.normalize())
+}
+
+/// Fail unless the crate `name` in `dir` packages `wasm`.
+pub(crate) fn check_trug_packaged(dir: &Path, name: &str, wasm: &RelativePathBuf) -> Result<()> {
+    // The wasm is not committed, so cargo would count it as dirty.
+    let output = Command::new("cargo")
+        .args(["package", "--list", "--allow-dirty", "-p", name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .current_dir(dir)
+        .output()?;
+
+    if !output.status.success() {
+        bail!("Failed to list the files of the package: {}", output.status);
+    }
+
+    if !is_packaged(&String::from_utf8_lossy(&output.stdout), wasm) {
+        bail!("The trug module `{wasm}` is not in the package, add it to `include` in `[package]`");
+    }
+
+    Ok(())
+}
+
+/// Fail like cargo would if the crate `name` in `dir` has uncommitted changes,
+/// apart from the trug module `wasm`.
+pub(crate) fn check_clean_except(
+    git: &Git,
+    dir: &Path,
+    name: &str,
+    wasm: &RelativePathBuf,
+) -> Result<()> {
+    let dirty = git.dirty_paths(dir, &[wasm.as_str()])?;
+
+    if !dirty.is_empty() {
+        bail!(
+            "{} files in the crate contain changes that were not yet committed into git:\n\n{}\n\nCommit them, or pass `--allow-dirty {name}` to publish anyway",
+            dirty.len(),
+            dirty.join("\n"),
+        );
+    }
+
+    Ok(())
 }
 
 /// The outcome of running cargo publish.

@@ -888,6 +888,7 @@ where
             remove_dev,
             circular_dev,
             depends_on: _,
+            trug_wasm,
         } => {
             let dir = cx.display(manifest_dir);
 
@@ -905,6 +906,33 @@ where
                     command.arg("--no-verify");
                 }
 
+                let path = cx.to_path(manifest_dir);
+
+                publish::check_leftover_backup(&path)?;
+
+                let mut allow_dirty = allow_dirty.clone();
+
+                if let Some(wasm) = trug_wasm {
+                    if allow_dirty.is_none() {
+                        publish::check_clean_except(cx.require_git()?, &path, name, wasm)
+                            .with_context(|| anyhow!("{dir}: not publishing `{name}`"))?;
+                    }
+
+                    tracing::info!("{dir}: building trug module: {wasm}");
+
+                    publish::build_trug_module(&path, name, wasm)
+                        .with_context(|| anyhow!("{dir}: not publishing `{name}`"))?;
+                    publish::check_trug_packaged(&path, name, wasm)
+                        .with_context(|| anyhow!("{dir}: not publishing `{name}`"))?;
+
+                    if allow_dirty.is_none() {
+                        tracing::info!(
+                            "{dir}: With `--allow-dirty` since the trug module {wasm} is rebuilt."
+                        );
+                        allow_dirty = Some(AllowDirty::TrugModule);
+                    }
+                }
+
                 if allow_dirty.is_some() {
                     command.arg("--allow-dirty");
                 }
@@ -912,10 +940,6 @@ where
                 if *dry_run {
                     command.arg("--dry-run");
                 }
-
-                let path = cx.to_path(manifest_dir);
-
-                publish::check_leftover_backup(&path)?;
 
                 let mut backup = None;
 
@@ -1003,6 +1027,21 @@ where
                         AllowDirty::Argument => {
                             tracing::info!("{dir}: With `--allow-dirty` due to argument.");
                         }
+                        AllowDirty::TrugModule => {
+                            tracing::info!(
+                                "{dir}: With `--allow-dirty` since the trug module is rebuilt."
+                            );
+                        }
+                    }
+                }
+
+                if let Some(wasm) = trug_wasm {
+                    tracing::info!("{dir}: Would build trug module: {wasm}");
+
+                    if allow_dirty.is_none() {
+                        tracing::info!(
+                            "{dir}: Would pass `--allow-dirty` since the trug module {wasm} is rebuilt, if nothing else is uncommitted."
+                        );
                     }
                 }
 
@@ -1202,6 +1241,7 @@ pub(crate) enum AllowDirty {
     DevDependency,
     Argument,
     CircularDevDependency,
+    TrugModule,
 }
 
 /// A single change.
@@ -1289,6 +1329,10 @@ pub(crate) enum Change {
         /// Crates in the same workspace which this crate depends on. If
         /// publishing any of them fails, this crate is not published.
         depends_on: Vec<String>,
+        /// The prebuilt wasm of a trug module, relative to the crate root,
+        /// which is rebuilt before publishing.
+        #[musli(default, skip_encoding_if = Option::is_none)]
+        trug_wasm: Option<RelativePathBuf>,
     },
     /// Files changed by `cargo upgrade` in a repo.
     Upgrade {
@@ -1589,6 +1633,39 @@ mod tests {
     }
 
     #[test]
+    fn publish_trug_wasm_round_trip() {
+        let mut changes = vec![publish("a", &[])];
+
+        if let Change::Publish {
+            trug_wasm,
+            allow_dirty,
+            ..
+        } = &mut changes[0].change
+        {
+            *trug_wasm = Some(RelativePathBuf::from("trug/module.wasm"));
+            *allow_dirty = Some(AllowDirty::TrugModule);
+        }
+
+        let bytes = ENCODING.to_vec(&changes).unwrap();
+        let decoded: Vec<ChangeWrapper> = ENCODING.from_slice(&bytes).unwrap();
+
+        let Change::Publish {
+            trug_wasm,
+            allow_dirty,
+            ..
+        } = &decoded[0].change
+        else {
+            panic!("expected a publish");
+        };
+
+        assert_eq!(
+            trug_wasm.as_deref(),
+            Some(relative_path::RelativePath::new("trug/module.wasm"))
+        );
+        assert!(matches!(allow_dirty, Some(AllowDirty::TrugModule)));
+    }
+
+    #[test]
     fn apply_all_counts_failures_and_continues() {
         let mut changes = [
             change("ok", false),
@@ -1631,6 +1708,7 @@ mod tests {
                 args: Vec::new(),
                 circular_dev: Vec::new(),
                 depends_on: depends_on.iter().map(|d| d.to_string()).collect(),
+                trug_wasm: None,
             },
             written: false,
         }
@@ -1746,6 +1824,7 @@ mod tests {
                     args: vec![OsString::from("--locked")],
                     circular_dev: Vec::new(),
                     depends_on: vec!["b".to_owned()],
+                    trug_wasm: None,
                 },
                 written: false,
             },

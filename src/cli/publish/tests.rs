@@ -2,17 +2,19 @@ use std::fs;
 
 use anyhow::Result;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use relative_path::RelativePath;
+use relative_path::{RelativePath, RelativePathBuf};
 
 use crate::cargo::Manifest;
 use crate::ctxt::Paths;
+use crate::system::Git;
 use crate::workspace::Crates;
 
 use super::{
-    CircularDev, ManifestBackup, check_leftover_backup, is_already_exists, plan,
-    strip_dev_dependencies,
+    CircularDev, ManifestBackup, check_clean_except, check_leftover_backup, copy_wasm,
+    is_already_exists, is_packaged, plan, strip_dev_dependencies, trug_build_args,
+    trug_module_wasm, wasm_artifact,
 };
 
 fn workspace(manifests: &[(&str, &str)]) -> Result<Crates> {
@@ -331,4 +333,231 @@ fn already_exists() {
         "musli"
     ));
     assert!(!is_already_exists("   Uploading musli v0.1.9", "musli"));
+}
+
+const MODULE_ROOT: &str = r#"
+[workspace]
+members = ["module", "plain"]
+"#;
+
+const MODULE: &str = r#"
+[package]
+name = "module"
+version = "0.1.0"
+include = ["src/**", "trug/module.wasm"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[package.metadata.trug.module]
+abi = 1
+wasm = "./trug/module.wasm"
+"#;
+
+const PLAIN: &str = r#"
+[package]
+name = "plain"
+version = "0.1.0"
+
+[package.metadata.other]
+wasm = "x.wasm"
+"#;
+
+fn module_wasm(toml: &str) -> Result<Option<RelativePathBuf>> {
+    let manifest = Manifest::parse_for_test("Cargo.toml", toml)?;
+    trug_module_wasm(manifest.ensure_package()?)
+}
+
+fn with_wasm(wasm: &str) -> String {
+    format!("[package]\nname = \"m\"\n\n[package.metadata.trug.module]\nwasm = {wasm}\n")
+}
+
+#[test]
+fn trug_module_in_workspace() -> Result<()> {
+    let crates = workspace(&[
+        ("Cargo.toml", MODULE_ROOT),
+        ("module/Cargo.toml", MODULE),
+        ("plain/Cargo.toml", PLAIN),
+    ])?;
+
+    let mut modules = Vec::new();
+
+    for planned in plan(&crates)? {
+        let wasm = trug_module_wasm(planned.manifest.ensure_package()?)?;
+        modules.push((planned.name.to_owned(), wasm));
+    }
+
+    modules.sort();
+
+    assert_eq!(
+        modules,
+        [
+            (
+                String::from("module"),
+                Some(RelativePathBuf::from("trug/module.wasm"))
+            ),
+            (String::from("plain"), None),
+        ]
+    );
+
+    assert_eq!(
+        trug_build_args("module"),
+        [
+            "build",
+            "-p",
+            "module",
+            "--lib",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--release",
+            "--config",
+            "profile.release.opt-level=\"s\"",
+            "--config",
+            "profile.release.lto=true",
+            "--config",
+            "profile.release.codegen-units=1",
+            "--message-format",
+            "json-render-diagnostics",
+        ]
+    );
+
+    Ok(())
+}
+
+#[test]
+fn trug_module_wasm_must_stay_in_crate() -> Result<()> {
+    for wasm in [
+        "\"../module.wasm\"",
+        "\"trug/../../module.wasm\"",
+        "\"/tmp/module.wasm\"",
+        "\"\"",
+        "\".\"",
+        "1",
+    ] {
+        assert!(module_wasm(&with_wasm(wasm)).is_err(), "{wasm}");
+    }
+
+    assert_eq!(
+        module_wasm(&with_wasm("\"module.wasm\""))?,
+        Some(RelativePathBuf::from("module.wasm"))
+    );
+    Ok(())
+}
+
+#[test]
+fn finds_wasm_artifact_and_copies_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let crate_dir = dir.path().join("module");
+    let dep_dir = dir.path().join("dep");
+    fs::create_dir_all(&crate_dir)?;
+    fs::create_dir_all(&dep_dir)?;
+    fs::write(crate_dir.join("Cargo.toml"), MODULE)?;
+    fs::write(dep_dir.join("Cargo.toml"), PLAIN)?;
+
+    let built = dir.path().join("module.wasm");
+    fs::write(&built, b"\0asm")?;
+
+    let message = |manifest: &Path, filename: &Path| {
+        serde_json::json!({
+            "reason": "compiler-artifact",
+            "manifest_path": manifest,
+            "target": { "kind": ["cdylib", "rlib"] },
+            "filenames": [dir.path().join("libmodule.rlib"), filename],
+        })
+        .to_string()
+    };
+
+    let messages = [
+        message(&dep_dir.join("Cargo.toml"), &dir.path().join("dep.wasm")),
+        String::from("not json"),
+        message(&crate_dir.join("Cargo.toml"), &built),
+        serde_json::json!({ "reason": "build-finished", "success": true }).to_string(),
+    ]
+    .join("\n");
+
+    let artifact = wasm_artifact(&messages, &crate_dir.join("Cargo.toml"));
+    assert_eq!(artifact.as_deref(), Some(built.as_path()));
+
+    let wasm = RelativePathBuf::from("trug/module.wasm");
+    let to = copy_wasm(&built, &crate_dir, &wasm)?;
+    assert_eq!(to, crate_dir.join("trug").join("module.wasm"));
+    assert_eq!(fs::read(&to)?, b"\0asm");
+
+    assert_eq!(
+        wasm_artifact(&messages, &dep_dir.join("missing.toml")),
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn packaged_wasm_is_listed() {
+    let wasm = RelativePathBuf::from("trug/module.wasm");
+    let list = ".cargo_vcs_info.json\nCargo.toml\nCargo.toml.orig\nsrc/lib.rs\ntrug/module.wasm\n";
+    assert!(is_packaged(list, &wasm));
+    assert!(!is_packaged("Cargo.toml\nsrc/lib.rs\n", &wasm));
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args(["-c", "user.name=kick", "-c", "user.email=kick@example.com"])
+        .args(args)
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+
+    assert!(status.success(), "git {args:?}");
+}
+
+#[test]
+fn clean_except_trug_wasm() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let crate_dir = root.join("module");
+    fs::create_dir_all(crate_dir.join("src"))?;
+    fs::write(crate_dir.join("Cargo.toml"), MODULE)?;
+    fs::write(crate_dir.join("src/lib.rs"), "")?;
+    fs::write(root.join("other.txt"), "")?;
+
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "initial"]);
+
+    let g = Git::new(PathBuf::from("git"));
+    let wasm = RelativePathBuf::from("trug/module.wasm");
+
+    // Clean.
+    check_clean_except(&g, &crate_dir, "module", &wasm)?;
+
+    // Only the wasm, untracked and not ignored.
+    fs::create_dir_all(crate_dir.join("trug"))?;
+    fs::write(crate_dir.join("trug/module.wasm"), b"\0asm")?;
+    check_clean_except(&g, &crate_dir, "module", &wasm)?;
+
+    // Changes outside of the crate don't count.
+    fs::write(root.join("other.txt"), "changed")?;
+    check_clean_except(&g, &crate_dir, "module", &wasm)?;
+
+    // Untracked, unstaged and staged changes in the crate do.
+    fs::write(crate_dir.join("trug/other.wasm"), b"")?;
+    let error = check_clean_except(&g, &crate_dir, "module", &wasm).unwrap_err();
+    assert!(
+        error.to_string().contains("module/trug/other.wasm"),
+        "{error}"
+    );
+    assert!(
+        error.to_string().contains("--allow-dirty module"),
+        "{error}"
+    );
+    fs::remove_file(crate_dir.join("trug/other.wasm"))?;
+
+    fs::write(crate_dir.join("src/lib.rs"), "// changed")?;
+    assert!(check_clean_except(&g, &crate_dir, "module", &wasm).is_err());
+
+    git(root, &["add", "module/src/lib.rs"]);
+    let error = check_clean_except(&g, &crate_dir, "module", &wasm).unwrap_err();
+    assert!(error.to_string().contains("module/src/lib.rs"), "{error}");
+    Ok(())
 }

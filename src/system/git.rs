@@ -180,6 +180,53 @@ impl Git {
         }
     }
 
+    /// Staged, unstaged and untracked paths under `dir`, leaving out the
+    /// `exclude` paths relative to `dir`. Paths are relative to the
+    /// repository root.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn dirty_paths(
+        &self,
+        dir: impl AsRef<Path>,
+        exclude: &[&str],
+    ) -> Result<Vec<String>> {
+        let dir = dir.as_ref();
+
+        let exclude = exclude
+            .iter()
+            .map(|path| format!(":(exclude,literal){path}"))
+            .collect::<Vec<_>>();
+
+        let mut args = vec![
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            ".",
+        ];
+
+        args.extend(exclude.iter().map(String::as_str));
+
+        let output = self.run_checked(dir, &args)?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+
+        let mut paths = Vec::new();
+        let mut entries = stdout.split('\0').filter(|e| !e.is_empty());
+
+        while let Some(entry) = entries.next() {
+            let (status, path) = entry.split_at_checked(3).unwrap_or(("", entry));
+
+            // Renames and copies are followed by the path they came from.
+            if status.starts_with(['R', 'C']) {
+                _ = entries.next();
+            }
+
+            paths.push(path.to_owned());
+        }
+
+        Ok(paths)
+    }
+
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
     pub(crate) fn is_dirty(&self, dir: impl AsRef<Path>) -> Result<bool> {
         let dir = dir.as_ref();

@@ -169,6 +169,33 @@ dev-dependencies from `Cargo.toml` while publishing and puts them back
 afterwards. Pass `--keep-circular-dev` to leave the manifest alone and only pass
 `--no-verify` instead.
 
+A [trug] module crate can ship a prebuilt wasm, named in its manifest. kick
+rebuilds it before publishing the crate, so the package never carries a stale
+one:
+
+```toml
+[package]
+include = ["src/**", "trug/module.wasm"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[package.metadata.trug.module]
+abi = 1
+wasm = "trug/module.wasm"
+```
+
+kick builds the library for `wasm32-unknown-unknown` the way trug builds
+modules from source (release, `opt-level = "s"`, `lto = true`,
+`codegen-units = 1`) and copies it to the `wasm` path, which has to be inside
+the crate and listed in `include`. Add the target with `rustup target add
+wasm32-unknown-unknown` if it is missing. Keep the file out of git with
+`.gitignore`: cargo counts it as uncommitted, so kick checks with git that
+nothing else in the crate is, and then passes `--allow-dirty` for it. With
+`--allow-dirty <crate>` that check is skipped.
+
+[trug]: https://github.com/udoprog/trug
+
 ## Versions outside of Cargo.toml
 
 Packages, GitHub releases and CI builds need a version too, often one that
