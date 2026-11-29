@@ -3,7 +3,6 @@ target = "index.html"
 dist = "dist"
 
 [watch]
-watch = [".", "../manual"]
 ignore = ["target", "dist"]
 
 # install.sh is rendered by the reinstallme-trug module.
@@ -11,3 +10,12 @@ ignore = ["target", "dist"]
 package = "reinstallme-trug"
 version = "0.1"
 config = { name = "kick", repo = "udoprog/kick", platforms = ["x86_64-linux", "aarch64-macos"], version = "any", windows = "zip" }
+
+# manual.rs is rendered from ../manual by the trug-manual module, with the
+# images it embeds, and compiled in through build.rs.
+[[module]]
+package = "trug-manual"
+version = "0.3"
+root = ".."
+read = ["manual/**/*.md", "images/**"]
+config = { source = "manual", blob = "https://github.com/udoprog/kick/blob/main/" }

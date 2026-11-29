@@ -1,4 +1,4 @@
-use crate::manual::find;
+use crate::manual::manual;
 
 /// What the address names. Routes live in the hash, since GitHub Pages has
 /// no fallback for other paths: `#/` is the landing page, `#install` one of
@@ -48,7 +48,7 @@ impl Route {
     pub fn title(&self) -> String {
         match self {
             Route::Home { .. } => String::from("kick: give your projects a good kick"),
-            Route::Manual { page, .. } => match find(page) {
+            Route::Manual { page, .. } => match manual().page(page) {
                 Some(page) => format!("{} · kick manual", page.title),
                 None => String::from("Not found · kick manual"),
             },

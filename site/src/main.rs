@@ -1,4 +1,5 @@
-//! kick's site: what kick is for, and its manual rendered from `manual/`.
+//! kick's site: what kick is for, and its manual rendered from `manual/` by
+//! the trug-manual module and compiled in.
 
 mod home;
 mod manual;
@@ -84,7 +85,11 @@ fn App() -> Html {
 
     let page = match &*route {
         Route::Home { .. } => html! { <home::Home /> },
-        Route::Manual { page, .. } => html! { <manual::Manual route={page.clone()} /> },
+        Route::Manual { page, .. } => html! {
+            <div class={class::MANUAL}>
+                <sockel::Manual manual={manual::manual()} route={AttrValue::from(page.clone())} />
+            </div>
+        },
     };
 
     let in_manual = matches!(&*route, Route::Manual { .. });
@@ -117,5 +122,8 @@ fn App() -> Html {
 }
 
 fn main() {
+    // Built before the first render, so a deep link's page is there when
+    // it scrolls.
+    let _ = manual::manual();
     yew::Renderer::<App>::new().render();
 }
