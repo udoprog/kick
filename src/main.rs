@@ -1446,6 +1446,91 @@ impl LoadedPaths<'_, '_> {
     }
 }
 
+/// Evaluate set expressions into the set of repo paths they select.
+///
+/// If `strict` is set, referring to a named set which does not exist is an
+/// error instead of being treated as empty.
+fn evaluate_sets(
+    ops: &[SetOperations],
+    repos: &[Repo],
+    sets: &repo_sets::RepoSets,
+    git_cache: &mut GitCache<'_, '_>,
+    strict: bool,
+) -> Result<HashSet<RelativePathBuf>> {
+    let mut owned_work = Vec::new();
+    let mut work = Vec::new();
+    let mut set = HashSet::<RelativePathBuf>::new();
+
+    for (op, s) in ops.iter().flat_map(|s| s.sets.iter()) {
+        let work = match s {
+            Set::All => {
+                work.clear();
+
+                for repo in repos {
+                    work.push(repo.path());
+                }
+
+                LoadedPaths::Borrowed(&work)
+            }
+            Set::Dirty => LoadedPaths::Borrowed(git_cache.dirty_set()?),
+            Set::Cached => LoadedPaths::Borrowed(git_cache.cached_set()?),
+            Set::Outdated => LoadedPaths::Borrowed(git_cache.outdated_set()?),
+            Set::Unreleased => LoadedPaths::Borrowed(git_cache.unreleased_set()?),
+            Set::Named(id) => {
+                owned_work.clear();
+
+                match sets.load(id)? {
+                    Some(s) => owned_work.extend(s.into_iter()),
+                    None if strict => bail!("Set `{id}` not found"),
+                    None => {}
+                }
+
+                LoadedPaths::Owned(&owned_work)
+            }
+        };
+
+        let op: fn(&mut HashSet<_>, &RelativePath) = match op {
+            SetOp::Add => |set, id| {
+                if !set.contains(id) {
+                    set.insert(id.to_owned());
+                }
+            },
+            SetOp::Sub => |set, id| {
+                set.remove(id);
+            },
+            SetOp::Difference => {
+                let mut other = HashSet::new();
+
+                work.for_each(|id| {
+                    other.insert(id.to_owned());
+                });
+
+                set = set
+                    .symmetric_difference(&other)
+                    .cloned()
+                    .collect::<HashSet<_>>();
+                continue;
+            }
+            SetOp::Intersection => {
+                let mut added = HashSet::new();
+
+                work.for_each(|id| {
+                    added.insert(id.to_owned());
+                });
+
+                set.retain(|id| added.contains(id));
+                continue;
+            }
+        };
+
+        work.for_each(|id| {
+            op(&mut set, id);
+        });
+    }
+
+    Ok(set)
+}
+
 fn apply_repo_options(
     repo_opts: &RepoOptions,
     paths: Paths<'_>,
@@ -1519,78 +1604,15 @@ fn apply_repo_options(
     }
 
     let mut git_cache = GitCache::new(repos, paths, system, repo_opts.fetch);
-    let mut owned_work = Vec::new();
-    let mut work = Vec::new();
 
     let set = if has_set {
-        let mut set = HashSet::<RelativePathBuf>::new();
-
-        for (op, s) in repo_opts.set.iter().flat_map(|s| s.sets.iter()) {
-            let work = match s {
-                Set::All => {
-                    work.clear();
-
-                    for repo in repos {
-                        work.push(repo.path());
-                    }
-
-                    LoadedPaths::Borrowed(&work)
-                }
-                Set::Dirty => LoadedPaths::Borrowed(git_cache.dirty_set()?),
-                Set::Cached => LoadedPaths::Borrowed(git_cache.cached_set()?),
-                Set::Outdated => LoadedPaths::Borrowed(git_cache.outdated_set()?),
-                Set::Unreleased => LoadedPaths::Borrowed(git_cache.unreleased_set()?),
-                Set::Named(id) => {
-                    owned_work.clear();
-
-                    if let Some(s) = sets.load(id)? {
-                        owned_work.extend(s.into_iter());
-                    }
-
-                    LoadedPaths::Owned(&owned_work)
-                }
-            };
-
-            let op: fn(&mut HashSet<_>, &RelativePath) = match op {
-                SetOp::Add => |set, id| {
-                    if !set.contains(id) {
-                        set.insert(id.to_owned());
-                    }
-                },
-                SetOp::Sub => |set, id| {
-                    set.remove(id);
-                },
-                SetOp::Difference => {
-                    let mut other = HashSet::new();
-
-                    work.for_each(|id| {
-                        other.insert(id.to_owned());
-                    });
-
-                    set = set
-                        .symmetric_difference(&other)
-                        .cloned()
-                        .collect::<HashSet<_>>();
-                    continue;
-                }
-                SetOp::Intersection => {
-                    let mut added = HashSet::new();
-
-                    work.for_each(|id| {
-                        added.insert(id.to_owned());
-                    });
-
-                    set.retain(|id| added.contains(id));
-                    continue;
-                }
-            };
-
-            work.for_each(|id| {
-                op(&mut set, id);
-            });
-        }
-
-        Some(set)
+        Some(evaluate_sets(
+            &repo_opts.set,
+            repos,
+            sets,
+            &mut git_cache,
+            false,
+        )?)
     } else {
         None
     };
@@ -2285,6 +2307,64 @@ mod tests {
     use crate::system::Git;
     use crate::templates::Templating;
     use crate::worktree::tests::{git, init};
+
+    #[test]
+    fn evaluate_sets_selects_expressions() {
+        use std::collections::BTreeSet;
+
+        use relative_path::RelativePathBuf;
+
+        use crate::{SetOperations, evaluate_sets, git_cache, repo_sets, system};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut sets =
+            repo_sets::RepoSets::new(dir.path().join("persistent"), dir.path().join("temporary"))
+                .unwrap();
+
+        let url = url::Url::parse("https://example.com/repo").unwrap();
+        let repos = ["repos/a", "repos/b", "repos/c"]
+            .iter()
+            .map(|p| Repo::new(BTreeSet::from([RepoSource::Git]), (*p).into(), url.clone()))
+            .collect::<Vec<_>>();
+
+        let paths = Paths {
+            root: dir.path(),
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+        let system = system::System::default();
+        let mut cache = git_cache::GitCache::new(&repos, paths, &system, false);
+
+        sets.create_persistent(
+            "core",
+            &[
+                RelativePathBuf::from("repos/a"),
+                RelativePathBuf::from("repos/b"),
+            ],
+            false,
+        )
+        .unwrap();
+
+        let mut eval = |expr: &str, strict: bool| {
+            let ops = [expr.parse::<SetOperations>().unwrap()];
+            evaluate_sets(&ops, &repos, &sets, &mut cache, strict).map(|set| {
+                let mut v = set.into_iter().map(|p| p.to_string()).collect::<Vec<_>>();
+                v.sort();
+                v
+            })
+        };
+
+        assert_eq!(eval("core", true).unwrap(), ["repos/a", "repos/b"]);
+        assert_eq!(eval("@all - core", true).unwrap(), ["repos/c"]);
+        assert_eq!(eval("@all & core", true).unwrap(), ["repos/a", "repos/b"]);
+        assert_eq!(eval("core ^ @all", true).unwrap(), ["repos/c"]);
+        assert!(eval("missing", true).is_err());
+        assert!(eval("@all - missing", true).is_err());
+        assert!(eval("missing", false).unwrap().is_empty());
+    }
 
     /// Load the configuration the way `entry` does when running from
     /// `current`, returning the worktree redirect, if any, and the deploy

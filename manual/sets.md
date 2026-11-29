@@ -67,6 +67,7 @@ The repos to add or remove are picked with the usual `-p` and `-n` options:
 kick set add core -n beta                  # add repos to a set
 kick set remove core -p repos/beta         # remove repos from a set
 kick set show core                         # print the repos in a set
+kick set show '@all - core'                # print the repos a set expression selects
 kick set create retry --set bad            # keep a temporary set for later
 kick set rename core primary
 kick set delete retry

@@ -2,10 +2,11 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use relative_path::RelativePathBuf;
 
-use crate::RepoOptions;
 use crate::ctxt::Ctxt;
+use crate::git_cache::GitCache;
 use crate::repo_sets::{SetKind, validate_name};
 use crate::tilde::Tilde;
+use crate::{RepoOptions, Set, SetOp, SetOperations, evaluate_sets};
 
 #[derive(Debug, Parser)]
 pub(crate) struct Opts {
@@ -37,10 +38,17 @@ pub(crate) enum Action {
     /// List all available persistent and temporary sets.
     #[command(alias = "list")]
     Ls,
-    /// Print the repositories in a set.
+    /// Print the repositories selected by a set expression.
+    ///
+    /// The expression uses the same grammar as `--set`, like `core`,
+    /// `'@all - core'` or `'good & @dirty'`. A plain set name prints the set
+    /// in its stored order.
     Show {
-        /// Name of the set to show.
-        name: String,
+        /// Set expression to show.
+        expr: String,
+        /// Fetch the latest updates from remotes before evaluating `@outdated`.
+        #[arg(long)]
+        fetch: bool,
     },
     /// Create a persistent set from the selected repositories.
     Create {
@@ -135,15 +143,31 @@ pub(crate) fn entry(cx: &mut Ctxt<'_>, opts: &Opts) -> Result<()> {
                 }
             }
         }
-        Action::Show { name } => {
-            validate_name(name)?;
+        Action::Show { expr, fetch } => {
+            let ops = expr.parse::<SetOperations>()?;
 
-            let Some((_, set)) = cx.sets.load_with_kind(name)? else {
-                bail!("Set `{name}` not found");
-            };
+            // A plain set name prints the set in its stored order.
+            if let [(SetOp::Add, Set::Named(name))] = ops.sets.as_slice() {
+                validate_name(name)?;
 
-            for repo in set.iter() {
-                println!("{repo}");
+                let Some((_, set)) = cx.sets.load_with_kind(name)? else {
+                    bail!("Set `{name}` not found");
+                };
+
+                for repo in set.iter() {
+                    println!("{repo}");
+                }
+
+                return Ok(());
+            }
+
+            let mut git_cache = GitCache::new(cx.repos, cx.paths, cx.system, *fetch);
+            let selected = evaluate_sets(&[ops], cx.repos, cx.sets, &mut git_cache, true)?;
+
+            for repo in cx.repos {
+                if selected.contains(repo.path()) {
+                    println!("{}", repo.path());
+                }
             }
         }
         Action::Create { name, force, .. } => {
@@ -217,8 +241,13 @@ mod tests {
         assert!(matches!(list.action, Action::Ls));
 
         let show = Opts::try_parse_from(["set", "show", "core"]).unwrap();
-        assert!(matches!(show.action, Action::Show { ref name } if name == "core"));
+        assert!(matches!(show.action, Action::Show { ref expr, fetch: false } if expr == "core"));
         assert!(show.repo().is_none());
+
+        let show = Opts::try_parse_from(["set", "show", "--fetch", "@all - core"]).unwrap();
+        assert!(
+            matches!(show.action, Action::Show { ref expr, fetch: true } if expr == "@all - core")
+        );
 
         let create =
             Opts::try_parse_from(["set", "create", "core", "--force", "--set", "bad"]).unwrap();
