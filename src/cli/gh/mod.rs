@@ -1,6 +1,7 @@
 mod logs;
 mod release;
 mod status;
+mod trigger;
 mod workflows;
 
 use anyhow::Result;
@@ -26,6 +27,10 @@ enum Command {
     Logs(self::logs::Opts),
     /// Modify workflows.
     Workflows(self::workflows::Opts),
+    /// Trigger a workflow through a `workflow_dispatch` event.
+    ///
+    /// Inputs of the workflow are passed with `-f <key>=<value>`.
+    Trigger(self::trigger::Opts),
     /// Build a release and upload files.
     Release(self::release::Opts),
 }
@@ -42,6 +47,9 @@ pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts)
         }
         Command::Workflows(opts) => {
             self::workflows::entry(opts, with_repos, &client).await?;
+        }
+        Command::Trigger(opts) => {
+            self::trigger::entry(opts, with_repos, &client).await?;
         }
         Command::Release(opts) => {
             self::release::entry(opts, with_repos, &client).await?;

@@ -1,0 +1,152 @@
+use std::collections::BTreeMap;
+
+use anyhow::{Context, Result, bail};
+use clap::Parser;
+
+use crate::cli::WithRepos;
+use crate::ctxt::Ctxt;
+use crate::model::Repo;
+use crate::octokit;
+
+#[derive(Debug, Parser)]
+pub(super) struct Opts {
+    /// The workflow to trigger, as its file name such as `release.yml` (the
+    /// extension may be left out) or its numeric id.
+    workflow: String,
+    /// The branch or tag to run the workflow on. Defaults to the default
+    /// branch of the repository on GitHub.
+    #[arg(long, value_name = "ref")]
+    r#ref: Option<String>,
+    /// An input to the workflow, in the form `<key>=<value>`. May be given
+    /// multiple times.
+    #[arg(short = 'f', long = "input", value_name = "key=value", value_parser = parse_input)]
+    inputs: Vec<(String, String)>,
+}
+
+/// Parse a `<key>=<value>` input.
+fn parse_input(input: &str) -> Result<(String, String)> {
+    let Some((key, value)) = input.split_once('=') else {
+        bail!("Inputs must be in the form `<key>=<value>`, but got `{input}`");
+    };
+
+    let key = key.trim();
+
+    if key.is_empty() {
+        bail!("Input key must not be empty in `{input}`");
+    }
+
+    Ok((key.to_string(), value.to_string()))
+}
+
+/// Normalize a workflow name, so that `release` refers to `release.yml`.
+fn workflow_name(workflow: &str) -> String {
+    let is_id = !workflow.is_empty() && workflow.bytes().all(|b| b.is_ascii_digit());
+
+    if is_id || workflow.ends_with(".yml") || workflow.ends_with(".yaml") {
+        workflow.to_string()
+    } else {
+        format!("{workflow}.yml")
+    }
+}
+
+pub(super) async fn entry(
+    opts: &Opts,
+    with_repos: &mut WithRepos<'_>,
+    client: &octokit::Client,
+) -> Result<()> {
+    let workflow = workflow_name(&opts.workflow);
+    let inputs = opts.inputs.iter().cloned().collect::<BTreeMap<_, _>>();
+
+    with_repos
+        .run_async(
+            "Github API (trigger)",
+            format_args!("Github API (trigger): {opts:?}"),
+            async |cx, repo| run(cx, repo, opts, &workflow, &inputs, client).await,
+            |_| Ok(()),
+        )
+        .await?;
+
+    Ok(())
+}
+
+async fn run(
+    cx: &Ctxt<'_>,
+    repo: &Repo,
+    opts: &Opts,
+    workflow: &str,
+    inputs: &BTreeMap<String, String>,
+    client: &octokit::Client,
+) -> Result<()> {
+    let Some(r) = repo.repo() else {
+        return Ok(());
+    };
+
+    let path = cx.display(repo.path());
+
+    let git_ref = match &opts.r#ref {
+        Some(git_ref) => git_ref.clone(),
+        None => {
+            let repository = client
+                .repository(r.owner, r.name)
+                .await
+                .with_context(|| format!("{path}: Getting the default branch"))?;
+
+            let Some(repository) = repository else {
+                bail!("{path}: Repository {}/{} not found", r.owner, r.name);
+            };
+
+            repository.default_branch
+        }
+    };
+
+    client
+        .workflow_dispatch(r.owner, r.name, workflow, &git_ref, inputs)
+        .await
+        .with_context(|| format!("{path}: Triggering workflow `{workflow}` on `{git_ref}`"))?;
+
+    let mut line = format!("{path}: Triggered workflow `{workflow}` on `{git_ref}`");
+
+    if !inputs.is_empty() {
+        let inputs = inputs
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        line.push_str(&format!(" with {inputs}"));
+    }
+
+    println!("{line}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_input, workflow_name};
+
+    #[test]
+    fn parse_inputs() {
+        assert_eq!(
+            parse_input("version=1.2.3").unwrap(),
+            ("version".to_string(), "1.2.3".to_string())
+        );
+        assert_eq!(
+            parse_input("flags=a=b").unwrap(),
+            ("flags".to_string(), "a=b".to_string())
+        );
+        assert_eq!(
+            parse_input("empty=").unwrap(),
+            ("empty".to_string(), String::new())
+        );
+        assert!(parse_input("novalue").is_err());
+        assert!(parse_input("=value").is_err());
+    }
+
+    #[test]
+    fn workflow_names() {
+        assert_eq!(workflow_name("release"), "release.yml");
+        assert_eq!(workflow_name("release.yml"), "release.yml");
+        assert_eq!(workflow_name("ci.yaml"), "ci.yaml");
+        assert_eq!(workflow_name("1234"), "1234");
+    }
+}

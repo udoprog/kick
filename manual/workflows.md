@@ -1,8 +1,8 @@
 # Running GitHub workflows locally
 
 **What you'll do:** run the jobs of a GitHub workflow on your own machine, keep
-the actions your workflows use up to date, and use kick inside of GitHub
-Actions.
+the actions your workflows use up to date, trigger workflows on GitHub, and use
+kick inside of GitHub Actions.
 
 Waiting for CI to tell you that `cargo fmt` fails is slow. kick reads your
 `.github/workflows/*.yml` files and runs their steps locally, so you find out
@@ -148,6 +148,25 @@ and it applies to every repo.
 ```text
 ./.github/workflows/ci.yml: Outdated rust version in rust-toolchain action: got `1.80` but expected `1.85`
 ```
+
+## Trigger a workflow on GitHub
+
+With a GitHub token [set up](installing.md#check-that-it-works), `kick gh
+trigger` starts a workflow which has a `workflow_dispatch` trigger, in every
+selected repo. Name the workflow by its file, with or without the extension, or
+by its id, and pass its inputs with `-f <key>=<value>`:
+
+```bash
+kick gh trigger release -f version=1.2.0 -f channel=stable
+```
+
+```text
+repos/alpha: Triggered workflow `release.yml` on `main` with channel=stable, version=1.2.0
+```
+
+It runs on the repo's default branch on GitHub, or the branch or tag given with
+`--ref <ref>`. A repo where the dispatch fails reports the error, and the
+others are still triggered.
 
 ## Using kick in GitHub Actions
 

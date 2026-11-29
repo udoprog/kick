@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::pin::pin;
 
@@ -100,6 +101,56 @@ impl Client {
         let req = self.request(Method::PUT, url.clone())?.build()?;
         let res = self.client.execute(req).await?;
         Ok((res.status(), res.text().await?))
+    }
+
+    /// Get a repository.
+    ///
+    /// Returns `None` if the repository doesn't exist.
+    pub(crate) async fn repository(&self, owner: &str, repo: &str) -> Result<Option<Repository>> {
+        let mut url = self.url.clone();
+
+        url.path_segments_mut()
+            .ok()
+            .context("path")?
+            .extend(["repos", owner, repo]);
+
+        self.get(&url).await
+    }
+
+    /// Dispatch a `workflow_dispatch` event for a workflow, identified by its
+    /// id or its file name.
+    pub(crate) async fn workflow_dispatch(
+        &self,
+        owner: &str,
+        repo: &str,
+        workflow: &str,
+        r#ref: &str,
+        inputs: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        #[derive(Debug, Serialize)]
+        struct Request<'a> {
+            r#ref: &'a str,
+            inputs: &'a BTreeMap<String, String>,
+        }
+
+        let mut url = self.url.clone();
+
+        url.path_segments_mut()
+            .ok()
+            .context("path")?
+            .extend(["repos", owner, repo, "actions", "workflows", workflow])
+            .push("dispatches");
+
+        let body = Request { r#ref, inputs };
+
+        let req = self
+            .request(Method::POST, url.clone())?
+            .json(&body)
+            .build()?;
+
+        let res = self.client.execute(req).await?;
+        ensure(res).await?;
+        Ok(())
     }
 
     /// Disable a workflow.
@@ -622,6 +673,11 @@ pub(crate) struct Release {
     #[serde(default)]
     pub(crate) assets: Vec<Asset>,
     pub(crate) target_commitish: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct Repository {
+    pub(crate) default_branch: String,
 }
 
 #[derive(Debug, Deserialize)]
