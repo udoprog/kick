@@ -656,6 +656,15 @@ impl Git {
         Ok(())
     }
 
+    /// Clone `url` into `dest`, which must be missing or empty, running git in
+    /// `dir`.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn clone_into(&self, dir: impl AsRef<Path>, url: &str, dest: &Path) -> Result<()> {
+        let dest = dest.to_str().context("Destination is not valid UTF-8")?;
+        self.run_checked(dir.as_ref(), &["clone", "--quiet", "--", url, dest])?;
+        Ok(())
+    }
+
     /// Get remote url.
     pub(crate) fn get_url(&self, dir: impl AsRef<Path>, remote: &str) -> Result<Url> {
         let dir = dir.as_ref();

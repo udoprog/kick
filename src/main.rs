@@ -249,6 +249,13 @@ enum Command {
     Gzip(SharedAction<cli::compress::Opts>),
     /// List paths used by kick.
     Info(SharedOptions),
+    /// Set up kick's user configuration directory by cloning a git repository
+    /// holding kick configuration into it.
+    ///
+    /// The directory (see `kick info`) must be missing or empty, unless
+    /// `--force` is given, which moves it aside first. Afterwards `kick config
+    /// sync` keeps the clone up to date with its upstream.
+    Init(InitAction),
     /// Show the configuration kick loaded and the repos it would act on.
     ///
     /// This takes the same repo selection options as other commands, such as
@@ -313,6 +320,7 @@ impl Command {
             Command::GithubAction(c) => &c.shared,
             Command::Gzip(c) => &c.shared,
             Command::Info(shared) => shared,
+            Command::Init(c) => &c.shared,
             Command::Inspect(c) => &c.shared,
             Command::Install(c) => &c.shared,
             Command::Login(c) => &c.shared,
@@ -345,6 +353,7 @@ impl Command {
             Command::GithubAction(c) => Some(&c.repo),
             Command::Gzip(c) => Some(&c.repo),
             Command::Info(..) => None,
+            Command::Init(..) => None,
             Command::Inspect(c) => Some(&c.repo),
             Command::Install(c) => Some(&c.repo),
             Command::Login(..) => None,
@@ -366,7 +375,7 @@ impl Command {
     #[inline]
     fn needs_ctrlc_handler(&self) -> bool {
         match self {
-            Command::Login(..) | Command::Config(..) => false,
+            Command::Login(..) | Command::Config(..) | Command::Init(..) => false,
             Command::Set(c) => !c.action.is_edit(),
             _ => true,
         }
@@ -691,6 +700,15 @@ struct ConfigAction {
 
 #[derive(Parser)]
 #[command(version = None)]
+struct InitAction {
+    #[command(flatten)]
+    action: cli::init::Opts,
+    #[command(flatten)]
+    shared: SharedOptions,
+}
+
+#[derive(Parser)]
+#[command(version = None)]
 struct SetAction {
     #[command(flatten)]
     action: cli::set::Opts,
@@ -760,6 +778,22 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
     let global_path = project_dirs
         .as_ref()
         .map(|p| p.config_dir().join(KICK_TOML));
+
+    if let Command::Init(init) = &opts.action {
+        let Some(project_dirs) = &project_dirs else {
+            bail!("Could not determine the user configuration directory");
+        };
+
+        let system = system::detect()?;
+
+        let cx = cli::init::Cx {
+            dir: project_dirs.config_dir(),
+            git: system.git.first(),
+        };
+
+        cli::init::entry(&cx, &init.action)?;
+        return Ok(ExitCode::SUCCESS);
+    }
 
     if let Command::Config(config) = &opts.action {
         let (Some(home), Some(global_path)) = (&home, &global_path) else {
@@ -1194,6 +1228,9 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
         }
         Command::Config(..) => {
             unreachable!("config is handled before configuration is loaded")
+        }
+        Command::Init(..) => {
+            bail!("init is handled before configuration is loaded")
         }
         Command::Run(opts) => {
             let mut action = opts.action.clone();

@@ -85,6 +85,24 @@ onto the upstream before pushing, aborting the rebase if it conflicts:
 kick config sync
 ```
 
+On a new machine, `kick init` sets the directory up from such a repository by
+cloning it into place:
+
+```sh
+kick init https://github.com/example/kick-config
+```
+
+```text
+Cloned https://github.com/example/kick-config into ~/.config/kick
+Run `kick config sync` to bring it up to date with its upstream later
+```
+
+The directory must be missing or empty. If it already holds something, `kick
+init` refuses, unless you pass `--force`, which moves the existing directory
+aside to `~/.config/kick.bak-<timestamp>` before cloning; nothing is deleted.
+kick warns if the repository has no `Kick.toml` at its root, but keeps the
+clone.
+
 When you run kick *outside* of any project, that is with no `Kick.toml` or git
 checkout in the current directory or its parents, it acts on these global
 repos. Inside of a project it acts on the project's own repos, unless you ask

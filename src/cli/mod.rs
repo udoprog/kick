@@ -13,6 +13,7 @@ pub(crate) mod deploy;
 pub(crate) mod deps;
 pub(crate) mod gh;
 pub(crate) mod github_action;
+pub(crate) mod init;
 pub(crate) mod inspect;
 pub(crate) mod install;
 pub(crate) mod login;
