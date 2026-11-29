@@ -50,11 +50,7 @@ jobs:
     steps:
     - uses: udoprog/actions@kick
     - uses: actions/download-artifact@v8
-      with: {name: dist-macos-latest, path: dist}
-    - uses: actions/download-artifact@v8
-      with: {name: dist-windows-latest, path: dist}
-    - uses: actions/download-artifact@v8
-      with: {name: dist-ubuntu-latest, path: dist}
+      with: {pattern: "dist-*", merge-multiple: true, path: dist}
     - run: kick gh release --upload "dist/*" --github-action
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
