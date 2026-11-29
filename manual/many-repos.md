@@ -172,7 +172,8 @@ repos/beta: https://github.com/example/beta
 ```
 
 When one fails, `kick gh logs` prints the logs of the failed jobs of the latest
-run, and `--tail <N>` keeps only the last lines of each.
+run. Only the last 100 lines of each are shown: `--tail <N>` shows the last
+`<N>` lines instead, and `--full` shows whole logs.
 
 ## Next
 

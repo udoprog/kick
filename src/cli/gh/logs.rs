@@ -12,6 +12,10 @@ use crate::octokit;
 /// The number of jobs to request per page of a run's jobs.
 const JOBS_PER_PAGE: &str = "100";
 
+/// The number of lines printed from the end of each log unless `--tail` or
+/// `--full` says otherwise.
+const DEFAULT_TAIL: usize = 100;
+
 #[derive(Debug, Default, Parser)]
 pub(super) struct Opts {
     /// Print the logs of every job in the run, not only the failed ones.
@@ -26,12 +30,23 @@ pub(super) struct Opts {
     /// more than once.
     #[arg(long, value_name = "name")]
     job: Vec<String>,
-    /// Only print the last <N> lines of each log.
+    /// Only print the last <N> lines of each log [default: 100].
     #[arg(long, value_name = "N")]
     tail: Option<usize>,
+    /// Print each log in full instead of only its last lines.
+    #[arg(long, conflicts_with = "tail")]
+    full: bool,
 }
 
 impl Opts {
+    fn tail(&self) -> Option<usize> {
+        if self.full {
+            return None;
+        }
+
+        Some(self.tail.unwrap_or(DEFAULT_TAIL))
+    }
+
     fn includes_workflow(&self, id: &str) -> bool {
         self.workflow.is_empty() || self.workflow.iter().any(|w| w == id)
     }
@@ -57,7 +72,7 @@ pub(super) async fn entry(
             async |cx, repo| do_logs(cx, repo, opts, client).await,
             |outcome| {
                 let mut o = StandardStream::stdout(ColorChoice::Never);
-                outcome.display(&mut o, opts.tail)
+                outcome.display(&mut o, opts.tail())
             },
         )
         .await?;
@@ -286,7 +301,19 @@ impl Outcome {
 
 #[cfg(test)]
 mod tests {
-    use super::{Tail, job_matches, tail};
+    use clap::Parser;
+
+    use super::{Opts, Tail, job_matches, tail};
+
+    #[test]
+    fn test_opts_tail() {
+        let parse = |args: &[&str]| Opts::try_parse_from([&"logs"].into_iter().chain(args));
+
+        assert_eq!(parse(&[]).unwrap().tail(), Some(100));
+        assert_eq!(parse(&["--tail", "5"]).unwrap().tail(), Some(5));
+        assert_eq!(parse(&["--full"]).unwrap().tail(), None);
+        assert!(parse(&["--full", "--tail", "5"]).is_err());
+    }
 
     #[test]
     fn test_tail() {
