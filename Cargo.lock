@@ -3198,9 +3198,9 @@ dependencies = [
 
 [[package]]
 name = "ipnet"
-version = "2.12.2"
+version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
+checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 dependencies = [
  "serde",
 ]
@@ -3435,7 +3435,7 @@ dependencies = [
 
 [[package]]
 name = "kick"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "anyhow",
  "ar",
@@ -4735,9 +4735,9 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "relative-path"
-version = "2.0.3"
+version = "2.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38540a682c6e9bca04a8bca9e5ec5a6ba168dfbb04c9998fe517a9befb92eb68"
+checksum = "860463dbb4c1d8d2df5b9938771d671ec6f30a8acea945add969ad74987b2ff0"
 dependencies = [
  "musli-core",
  "serde_core",
@@ -5499,9 +5499,9 @@ dependencies = [
 
 [[package]]
 name = "syntree"
-version = "0.20.1"
+version = "0.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "766e439a7239c06cb29e2981c041b3ad997285192a809819c9b90e072e70fc5f"
+checksum = "0b11f3c4647db2a806205e16755a70d5c2faa0c84d06de50454282fee7fea944"
 
 [[package]]
 name = "system-configuration"
