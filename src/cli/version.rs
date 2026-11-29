@@ -603,6 +603,8 @@ fn version(
         bail!("Cannot set workspace version to {new}: no `[workspace.package] version` found");
     }
 
+    update_locks(cx, workspace, &versions)?;
+
     if opts.commit {
         let (path, version, packages) = if !is_per_crate_release(filter, &versions) {
             let manifest = workspace.primary_package()?;
@@ -645,6 +647,153 @@ fn version(
     }
 
     Ok(())
+}
+
+/// The name of the lock file cargo keeps next to a workspace root.
+const CARGO_LOCK: &str = "Cargo.lock";
+
+/// Stage updates to the tracked `Cargo.lock` files of the workspace, so the
+/// versions of workspace packages in them match the changed manifests.
+///
+/// Otherwise the next cargo command rewrites the lock, which then is left out
+/// of a release commit and makes `cargo publish` refuse a dirty checkout.
+///
+/// The entries are rewritten directly rather than with `cargo update
+/// --workspace`, so that no registry dependency can move and no network or
+/// registry index is needed. A missing lock is not created, and one which is
+/// not tracked by git is left alone.
+fn update_locks(
+    cx: &Ctxt<'_>,
+    workspace: &crate::workspace::Crates,
+    versions: &HashMap<String, VersionChange>,
+) -> Result<()> {
+    if versions.is_empty() {
+        return Ok(());
+    }
+
+    let mut seen = BTreeSet::new();
+
+    for manifest in workspace.manifests() {
+        let path = manifest.dir().join(CARGO_LOCK);
+
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+
+        let Some(lock) = cx.read_to_string(&path)? else {
+            continue;
+        };
+
+        let full = cx.to_path(&path);
+
+        if let Some(git) = cx.system.git.first() {
+            let dir = full.parent().context("lock file has no parent")?;
+
+            if !git
+                .is_tracked(dir, std::path::Path::new(CARGO_LOCK))
+                .with_context(|| format!("Testing if {} is tracked", cx.display(&path)))?
+            {
+                tracing::debug!(path = %cx.display(&path), "Leaving untracked lock file alone");
+                continue;
+            }
+        }
+
+        let Some((content, packages)) =
+            update_lock(&lock, versions).with_context(|| cx.display(&path).to_string())?
+        else {
+            continue;
+        };
+
+        cx.change(Change::UpdateLock {
+            path,
+            packages,
+            content,
+        })?;
+    }
+
+    Ok(())
+}
+
+/// Update the versions of the workspace packages in `versions` in the content
+/// of a `Cargo.lock`, along with the dependencies which name them by version.
+///
+/// Packages from a registry or any other source are left untouched, since
+/// only workspace packages have no `source`.
+///
+/// Returns the new content and the names of the updated packages, or `None`
+/// if nothing changes.
+fn update_lock(
+    lock: &str,
+    versions: &HashMap<String, VersionChange>,
+) -> Result<Option<(String, Vec<String>)>> {
+    let mut doc = lock
+        .parse::<toml_edit::DocumentMut>()
+        .context("Parsing lock file")?;
+
+    let Some(packages) = doc
+        .get_mut("package")
+        .and_then(Item::as_array_of_tables_mut)
+    else {
+        return Ok(None);
+    };
+
+    let mut updated = BTreeSet::new();
+
+    for package in packages.iter_mut() {
+        if package.contains_key("source") {
+            continue;
+        }
+
+        let Some(name) = package.get("name").and_then(Item::as_str) else {
+            continue;
+        };
+
+        let name = name.to_owned();
+
+        if let Some(change) = versions.get(&name)
+            && let Some(version) = package.get_mut("version").and_then(Item::as_value_mut)
+            && version.as_str() == Some(change.old.to_string().as_str())
+            && change.old != change.new
+        {
+            updated.insert(name);
+            set_string(version, change.new.to_string());
+        }
+    }
+
+    // Dependencies only name a version when more than one package by that
+    // name is locked, as `name version` for a workspace package.
+    for package in packages.iter_mut() {
+        let Some(deps) = package.get_mut("dependencies").and_then(Item::as_array_mut) else {
+            continue;
+        };
+
+        for dep in deps.iter_mut() {
+            let Some((name, version)) = dep.as_str().and_then(|d| d.split_once(' ')) else {
+                continue;
+            };
+
+            if let Some(change) = versions.get(name)
+                && version == change.old.to_string()
+                && updated.contains(name)
+            {
+                let new = format!("{name} {}", change.new);
+                set_string(dep, new);
+            }
+        }
+    }
+
+    if updated.is_empty() {
+        return Ok(None);
+    }
+
+    Ok(Some((doc.to_string(), updated.into_iter().collect())))
+}
+
+/// Replace a string value, keeping the whitespace and comments around it.
+fn set_string(value: &mut Value, new: String) {
+    let decor = value.decor().clone();
+    *value = Value::String(Formatted::new(new));
+    *value.decor_mut() = decor;
 }
 
 /// List the current version of each selected candidate.
@@ -876,13 +1025,13 @@ fn modify_version_req(req: &str, o: &Version, n: &Version) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeSet, HashSet};
+    use std::collections::{BTreeSet, HashMap, HashSet};
 
     use semver::Version;
 
     use super::{
         Candidate, Plan, VersionChange, VersionSet, is_per_crate_release, listing, plan,
-        release_packages, report, verify,
+        release_packages, report, update_lock, verify,
     };
     use crate::changes::ReleasePackage;
     use crate::version_groups::{PackageVersion, ResolvedGroups, VersionGroup};
@@ -1381,5 +1530,75 @@ mod tests {
                 "bar 1.0.0 -> 1.1.1",
             ]
         );
+    }
+
+    const LOCK: &str = r#"# This file is automatically @generated by Cargo.
+# It is not intended for manual editing.
+version = 4
+
+[[package]]
+name = "serde"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0000"
+
+[[package]]
+name = "trug"
+version = "0.1.4"
+dependencies = [
+ "serde",
+ "trug-module 0.1.1",
+]
+
+[[package]]
+name = "trug-module"
+version = "0.1.1"
+
+[[package]]
+name = "trug-module"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1111"
+
+[[package]]
+name = "unrelated"
+version = "0.1.1"
+"#;
+
+    #[test]
+    fn lock_updates_member_entries() {
+        let versions = HashMap::from([
+            (String::from("trug"), change("0.1.4", "0.2.0")),
+            (String::from("trug-module"), change("0.1.1", "0.2.0")),
+        ]);
+
+        let (content, packages) = update_lock(LOCK, &versions).unwrap().unwrap();
+        assert_eq!(packages, ["trug", "trug-module"]);
+
+        let expected = LOCK
+            .replace(
+                "name = \"trug\"\nversion = \"0.1.4\"",
+                "name = \"trug\"\nversion = \"0.2.0\"",
+            )
+            .replace(" \"trug-module 0.1.1\",", " \"trug-module 0.2.0\",")
+            .replace(
+                "name = \"trug-module\"\nversion = \"0.1.1\"\n\n",
+                "name = \"trug-module\"\nversion = \"0.2.0\"\n\n",
+            );
+
+        // The registry package by the same name and every other package are
+        // untouched.
+        assert_eq!(content, expected);
+        assert!(content.contains("version = \"0.1.1\"\nsource = \"registry"));
+        assert!(content.contains("name = \"unrelated\"\nversion = \"0.1.1\""));
+    }
+
+    #[test]
+    fn lock_without_changes() {
+        let versions = HashMap::from([(String::from("other"), change("0.1.0", "0.2.0"))]);
+        assert!(update_lock(LOCK, &versions).unwrap().is_none());
+
+        let versions = HashMap::from([(String::from("trug"), change("0.1.4", "0.1.4"))]);
+        assert!(update_lock(LOCK, &versions).unwrap().is_none());
     }
 }

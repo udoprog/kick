@@ -165,6 +165,22 @@ impl Git {
         Ok(output)
     }
 
+    /// Test if `path` is tracked by git, run in `dir`.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn is_tracked(&self, dir: impl AsRef<Path>, path: &Path) -> Result<bool> {
+        let dir = dir.as_ref();
+        let path = path.to_str().context("path is not valid UTF-8")?;
+        let args = ["ls-files", "--error-unmatch", "--", path];
+        let output = self.run(dir, &args)?;
+
+        // NB: `--error-unmatch` exits with 1 if the path is not tracked.
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(failed(&output)).with_context(|| running(dir, &args)),
+        }
+    }
+
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
     pub(crate) fn is_cached(&self, dir: impl AsRef<Path>) -> Result<bool> {
         let dir = dir.as_ref();

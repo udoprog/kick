@@ -724,6 +724,9 @@ pub(crate) fn stage(cx: &Ctxt<'_>, change: &Change) -> Result<Vec<(PathBuf, Vec<
                 writes.push((cx.to_path(&file.path), file.content.clone()));
             }
         }
+        Change::UpdateLock { path, content, .. } => {
+            writes.push((cx.to_path(path), content.as_bytes().to_vec()));
+        }
         Change::ReleaseCommit { .. } | Change::Publish { .. } => {}
     }
 
@@ -842,6 +845,15 @@ where
                 tracing::info!(path = %cx.display(path), "Saving upgraded dependencies");
             } else {
                 tracing::info!(path = %cx.display(path), "Would save upgraded dependencies");
+            }
+        }
+        Change::UpdateLock { path, packages, .. } => {
+            let packages = packages.join(", ");
+
+            if save {
+                tracing::info!(path = %cx.display(path), "Updating versions of {packages}");
+            } else {
+                tracing::info!(path = %cx.display(path), "Would update versions of {packages}");
             }
         }
         Change::Replace { replaced } => {
@@ -1341,6 +1353,16 @@ pub(crate) enum Change {
         /// The files changed by the upgrade.
         files: Vec<UpgradedFile>,
     },
+    /// Update the versions of workspace packages in a `Cargo.lock`, so that
+    /// it matches their manifests after a version change.
+    UpdateLock {
+        /// The path of the `Cargo.lock`.
+        path: RelativePathBuf,
+        /// The names of the packages whose versions are updated.
+        packages: Vec<String>,
+        /// The updated content of the `Cargo.lock`.
+        content: String,
+    },
 }
 
 /// A package named by a release commit.
@@ -1448,6 +1470,9 @@ impl fmt::Display for Change {
             }
             Change::Upgrade { path, files } => {
                 write!(f, "{path}: Upgrade dependencies in {} file(s)", files.len())
+            }
+            Change::UpdateLock { path, packages, .. } => {
+                write!(f, "{path}: Update versions of {}", packages.join(", "))
             }
         }
     }
