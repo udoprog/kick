@@ -4,10 +4,14 @@ mod status;
 mod trigger;
 mod workflows;
 
+use std::collections::BTreeMap;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::cli::WithRepos;
+use crate::ctxt::Ctxt;
+use crate::model::Repo;
 
 #[derive(Debug, Parser)]
 pub(crate) struct Opts {
@@ -18,7 +22,10 @@ pub(crate) struct Opts {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Get the build status of workflows.
+    /// Get the latest run of every workflow.
+    ///
+    /// Lists each workflow file in `.github/workflows`, plus any workflow
+    /// configured in `Kick.toml`.
     Status(self::status::Opts),
     /// Print the logs of jobs in the latest run of each workflow.
     ///
@@ -57,4 +64,20 @@ pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts)
     }
 
     Ok(())
+}
+
+/// Every workflow of a repo, mapping its identifier to the file name the
+/// Github API knows it by.
+///
+/// These are the workflow files in the repo's `.github/workflows` directory,
+/// plus any workflow configured in `Kick.toml`, which without a file is
+/// assumed to be `<id>.yml`. They are ordered by identifier.
+fn workflow_files(cx: &Ctxt<'_>, repo: &Repo) -> Result<BTreeMap<String, String>> {
+    let mut files = crate::workflows::workflow_files(cx, repo)?;
+
+    for id in cx.config.workflows(repo)?.into_keys() {
+        files.entry(id).or_insert_with_key(|id| format!("{id}.yml"));
+    }
+
+    Ok(files)
 }

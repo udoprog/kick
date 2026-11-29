@@ -240,3 +240,32 @@ fn test_eval() {
         )))
     );
 }
+
+#[test]
+fn workflow_file_names_test() {
+    let dir = PathBuf::from("repo/.github/workflows");
+
+    let files = workflow_file_names(
+        [
+            "ci.yml",
+            "release.yaml",
+            "both.yaml",
+            "both.yml",
+            "README.md",
+            "noext",
+        ]
+        .into_iter()
+        .map(|name| dir.join(name)),
+    );
+
+    let expected = [
+        ("both", "both.yml"),
+        ("ci", "ci.yml"),
+        ("release", "release.yaml"),
+    ]
+    .into_iter()
+    .map(|(id, name)| (id.to_owned(), name.to_owned()))
+    .collect::<BTreeMap<_, _>>();
+
+    assert_eq!(files, expected);
+}

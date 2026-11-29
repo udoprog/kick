@@ -203,14 +203,15 @@ impl Client {
         Ok(Some(data))
     }
 
-    /// Get the runs for the given workflow id.
+    /// Get the runs for the given workflow, identified by its file name such
+    /// as `ci.yml`, or by its numeric id.
     ///
     /// Returns `None` if the workflow doesn't exist.
     pub(crate) async fn workflow_runs(
         &self,
         owner: &str,
         repo: &str,
-        id: &str,
+        workflow: &str,
         exclude_pull_requests: bool,
         per_page: Option<usize>,
     ) -> Result<Option<PagedWorkflowRuns>> {
@@ -220,7 +221,7 @@ impl Client {
             .ok()
             .context("path")?
             .extend(["repos", owner, repo, "actions", "workflows"])
-            .extend([format!("{id}.yml")])
+            .push(workflow)
             .push("runs");
 
         {
@@ -228,7 +229,7 @@ impl Client {
             query.append_pair("exclude_pull_requests", &exclude_pull_requests.to_string());
 
             if let Some(per_page) = per_page {
-                query.append_pair("per_page ", &per_page.to_string());
+                query.append_pair("per_page", &per_page.to_string());
             }
         }
 

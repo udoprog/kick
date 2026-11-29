@@ -89,12 +89,16 @@ async fn do_logs(
     let mut workflows = Vec::new();
 
     if let Some(repo_path) = repo.repo() {
+        let mut files = crate::workflows::workflow_files(cx, repo)?;
+
         for id in cx.config.workflows(repo)?.into_keys() {
             if !opts.includes_workflow(&id) {
                 continue;
             }
 
-            let workflow = workflow_logs(&id, opts, repo_path, client)
+            let file = files.remove(&id).unwrap_or_else(|| format!("{id}.yml"));
+
+            let workflow = workflow_logs(&id, &file, opts, repo_path, client)
                 .await
                 .with_context(|| format!("Workflow `{id}`"))?;
 
@@ -111,12 +115,13 @@ async fn do_logs(
 #[tracing::instrument(skip_all)]
 async fn workflow_logs(
     id: &str,
+    file: &str,
     opts: &Opts,
     path: RepoPath<'_>,
     client: &octokit::Client,
 ) -> Result<WorkflowLogs> {
     let Some(mut res) = client
-        .workflow_runs(path.owner, path.name, id, true, Some(1))
+        .workflow_runs(path.owner, path.name, file, true, Some(1))
         .await?
     else {
         bail!("No workflow runs found");

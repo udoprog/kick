@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::mem::take;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::str;
 
@@ -1006,9 +1007,10 @@ impl fmt::Debug for Display<'_> {
     }
 }
 
-/// List existing workflow identifiers.
-fn list_workflow_ids(cx: &Ctxt<'_>, path: &RelativePath) -> Result<BTreeSet<String>> {
-    let mut ids = BTreeSet::new();
+/// List the paths of entries in the workflows directory, including files
+/// which are pending to be written.
+fn list_workflow_paths(cx: &Ctxt<'_>, path: &RelativePath) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
 
     let path = cx.to_path(path);
 
@@ -1020,19 +1022,64 @@ fn list_workflow_ids(cx: &Ctxt<'_>, path: &RelativePath) -> Result<BTreeSet<Stri
 
     for e in read_dir.into_iter().flatten() {
         let entry = e.with_context(|| path.display().to_string())?;
-        let path = entry.path();
-
-        if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
-            ids.insert(id.to_owned());
-        }
+        paths.push(entry.path());
     }
 
     // Workflows which are pending to be written.
-    for path in cx.overlay.pending_in(&path) {
+    paths.extend(cx.overlay.pending_in(&path));
+    Ok(paths)
+}
+
+/// List existing workflow identifiers.
+fn list_workflow_ids(cx: &Ctxt<'_>, path: &RelativePath) -> Result<BTreeSet<String>> {
+    let mut ids = BTreeSet::new();
+
+    for path in list_workflow_paths(cx, path)? {
         if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
             ids.insert(id.to_owned());
         }
     }
 
     Ok(ids)
+}
+
+/// List the workflow files in the `.github/workflows` directory of a repo,
+/// mapping each workflow identifier (the file stem) to its file name, such as
+/// `ci` to `ci.yaml`.
+///
+/// Only files with a `.yml` or `.yaml` extension count as workflows. Should
+/// both exist for one identifier, the `.yml` file is used.
+pub(crate) fn workflow_files(cx: &Ctxt<'_>, repo: &Repo) -> Result<BTreeMap<String, String>> {
+    let path = repo.path().join(".github").join("workflows");
+    Ok(workflow_file_names(list_workflow_paths(cx, &path)?))
+}
+
+/// Map workflow identifiers to file names among the given paths, as
+/// [`workflow_files`] does.
+fn workflow_file_names(paths: impl IntoIterator<Item = PathBuf>) -> BTreeMap<String, String> {
+    let mut files = BTreeMap::new();
+
+    for path in paths {
+        let (Some(id), Some(name), Some(ext)) = (
+            path.file_stem().and_then(|s| s.to_str()),
+            path.file_name().and_then(|s| s.to_str()),
+            path.extension().and_then(|s| s.to_str()),
+        ) else {
+            continue;
+        };
+
+        match ext {
+            "yml" => {
+                files.insert(id.to_owned(), name.to_owned());
+            }
+            "yaml" => {
+                files
+                    .entry(id.to_owned())
+                    .or_insert_with(|| name.to_owned());
+            }
+            _ => {}
+        }
+    }
+
+    files
 }

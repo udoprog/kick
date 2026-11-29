@@ -60,8 +60,12 @@ async fn do_status<'repo>(
     let mut conclusions = Vec::new();
 
     if let Some(repo_path) = repo.repo() {
-        for id in cx.config.workflows(repo)?.into_keys() {
-            conclusions.push(status(id, opts, repo_path, client).await?);
+        for (id, file) in super::workflow_files(cx, repo)? {
+            let run = status(&file, opts, repo_path, client)
+                .await
+                .with_context(|| format!("Workflow `{id}`"))?;
+
+            conclusions.push(Conclusion { id, run });
         }
     }
 
@@ -75,16 +79,16 @@ async fn do_status<'repo>(
 
 #[tracing::instrument(skip_all)]
 async fn status(
-    id: String,
+    file: &str,
     opts: &Opts,
     path: RepoPath<'_>,
     client: &octokit::Client,
-) -> Result<Conclusion> {
+) -> Result<Option<Run>> {
     let Some(mut res) = client
-        .workflow_runs(path.owner, path.name, &id, true, Some(1))
+        .workflow_runs(path.owner, path.name, file, true, Some(1))
         .await?
     else {
-        bail!("No workflow runs found");
+        return Ok(None);
     };
 
     let first = client
@@ -95,7 +99,7 @@ async fn status(
         .next();
 
     let Some(run) = first else {
-        bail!("Not runs or jobs found");
+        return Ok(None);
     };
 
     let failure = run.conclusion.as_deref() == Some("failure");
@@ -116,7 +120,7 @@ async fn status(
         jobs.jobs
     };
 
-    Ok(Conclusion { id, run, jobs })
+    Ok(Some(Run { run, jobs }))
 }
 
 fn short(string: &str) -> impl std::fmt::Display + '_ {
@@ -165,6 +169,11 @@ where
 
 struct Conclusion {
     id: String,
+    /// The latest run, or `None` if the workflow has no runs.
+    run: Option<Run>,
+}
+
+struct Run {
     run: octokit::WorkflowRun,
     jobs: Vec<octokit::Job>,
 }
@@ -200,7 +209,12 @@ impl Outcome<'_> {
             None => writeln!(o, "{}", self.path)?,
         }
 
-        for Conclusion { id, run, jobs } in self.conclusions {
+        for Conclusion { id, run } in self.conclusions {
+            let Some(Run { run, jobs }) = run else {
+                writeln!(o, "  Workflow `{id}` (no runs)")?;
+                continue;
+            };
+
             let failure = run.conclusion.as_deref() == Some("failure");
 
             ok &= !failure;

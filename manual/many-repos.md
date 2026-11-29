@@ -158,7 +158,8 @@ to check a selection before running something over it.
 ## Check on CI everywhere
 
 With a GitHub token [set up](installing.md#check-that-it-works), `kick gh
-status` shows the latest workflow runs of every repo:
+status` shows the latest run of every workflow in every repo: each file in the
+repo's `.github/workflows`, plus any workflow configured in `Kick.toml`:
 
 ```text
 repos/alpha: https://github.com/example/alpha
@@ -169,7 +170,10 @@ repos/beta: https://github.com/example/beta
   Workflow `ci` (success):
     git: *4062549 (main)
     time: 2025-11-29
+  Workflow `release` (no runs)
 ```
+
+A workflow which has never run is listed as `no runs`.
 
 When one fails, `kick gh logs` prints the logs of the failed jobs of the latest
 run. Only the last 100 lines of each are shown: `--tail <N>` shows the last
