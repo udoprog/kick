@@ -210,7 +210,7 @@ pub(crate) fn entry(cx: &mut Ctxt<'_>, opts: &Opts) -> Result<()> {
         }
         Action::Edit { name } => {
             let path = cx.sets.persistent_path_for_edit(name)?;
-            crate::cli::project::run_editor(&path)?;
+            crate::cli::config::run_editor(&path)?;
         }
     }
 

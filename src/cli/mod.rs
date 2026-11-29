@@ -1,3 +1,4 @@
+pub(crate) mod config;
 mod with_repos;
 pub(crate) use self::with_repos::WithRepos;
 
@@ -18,7 +19,6 @@ pub(crate) mod login;
 pub(crate) mod msi;
 pub(crate) mod msrv;
 mod output;
-pub(crate) mod project;
 pub(crate) mod publish;
 pub(crate) mod rpm;
 pub(crate) mod run;

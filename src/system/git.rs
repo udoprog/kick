@@ -458,6 +458,204 @@ impl Git {
         }))
     }
 
+    /// Test if `dir` is inside of a git work tree.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn is_work_tree(&self, dir: impl AsRef<Path>) -> Result<bool> {
+        let dir = dir.as_ref();
+        let output = self.run(dir, &["rev-parse", "--is-inside-work-tree"])?;
+        Ok(output.status.success() && output.stdout.trim() == b"true")
+    }
+
+    /// Test if `path` is ignored by git, run in `dir`.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn is_ignored(&self, dir: impl AsRef<Path>, path: &Path) -> Result<bool> {
+        let dir = dir.as_ref();
+        let path = path.to_str().context("path is not valid UTF-8")?;
+        let args = ["check-ignore", "--quiet", "--", path];
+        let output = self.run(dir, &args)?;
+
+        // NB: `check-ignore` exits with 1 if the path is not ignored.
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(failed(&output)).with_context(|| running(dir, &args)),
+        }
+    }
+
+    /// Stage `path` and commit only it with `message`, leaving anything else
+    /// which is staged alone.
+    ///
+    /// Returns `false` without committing if `path` has no changes to commit.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn commit_path(
+        &self,
+        dir: impl AsRef<Path>,
+        path: &Path,
+        message: &str,
+    ) -> Result<bool> {
+        let dir = dir.as_ref();
+        let path = path.to_str().context("path is not valid UTF-8")?;
+
+        self.run_checked(dir, &["add", "--", path])?;
+
+        // NB: Without a `HEAD` there is something to commit, since the path
+        // was just added.
+        let head = self.run(dir, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
+
+        if head.status.success() {
+            let args = ["diff", "--cached", "--quiet", "HEAD", "--", path];
+            let output = self.run(dir, &args)?;
+
+            match output.status.code() {
+                Some(0) => return Ok(false),
+                Some(1) => {}
+                _ => return Err(failed(&output)).with_context(|| running(dir, &args)),
+            }
+        }
+
+        self.run_checked(
+            dir,
+            &["commit", "--quiet", "-m", message, "--only", "--", path],
+        )?;
+        Ok(true)
+    }
+
+    /// Get the current branch, the remote and the branch on it which it
+    /// tracks, as configured, whether or not the remote branch has been
+    /// fetched.
+    ///
+    /// Returns `None` if `HEAD` is detached or the branch tracks nothing.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn tracking(&self, dir: impl AsRef<Path>) -> Result<Option<Tracking>> {
+        let dir = dir.as_ref();
+
+        let Some(branch) =
+            self.output_line(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])?
+        else {
+            return Ok(None);
+        };
+
+        let remote_key = format!("branch.{branch}.remote");
+        let merge_key = format!("branch.{branch}.merge");
+
+        let Some(remote) = self.output_line(dir, &["config", "--get", &remote_key])? else {
+            return Ok(Some(Tracking {
+                branch,
+                upstream: None,
+            }));
+        };
+
+        let Some(merge) = self.output_line(dir, &["config", "--get", &merge_key])? else {
+            return Ok(Some(Tracking {
+                branch,
+                upstream: None,
+            }));
+        };
+
+        Ok(Some(Tracking {
+            branch,
+            upstream: Some((remote, merge)),
+        }))
+    }
+
+    /// Run git and return the first line of its output, or `None` if it exits
+    /// with 1, which is how the commands this is used with say there is
+    /// nothing.
+    fn output_line(&self, dir: &Path, args: &[&str]) -> Result<Option<String>> {
+        let output = self.run(dir, args)?;
+
+        match output.status.code() {
+            Some(0) => {
+                let stdout = str::from_utf8(&output.stdout)
+                    .context("Output is not valid UTF-8")
+                    .with_context(|| running(dir, args))?;
+                Ok(Some(stdout.trim().to_owned()))
+            }
+            Some(1) => Ok(None),
+            _ => Err(failed(&output)).with_context(|| running(dir, args)),
+        }
+    }
+
+    /// Fetch from `remote`, failing with what git printed if it fails.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn fetch_remote(&self, dir: impl AsRef<Path>, remote: &str) -> Result<()> {
+        self.run_checked(dir.as_ref(), &["fetch", "--quiet", remote])?;
+        Ok(())
+    }
+
+    /// Count the commits `HEAD` is ahead and behind its upstream branch.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn ahead_behind(&self, dir: impl AsRef<Path>) -> Result<(usize, usize)> {
+        let dir = dir.as_ref();
+        let args = ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"];
+        let output = self.run_checked(dir, &args)?;
+
+        let stdout = str::from_utf8(&output.stdout)
+            .context("Output is not valid UTF-8")
+            .with_context(|| running(dir, &args))?;
+
+        let mut counts = stdout.split_whitespace().map(str::parse::<usize>);
+
+        let (Some(Ok(ahead)), Some(Ok(behind)), None) =
+            (counts.next(), counts.next(), counts.next())
+        else {
+            bail!(
+                "{}: Unexpected output `{}`",
+                running(dir, &args),
+                stdout.trim()
+            );
+        };
+
+        Ok((ahead, behind))
+    }
+
+    /// Fast-forward `HEAD` to its upstream branch.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn fast_forward_upstream(&self, dir: impl AsRef<Path>) -> Result<()> {
+        self.run_checked(
+            dir.as_ref(),
+            &["merge", "--quiet", "--ff-only", "@{upstream}"],
+        )?;
+        Ok(())
+    }
+
+    /// Rebase the local commits onto the upstream branch.
+    ///
+    /// If the rebase fails it is aborted, leaving the branch as it was, and
+    /// what git printed is returned.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn rebase_upstream(&self, dir: impl AsRef<Path>) -> Result<Option<String>> {
+        let dir = dir.as_ref();
+        let output = self.run(dir, &["rebase", "--quiet", "@{upstream}"])?;
+
+        if output.status.success() {
+            return Ok(None);
+        }
+
+        self.run_checked(dir, &["rebase", "--abort"])?;
+
+        let mut message = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        if !stderr.trim().is_empty() {
+            if !message.is_empty() {
+                message.push('\n');
+            }
+
+            message.push_str(stderr.trim());
+        }
+
+        Ok(Some(message))
+    }
+
+    /// Push `HEAD` to the branch `merge` on `remote`.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn push_head(&self, dir: impl AsRef<Path>, remote: &str, merge: &str) -> Result<()> {
+        let refspec = format!("HEAD:{merge}");
+        self.run_checked(dir.as_ref(), &["push", "--quiet", remote, &refspec])?;
+        Ok(())
+    }
+
     /// Get remote url.
     pub(crate) fn get_url(&self, dir: impl AsRef<Path>, remote: &str) -> Result<Url> {
         let dir = dir.as_ref();
@@ -540,6 +738,16 @@ impl Git {
 
         Ok(Credentials { combined })
     }
+}
+
+/// The current branch and what it is configured to track.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Tracking {
+    /// The name of the current branch.
+    pub(crate) branch: String,
+    /// The remote and the ref on it which the branch tracks, such as
+    /// `origin` and `refs/heads/main`.
+    pub(crate) upstream: Option<(String, String)>,
 }
 
 /// A local branch and the upstream branch it tracks.

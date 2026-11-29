@@ -8,7 +8,7 @@ The url of the repo, such as `https://github.com/udoprog/kick`.
 
 It is what [`kick sync --init`](../../many-repos.md#clone-whats-missing) clones
 a missing repo from, and is detected from the `origin` remote of a repo which
-doesn't set it. `kick project add` writes it for you.
+doesn't set it. `kick config add` writes it for you.
 
 <br>
 

@@ -218,6 +218,15 @@ enum Command {
     /// problem is reported which kick can't fix, so that `kick check` can gate
     /// CI. Exits with status 1 on errors.
     Check(SharedAction<cli::check::Opts>),
+    /// Manage the global configuration and the projects registered in it.
+    ///
+    /// The global configuration is a `Kick.toml` in kick's user configuration
+    /// directory (see `kick info`). When kick runs outside of a project it
+    /// acts on the projects registered in it. If that directory is a git
+    /// checkout, changes made through this command are committed, and `kick
+    /// config sync` synchronizes it with its upstream.
+    #[command(alias = "project")]
+    Config(ConfigAction),
     /// Build an .deb package (builtin).
     Deb(SharedAction<cli::deb::Opts>),
     /// Collect and define release variables.
@@ -266,12 +275,6 @@ enum Command {
     Publish(SharedAction<cli::publish::Opts>),
     /// Build an .rpm package (builtin).
     Rpm(SharedAction<cli::rpm::Opts>),
-    /// Manage the projects registered in the global configuration.
-    ///
-    /// The global configuration is a `Kick.toml` in kick's user configuration
-    /// directory (see `kick info`). When kick runs outside of a project it
-    /// acts on the projects registered in it.
-    Project(ProjectAction),
     /// Run a custom command.
     Run(SharedAction<cli::run::Opts>),
     /// Manage persistent and temporary repository sets.
@@ -315,7 +318,7 @@ impl Command {
             Command::Login(c) => &c.shared,
             Command::Msi(c) => &c.shared,
             Command::Msrv(c) => &c.shared,
-            Command::Project(c) => &c.shared,
+            Command::Config(c) => &c.shared,
             Command::Publish(c) => &c.shared,
             Command::Rpm(c) => &c.shared,
             Command::Run(c) => &c.shared,
@@ -347,7 +350,7 @@ impl Command {
             Command::Login(..) => None,
             Command::Msi(c) => Some(&c.repo),
             Command::Msrv(c) => Some(&c.repo),
-            Command::Project(..) => None,
+            Command::Config(..) => None,
             Command::Publish(c) => Some(&c.repo),
             Command::Rpm(c) => Some(&c.repo),
             Command::Run(c) => Some(&c.repo),
@@ -363,7 +366,7 @@ impl Command {
     #[inline]
     fn needs_ctrlc_handler(&self) -> bool {
         match self {
-            Command::Login(..) | Command::Project(..) => false,
+            Command::Login(..) | Command::Config(..) => false,
             Command::Set(c) => !c.action.is_edit(),
             _ => true,
         }
@@ -679,9 +682,9 @@ where
 
 #[derive(Parser)]
 #[command(version = None)]
-struct ProjectAction {
+struct ConfigAction {
     #[command(flatten)]
-    action: cli::project::Opts,
+    action: cli::config::Opts,
     #[command(flatten)]
     shared: SharedOptions,
 }
@@ -758,7 +761,7 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
         .as_ref()
         .map(|p| p.config_dir().join(KICK_TOML));
 
-    if let Command::Project(project) = &opts.action {
+    if let Command::Config(config) = &opts.action {
         let (Some(home), Some(global_path)) = (&home, &global_path) else {
             bail!("Could not determine the home and user configuration directories");
         };
@@ -766,14 +769,14 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
         let current_dir = std::env::current_dir().context("Getting current directory")?;
         let system = system::detect()?;
 
-        let cx = cli::project::Cx {
+        let cx = cli::config::Cx {
             config: global_path,
             home,
             current_dir: &current_dir,
             git: system.git.first(),
         };
 
-        cli::project::entry(&cx, &project.action)?;
+        cli::config::entry(&cx, &config.action)?;
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -1189,8 +1192,8 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
             read_only = true;
             cli::set::entry(&mut with_repos.cx, &opts.action)?;
         }
-        Command::Project(..) => {
-            unreachable!("project is handled before configuration is loaded")
+        Command::Config(..) => {
+            unreachable!("config is handled before configuration is loaded")
         }
         Command::Run(opts) => {
             let mut action = opts.action.clone();

@@ -1,6 +1,10 @@
-//! The `kick project` command, which manages the projects registered in the
+//! The `kick config` command, which manages the projects registered in the
 //! global configuration, that is the global `Kick.toml` and the files under
 //! `user.d/` next to it.
+//!
+//! When the directory holding the global configuration is a git checkout,
+//! every file changed by this command is committed, and `kick config sync`
+//! synchronizes the checkout with its upstream.
 
 use std::ffi::OsString;
 use std::fs;
@@ -85,9 +89,18 @@ enum Action {
         #[arg(long, value_name = "PATH")]
         config: Option<PathBuf>,
     },
+    /// Synchronize the global configuration directory with its upstream.
+    ///
+    /// The directory must be a git checkout without uncommitted changes, on a
+    /// branch which tracks an upstream branch. After fetching it, a branch
+    /// which is behind is fast-forwarded, one which is ahead is pushed, and
+    /// one which has diverged has its local commits rebased onto the upstream
+    /// branch and is then pushed. If the rebase conflicts it is aborted,
+    /// leaving the branch as it was.
+    Sync,
 }
 
-/// What the `project` command needs to run.
+/// What the `config` command needs to run.
 pub(crate) struct Cx<'a> {
     /// The path of the global `Kick.toml`.
     pub(crate) config: &'a Path,
@@ -95,7 +108,8 @@ pub(crate) struct Cx<'a> {
     pub(crate) home: &'a Path,
     /// The current directory, which relative paths are resolved against.
     pub(crate) current_dir: &'a Path,
-    /// Git, used to detect the url of a project.
+    /// Git, used to detect the url of a project and to commit and sync the
+    /// global configuration.
     pub(crate) git: Option<&'a Git>,
 }
 
@@ -117,7 +131,7 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
                     cx.config.tilde(),
                     global.dir().join(USER_D).tilde()
                 );
-                println!("Register one with `kick project add <path>`");
+                println!("Register one with `kick config add <path>`");
                 return Ok(());
             }
 
@@ -178,6 +192,7 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
             let mut projects = Projects::open(&file, cx.home)?;
             let key = projects.add(&dir, &url)?;
             projects.save()?;
+            commit(cx, &file, &format!("kick config add {key}"))?;
             println!(
                 "Registered {key} ({url}) in {}",
                 global::display(cx.home, &file)
@@ -189,6 +204,11 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
                 declaring(cx, &global, config.as_deref(), Some(path), &dir)?;
             let removed = projects.remove(&project.key, &dir)?;
             projects.save()?;
+            commit(
+                cx,
+                projects.path(),
+                &format!("kick config remove {}", removed.key),
+            )?;
             println!(
                 "Removed {} from {}",
                 removed.key,
@@ -215,6 +235,11 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
 
             let key = projects.rename(&project.key, &new_dir)?;
             projects.save()?;
+            commit(
+                cx,
+                projects.path(),
+                &format!("kick config move {} {key}", project.key),
+            )?;
             println!(
                 "Moved {} to {key} in {}",
                 project.key,
@@ -229,6 +254,9 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
 
             let (projects, project) = declaring(cx, &global, config.as_deref(), raw, &dir)?;
             edit(cx, &global, projects, project)?;
+        }
+        Action::Sync => {
+            sync(cx, &global)?;
         }
     }
 
@@ -293,7 +321,7 @@ fn declaring(
     match found.pop() {
         Some(found) => Ok(found),
         None => bail!(
-            "No project registered at {} in {} or {}, register it with `kick project add`",
+            "No project registered at {} in {} or {}, register it with `kick config add`",
             dir.tilde(),
             cx.config.tilde(),
             global.dir().join(USER_D).tilde()
@@ -307,7 +335,7 @@ fn edit(cx: &Cx<'_>, global: &Global, mut projects: Projects, project: Project) 
     let original = projects.settings(&project.key)?;
 
     let file = tempfile::Builder::new()
-        .prefix("kick-project-")
+        .prefix("kick-config-")
         .suffix(".toml")
         .tempfile()
         .context("Creating a temporary file")?
@@ -339,6 +367,11 @@ fn edit(cx: &Cx<'_>, global: &Global, mut projects: Projects, project: Project) 
     }
 
     projects.save()?;
+    commit(
+        cx,
+        projects.path(),
+        &format!("kick config edit {}", project.key),
+    )?;
 
     println!(
         "Updated {} in {}",
@@ -358,6 +391,135 @@ fn edit(cx: &Cx<'_>, global: &Global, mut projects: Projects, project: Project) 
     }
 
     Ok(())
+}
+
+/// Commit the global configuration file `file`, just written by `command`, if
+/// it is inside of a git work tree and not ignored.
+///
+/// Only `file` is committed, anything else which is staged is left alone.
+fn commit(cx: &Cx<'_>, file: &Path, command: &str) -> Result<()> {
+    let (Some(git), Some(dir)) = (cx.git, file.parent()) else {
+        return Ok(());
+    };
+
+    let committed = (|| {
+        if !git.is_work_tree(dir)? || git.is_ignored(dir, file)? {
+            return Ok(false);
+        }
+
+        git.commit_path(dir, file, command)
+    })();
+
+    match committed {
+        Ok(true) => {
+            println!("Committed {} ({command})", global::display(cx.home, file));
+            Ok(())
+        }
+        Ok(false) => Ok(()),
+        Err(error) => Err(error.context(format!("{} was written but not committed", file.tilde()))),
+    }
+}
+
+/// Synchronize the git checkout holding the global configuration with its
+/// upstream branch.
+fn sync(cx: &Cx<'_>, global: &Global) -> Result<()> {
+    let dir = global.dir();
+
+    let git = cx
+        .git
+        .context("Git is not available, it is needed to sync the global configuration")?;
+
+    if !dir.is_dir() || !git.is_work_tree(dir)? {
+        bail!(
+            "{} is not a git checkout, make it one to sync it",
+            dir.tilde()
+        );
+    }
+
+    if git.is_dirty(dir)? {
+        bail!(
+            "{} has uncommitted changes, commit or discard them before syncing",
+            dir.tilde()
+        );
+    }
+
+    let Some(tracking) = git.tracking(dir)? else {
+        bail!(
+            "{} is not on a branch, check one out to sync it",
+            dir.tilde()
+        );
+    };
+
+    let Some((remote, merge)) = tracking.upstream else {
+        bail!(
+            "Branch `{}` in {} has no upstream branch, set one with `git branch --set-upstream-to <remote>/<branch>`",
+            tracking.branch,
+            dir.tilde()
+        );
+    };
+
+    let upstream = format!(
+        "{remote}/{}",
+        merge.strip_prefix("refs/heads/").unwrap_or(&merge)
+    );
+
+    git.fetch_remote(dir, &remote)
+        .with_context(|| format!("Fetching {upstream}"))?;
+
+    let (ahead, behind) = git
+        .ahead_behind(dir)
+        .with_context(|| format!("Comparing `{}` with {upstream}", tracking.branch))?;
+
+    let push = || {
+        git.push_head(dir, &remote, &merge)
+            .with_context(|| format!("Pushing `{}` to {upstream}", tracking.branch))
+    };
+
+    match (ahead, behind) {
+        (0, 0) => {
+            println!("{} is up to date with {upstream}", dir.tilde());
+        }
+        (0, behind) => {
+            git.fast_forward_upstream(dir)
+                .with_context(|| format!("Fast-forwarding to {upstream}"))?;
+            println!(
+                "Fast-forwarded {} by {} from {upstream}",
+                dir.tilde(),
+                commits(behind)
+            );
+        }
+        (ahead, 0) => {
+            push()?;
+            println!("Pushed {} to {upstream}", commits(ahead));
+        }
+        (ahead, behind) => {
+            if let Some(output) = git.rebase_upstream(dir)? {
+                bail!(
+                    "Rebasing {} in {} onto {upstream} conflicts, the rebase was aborted and nothing was changed; resolve it by hand:\n{output}",
+                    commits(ahead),
+                    dir.tilde()
+                );
+            }
+
+            push()?;
+            println!(
+                "Rebased {} onto {} from {upstream} and pushed them",
+                commits(ahead),
+                commits(behind)
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Describe a number of commits.
+fn commits(n: usize) -> String {
+    if n == 1 {
+        String::from("1 commit")
+    } else {
+        format!("{n} commits")
+    }
 }
 
 /// Validate the edited settings of the project registered under `key` and
@@ -473,6 +635,8 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{Action, Cx, Opts, entry};
+    use crate::system::Git;
+    use crate::worktree::tests::git;
 
     struct Fixture {
         _dir: tempfile::TempDir,
@@ -499,26 +663,308 @@ mod tests {
             self.config.parent().unwrap().join("user.d").join(name)
         }
 
-        fn mv(&self, old: &str, new: &str) -> anyhow::Result<()> {
+        fn dir(&self) -> &Path {
+            self.config.parent().unwrap()
+        }
+
+        fn run(&self, git: Option<&Git>, action: Action) -> anyhow::Result<()> {
             let cx = Cx {
                 config: &self.config,
                 home: &self.home,
                 current_dir: &self.home,
-                git: None,
-            };
-
-            let action = Action::Move {
-                old: old.to_owned(),
-                new: PathBuf::from(new),
-                config: None,
+                git,
             };
 
             entry(&cx, &Opts { action })
+        }
+
+        fn mv(&self, old: &str, new: &str) -> anyhow::Result<()> {
+            self.run(None, mv(old, new))
         }
     }
 
     fn read(path: &Path) -> String {
         fs::read_to_string(path).unwrap()
+    }
+
+    fn mv(old: &str, new: &str) -> Action {
+        Action::Move {
+            old: old.to_owned(),
+            new: PathBuf::from(new),
+            config: None,
+        }
+    }
+
+    /// Run git in `dir` and return what it printed, trimmed.
+    fn output(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    /// Configure a checkout so that commits made by kick, which don't pass
+    /// any `-c` options, work regardless of the user's git configuration.
+    fn configure(dir: &Path) {
+        for (key, value) in [
+            ("user.name", "test"),
+            ("user.email", "test@example.com"),
+            ("core.hooksPath", "/dev/null"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(dir, &["config", key, value]);
+        }
+    }
+
+    fn commit_all(dir: &Path, message: &str) {
+        git(dir, &["add", "--all"]);
+        git(dir, &["commit", "-q", "-m", message]);
+    }
+
+    /// A global configuration directory cloned from a bare remote, and
+    /// another clone of the same remote standing in for another machine.
+    struct Synced {
+        f: Fixture,
+        other: PathBuf,
+        git: Git,
+    }
+
+    impl Synced {
+        fn new() -> Self {
+            let f = Fixture::new();
+            let base = f._dir.path();
+            let remote = base.join("remote.git");
+            let other = base.join("other");
+
+            git(base, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+            git(base, &["init", "-q", f.dir().to_str().unwrap()]);
+            configure(f.dir());
+            fs::write(
+                &f.config,
+                "[repo.\"~/a\"]\nurl = \"https://example.com/a\"\n",
+            )
+            .unwrap();
+            commit_all(f.dir(), "initial");
+            git(
+                f.dir(),
+                &["remote", "add", "origin", remote.to_str().unwrap()],
+            );
+            git(f.dir(), &["push", "-q", "-u", "origin", "main"]);
+
+            git(
+                base,
+                &[
+                    "clone",
+                    "-q",
+                    remote.to_str().unwrap(),
+                    other.to_str().unwrap(),
+                ],
+            );
+            configure(&other);
+
+            Self {
+                f,
+                other,
+                git: Git::new("git".into()),
+            }
+        }
+
+        fn sync(&self) -> anyhow::Result<()> {
+            self.f.run(Some(&self.git), Action::Sync)
+        }
+
+        fn commit_other(&self, name: &str, content: &str) {
+            let path = self.other.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+            commit_all(&self.other, name);
+            git(&self.other, &["push", "-q", "origin", "main"]);
+        }
+
+        fn commit_local(&self, name: &str, content: &str) {
+            fs::write(self.f.dir().join(name), content).unwrap();
+            commit_all(self.f.dir(), name);
+        }
+
+        fn head(&self, dir: &Path) -> String {
+            output(dir, &["rev-parse", "HEAD"])
+        }
+
+        fn remote_head(&self) -> String {
+            output(&self.other, &["ls-remote", "origin", "refs/heads/main"])
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_owned()
+        }
+    }
+
+    #[test]
+    fn commits_only_the_edited_file() {
+        let f = Fixture::new();
+        let g = Git::new("git".into());
+        let dir = f.dir();
+
+        git(dir, &["init", "-q"]);
+        configure(dir);
+        fs::write(
+            &f.config,
+            "[repo.\"~/a\"]\nurl = \"https://example.com/a\"\n",
+        )
+        .unwrap();
+        commit_all(dir, "initial");
+
+        // Something unrelated which is staged stays staged.
+        fs::write(dir.join("notes.txt"), "notes").unwrap();
+        git(dir, &["add", "notes.txt"]);
+
+        f.run(Some(&g), mv("~/a", "~/moved/a")).unwrap();
+
+        assert_eq!(
+            output(dir, &["log", "-1", "--format=%s"]),
+            "kick config move ~/a ~/moved/a"
+        );
+        assert_eq!(
+            output(dir, &["show", "--name-only", "--format=", "HEAD"]),
+            "Kick.toml"
+        );
+        assert_eq!(output(dir, &["status", "--porcelain"]), "A  notes.txt");
+
+        // A new file under `user.d/` is added and committed.
+        f.run(
+            Some(&g),
+            Action::Add {
+                path: Some(PathBuf::from("~/b")),
+                url: Some("https://example.com/b".into()),
+                config: Some(f.user_d("work.toml")),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            output(dir, &["log", "-1", "--format=%s"]),
+            "kick config add ~/b"
+        );
+        assert_eq!(
+            output(dir, &["show", "--name-only", "--format=", "HEAD"]),
+            "user.d/work.toml"
+        );
+        assert_eq!(output(dir, &["status", "--porcelain"]), "A  notes.txt");
+    }
+
+    #[test]
+    fn leaves_ignored_and_untracked_directories_alone() {
+        let f = Fixture::new();
+        let g = Git::new("git".into());
+        let kick = "[repo.\"~/a\"]\nurl = \"https://example.com/a\"\n";
+        fs::write(&f.config, kick).unwrap();
+
+        // Not a git checkout.
+        f.run(Some(&g), mv("~/a", "~/b")).unwrap();
+        assert!(read(&f.config).contains("~/b"));
+
+        // An ignored file.
+        let dir = f.dir();
+        git(dir, &["init", "-q"]);
+        configure(dir);
+        fs::write(dir.join(".gitignore"), "Kick.toml\n").unwrap();
+        git(dir, &["add", ".gitignore"]);
+        git(dir, &["commit", "-q", "-m", "initial"]);
+
+        f.run(Some(&g), mv("~/b", "~/c")).unwrap();
+        assert!(read(&f.config).contains("~/c"));
+        assert_eq!(output(dir, &["log", "--format=%s"]), "initial");
+    }
+
+    #[test]
+    fn sync_is_up_to_date() {
+        let s = Synced::new();
+        let head = s.head(s.f.dir());
+        s.sync().unwrap();
+        assert_eq!(s.head(s.f.dir()), head);
+    }
+
+    #[test]
+    fn sync_fast_forwards() {
+        let s = Synced::new();
+        s.commit_other("user.d/other.toml", "");
+        s.sync().unwrap();
+        assert_eq!(s.head(s.f.dir()), s.head(&s.other));
+    }
+
+    #[test]
+    fn sync_pushes() {
+        let s = Synced::new();
+        s.commit_local("user.d/local.toml", "");
+        s.sync().unwrap();
+        assert_eq!(s.remote_head(), s.head(s.f.dir()));
+    }
+
+    #[test]
+    fn sync_rebases_and_pushes() {
+        let s = Synced::new();
+        s.commit_other("user.d/other.toml", "");
+        s.commit_local("user.d/local.toml", "");
+        let other = s.head(&s.other);
+
+        s.sync().unwrap();
+
+        let dir = s.f.dir();
+        assert_eq!(s.remote_head(), s.head(dir));
+        assert_eq!(output(dir, &["rev-parse", "HEAD~1"]), other);
+        assert_eq!(
+            output(dir, &["log", "-1", "--format=%s"]),
+            "user.d/local.toml"
+        );
+    }
+
+    #[test]
+    fn sync_aborts_conflicting_rebase() {
+        let s = Synced::new();
+        s.commit_other("Kick.toml", "# other\n");
+        s.commit_local("Kick.toml", "# local\n");
+        let local = s.head(s.f.dir());
+        let remote = s.remote_head();
+
+        let error = format!("{:#}", s.sync().unwrap_err());
+        assert!(error.contains("conflicts"), "{error}");
+
+        let dir = s.f.dir();
+        assert_eq!(s.head(dir), local);
+        assert_eq!(s.remote_head(), remote);
+        assert_eq!(output(dir, &["status", "--porcelain"]), "");
+        assert!(!dir.join(".git/rebase-merge").exists());
+        assert!(!dir.join(".git/rebase-apply").exists());
+    }
+
+    #[test]
+    fn sync_refuses() {
+        let s = Synced::new();
+        let dir = s.f.dir();
+
+        // Dirty.
+        fs::write(dir.join("Kick.toml"), "# dirty\n").unwrap();
+        let error = format!("{:#}", s.sync().unwrap_err());
+        assert!(error.contains("uncommitted changes"), "{error}");
+        git(dir, &["checkout", "--", "Kick.toml"]);
+
+        // No upstream.
+        git(dir, &["checkout", "-q", "-b", "local"]);
+        let error = format!("{:#}", s.sync().unwrap_err());
+        assert!(error.contains("Branch `local`"), "{error}");
+        assert!(error.contains("no upstream"), "{error}");
+
+        // Not a git checkout.
+        let f = Fixture::new();
+        let error = format!("{:#}", f.run(Some(&s.git), Action::Sync).unwrap_err());
+        assert!(error.contains("not a git checkout"), "{error}");
     }
 
     #[test]

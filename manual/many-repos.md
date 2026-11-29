@@ -43,12 +43,12 @@ what you used in the earlier chapters.
 
 If you'd rather keep your checkouts wherever they are, register them in your
 [global configuration](configuration.md#your-own-defaults-the-global-configuration)
-instead. `kick project add` does it for you from inside a checkout, taking the
+instead. `kick config add` does it for you from inside a checkout, taking the
 url from its `origin` remote:
 
 ```sh
 cd ~/src/alpha
-kick project add
+kick config add
 ```
 
 ```text
@@ -66,11 +66,23 @@ url = "https://github.com/example/alpha"
 The rest of the family manages the list:
 
 ```sh
-kick project list
-kick project add ~/src/beta --url https://github.com/example/beta
-kick project move ~/src/beta ~/work/beta   # after moving the checkout yourself
-kick project edit ~/src/beta               # edit its settings in $VISUAL or $EDITOR
-kick project remove ~/src/beta
+kick config list
+kick config add ~/src/beta --url https://github.com/example/beta
+kick config move ~/src/beta ~/work/beta   # after moving the checkout yourself
+kick config edit ~/src/beta               # edit its settings in $VISUAL or $EDITOR
+kick config remove ~/src/beta
+```
+
+If your global configuration directory (`~/.config/kick` on Linux) is a git
+checkout, say to share it between machines, each of these commits the file it
+changed, with a message naming the command such as `kick config add
+~/src/beta`. Only that file is committed. `kick config sync` then brings the
+checkout up to date with its upstream branch: it fast-forwards if you are
+behind, pushes if you are ahead, and if both have new commits it rebases yours
+onto the upstream before pushing, aborting the rebase if it conflicts:
+
+```sh
+kick config sync
 ```
 
 When you run kick *outside* of any project, that is with no `Kick.toml` or git

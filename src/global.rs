@@ -570,13 +570,13 @@ impl Projects {
     }
 
     /// Find the project registered under the key `raw` or at the resolved
-    /// `path`, failing with an error which points at `kick project add` if
+    /// `path`, failing with an error which points at `kick config add` if
     /// there is none.
     pub(crate) fn get(&self, raw: Option<&str>, path: &Path) -> Result<Project> {
         match self.find(raw, path) {
             Some(project) => Ok(project),
             None => bail!(
-                "No project registered at {} in {}, register it with `kick project add`",
+                "No project registered at {} in {}, register it with `kick config add`",
                 path.tilde(),
                 self.path.tilde()
             ),
@@ -1006,9 +1006,9 @@ mod tests {
         projects.save().unwrap();
         assert_eq!(fs::read_to_string(&config).unwrap(), before);
 
-        // Unregistered projects point at `kick project add`.
+        // Unregistered projects point at `kick config add`.
         let error = projects.get(None, &home.join("b")).unwrap_err();
-        assert!(error.to_string().contains("kick project add"), "{error}");
+        assert!(error.to_string().contains("kick config add"), "{error}");
         assert!(projects.get(Some("~/a"), Path::new("/nope")).is_ok());
     }
 

@@ -59,10 +59,12 @@ of the global configuration and under the project's own configuration (a
 section for the root applies to the whole project, like its root `Kick.toml`).
 Its `url` is not used, the project decides where its repos are. The other
 global `[repo]` sections are ignored inside of a project, which `kick inspect`
-reports. Use `kick project add`, `kick project list`, `kick project
-remove` and `kick project move` (which changes the directory a project is
-registered at) to manage them; `kick project add --config <path>` registers a project
-in a file under `user.d/` instead of the global `Kick.toml`.
+reports. Use `kick config add`, `kick config list`, `kick config
+remove` and `kick config move` (which changes the directory a project is
+registered at) to manage them; `kick config add --config <path>` registers a project
+in a file under `user.d/` instead of the global `Kick.toml`. If the global
+configuration directory is a git checkout, these commit each file they change,
+and `kick config sync` synchronizes the checkout with its upstream branch.
 
 ```toml
 [repo."repos/OxidizeBot"]
@@ -133,7 +135,7 @@ holding the global `Kick.toml`, or the `user.d/` file which sets them. The `dest
 remote host, so it is not interpolated.
 
 Values are interpolated when they are loaded, not when they are written:
-`kick project add` stores keys as `~/...`, and keys you write by hand are kept
+`kick config add` stores keys as `~/...`, and keys you write by hand are kept
 as you wrote them.
 
 Any option defined in the following section can be used either as an
