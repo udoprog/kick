@@ -39,6 +39,8 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
         .git
         .context("Git is not available, it is needed to clone the configuration")?;
 
+    let mut backup = None;
+
     if !is_missing_or_empty(dir)? {
         if !opts.force {
             bail!(
@@ -47,12 +49,13 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
             );
         }
 
-        let backup = backup_path(dir)?;
+        let path = backup_path(dir)?;
 
-        fs::rename(dir, &backup)
-            .with_context(|| format!("Moving {} aside to {}", dir.tilde(), backup.tilde()))?;
+        fs::rename(dir, &path)
+            .with_context(|| format!("Moving {} aside to {}", dir.tilde(), path.tilde()))?;
 
-        println!("Moved {} aside to {}", dir.tilde(), backup.tilde());
+        println!("Moved {} aside to {}", dir.tilde(), path.tilde());
+        backup = Some(path);
     }
 
     let Some(parent) = dir.parent() else {
@@ -61,8 +64,24 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
 
     fs::create_dir_all(parent).with_context(|| format!("Creating {}", parent.tilde()))?;
 
-    git.clone_into(parent, &opts.url, dir)
-        .with_context(|| format!("Cloning {} into {}", opts.url, dir.tilde()))?;
+    if let Err(error) = git.clone_into(parent, &opts.url, dir) {
+        let error = error.context(format!("Cloning {} into {}", opts.url, dir.tilde()));
+
+        if let Some(backup) = &backup
+            && is_missing_or_empty(dir)?
+        {
+            if dir.exists() {
+                fs::remove_dir(dir).with_context(|| format!("Removing {}", dir.tilde()))?;
+            }
+
+            fs::rename(backup, dir)
+                .with_context(|| format!("Moving {} back to {}", backup.tilde(), dir.tilde()))?;
+
+            println!("Moved {} back to {}", backup.tilde(), dir.tilde());
+        }
+
+        return Err(error);
+    }
 
     println!("Cloned {} into {}", opts.url, dir.tilde());
 
@@ -262,5 +281,17 @@ mod tests {
         fs::remove_dir_all(&f.remote).unwrap();
         assert!(f.run(false).is_err());
         assert!(!f.config().exists());
+    }
+
+    #[test]
+    fn failed_forced_clone_restores_directory() {
+        let f = Fixture::new(&[("Kick.toml", KICK)]);
+        fs::create_dir_all(f.config()).unwrap();
+        fs::write(f.config().join("Kick.toml"), "# old\n").unwrap();
+        fs::remove_dir_all(&f.remote).unwrap();
+
+        assert!(f.run(true).is_err());
+        assert_eq!(read(&f.config().join("Kick.toml")), "# old\n");
+        assert!(f.backups().is_empty());
     }
 }
