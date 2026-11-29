@@ -666,3 +666,86 @@ fn older_worktree_changes_are_refused_in_another_checkout() {
     assert!(wt.contains("version = \"0.2.0\""), "{wt}");
     assert_main_unchanged(&project);
 }
+
+/// Make the project a workspace with a second published crate `sub` at
+/// `version`.
+fn add_sub_crate(project: &Project, version: &str) {
+    let sub = project.path("sub");
+    fs::create_dir_all(sub.join("src")).unwrap();
+
+    fs::write(
+        sub.join("Cargo.toml"),
+        format!("[package]\nname = \"sub\"\nversion = \"{version}\"\nedition = \"2024\"\n"),
+    )
+    .unwrap();
+
+    fs::write(sub.join("src/lib.rs"), "").unwrap();
+
+    let mut manifest = project.read("Cargo.toml");
+    manifest.push_str("\n[workspace]\nmembers = [\"sub\"]\n");
+    fs::write(project.path("Cargo.toml"), manifest).unwrap();
+}
+
+/// The version and packages of the release commit staged by a minor bump of
+/// the crates named in `args`.
+fn staged_release(project: &Project, args: &[&str]) -> (String, Vec<String>) {
+    let mut args = args.to_vec();
+    args.extend(["--minor", "--no-check", "--commit"]);
+
+    let ((), cx) = project.with_cx(|r| crate::cli::version::entry(r, &version(&args)));
+
+    let changes = cx.changes();
+
+    changes
+        .iter()
+        .find_map(|c| match &c.change {
+            super::Change::ReleaseCommit {
+                version, packages, ..
+            } => Some((
+                version.to_string(),
+                packages
+                    .iter()
+                    .map(|p| format!("{}-{}", p.name, p.version))
+                    .collect(),
+            )),
+            _ => None,
+        })
+        .expect("release commit staged")
+}
+
+#[test]
+fn version_naming_every_crate_releases_bare() {
+    let project = Project::new();
+    add_sub_crate(&project, "0.1.0");
+
+    let (version, packages) = staged_release(&project, &["proj", "sub"]);
+    assert_eq!(version, "0.2.0");
+    assert!(packages.is_empty(), "{packages:?}");
+}
+
+#[test]
+fn version_naming_only_crate_releases_bare() {
+    let project = Project::new();
+
+    let (version, packages) = staged_release(&project, &["proj"]);
+    assert_eq!(version, "0.2.0");
+    assert!(packages.is_empty(), "{packages:?}");
+}
+
+#[test]
+fn version_naming_some_crates_releases_per_crate() {
+    let project = Project::new();
+    add_sub_crate(&project, "0.1.0");
+
+    let (_, packages) = staged_release(&project, &["sub"]);
+    assert_eq!(packages, ["sub-0.2.0"]);
+}
+
+#[test]
+fn version_naming_every_crate_at_different_versions_releases_per_crate() {
+    let project = Project::new();
+    add_sub_crate(&project, "0.3.0");
+
+    let (_, packages) = staged_release(&project, &["proj", "sub"]);
+    assert_eq!(packages, ["proj-0.2.0", "sub-0.4.0"]);
+}

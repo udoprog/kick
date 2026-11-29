@@ -65,9 +65,10 @@ INFO kick::changes: Tagging `0.2.0`
 
 Nothing is pushed. Look the commit over and push it, and the tag, yourself.
 
-When you name crates, the release commit names every crate whose version
-changes and tags each of them as `<crate>-<version>` rather than with the bare
-version, so releases of different crates in one repo don't share a tag:
+When you name only some of the crates, the release commit names every crate
+whose version changes and tags each of them as `<crate>-<version>` rather than
+with the bare version, so releases of different crates in one repo don't share
+a tag:
 
 ```sh
 kick version --patch hello hello-cli --commit --save
@@ -79,9 +80,10 @@ INFO kick::changes: Tagging `hello-0.1.1`
 INFO kick::changes: Tagging `hello-cli-0.3.2`
 ```
 
-The same happens without crate names when the crates end up with different
+The same happens, named or not, when the crates end up with different
 versions, such as when `--patch` bumps crates which are on versions of their
-own. When they all end up on one version, the commit and tag are the bare
+own. When they all end up on one version, and no crates or every crate which
+would change with none named are named, the commit and tag are the bare
 `Release <version>` and `<version>`.
 
 The crates of a [version group](#version-several-crates-together) are one
