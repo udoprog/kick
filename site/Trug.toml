@@ -5,3 +5,9 @@ dist = "dist"
 [watch]
 watch = [".", "../manual"]
 ignore = ["target", "dist"]
+
+# install.sh is rendered by the reinstallme-trug module.
+[[module]]
+package = "reinstallme-trug"
+version = "0.1"
+config = { name = "kick", repo = "udoprog/kick", platforms = ["x86_64-linux", "aarch64-macos"], version = "any", windows = "zip" }
