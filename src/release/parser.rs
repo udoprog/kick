@@ -311,6 +311,56 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
         None
     }
 
+    /// Parse a `<name>-` prefix of a version like `trug-module-0.1.1`, where
+    /// the name is made up of identifiers separated by `-`. It is only parsed
+    /// when what follows is a semantic version or a date, optionally behind a
+    /// prefix like `v`, so `nightly1` or `beta-patch1` are left alone.
+    fn name(&mut self) -> Option<&'a str> {
+        let start = self.index;
+
+        while matches!(self.peek(), ident_start!()) {
+            while matches!(self.peek(), ident_cont!() | '_') {
+                self.next();
+            }
+
+            let end = self.index;
+
+            if self.peek() != '-' {
+                break;
+            }
+
+            self.next();
+            let after = self.index;
+
+            if self.is_version() {
+                self.index = after;
+                return self.data.get(start..end);
+            }
+
+            self.index = after;
+        }
+
+        self.index = start;
+        None
+    }
+
+    /// Test if a semantic version or date follows, optionally behind a prefix,
+    /// without consuming any input.
+    fn is_version(&mut self) -> bool {
+        let start = self.index;
+        self.prefix();
+
+        let is_version = matches!(self.peek(), '0'..='9')
+            && (matches!(self.version(), Ok(Outcome::Some(..))) || {
+                self.index = start;
+                self.prefix();
+                matches!(self.date(), Ok(Outcome::Some(..)))
+            });
+
+        self.index = start;
+        is_version
+    }
+
     fn channel_ident(&mut self) -> Option<&'a str> {
         let start = self.index;
 
@@ -437,6 +487,7 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
     }
 
     fn release(&mut self) -> Result<Outcome<Version<'a>>> {
+        let name = self.name();
         let start = self.index;
         let mut prefix = self.prefix().map(move |prefix| (start, prefix));
 
@@ -479,6 +530,7 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
             let prefix = prefix.take().map(|(_, prefix)| prefix);
 
             kind.map(|kind| Version {
+                name: None,
                 prefix,
                 kind,
                 names: Vec::new(),
@@ -490,6 +542,12 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
             && let Outcome::Some(release) = &mut release
         {
             release.prefix = Some(prefix);
+        }
+
+        if let Some(name) = name
+            && let Outcome::Some(release) = &mut release
+        {
+            release.name = Some(name);
         }
 
         loop {
@@ -651,6 +709,7 @@ fn parsing() {
     assert_eq!(
         parse!("1.2"),
         Some(Version {
+            name: None,
             prefix: None,
             kind: VersionKind::SemanticVersion(semver!(1, 2)),
             names: Vec::new(),
@@ -661,6 +720,7 @@ fn parsing() {
     assert_eq!(
         parse!("1.2."),
         Some(Version {
+            name: None,
             prefix: None,
             kind: VersionKind::SemanticVersion(semver!(1, 2)),
             names: Vec::new(),
@@ -671,6 +731,7 @@ fn parsing() {
     assert_eq!(
         parse!("1.2.3"),
         Some(Version {
+            name: None,
             prefix: None,
             kind: VersionKind::SemanticVersion(semver!(1, 2, 3)),
             names: Vec::new(),
@@ -681,6 +742,7 @@ fn parsing() {
     assert_eq!(
         parse!("0000001.000000000.000003"),
         Some(Version {
+            name: None,
             prefix: None,
             kind: VersionKind::SemanticVersion(SemanticVersion {
                 original: Cow::Borrowed("0000001.000000000.000003"),
@@ -694,6 +756,7 @@ fn parsing() {
     assert_eq!(
         parse!("v1.2.3"),
         Some(Version {
+            name: None,
             prefix: Some("v"),
             kind: VersionKind::SemanticVersion(semver!(1, 2, 3)),
             names: Vec::new(),
@@ -704,6 +767,7 @@ fn parsing() {
     assert_eq!(
         parse!("v1.2.3-pre1"),
         Some(Version {
+            name: None,
             prefix: Some("v"),
             kind: VersionKind::SemanticVersion(semver!(1, 2, 3)),
             names: vec![tag!("pre", 1)],
@@ -714,6 +778,7 @@ fn parsing() {
     assert_eq!(
         parse!("2023-1-1"),
         Some(Version {
+            name: None,
             prefix: None,
             kind: VersionKind::Date(date!(2023, 1, 1)),
             names: Vec::new(),
@@ -724,6 +789,7 @@ fn parsing() {
     assert_eq!(
         parse!("2023-01-01"),
         Some(Version {
+            name: None,
             prefix: None,
             kind: VersionKind::Date(date!(2023, 1, 1)),
             names: Vec::new(),
@@ -734,6 +800,7 @@ fn parsing() {
     assert_eq!(
         parse!("2023-1-1-pre1"),
         Some(Version {
+            name: None,
             prefix: None,
             kind: VersionKind::Date(date!(2023, 1, 1)),
             names: vec![tag!("pre", 1)],
@@ -744,6 +811,7 @@ fn parsing() {
     assert_eq!(
         parse!("%date-pre1"),
         Some(Version {
+            name: None,
             prefix: None,
             kind: VersionKind::Date(date!(2023, 1, 1)),
             names: vec![tag!("pre", 1)],
@@ -754,6 +822,7 @@ fn parsing() {
     assert_eq!(
         expr!("|| %date-pre1\n|| "),
         Some(Version {
+            name: None,
             prefix: None,
             kind: VersionKind::Date(date!(2023, 1, 1)),
             names: vec![tag!("pre", 1)],
@@ -764,6 +833,7 @@ fn parsing() {
     assert_eq!(
         expr!(" ||   || 1.2.3- ||"),
         Some(Version {
+            name: None,
             prefix: None,
             kind: VersionKind::SemanticVersion(semver!(1, 2, 3)),
             names: Vec::new(),
@@ -774,6 +844,7 @@ fn parsing() {
     assert_eq!(
         expr!("%fc39-patch1"),
         Some(Version {
+            name: None,
             prefix: None,
             kind: VersionKind::SemanticVersion(semver!(1, 2, 3)),
             names: vec![tag!("patch", 2), tag!("patch", 1)],
@@ -784,6 +855,7 @@ fn parsing() {
     assert_eq!(
         expr!("name-patch1"),
         Some(Version {
+            name: None,
             prefix: None,
             kind: VersionKind::Name(tag!("name")),
             names: vec![tag!("patch", 1)],
@@ -794,6 +866,7 @@ fn parsing() {
     assert_eq!(
         expr!("name-patch1"),
         Some(Version {
+            name: None,
             prefix: None,
             kind: VersionKind::Name(tag!("name")),
             names: vec![tag!("patch", 1)],
@@ -804,6 +877,7 @@ fn parsing() {
     assert_eq!(
         expr!("name-gitffcc11"),
         Some(Version {
+            name: None,
             prefix: None,
             kind: VersionKind::Name(tag!("name")),
             names: vec![tag!("git", { "ffcc11" })],
@@ -814,6 +888,7 @@ fn parsing() {
     assert_eq!(
         expr!("name-git%sha"),
         Some(Version {
+            name: None,
             prefix: None,
             kind: VersionKind::Name(tag!("name")),
             names: vec![tag!("git", { "99aabbcceeff" })],
@@ -824,6 +899,7 @@ fn parsing() {
     assert_eq!(
         expr!("1.2.3-%channel"),
         Some(Version {
+            name: None,
             prefix: None,
             kind: VersionKind::SemanticVersion(semver!(1, 2, 3)),
             names: vec![tag!("patch")],
@@ -834,10 +910,54 @@ fn parsing() {
     assert_eq!(
         expr!("1.2.3-%{channel.2}"),
         Some(Version {
+            name: None,
             prefix: None,
             kind: VersionKind::SemanticVersion(semver!(1, 2, 3)),
             names: vec![tag!("patch", 1)],
             append: Vec::new(),
         })
     );
+}
+
+#[test]
+fn names() {
+    let mut vars = Vars::new(Date::new(2023, 1, 1).unwrap());
+    vars.insert("github.tag", "trug-module-0.1.1");
+
+    let mut prefixes = HashSet::new();
+    prefixes.insert(String::from("v"));
+
+    let parse = |input| {
+        expr(input, &vars, &prefixes)
+            .unwrap_or_else(|e| panic!("{input}: {e}"))
+            .unwrap()
+    };
+
+    let cases = [
+        ("trug-0.1.4", Some("trug"), "0.1.4"),
+        ("trug-module-0.1.1", Some("trug-module"), "0.1.1"),
+        ("trug_module-0.1.1", Some("trug_module"), "0.1.1"),
+        ("trug2-0.1", Some("trug2"), "0.1"),
+        ("trug-v1.2.3-beta1", Some("trug"), "v1.2.3-beta1"),
+        ("trug-2023-02-01", Some("trug"), "2023-02-01"),
+        ("trug-1.2.3-beta1.fc39", Some("trug"), "1.2.3-beta1.fc39"),
+        ("%{github.tag} || %date", Some("trug-module"), "0.1.1"),
+        // Unchanged forms.
+        ("0.1.4", None, "0.1.4"),
+        ("v1.2.3", None, "v1.2.3"),
+        ("2023-02-01", None, "2023-02-01"),
+        ("nightly1", None, "nightly1"),
+        ("nightly", None, "nightly"),
+        ("trug-nightly", None, "trug-nightly"),
+        ("beta-patch1", None, "beta-patch1"),
+        ("name-git99aabbcc", None, "name-git99aabbcc"),
+        ("1.2.3-patch2", None, "1.2.3-patch2"),
+        ("%date", None, "2023-01-01"),
+    ];
+
+    for (input, name, version) in cases {
+        let v = parse(input);
+        assert_eq!(v.name, name, "{input}");
+        assert_eq!(v.to_string(), version, "{input}");
+    }
 }

@@ -234,6 +234,56 @@ The full syntax is in the
 [Running GitHub workflows locally](workflows.md#using-kick-in-github-actions)
 shows it in a release workflow.
 
+## Checking the version being released
+
+A release workflow which is triggered by a tag should make sure the tag
+agrees with the version in `Cargo.toml`, so that a package isn't built with
+one version from a crate which has another. `kick version --verify` compares
+the version given through `--version` or `KICK_VERSION` to it, and fails if
+they differ:
+
+```sh
+KICK_VERSION=0.1.4 kick version --verify
+```
+
+```text
+.: 0.1.4: matches version 0.1.4 of hello
+```
+
+A repo with many crates is tagged `<crate>-<version>` by `kick version
+--commit`, and the [name](reference/wobbly-versions.md) in front of the
+version picks the crate to compare to, or every crate of the
+[`[[version_group]]`](reference/config/versions.md) released under that name.
+Without a name it is the primary crate:
+
+```sh
+KICK_VERSION=hello-cli-0.3.0 kick version --verify
+```
+
+```text
+Version `hello-cli-0.3.0` (0.3.0) does not match Cargo.toml: `hello-cli` has version 0.2.1
+```
+
+In a workflow it is a job which the others wait for:
+
+```yaml
+on:
+  push:
+    tags:
+    - 'hello-*'
+
+env:
+  KICK_VERSION: "${{github.event.inputs.version}} || %{github.tag}"
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - uses: udoprog/actions@kick
+    - run: kick version --verify
+```
+
 ## Next
 
 Turn a release into packages: [Packaging](packaging.md).

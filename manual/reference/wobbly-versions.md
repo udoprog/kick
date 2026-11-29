@@ -51,6 +51,20 @@ For the version itself, a number of formats are supported:
    number where version numbers are strictly required. A version suffixed with a
    number like `nightly1` will be treated as a pre-release.
 
+A version or a date can be prefixed with a name, like the `<crate>-<version>`
+tags made by `kick version --commit`:
+ * `trug-0.1.4` is the version `0.1.4` named `trug`.
+ * `trug-module-v0.1.1` is the version `v0.1.1` named `trug-module`.
+
+A name is made up of identifiers separated by `-`, and is only parsed as one
+when it is followed by a version number or a date, so `nightly1` or
+`beta-patch1` are tags as before. The version is used without its name, so
+packages built from `trug-0.1.4` have the version `0.1.4`, while `kick gh
+release` creates the release for the tag `trug-0.1.4` and `kick define --format
+json` includes it as `name`. `kick version --verify` uses the name to pick
+which crate or version group to compare the version to, see
+[Checking the version being released](../versioning.md#checking-the-version-being-released).
+
 Note that if a tag itself contains a variable and the variable is missing like
 `1.2.3-%custom`, only the tag will be omitted.
 

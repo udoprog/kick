@@ -11,6 +11,7 @@ use crate::cli::WithRepos;
 use crate::cli::check;
 use crate::ctxt::Ctxt;
 use crate::model::Repo;
+use crate::release::{Date, ReleaseOpts};
 use crate::urls::Urls;
 use crate::version_groups::{self, PackageVersion, ResolvedGroups};
 
@@ -53,6 +54,20 @@ pub(crate) struct Opts {
     /// the selected crates rather than every crate in their version group.
     #[arg(long)]
     no_group: bool,
+    /// Verify that the version being released, as given through `--version` or
+    /// `KICK_VERSION`, matches the version in `Cargo.toml`, and fail if it
+    /// doesn't.
+    ///
+    /// A version which names a crate or `[[version_group]]`, like the
+    /// `trug-0.1.4` tags made by `--commit`, is compared to the version of that
+    /// crate or every crate in that group. Otherwise it is compared to the
+    /// version of the primary crate.
+    #[arg(long)]
+    verify: bool,
+    /// The version to check with `--verify`, which takes priority over
+    /// `KICK_VERSION`. This is a wobbly version, see `kick help define`.
+    #[arg(long, value_name = "VERSION", requires = "verify")]
+    version: Option<String>,
     /// Filter crate names to bump.
     ///
     /// Crates in the same `[[version_group]]` as a selected crate are also
@@ -63,7 +78,7 @@ pub(crate) struct Opts {
 impl Opts {
     /// Test if the command only reports, so it records no changes.
     pub(crate) fn is_read_only(&self) -> bool {
-        self.dry_run || !self.is_change()
+        self.verify || self.dry_run || !self.is_change()
     }
 
     fn is_change(&self) -> bool {
@@ -72,6 +87,12 @@ impl Opts {
 }
 
 pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
+    if opts.verify && (opts.is_change() || opts.commit || opts.dry_run) {
+        bail!(
+            "`--verify` cannot be combined with `--major`, `--minor`, `--patch`, `--pre`, `--override`, `--commit` or `--dry-run`"
+        );
+    }
+
     if opts.commit && !opts.is_change() {
         bail!(
             "`--commit` requires one of `--major`, `--minor`, `--patch`, `--pre` or `--override`"
@@ -116,6 +137,60 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
     )?;
 
     Ok(())
+}
+
+/// Verify that `version` matches the version of every crate it is for: the
+/// crate, or the crates of the version group, named by `name`, or else the
+/// `primary` crate.
+///
+/// Returns a line describing what was verified.
+fn verify(
+    packages: &[Candidate],
+    groups: &ResolvedGroups,
+    tag: &str,
+    name: Option<&str>,
+    primary: Option<&str>,
+    version: &Version,
+) -> Result<String> {
+    let checked = packages
+        .iter()
+        .filter(|p| match name {
+            Some(name) => p.name == name || groups.entry_of(&p.name) == Some(name),
+            None => primary == Some(p.name.as_str()),
+        })
+        .collect::<Vec<_>>();
+
+    if checked.is_empty() {
+        bail!(
+            "Version `{tag}` is named `{}`, which is not a crate or version group in the workspace",
+            name.unwrap_or_default()
+        );
+    }
+
+    let mut mismatches = Vec::new();
+
+    for p in &checked {
+        match p.version.version() {
+            Some(v) if v == version => {}
+            Some(v) => mismatches.push(format!("`{}` has version {v}", p.name)),
+            None => mismatches.push(format!("`{}` has no version", p.name)),
+        }
+    }
+
+    if !mismatches.is_empty() {
+        bail!(
+            "Version `{tag}` ({version}) does not match Cargo.toml: {}",
+            mismatches.join(", ")
+        );
+    }
+
+    let names = checked
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    Ok(format!("{tag}: matches version {version} of {names}"))
 }
 
 /// The entries named by a release commit in its per-crate form: every crate
@@ -165,7 +240,7 @@ struct VersionChange {
 }
 
 /// A crate which is a candidate for having its version changed.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Candidate {
     name: String,
     version: PackageVersion,
@@ -345,6 +420,7 @@ fn version(
     let workspace = repo.workspace(cx)?;
     let workspace_version = version_groups::workspace_version(workspace)?;
 
+    let mut packages = Vec::new();
     let mut candidates = Vec::new();
     let mut known = BTreeSet::new();
 
@@ -356,14 +432,16 @@ fn version(
         let name = package.name()?;
         known.insert(name);
 
-        if !package.is_publish() {
-            continue;
-        }
-
-        candidates.push(Candidate {
+        let candidate = Candidate {
             name: name.to_owned(),
             version: version_groups::package_version(package, workspace_version.as_ref())?,
-        });
+        };
+
+        if package.is_publish() {
+            candidates.push(candidate.clone());
+        }
+
+        packages.push(candidate);
     }
 
     let groups = if opts.no_group {
@@ -375,6 +453,30 @@ fn version(
             .collect::<BTreeSet<_>>();
         ResolvedGroups::resolve(cx.config.version_groups(repo), &known, &releasable)?
     };
+
+    if opts.verify {
+        let release_opts = ReleaseOpts::with_version(opts.version.clone());
+        let Some(version) = release_opts.try_env_argument(cx.env, Date::today()?)? else {
+            bail!("`--verify` requires a version through `--version` or KICK_VERSION");
+        };
+
+        let primary = match version.name() {
+            Some(..) => None,
+            None => Some(workspace.primary_package()?.ensure_package()?.name()?),
+        };
+
+        let line = verify(
+            &packages,
+            &groups,
+            &version.tag(),
+            version.name(),
+            primary,
+            &version.semver()?,
+        )?;
+
+        println!("{}: {line}", cx.display(repo.path()));
+        return Ok(());
+    }
 
     if !opts.is_change() {
         for line in listing(&candidates, &groups, filter) {
@@ -780,7 +882,7 @@ mod tests {
 
     use super::{
         Candidate, Plan, VersionChange, VersionSet, is_per_crate_release, listing, plan,
-        release_packages, report,
+        release_packages, report, verify,
     };
     use crate::changes::ReleasePackage;
     use crate::version_groups::{PackageVersion, ResolvedGroups, VersionGroup};
@@ -847,6 +949,120 @@ mod tests {
             patch: true,
             ..VersionSet::default()
         }
+    }
+
+    #[test]
+    fn verify_named_crate() {
+        let packages = [explicit("trug", "0.1.4"), explicit("trug-module", "0.1.1")];
+        let groups = ResolvedGroups::default();
+
+        let line = verify(
+            &packages,
+            &groups,
+            "trug-0.1.4",
+            Some("trug"),
+            None,
+            &v("0.1.4"),
+        )
+        .unwrap();
+        assert_eq!(line, "trug-0.1.4: matches version 0.1.4 of trug");
+
+        let line = verify(
+            &packages,
+            &groups,
+            "trug-module-0.1.1",
+            Some("trug-module"),
+            None,
+            &v("0.1.1"),
+        )
+        .unwrap();
+        assert_eq!(
+            line,
+            "trug-module-0.1.1: matches version 0.1.1 of trug-module"
+        );
+
+        let error = verify(
+            &packages,
+            &groups,
+            "trug-0.1.5",
+            Some("trug"),
+            None,
+            &v("0.1.5"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            error,
+            "Version `trug-0.1.5` (0.1.5) does not match Cargo.toml: `trug` has version 0.1.4"
+        );
+
+        let error = verify(
+            &packages,
+            &groups,
+            "other-0.1.4",
+            Some("other"),
+            None,
+            &v("0.1.4"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("named `other`, which is not a crate"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn verify_primary_crate() {
+        let packages = [explicit("a", "1.0.0"), inherited("b", "2.0.0")];
+        let groups = ResolvedGroups::default();
+
+        let line = verify(&packages, &groups, "2.0.0", None, Some("b"), &v("2.0.0")).unwrap();
+        assert_eq!(line, "2.0.0: matches version 2.0.0 of b");
+
+        let error = verify(&packages, &groups, "1.0.0", None, Some("b"), &v("1.0.0"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("`b` has version 2.0.0"), "{error}");
+    }
+
+    #[test]
+    fn verify_version_group() {
+        let packages = [
+            explicit("a", "1.0.0"),
+            explicit("b", "1.0.0"),
+            explicit("c", "0.5.0"),
+        ];
+        let groups = named_groups(&packages, &[(Some("ab"), &["a", "b"])]);
+
+        let line = verify(
+            &packages,
+            &groups,
+            "ab-1.0.0",
+            Some("ab"),
+            None,
+            &v("1.0.0"),
+        )
+        .unwrap();
+        assert_eq!(line, "ab-1.0.0: matches version 1.0.0 of a, b");
+
+        let packages = [
+            explicit("a", "1.0.0"),
+            explicit("b", "1.1.0"),
+            explicit("c", "0.5.0"),
+        ];
+
+        let error = verify(
+            &packages,
+            &groups,
+            "ab-1.0.0",
+            Some("ab"),
+            None,
+            &v("1.0.0"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("`b` has version 1.1.0"), "{error}");
     }
 
     #[test]

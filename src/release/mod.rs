@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use chrono::{Datelike, Utc};
 use clap::Parser;
 use serde::Serialize;
@@ -35,6 +35,10 @@ pub(crate) struct ReleaseOpts {
     /// This also supports simple expressions such as $VALUE || %date which
     /// are evaluated left-to-right and picks the first non-empty version
     /// defined.
+    ///
+    /// A version can be prefixed with a name, like the `<crate>-<version>` tags
+    /// made by `kick version --commit`. So `trug-0.1.4` is the version 0.1.4
+    /// named `trug`, and is used as 0.1.4.
     ///
     /// For a full specification of the supported format, see the wobbly version
     /// specification:
@@ -73,6 +77,15 @@ pub(crate) struct ReleaseOpts {
 }
 
 impl ReleaseOpts {
+    /// Release options which only define a version, which is used instead of
+    /// `KICK_VERSION` if specified.
+    pub(crate) fn with_version(version: Option<String>) -> Self {
+        Self {
+            version,
+            ..Self::default()
+        }
+    }
+
     /// Construct a release from provided arguments.
     pub(crate) fn version<'a>(&'a self, cx: &Ctxt<'a>, repo: &'a Repo) -> Result<Version<'a>> {
         let today = Date::today()?;
@@ -90,7 +103,7 @@ impl ReleaseOpts {
         Ok(version)
     }
 
-    /// Try to construct a kick version.
+    /// Try to construct a kick version from `--version` or `KICK_VERSION`.
     pub(crate) fn try_env_argument<'a>(
         &'a self,
         env: &'a Env,
@@ -300,6 +313,9 @@ impl<'a> AsRef<Tag<'a>> for Tag<'a> {
 
 #[derive(Debug, PartialEq, Serialize)]
 pub(super) struct Version<'a> {
+    /// The name the version is prefixed with, as `trug` in `trug-0.1.4`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prefix: Option<&'a str>,
     #[serde(flatten)]
@@ -311,6 +327,46 @@ pub(super) struct Version<'a> {
 }
 
 impl<'a> Version<'a> {
+    /// The name the version is prefixed with, as `trug` in `trug-0.1.4`.
+    pub(crate) fn name(&self) -> Option<&'a str> {
+        self.name
+    }
+
+    /// The tag of the version, which includes its name, like `trug-0.1.4`.
+    pub(crate) fn tag(&self) -> String {
+        match self.name {
+            Some(name) => format!("{name}-{self}"),
+            None => self.to_string(),
+        }
+    }
+
+    /// Coerce into a semantic version, as used in a `Cargo.toml`, ignoring any
+    /// prefix and padding a missing patch component with zero.
+    pub(crate) fn semver(&self) -> Result<semver::Version> {
+        let VersionKind::SemanticVersion(version) = &self.kind else {
+            bail!("Version `{self}` is not a semantic version");
+        };
+
+        let mut s = format!(
+            "{}.{}.{}",
+            version.major,
+            version.minor,
+            version.patch.unwrap_or_default()
+        );
+
+        for name in &self.names {
+            s.push('-');
+            s.push_str(&name.to_string());
+        }
+
+        for additional in &self.append {
+            s.push('.');
+            s.push_str(additional);
+        }
+
+        semver::Version::parse(&s).with_context(|| format!("Version `{self}` as `{s}`"))
+    }
+
     /// Check if release is a pre-release.
     pub(crate) fn is_pre(&self) -> bool {
         if let Some(first) = self.names.first()
@@ -622,5 +678,49 @@ mod tests {
         assert_eq!(version("v1.2", true), "v1.2.0");
         assert_eq!(version("1.2.3", true), "1.2.3");
         assert_eq!(version("1.2-beta1", true), "1.2.0-beta1");
+    }
+
+    fn parse(input: &str) -> (Option<String>, String, String, String) {
+        let opts = ReleaseOpts::default();
+        let env = Env::new();
+        let today = Date::today().unwrap();
+        let version = opts.parse_version(&env, today, input).unwrap();
+        (
+            version.name().map(str::to_owned),
+            version.to_string(),
+            version.tag(),
+            version.semver().unwrap().to_string(),
+        )
+    }
+
+    #[test]
+    fn named_versions() {
+        let (name, version, tag, semver) = parse("trug-0.1.4");
+        assert_eq!(name.as_deref(), Some("trug"));
+        assert_eq!(version, "0.1.4");
+        assert_eq!(tag, "trug-0.1.4");
+        assert_eq!(semver, "0.1.4");
+
+        let (name, version, tag, semver) = parse("trug-module-v1.2-beta1");
+        assert_eq!(name.as_deref(), Some("trug-module"));
+        assert_eq!(version, "v1.2-beta1");
+        assert_eq!(tag, "trug-module-v1.2-beta1");
+        assert_eq!(semver, "1.2.0-beta1");
+
+        let (name, version, tag, semver) = parse("v1.2.3");
+        assert_eq!(name, None);
+        assert_eq!(version, "v1.2.3");
+        assert_eq!(tag, "v1.2.3");
+        assert_eq!(semver, "1.2.3");
+    }
+
+    #[test]
+    fn named_version_serializes_name() {
+        let opts = ReleaseOpts::default();
+        let env = Env::new();
+        let today = Date::today().unwrap();
+        let version = opts.parse_version(&env, today, "trug-0.1.4").unwrap();
+        let value = serde_json::to_value(&version).unwrap();
+        assert_eq!(value["name"], "trug");
     }
 }

@@ -100,7 +100,9 @@ async fn run(
     env_sha: Option<&str>,
 ) -> Result<()> {
     let version = opts.release.version(cx, repo)?;
-    let name = version.to_string();
+    // The tag keeps the crate or version group a version like `trug-0.1.4`
+    // names, so the release is made for the tag being built.
+    let name = version.tag();
     let prerelease = version.is_pre();
 
     let Some(path) = repo.repo() else {
