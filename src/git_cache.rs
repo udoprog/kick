@@ -151,10 +151,9 @@ impl<'repo, 'a> GitCache<'repo, 'a> {
 
     pub(crate) fn dirty_set(&mut self) -> Result<&[&'repo RelativePath]> {
         if !self.dirty_init {
-            self.dirty =
-                self.evaluate_parallel("Checking @dirty", "is dirty", |git, path| {
-                    git.is_dirty(path)
-                })?;
+            self.dirty = self.evaluate_parallel("Checking @dirty", "is dirty", |git, path| {
+                git.is_dirty(path)
+            })?;
             self.dirty_init = true;
         }
 

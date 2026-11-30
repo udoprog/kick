@@ -165,8 +165,7 @@ pub(crate) fn entry(cx: &mut Ctxt<'_>, opts: &Opts, parallelism: usize) -> Resul
                 return Ok(());
             }
 
-            let mut git_cache =
-                GitCache::new(cx.repos, cx.paths, cx.system, *fetch, parallelism);
+            let mut git_cache = GitCache::new(cx.repos, cx.paths, cx.system, *fetch, parallelism);
             let selected = evaluate_sets(&[ops], cx.repos, cx.sets, &mut git_cache, true)?;
 
             for repo in cx.repos {

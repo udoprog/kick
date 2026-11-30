@@ -933,7 +933,8 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
                 match (&home, &global) {
                     (Some(home), Some(global))
                         if !found.2
-                            && ((opts.action.prefers_global_repos() && global.declares_repos())
+                            && ((opts.action.prefers_global_repos()
+                                && global.declares_repos())
                                 || selects_global_repos(
                                     &current_dir,
                                     &found.0,
@@ -1390,7 +1391,13 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
             cli::gh::entry(&mut with_repos, &opts.action).await?;
         }
         Command::Sync(opts) => {
-            cli::sync::entry(&mut with_repos, &opts.action, &execution_store, global_repos).await?;
+            cli::sync::entry(
+                &mut with_repos,
+                &opts.action,
+                &execution_store,
+                global_repos,
+            )
+            .await?;
         }
     }
 

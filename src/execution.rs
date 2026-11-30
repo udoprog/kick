@@ -243,7 +243,11 @@ impl Execution {
     /// Format the creation timestamp in local time.
     pub(crate) fn created_local(&self) -> String {
         DateTime::from_timestamp(self.created_at, 0)
-            .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string())
+            .map(|dt| {
+                dt.with_timezone(&Local)
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string()
+            })
             .unwrap_or_else(|| self.created_at.to_string())
     }
 }
@@ -269,7 +273,11 @@ pub(crate) struct ExecutionSummary {
 impl ExecutionSummary {
     pub(crate) fn created_local(&self) -> String {
         DateTime::from_timestamp(self.created_at, 0)
-            .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string())
+            .map(|dt| {
+                dt.with_timezone(&Local)
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string()
+            })
             .unwrap_or_else(|| self.created_at.to_string())
     }
 }
@@ -334,7 +342,10 @@ impl ExecutionStore {
 
         // Allow unambiguous prefix matching for ergonomic CLI usage.
         let ids = self.list_ids()?;
-        let matches: Vec<&String> = ids.iter().filter(|candidate| candidate.starts_with(id)).collect();
+        let matches: Vec<&String> = ids
+            .iter()
+            .filter(|candidate| candidate.starts_with(id))
+            .collect();
 
         match matches.as_slice() {
             [only] => load_file(&self.path(only)),

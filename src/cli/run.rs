@@ -77,7 +77,15 @@ pub(crate) async fn entry<'repo>(
         None => None,
     };
 
-    run_plan(with_repos, opts, version_str.as_deref(), store, None, global_repos).await
+    run_plan(
+        with_repos,
+        opts,
+        version_str.as_deref(),
+        store,
+        None,
+        global_repos,
+    )
+    .await
 }
 
 pub(crate) async fn continue_plan<'repo>(
@@ -409,7 +417,9 @@ where
 
     for batch in batches {
         if let Some(stderr_buf) = stderr.as_deref_mut() {
-            batch.commit_buffered(o, stderr_buf, &c, &mut session).await?;
+            batch
+                .commit_buffered(o, stderr_buf, &c, &mut session)
+                .await?;
         } else {
             batch.commit(o, &c, &mut session).await?;
         }

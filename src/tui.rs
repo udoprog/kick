@@ -350,11 +350,9 @@ impl State {
         let spinner = SPINNER[self.tick % SPINNER.len()];
         let elapsed = format_duration(self.started.elapsed());
 
-        let filled = if self.total == 0 {
-            BAR_WIDTH
-        } else {
-            (self.completed.min(self.total) * BAR_WIDTH) / self.total
-        };
+        let filled = (self.completed.min(self.total) * BAR_WIDTH)
+            .checked_div(self.total)
+            .unwrap_or(BAR_WIDTH);
         let empty = BAR_WIDTH.saturating_sub(filled);
 
         let bar_filled = "━".repeat(filled);
@@ -419,7 +417,9 @@ impl State {
             if self.colored && plain.chars().count() <= max_width {
                 let detail_colored = match (&task.detail, task.sub_progress) {
                     (Some(detail), Some((done, total))) => {
-                        format!(" \x1b[90m·\x1b[0m \x1b[33m{detail}\x1b[0m \x1b[32m[{done}/{total}]\x1b[0m")
+                        format!(
+                            " \x1b[90m·\x1b[0m \x1b[33m{detail}\x1b[0m \x1b[32m[{done}/{total}]\x1b[0m"
+                        )
                     }
                     (Some(detail), None) => format!(" \x1b[90m·\x1b[0m \x1b[33m{detail}\x1b[0m"),
                     (None, Some((done, total))) => format!(" \x1b[32m[{done}/{total}]\x1b[0m"),
@@ -440,9 +440,7 @@ impl State {
             let plain = format!("  └─ ... and {remaining} more");
 
             if self.colored && plain.chars().count() <= max_width {
-                lines.push(format!(
-                    "  \x1b[90m└─ ... and {remaining} more\x1b[0m"
-                ));
+                lines.push(format!("  \x1b[90m└─ ... and {remaining} more\x1b[0m"));
             } else {
                 lines.push(truncate_str(&plain, max_width));
             }

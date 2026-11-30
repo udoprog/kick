@@ -218,7 +218,9 @@ where
     let mut session = Session::new(&c);
 
     if let Some(stderr_buf) = stderr {
-        batch.commit_buffered(o, stderr_buf, &c, &mut session).await?;
+        batch
+            .commit_buffered(o, stderr_buf, &c, &mut session)
+            .await?;
     } else {
         batch.commit(o, &c, &mut session).await?;
     }
