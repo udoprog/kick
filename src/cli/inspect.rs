@@ -17,7 +17,7 @@ use crate::config::{
     UnitTemplate,
 };
 use crate::ctxt::Paths;
-use crate::global::{Global, USER_D};
+use crate::global::{ConfigRepo, Global, REPOS_D, USER_D};
 use crate::model::{Repo, RepoSource};
 use crate::systemd::{self, Directives, UnitKind};
 use crate::tilde::Tilde;
@@ -119,6 +119,27 @@ struct SourceReport {
     keys: Vec<String>,
     repo_sections: Vec<RepoSectionReport>,
     errors: Vec<String>,
+    /// The configuration repo under `repos.d/` a global source belongs to,
+    /// `None` for the top-level global configuration and other sources.
+    config_repo: Option<ConfigRepoReport>,
+}
+
+#[derive(Debug, Serialize)]
+struct ConfigRepoReport {
+    /// The name of the repo, which is the name of its directory under
+    /// `repos.d/`.
+    name: String,
+    /// Repos are loaded by ascending priority, then by name.
+    priority: i64,
+}
+
+impl ConfigRepoReport {
+    fn new(repo: &ConfigRepo) -> Self {
+        Self {
+            name: repo.name.clone(),
+            priority: repo.priority,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -134,6 +155,21 @@ struct RepoSectionReport {
 #[derive(Debug, Serialize)]
 struct UserConfigReport {
     dir: Option<PathBuf>,
+    files: Vec<FileReport>,
+    /// The layers of the global configuration in load order, from least to
+    /// most specific: the top-level `Kick.toml` and `user.d/`, followed by
+    /// each configuration repo under `repos.d/`.
+    layers: Vec<GlobalLayerReport>,
+}
+
+#[derive(Debug, Serialize)]
+struct GlobalLayerReport {
+    /// The configuration repo under `repos.d/`, or `None` for the top-level
+    /// global configuration.
+    config_repo: Option<ConfigRepoReport>,
+    /// The directory of the layer.
+    dir: PathBuf,
+    /// The layer's `Kick.toml` followed by the files under its `user.d/`.
     files: Vec<FileReport>,
 }
 
@@ -326,6 +362,7 @@ fn build(cx: &Inspect<'_>, opts: &Opts) -> Report {
         keys: defaults_keys(cx.config.defaults),
         repo_sections: Vec::new(),
         errors: Vec::new(),
+        config_repo: None,
     });
 
     let provides_repos = cx.global.is_some_and(|g| g.provides_repos);
@@ -354,6 +391,7 @@ fn build(cx: &Inspect<'_>, opts: &Opts) -> Report {
                 })
                 .collect(),
             errors: source.errors.clone(),
+            config_repo: source.config_repo.as_ref().map(ConfigRepoReport::new),
         });
     }
 
@@ -370,6 +408,7 @@ fn build(cx: &Inspect<'_>, opts: &Opts) -> Report {
                 path: absolute(&p),
             })
             .collect(),
+        layers: cx.global.map(global_layers).unwrap_or_default(),
     };
 
     let errors = cx
@@ -459,6 +498,32 @@ fn build(cx: &Inspect<'_>, opts: &Opts) -> Report {
         global: cx.global.map(|g| absolute(&g.path)),
         repos,
     }
+}
+
+/// The layers of the global configuration, in load order.
+fn global_layers(global: &Global) -> Vec<GlobalLayerReport> {
+    let file = |p: &Path| FileReport {
+        exists: p.is_file(),
+        path: absolute(p),
+    };
+
+    let top = GlobalLayerReport {
+        config_repo: None,
+        dir: absolute(global.dir()),
+        files: [global.path.as_path()]
+            .into_iter()
+            .chain(global.user_d.iter().map(PathBuf::as_path))
+            .map(file)
+            .collect(),
+    };
+
+    let repos = global.repos.iter().map(|repo| GlobalLayerReport {
+        config_repo: Some(ConfigRepoReport::new(repo)),
+        dir: absolute(repo.path.parent().unwrap_or(&repo.path)),
+        files: repo.files().map(file).collect(),
+    });
+
+    [top].into_iter().chain(repos).collect()
 }
 
 fn state_name(state: SourceState) -> &'static str {
@@ -1025,10 +1090,19 @@ fn write_text(o: &mut impl Write, r: &Report) -> io::Result<()> {
         match &source.applies_to {
             Some(repo) => writeln!(o, "       applies to repo {repo}")?,
             None if source.kind == "file" => writeln!(o, "       applies to every repo")?,
-            None if source.kind == "global" => writeln!(
-                o,
-                "       global user configuration, applies to every repo as the least specific layer"
-            )?,
+            None if source.kind == "global" => {
+                let from = match &source.config_repo {
+                    Some(repo) => {
+                        format!(" from {REPOS_D}/{}, priority {}", repo.name, repo.priority)
+                    }
+                    None => String::new(),
+                };
+
+                writeln!(
+                    o,
+                    "       global user configuration{from}, applies to every repo as the least specific layer"
+                )?
+            }
             None => {}
         }
 
@@ -1061,13 +1135,50 @@ fn write_text(o: &mut impl Write, r: &Report) -> io::Result<()> {
     match &r.user_config.dir {
         Some(dir) => writeln!(
             o,
-            "User configuration: {} (`{KICK_TOML}`, `{USER_D}/**/*.toml` and `{GITHUB_TOKEN}`)",
+            "User configuration: {} (`{KICK_TOML}`, `{USER_D}/**/*.toml`, `{REPOS_D}/<name>/` and `{GITHUB_TOKEN}`)",
             dir.tilde()
         )?,
         None => writeln!(o, "User configuration: no directory")?,
     }
 
+    let mut shown = Vec::new();
+
+    if r.user_config.layers.len() > 1 {
+        writeln!(o, "  global layers, least to most specific:")?;
+    }
+
+    for (index, layer) in r.user_config.layers.iter().enumerate() {
+        let indent = if r.user_config.layers.len() > 1 {
+            let n = index + 1;
+
+            match &layer.config_repo {
+                Some(repo) => writeln!(
+                    o,
+                    "  {n}. {REPOS_D}/{} (priority {}): {}",
+                    repo.name,
+                    repo.priority,
+                    layer.dir.tilde()
+                )?,
+                None => writeln!(o, "  {n}. top-level: {}", layer.dir.tilde())?,
+            }
+
+            "       "
+        } else {
+            "  "
+        };
+
+        for file in &layer.files {
+            let state = if file.exists { "present" } else { "absent" };
+            writeln!(o, "{indent}{} ({state})", file.path.tilde())?;
+            shown.push(&file.path);
+        }
+    }
+
     for file in &r.user_config.files {
+        if shown.contains(&&file.path) {
+            continue;
+        }
+
         let state = if file.exists { "present" } else { "absent" };
         writeln!(o, "  {} ({state})", file.path.tilde())?;
     }
@@ -1135,7 +1246,7 @@ fn write_text(o: &mut impl Write, r: &Report) -> io::Result<()> {
     let from = match (r.repos_from, &r.global) {
         ("config", _) => format!("from [repo] sections in {KICK_TOML}"),
         ("global", Some(global)) => format!(
-            "outside of a project, so from [repo] sections in the global {} and {USER_D}/",
+            "outside of a project, so from [repo] sections in the global {}, {USER_D}/ and {REPOS_D}/",
             global.tilde()
         ),
         _ => String::from("no [repo] sections, so the git checkout at the root"),
@@ -1520,6 +1631,174 @@ mod tests {
     }
 
     #[test]
+    fn global_config_repos_are_reported_by_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let home = dir.path().join("home");
+        let kick = home.join(".config/kick");
+        fs::create_dir_all(&root).unwrap();
+
+        let write = |path: &Path, contents: &str| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        };
+
+        write(
+            &root.join("Kick.toml"),
+            "[repo.\"app\"]\nurl = \"https://example.com/app\"\n",
+        );
+        write(&kick.join("Kick.toml"), "license = \"top\"\n");
+        write(
+            &kick.join("repos.d/private/Kick.toml"),
+            "priority = 10\nlicense = \"private\"\n",
+        );
+        write(
+            &kick.join("repos.d/private/user.d/app.toml"),
+            "[repo.\"~/app\"]\nbranch = \"main\"\n",
+        );
+        write(
+            &kick.join("repos.d/public/Kick.toml"),
+            "license = \"public\"\n",
+        );
+
+        let global = Global::new(&kick.join("Kick.toml"), &home, false);
+
+        let templating = Templating::new().unwrap();
+        let defaults = config::defaults();
+        let loaded = config::load_all_with(paths(&root), &templating, &defaults, Some(&global));
+        let repos = repos(&loaded.config);
+        let repo_opts = RepoOptions::default();
+
+        let cx = Inspect {
+            paths: paths(&root),
+            worktree: None,
+            config: &loaded.config,
+            global: Some(&global),
+            repos: &repos,
+            from_group: true,
+            in_repo_path: false,
+            repo_opts: &repo_opts,
+            os: &Os::Linux,
+            collected: Collected {
+                exclusions: vec![None; repos.len()],
+                sources: loaded.sources,
+                errors: loaded.errors,
+                selection_error: None,
+            },
+        };
+
+        let report = build(&cx, &Opts::default());
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+        // Every global source is attributed to its layer, and the priority of
+        // a repo orders it rather than being a key it sets.
+        let sources = report
+            .config
+            .iter()
+            .filter(|s| s.kind == "global")
+            .map(|s| {
+                let repo = s
+                    .config_repo
+                    .as_ref()
+                    .map(|r| (r.name.as_str(), r.priority));
+                let sections = s
+                    .repo_sections
+                    .iter()
+                    .map(|r| r.path.as_str())
+                    .collect::<Vec<_>>();
+                (s.name.as_str(), repo, s.keys.clone(), sections)
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            sources,
+            [
+                (
+                    "~/.config/kick/Kick.toml",
+                    None,
+                    vec![String::from("license")],
+                    vec![]
+                ),
+                (
+                    "~/.config/kick/repos.d/public/Kick.toml",
+                    Some(("public", 0)),
+                    vec![String::from("license")],
+                    vec![]
+                ),
+                (
+                    "~/.config/kick/repos.d/private/Kick.toml",
+                    Some(("private", 10)),
+                    vec![String::from("license")],
+                    vec![]
+                ),
+                (
+                    "~/.config/kick/repos.d/private/user.d/app.toml",
+                    Some(("private", 10)),
+                    vec![],
+                    vec!["~/app"]
+                ),
+            ]
+        );
+
+        let layers = report
+            .user_config
+            .layers
+            .iter()
+            .map(|l| {
+                let repo = l
+                    .config_repo
+                    .as_ref()
+                    .map(|r| (r.name.as_str(), r.priority));
+                let files = l
+                    .files
+                    .iter()
+                    .map(|f| f.path.strip_prefix(&kick).unwrap().to_owned())
+                    .collect::<Vec<_>>();
+                (repo, files)
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            layers,
+            [
+                (None, vec![Path::new("Kick.toml").to_owned()]),
+                (
+                    Some(("public", 0)),
+                    vec![Path::new("repos.d/public/Kick.toml").to_owned()]
+                ),
+                (
+                    Some(("private", 10)),
+                    vec![
+                        Path::new("repos.d/private/Kick.toml").to_owned(),
+                        Path::new("repos.d/private/user.d/app.toml").to_owned(),
+                    ]
+                ),
+            ]
+        );
+
+        let mut text = Vec::new();
+        super::write_text(&mut text, &report).unwrap();
+        let text = String::from_utf8(text).unwrap();
+
+        assert!(
+            text.contains("global user configuration from repos.d/private, priority 10,"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  global layers, least to most specific:\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  2. repos.d/public (priority 0): "),
+            "{text}"
+        );
+        assert!(
+            text.contains("  3. repos.d/private (priority 10): "),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn global_layer_is_least_specific() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("project");
@@ -1547,7 +1826,7 @@ mod tests {
             provides_repos: false,
             user_d: Vec::new(),
             repos: Vec::new(),
-            repo_root: false,
+            repo: None,
         };
 
         let templating = Templating::new().unwrap();

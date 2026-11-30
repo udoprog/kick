@@ -29,6 +29,7 @@
 //! configuration and under the project's own. Other sections are ignored.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -66,6 +67,12 @@ pub(crate) struct ConfigRepo {
     pub(crate) user_d: Vec<PathBuf>,
 }
 
+impl fmt::Display for ConfigRepo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{REPOS_D}/{}, priority {}", self.name, self.priority)
+    }
+}
+
 impl ConfigRepo {
     /// The repo's configuration files in load order.
     pub(crate) fn files(&self) -> impl Iterator<Item = &Path> {
@@ -90,9 +97,9 @@ pub(crate) struct Global {
     pub(crate) user_d: Vec<PathBuf>,
     /// The configuration repos under `repos.d/`, in load order.
     pub(crate) repos: Vec<ConfigRepo>,
-    /// Whether this layer is the `Kick.toml` of a configuration repo under
-    /// `repos.d/`, in which the `priority` key is accepted.
-    pub(crate) repo_root: bool,
+    /// The configuration repo under `repos.d/` this layer belongs to, if it is
+    /// one of the files of a repo.
+    pub(crate) repo: Option<ConfigRepo>,
 }
 
 impl Global {
@@ -110,7 +117,7 @@ impl Global {
             provides_repos,
             user_d,
             repos,
-            repo_root: false,
+            repo: None,
         }
     }
 
@@ -133,8 +140,20 @@ impl Global {
             provides_repos: self.provides_repos,
             user_d: Vec::new(),
             repos: Vec::new(),
-            repo_root: self.repos.iter().any(|r| r.path == path),
+            repo: self.repo_of(path).cloned(),
         }
+    }
+
+    /// The configuration repo under `repos.d/` which the file at `path`
+    /// belongs to, if any.
+    pub(crate) fn repo_of(&self, path: &Path) -> Option<&ConfigRepo> {
+        self.repos.iter().find(|r| r.files().any(|f| f == path))
+    }
+
+    /// Whether this layer is the `Kick.toml` of a configuration repo under
+    /// `repos.d/`, in which the `priority` key is accepted.
+    pub(crate) fn repo_root(&self) -> bool {
+        self.repo.as_ref().is_some_and(|r| r.path == self.path)
     }
 
     /// Every layer of the global configuration in load order.
@@ -1299,7 +1318,7 @@ mod tests {
         // paths resolve against the directory of the file setting them.
         let layers = global.layers().collect::<Vec<_>>();
         assert_eq!(
-            layers.iter().map(|l| l.repo_root).collect::<Vec<_>>(),
+            layers.iter().map(|l| l.repo_root()).collect::<Vec<_>>(),
             [false, false, true, true, false]
         );
         assert_eq!(layers[3].resolve("x").unwrap(), repos_d.join("one/x"));

@@ -47,6 +47,52 @@ url = "https://example.com/army"
 lib = "data/lib.md"  # ~/.config/kick/user.d/private/data/lib.md
 ```
 
+Every directory `repos.d/<name>/` next to the global `Kick.toml`
+(`~/.config/kick/repos.d/` on Linux) which holds a `Kick.toml` is a further
+configuration repo, each typically a git repository of its own, such as a
+public and a private one. A repo is loaded like the top-level configuration:
+its `Kick.toml`, then the `*.toml` files under its own `user.d/`. Directories
+without a `Kick.toml` and hidden ones are skipped, and a missing `repos.d/` is
+not an error. Repos are ordered by an optional top-level integer
+[`priority`](config/toplevel.md#priority) in their `Kick.toml`, `0` if unset,
+and repos of the same priority by `<name>`. Relative paths in a repo's files
+resolve against the directory holding the file, so against the repo.
+
+The global layers are loaded in this order, each taking precedence over the
+ones before it, and all of them under the project configuration:
+
+1. The top-level `Kick.toml`.
+2. The files under the top-level `user.d/`.
+3. Each repo under `repos.d/` by ascending `priority`, then by name: its
+   `Kick.toml`, then the files under its `user.d/`.
+
+The `[repo."<path>"]` sections of every layer are merged into one set of global
+repos, a later layer winning per key:
+
+```toml
+# ~/.config/kick/repos.d/public/Kick.toml
+license = "MIT OR Apache-2.0"
+
+[repo."~/repo/kick"]
+url = "https://github.com/udoprog/kick"
+```
+
+```toml
+# ~/.config/kick/repos.d/private/Kick.toml
+# Loaded after `public`, so its settings win.
+priority = 10
+
+[repo."~/repo/army"]
+url = "https://example.com/army"
+```
+
+`kick info` lists every global configuration file in load order, naming the
+repo and priority of the files under `repos.d/`. `kick inspect` reports the
+global layers under `User configuration`, and names the repo and priority of
+each global file it loaded, along with the `[repo."<path>"]` sections it
+declares. With `-V`, every command prints the same for each file as it loads
+it.
+
 Outside of a project (no `Kick.toml` or git checkout in the current directory
 or its parents) kick acts on the repos declared in the global configuration.
 Inside of a project kick acts on the project's repos instead, unless `--all` is

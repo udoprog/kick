@@ -1305,6 +1305,12 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
                     println!("Global config: {}", path.tilde());
                 }
 
+                for repo in &global.repos {
+                    for path in repo.files() {
+                        println!("Global config: {} ({repo})", path.tilde());
+                    }
+                }
+
                 if global.provides_repos {
                     println!("Using repos from the global config");
                 }

@@ -185,6 +185,26 @@ The global configuration can also hold the list of projects you work on, which
 the next chapter makes use of. If you keep `~/.config/kick` in a public git
 repository, anything private can go in `*.toml` files under
 `~/.config/kick/user.d/` instead, which are loaded after the global `Kick.toml`.
+
+To split your configuration over several repositories, such as a public and a
+private one, check each out under `~/.config/kick/repos.d/<name>/`. Each is
+loaded after the files above, like a global configuration of its own, in the
+order of the `priority` set in its `Kick.toml`:
+
+```toml
+# ~/.config/kick/repos.d/private/Kick.toml
+priority = 10
+authors = ["Jane Doe <jane@private.example.com>"]
+```
+
+`kick inspect` then names the repo each global file comes from:
+
+```text
+  4. /home/me/.config/kick/repos.d/private/Kick.toml (loaded)
+       global user configuration from repos.d/private, priority 10, applies to every repo as the least specific layer
+       sets: authors
+```
+
 See [global configuration](reference/config.md#global-configuration) for the
 details.
 

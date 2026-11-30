@@ -1659,6 +1659,9 @@ pub(crate) struct ConfigSource {
     /// Whether this is the user-global configuration, which is the least
     /// specific layer even though it is loaded last.
     pub(crate) global: bool,
+    /// The configuration repo under `repos.d/` the file belongs to, if it is a
+    /// global configuration file of one.
+    pub(crate) config_repo: Option<global::ConfigRepo>,
 }
 
 /// A `[repo."<path>"]` section of a configuration file.
@@ -1692,7 +1695,17 @@ pub(crate) fn describe_sources(sources: &[ConfigSource]) -> String {
         };
 
         let layer = if source.global { "global " } else { "" };
-        _ = writeln!(out, "config: {layer}{} ({state})", source.path.tilde());
+
+        let repo = match &source.config_repo {
+            Some(repo) => format!(", {repo}"),
+            None => String::new(),
+        };
+
+        _ = writeln!(
+            out,
+            "config: {layer}{} ({state}{repo})",
+            source.path.tilde()
+        );
 
         for repo in &source.repos {
             let applied = if repo.ignored { "ignored" } else { "applied" };
@@ -1821,6 +1834,7 @@ impl<'a> Cx<'a> {
             repos: Vec::new(),
             errors: Vec::new(),
             global: self.global.is_some(),
+            config_repo: self.global.as_ref().and_then(|g| g.repo.clone()),
         });
 
         let value = self.read_config();
@@ -1830,6 +1844,12 @@ impl<'a> Cx<'a> {
                 Ok(Some(value)) => {
                     source.state = SourceState::Loaded;
                     (source.keys, source.repos) = top_level_keys(value);
+
+                    // The priority of a configuration repo orders it, it
+                    // configures nothing.
+                    if self.global.as_ref().is_some_and(|g| g.repo_root()) {
+                        source.keys.retain(|k| k != global::PRIORITY);
+                    }
 
                     // Repos declared in the global configuration are shown
                     // by the path they resolve to.
@@ -3319,7 +3339,7 @@ fn load_base(
     cx.with_table(table, |cx, table| {
         // The priority of a configuration repo under `repos.d/` is read when
         // it is discovered, it is only validated here.
-        let priority = if cx.global.as_ref().is_some_and(|g| g.repo_root) {
+        let priority = if cx.global.as_ref().is_some_and(|g| g.repo_root()) {
             cx.in_key(table, global::PRIORITY, |cx, value| match value {
                 toml::Value::Integer(..) => Ok(()),
                 other => {
@@ -3556,6 +3576,7 @@ mod tests {
             repos,
             errors: Vec::new(),
             global,
+            config_repo: None,
         };
 
         let repo = |key: &str, ignored| SourceRepo {
@@ -3565,6 +3586,14 @@ mod tests {
             ignored,
         };
 
+        let mut in_repo = source(SourceState::Loaded, true, Vec::new());
+        in_repo.config_repo = Some(crate::global::ConfigRepo {
+            name: "private".into(),
+            priority: 10,
+            path: "/x/Kick.toml".into(),
+            user_d: Vec::new(),
+        });
+
         let out = describe_sources(&[
             source(SourceState::Missing, false, Vec::new()),
             source(
@@ -3572,11 +3601,12 @@ mod tests {
                 true,
                 vec![repo("a", false), repo("b", true)],
             ),
+            in_repo,
         ]);
 
         assert_eq!(
             out,
-            "config: /x/Kick.toml (missing)\nconfig: global /x/Kick.toml (loaded)\nconfig:   [repo.\"a\"] applied\nconfig:   [repo.\"b\"] ignored\n"
+            "config: /x/Kick.toml (missing)\nconfig: global /x/Kick.toml (loaded)\nconfig:   [repo.\"a\"] applied\nconfig:   [repo.\"b\"] ignored\nconfig: global /x/Kick.toml (loaded, repos.d/private, priority 10)\n"
         );
     }
 
@@ -4416,7 +4446,7 @@ host = \"moore\"",
             provides_repos: false,
             user_d: Vec::new(),
             repos: Vec::new(),
-            repo_root: false,
+            repo: None,
         };
 
         let validate = |settings: &str| {

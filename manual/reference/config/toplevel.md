@@ -362,6 +362,29 @@ exclude = ["libsqlite3-sys"]
 
 <br>
 
+### `priority`
+
+Orders a configuration repo under
+[`repos.d/`](../config.md#global-configuration) among the others. Repos are
+loaded by ascending priority, so a repo with a higher priority takes precedence
+over those with a lower one. Repos of the same priority are loaded by name. It
+must be an integer and defaults to `0`.
+
+It is only read from the `Kick.toml` at the root of a repo under `repos.d/`.
+Other global configuration files ignore it with a warning, while a project
+`Kick.toml` or a `[repo."<path>"]` section rejects it as an unsupported key.
+
+<br>
+
+#### Examples
+
+```toml
+# ~/.config/kick/repos.d/private/Kick.toml
+priority = 10
+```
+
+<br>
+
 ## Modules
 
 Modules provide optional functionality that can be disabled on a per-repo basis
