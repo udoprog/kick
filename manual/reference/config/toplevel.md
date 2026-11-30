@@ -117,6 +117,29 @@ readme_badges = ["+docs.rs"]
 
 <br>
 
+### `features` and `[feature.<id>]`
+
+Enables or disables named `kick check` features using `+id` and `-id` entries,
+just like [`badges`](#badges-lib_badges-and-readme_badges). Run `kick features ls`
+to list all available features and `kick features show <id>` to see how a
+feature works and which variables it accepts.
+
+Feature-specific variables live under `[feature.<id>]` (and merge across global,
+project, and per-repo layers).
+
+<br>
+
+#### Examples
+
+```toml
+features = ["-ci-non-lib-all-features"]
+
+[feature.ci-feature-combos]
+level = "pedantic"
+```
+
+<br>
+
 ### `wordmark`
 
 An image, such as a logo or wordmark, to put above the badges of the primary
