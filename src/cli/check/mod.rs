@@ -93,7 +93,7 @@ pub(crate) fn leaves_work(cx: &Ctxt<'_>, problems: usize) -> bool {
 fn latest_actions(cx: &Ctxt<'_>) -> Option<LatestVersions> {
     let repos = cx
         .repos()
-        .filter(|repo| cx.config.is_enabled(repo, "ci"))
+        .filter(|repo| cx.config.is_enabled(repo, crate::features::CI))
         .collect::<Vec<_>>();
 
     if repos.is_empty() {
@@ -200,12 +200,12 @@ pub(crate) fn check_crates(
 
     crate::tui::clear_sub_progress();
 
-    if cx.config.is_enabled(repo, "ci") {
+    if cx.config.is_enabled(repo, crate::features::CI) {
         crate::tui::set_step("checking CI workflows");
         ci::build(cx, primary_manifest, repo, crates, latest).context("ci change")?;
     }
 
-    if cx.config.is_enabled(repo, "readme") {
+    if cx.config.is_enabled(repo, crate::features::README) {
         crate::tui::set_step("checking README.md");
         readme::build(
             cx,

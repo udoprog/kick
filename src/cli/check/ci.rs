@@ -12,6 +12,7 @@ use crate::changes::{Change, Warning, WorkflowError};
 use crate::config::{WorkflowConfig, WorkflowFeature};
 use crate::ctxt::Ctxt;
 use crate::edits;
+use crate::features::{self, FeatureLevel};
 use crate::keys::Keys;
 use crate::model::Repo;
 use crate::rstr::RStr;
@@ -231,6 +232,7 @@ fn validate_jobs(
     } else {
         None
     };
+    let feature_opts = FeatureCheckOptions::from_config(cx, ci.repo);
     let mut cargos = Vec::new();
 
     for job in w.jobs(&HashSet::new(), &[])? {
@@ -238,12 +240,20 @@ fn validate_jobs(
         check_actions(ci, &job)?;
 
         if let Some(features) = &features {
-            collect_job_cargos(cx, w, &job, features, &mut missing_features, &mut cargos);
+            collect_job_cargos(
+                cx,
+                w,
+                &job,
+                features,
+                feature_opts.feature_exists,
+                &mut missing_features,
+                &mut cargos,
+            );
         }
     }
 
     if let Some(features) = &features {
-        verify_feature_combos(cx, w, features, &cargos);
+        verify_feature_combos(cx, w, features, &cargos, &feature_opts);
     }
 
     Ok(())
@@ -490,11 +500,53 @@ fn validate_on(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct FeatureCheckOptions {
+    feature_exists: bool,
+    feature_combos: bool,
+    feature_combos_level: FeatureLevel,
+    non_lib_feature_combos: bool,
+    non_lib_all_features: bool,
+}
+
+impl Default for FeatureCheckOptions {
+    fn default() -> Self {
+        Self {
+            feature_exists: true,
+            feature_combos: true,
+            feature_combos_level: FeatureLevel::Standard,
+            non_lib_feature_combos: true,
+            non_lib_all_features: true,
+        }
+    }
+}
+
+impl FeatureCheckOptions {
+    fn from_config(cx: &Ctxt<'_>, repo: &Repo) -> Self {
+        Self {
+            feature_exists: cx.config.is_enabled(repo, features::CI_FEATURE_EXISTS),
+            feature_combos: cx.config.is_enabled(repo, features::CI_FEATURE_COMBOS),
+            feature_combos_level: cx
+                .config
+                .feature_str(repo, features::CI_FEATURE_COMBOS, "level")
+                .and_then(FeatureLevel::parse)
+                .unwrap_or_default(),
+            non_lib_feature_combos: cx
+                .config
+                .is_enabled(repo, features::CI_NON_LIB_FEATURE_COMBOS),
+            non_lib_all_features: cx
+                .config
+                .is_enabled(repo, features::CI_NON_LIB_ALL_FEATURES),
+        }
+    }
+}
+
 fn collect_job_cargos(
     cx: &Ctxt<'_>,
     w: &WorkflowManifest<'_, '_>,
     job: &Job,
     features: &HashSet<String>,
+    report_missing_features: bool,
     reported: &mut HashSet<String>,
     cargos: &mut Vec<Cargo>,
 ) {
@@ -506,15 +558,17 @@ fn collect_job_cargos(
                     let identity = identify_command(&command, &args, features);
 
                     if let RunIdentity::Cargo(cargo) = identity {
-                        for feature in &cargo.missing_features {
-                            if !reported.insert(feature.clone()) {
-                                continue;
-                            }
+                        if report_missing_features {
+                            for feature in &cargo.missing_features {
+                                if !reported.insert(feature.clone()) {
+                                    continue;
+                                }
 
-                            cx.warning(Warning::MissingFeature {
-                                path: w.path.clone(),
-                                feature: feature.clone(),
-                            });
+                                cx.warning(Warning::MissingFeature {
+                                    path: w.path.clone(),
+                                    feature: feature.clone(),
+                                });
+                            }
                         }
 
                         cargos.push(cargo);
@@ -540,7 +594,11 @@ struct FeatureComboReport {
 /// combination coverage on `--lib` builds, and check that tests and other
 /// non-`--lib` target builds use `--all-features` rather than feature
 /// combinations.
-fn check_feature_combos(features: &HashSet<String>, cargos: &[Cargo]) -> FeatureComboReport {
+fn check_feature_combos(
+    features: &HashSet<String>,
+    cargos: &[Cargo],
+    opts: &FeatureCheckOptions,
+) -> FeatureComboReport {
     let lib_builds: Vec<&Cargo> = cargos.iter().filter(|c| c.is_lib_build()).collect();
     let featured_non_lib: Vec<&Cargo> = cargos
         .iter()
@@ -550,7 +608,7 @@ fn check_feature_combos(features: &HashSet<String>, cargos: &[Cargo]) -> Feature
     let mut report = FeatureComboReport::default();
 
     if features.is_empty() {
-        if !lib_builds.is_empty() || !featured_non_lib.is_empty() {
+        if opts.feature_exists && (!lib_builds.is_empty() || !featured_non_lib.is_empty()) {
             report.no_features = lib_builds
                 .iter()
                 .chain(featured_non_lib.iter())
@@ -570,12 +628,15 @@ fn check_feature_combos(features: &HashSet<String>, cargos: &[Cargo]) -> Feature
         }
 
         if cargo.has_feature_combo_flags() {
-            let key = (cargo.raw.clone(), cargo.is_test());
-            if seen_combo.insert(key.clone()) {
-                report.non_lib_feature_combos.push(key);
+            if opts.non_lib_feature_combos {
+                let key = (cargo.raw.clone(), cargo.is_test());
+                if seen_combo.insert(key.clone()) {
+                    report.non_lib_feature_combos.push(key);
+                }
             }
         } else if matches!(cargo.features, CargoFeatures::Default)
             && !(cargo.kind == CargoKind::Build && cargo.release)
+            && opts.non_lib_all_features
         {
             let key = (cargo.raw.clone(), cargo.is_test());
             if seen_missing_all.insert(key.clone()) {
@@ -584,7 +645,22 @@ fn check_feature_combos(features: &HashSet<String>, cargos: &[Cargo]) -> Feature
         }
     }
 
-    if lib_builds.is_empty() && featured_non_lib.is_empty() {
+    if !opts.feature_combos {
+        return report;
+    }
+
+    let has_ci_cargo = match opts.feature_combos_level {
+        FeatureLevel::Standard => !lib_builds.is_empty() || !featured_non_lib.is_empty(),
+        FeatureLevel::Pedantic => {
+            !lib_builds.is_empty()
+                || !featured_non_lib.is_empty()
+                || cargos
+                    .iter()
+                    .any(|c| c.is_non_lib_target() && !(c.kind == CargoKind::Build && c.release))
+        }
+    };
+
+    if !has_ci_cargo {
         return report;
     }
 
@@ -637,8 +713,9 @@ fn verify_feature_combos(
     w: &WorkflowManifest<'_, '_>,
     features: &HashSet<String>,
     cargos: &[Cargo],
+    opts: &FeatureCheckOptions,
 ) {
-    let report = check_feature_combos(features, cargos);
+    let report = check_feature_combos(features, cargos, opts);
 
     if report.no_features {
         cx.warning(Warning::NoFeatures {
@@ -705,7 +782,7 @@ fn split_commands(run: &str) -> Vec<String> {
 
     while let Some((i, c)) = it.next() {
         if in_expr {
-            if c == '}' && joined[i..].starts_with("}}") {
+            if c == '}' && joined.get(i..).is_some_and(|s| s.starts_with("}}")) {
                 it.next();
                 in_expr = false;
             }
@@ -719,7 +796,7 @@ fn split_commands(run: &str) -> Vec<String> {
             continue;
         }
 
-        if joined[i..].starts_with("${{") {
+        if joined.get(i..).is_some_and(|s| s.starts_with("${{")) {
             it.next();
             it.next();
             in_expr = true;
@@ -729,11 +806,15 @@ fn split_commands(run: &str) -> Vec<String> {
         match c {
             '\'' | '"' => quote = Some(c),
             '\n' | ';' => {
-                push_command(&mut commands, &joined[start..i]);
+                if let Some(slice) = joined.get(start..i) {
+                    push_command(&mut commands, slice);
+                }
                 start = i + c.len_utf8();
             }
-            '&' if joined[i..].starts_with("&&") => {
-                push_command(&mut commands, &joined[start..i]);
+            '&' if joined.get(i..).is_some_and(|s| s.starts_with("&&")) => {
+                if let Some(slice) = joined.get(start..i) {
+                    push_command(&mut commands, slice);
+                }
                 it.next();
                 start = i + 2;
             }
@@ -741,7 +822,9 @@ fn split_commands(run: &str) -> Vec<String> {
         }
     }
 
-    push_command(&mut commands, &joined[start..]);
+    if let Some(slice) = joined.get(start..) {
+        push_command(&mut commands, slice);
+    }
     commands
 }
 
@@ -798,10 +881,12 @@ fn evaluate_args(eval: &Eval, command: &str) -> Vec<Option<String>> {
     let mut out = Vec::new();
 
     for arg in split_args(command) {
-        let (quoted, inner) = if (arg.starts_with('"') && arg.ends_with('"') && arg.len() >= 2)
-            || (arg.starts_with('\'') && arg.ends_with('\'') && arg.len() >= 2)
+        let (quoted, inner) = if let Some(inner) = arg
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| arg.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
         {
-            (true, &arg[1..arg.len() - 1])
+            (true, inner)
         } else {
             (false, arg)
         };
@@ -973,11 +1058,12 @@ fn process_features<'a>(
 mod tests {
     use std::collections::HashSet;
 
+    use crate::features::FeatureLevel;
     use crate::workflows::{Eval, Tree};
 
     use super::{
-        Cargo, FeatureComboReport, RunIdentity, check_feature_combos, evaluate_args,
-        identify_command, split_args, split_commands,
+        Cargo, FeatureCheckOptions, FeatureComboReport, RunIdentity, check_feature_combos,
+        evaluate_args, identify_command, split_args, split_commands,
     };
 
     fn parse_cargos(commands: &[&str], features: &HashSet<String>) -> Vec<Cargo> {
@@ -1076,7 +1162,7 @@ mod tests {
             &feats,
         );
         assert_eq!(
-            check_feature_combos(&feats, &cargos),
+            check_feature_combos(&feats, &cargos, &FeatureCheckOptions::default()),
             FeatureComboReport {
                 no_features: false,
                 missing_empty: false,
@@ -1100,7 +1186,7 @@ mod tests {
             &feats,
         );
         assert_eq!(
-            check_feature_combos(&feats, &cargos),
+            check_feature_combos(&feats, &cargos, &FeatureCheckOptions::default()),
             FeatureComboReport {
                 no_features: false,
                 missing_empty: true,
@@ -1133,7 +1219,7 @@ mod tests {
             &feats,
         );
 
-        let report = check_feature_combos(&feats, &cargos);
+        let report = check_feature_combos(&feats, &cargos, &FeatureCheckOptions::default());
         assert_eq!(
             report.non_lib_feature_combos,
             vec![
@@ -1163,7 +1249,58 @@ mod tests {
             &no_feats,
         );
         assert_eq!(
-            check_feature_combos(&no_feats, &cargos),
+            check_feature_combos(&no_feats, &cargos, &FeatureCheckOptions::default()),
+            FeatureComboReport::default()
+        );
+    }
+
+    #[test]
+    fn feature_toggles_and_pedantic_level() {
+        let feats = features();
+        let test_only = parse_cargos(&["cargo test --workspace --all-features"], &feats);
+
+        // Standard level does not require `--lib` builds when none are present.
+        assert_eq!(
+            check_feature_combos(&feats, &test_only, &FeatureCheckOptions::default()),
+            FeatureComboReport::default()
+        );
+
+        // Pedantic level requires `--lib` feature combination builds even on test-only workflows.
+        let pedantic = FeatureCheckOptions {
+            feature_combos_level: FeatureLevel::Pedantic,
+            ..FeatureCheckOptions::default()
+        };
+        assert_eq!(
+            check_feature_combos(&feats, &test_only, &pedantic),
+            FeatureComboReport {
+                no_features: false,
+                missing_empty: true,
+                missing_all: true,
+                uncovered: vec!["serde".into(), "std".into(), "yaml".into()],
+                command: "check",
+                non_lib_feature_combos: Vec::new(),
+                non_lib_missing_all_features: Vec::new(),
+            }
+        );
+
+        // Disabling individual features suppresses their warnings.
+        let disabled = FeatureCheckOptions {
+            feature_exists: false,
+            feature_combos: false,
+            feature_combos_level: FeatureLevel::Pedantic,
+            non_lib_feature_combos: false,
+            non_lib_all_features: false,
+        };
+        let mixed = parse_cargos(
+            &[
+                "cargo test --no-default-features",
+                "cargo test --workspace",
+                "cargo build --lib --no-default-features",
+            ],
+            &feats,
+        );
+        assert_eq!(
+            check_feature_combos(&feats, &mixed, &disabled),
             FeatureComboReport::default()
         );
     }
@@ -1180,7 +1317,7 @@ mod tests {
             &feats,
         );
         assert_eq!(
-            check_feature_combos(&feats, &cargos),
+            check_feature_combos(&feats, &cargos, &FeatureCheckOptions::default()),
             FeatureComboReport {
                 no_features: false,
                 missing_empty: false,
@@ -1202,7 +1339,7 @@ mod tests {
             &single,
         );
         assert_eq!(
-            check_feature_combos(&single, &cargos),
+            check_feature_combos(&single, &cargos, &FeatureCheckOptions::default()),
             FeatureComboReport {
                 no_features: false,
                 missing_empty: false,
@@ -1217,7 +1354,7 @@ mod tests {
         // Release workflow without `--lib` or feature flags does not warn.
         let release = parse_cargos(&["cargo build --release"], &feats);
         assert_eq!(
-            check_feature_combos(&feats, &release),
+            check_feature_combos(&feats, &release, &FeatureCheckOptions::default()),
             FeatureComboReport::default()
         );
     }
@@ -1242,7 +1379,7 @@ mod tests {
         }
 
         assert_eq!(
-            check_feature_combos(&feats, &cargos),
+            check_feature_combos(&feats, &cargos, &FeatureCheckOptions::default()),
             FeatureComboReport {
                 no_features: false,
                 missing_empty: false,
