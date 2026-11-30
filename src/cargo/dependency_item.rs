@@ -48,11 +48,6 @@ impl DependencyItem {
         self.value.get("path").and_then(Item::as_str)
     }
 
-    /// Test if dependency is optional
-    pub(crate) fn is_optional(&self) -> Option<bool> {
-        self.value.get("optional").and_then(Item::as_bool)
-    }
-
     /// Test if dependency is a workspace dependency.
     pub(crate) fn is_workspace(&self) -> Option<bool> {
         self.value.get("workspace").and_then(Item::as_bool)

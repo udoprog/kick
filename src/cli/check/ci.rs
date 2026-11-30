@@ -228,7 +228,7 @@ fn validate_jobs(
     // at most once even if it appears in multiple jobs or matrix entries.
     let mut missing_features = HashSet::new();
     let features = if ci.crates.is_single_crate() {
-        Some(ci.package.features(ci.crates)?)
+        Some(ci.package.features())
     } else {
         None
     };

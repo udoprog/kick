@@ -70,15 +70,6 @@ impl<'a> Dependency<'a> {
         ))
     }
 
-    /// Get the package name of the dependency.
-    pub(crate) fn is_optional(&self) -> Result<PackageValue<bool>> {
-        let optional = self.lookup(DependencyItem::is_optional)?;
-
-        Ok(PackageValue::new(
-            optional.map(PackageValue::into_value).unwrap_or(false),
-        ))
-    }
-
     /// Lookup a key related to a package.
     ///
     /// This is complicated, because it can be declared in the workplace declaration.
