@@ -31,6 +31,7 @@ pub fn hello() {}
 
 const README: &str = "\
 # proj
+
 A crate.
 
 ```toml

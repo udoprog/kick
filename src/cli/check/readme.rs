@@ -999,35 +999,51 @@ fn readme_from_lib_rs(
 
         readme
     } else {
-        let mut readme = File::new();
-        readme.line(format!("# {name}", name = rm.params.name()));
-
-        if let Some(wordmark) = wordmark {
-            readme.line("");
-            readme.line(&wordmark.markdown);
-        }
-
-        if !badges.is_empty() {
-            readme.line("");
-
-            for badge in badges {
-                if let Some(markdown) = &badge.markdown {
-                    readme.line(format_args!("{markdown}"));
-                }
-            }
-
-            readme.line("");
-        }
-
-        for line in body.lines() {
-            readme.line(line);
-        }
-
-        readme
+        default_readme(rm.params.name(), &body, wordmark, badges)
     };
 
     readme.ensure_trailing_newline();
     Ok(readme)
+}
+
+/// Render the default README layout (without a custom template).
+fn default_readme(
+    name: &str,
+    body: &File,
+    wordmark: Option<&WordmarkParams>,
+    badges: &[BadgeParams],
+) -> File {
+    let mut readme = File::new();
+    readme.line(format!("# {name}"));
+
+    if let Some(wordmark) = wordmark {
+        readme.line("");
+        readme.line(&wordmark.markdown);
+    }
+
+    if badges.iter().any(|b| b.markdown.is_some()) {
+        readme.line("");
+
+        for badge in badges {
+            if let Some(markdown) = &badge.markdown {
+                readme.line(format_args!("{markdown}"));
+            }
+        }
+    }
+
+    if body
+        .lines()
+        .next()
+        .is_some_and(|line| !line.as_ref().trim().is_empty())
+    {
+        readme.line("");
+    }
+
+    for line in body.lines() {
+        readme.line(line);
+    }
+
+    readme
 }
 
 /// Filter code block fragments.
@@ -1150,6 +1166,48 @@ mod tests {
             header("use std::fs;\n", false),
             format!("{BADGE}\nuse std::fs;\n")
         );
+    }
+
+    #[test]
+    fn default_readme_separates_heading_from_body_without_badges() {
+        let mut body = File::new();
+        body.line("Say hello to the world.");
+        let mut readme = default_readme("hello", &body, None, &[]);
+        readme.ensure_trailing_newline();
+        assert_eq!(readme.as_str(), "# hello\n\nSay hello to the world.\n");
+
+        let wordmark = WordmarkParams {
+            html: String::new(),
+            markdown: WORDMARK.trim_start_matches("//! ").to_owned(),
+        };
+        let mut readme = default_readme("hello", &body, Some(&wordmark), &[]);
+        readme.ensure_trailing_newline();
+        assert_eq!(
+            readme.as_str(),
+            format!(
+                "# hello\n\n{}\n\nSay hello to the world.\n",
+                wordmark.markdown
+            )
+        );
+
+        let badges = [BadgeParams {
+            html: None,
+            markdown: Some(BADGE.trim_start_matches("//! ").to_owned()),
+        }];
+        let mut readme = default_readme("hello", &body, None, &badges);
+        readme.ensure_trailing_newline();
+        assert_eq!(
+            readme.as_str(),
+            format!(
+                "# hello\n\n{}\n\nSay hello to the world.\n",
+                badges[0].markdown.as_deref().unwrap()
+            )
+        );
+
+        let empty = File::new();
+        let mut readme = default_readme("hello", &empty, None, &[]);
+        readme.ensure_trailing_newline();
+        assert_eq!(readme.as_str(), "# hello\n");
     }
 
     struct MapSources(&'static [(&'static str, &'static str)]);
