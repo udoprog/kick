@@ -415,14 +415,55 @@ where
                 "{}: trying featured build (--all-features, --no-default-features), but no features present",
                 path.tilde()
             )?;
+            writeln!(
+                o,
+                "  suggest: remove `--all-features` and `--no-default-features` from the build commands"
+            )?;
         }
-        Warning::MissingEmptyFeatures { path } => {
+        Warning::MissingEmptyFeatures { path, command } => {
             let path = cx.to_path(path);
-            writeln!(o, "{}: missing empty features build", path.tilde())?;
+            writeln!(o, "{}: missing empty features `--lib` build", path.tilde())?;
+            writeln!(o, "  suggest: add `cargo {command} --lib --no-default-features`")?;
         }
-        Warning::MissingAllFeatures { path } => {
+        Warning::MissingAllFeatures { path, command } => {
             let path = cx.to_path(path);
-            writeln!(o, "{}: missing all features build", path.tilde())?;
+            writeln!(o, "{}: missing all features `--lib` build", path.tilde())?;
+            writeln!(o, "  suggest: add `cargo {command} --lib --all-features`")?;
+        }
+        Warning::UncoveredFeatures {
+            path,
+            features,
+            command,
+        } => {
+            let path = cx.to_path(path);
+            let list = features
+                .iter()
+                .map(|f| format!("`{f}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+
+            if let [feature] = features.as_slice() {
+                writeln!(
+                    o,
+                    "{}: feature not covered by `--lib` builds: {list}",
+                    path.tilde()
+                )?;
+                writeln!(
+                    o,
+                    "  suggest: add `cargo {command} --lib --no-default-features --features {feature}`"
+                )?;
+            } else {
+                writeln!(
+                    o,
+                    "{}: features not covered by `--lib` builds: {list}",
+                    path.tilde()
+                )?;
+                let matrix = features.join(", ");
+                writeln!(
+                    o,
+                    "  suggest: add `cargo {command} --lib --no-default-features --features ${{{{ matrix.feature }}}}` with `feature: [{matrix}]`"
+                )?;
+            }
         }
         Warning::ActionMissingKey {
             path,
@@ -1225,9 +1266,16 @@ pub(crate) enum Warning {
     },
     MissingEmptyFeatures {
         path: RelativePathBuf,
+        command: &'static str,
     },
     MissingAllFeatures {
         path: RelativePathBuf,
+        command: &'static str,
+    },
+    UncoveredFeatures {
+        path: RelativePathBuf,
+        features: Vec<String>,
+        command: &'static str,
     },
     ActionMissingKey {
         path: RelativePathBuf,
