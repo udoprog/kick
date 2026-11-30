@@ -111,6 +111,7 @@ mod deb;
 mod edits;
 mod env;
 mod execution;
+mod features;
 mod file;
 mod fs;
 mod git_cache;
@@ -244,6 +245,8 @@ enum Command {
     /// Inspect, continue, or garbage-collect serialized execution plans.
     #[command(alias = "exec")]
     Execution(ExecutionAction),
+    /// List and inspect configurable check features.
+    Features(FeaturesAction),
     /// Interact with the github API parameterized over repositories.
     #[command(name = "gh")]
     Github(SharedAction<cli::gh::Opts>),
@@ -321,6 +324,7 @@ impl Command {
             Command::Deploy(c) => &c.shared,
             Command::Deps(c) => &c.shared,
             Command::Execution(c) => &c.shared,
+            Command::Features(c) => &c.shared,
             Command::Github(c) => &c.shared,
             Command::GithubAction(c) => &c.shared,
             Command::Gzip(c) => &c.shared,
@@ -366,6 +370,7 @@ impl Command {
             Command::Msi(c) => Some(&c.repo),
             Command::Msrv(c) => Some(&c.repo),
             Command::Config(..) => None,
+            Command::Features(..) => None,
             Command::Publish(c) => Some(&c.repo),
             Command::Rpm(c) => Some(&c.repo),
             Command::Run(c) => Some(&c.repo),
@@ -381,7 +386,9 @@ impl Command {
     #[inline]
     fn needs_ctrlc_handler(&self) -> bool {
         match self {
-            Command::Login(..) | Command::Config(..) | Command::Init(..) => false,
+            Command::Login(..) | Command::Config(..) | Command::Features(..) | Command::Init(..) => {
+                false
+            }
             Command::Set(c) => !c.action.is_edit(),
             _ => true,
         }
@@ -736,6 +743,15 @@ struct ConfigAction {
 
 #[derive(Parser)]
 #[command(version = None)]
+struct FeaturesAction {
+    #[command(flatten)]
+    action: cli::features::Opts,
+    #[command(flatten)]
+    shared: SharedOptions,
+}
+
+#[derive(Parser)]
+#[command(version = None)]
 struct InitAction {
     #[command(flatten)]
     action: cli::init::Opts,
@@ -849,6 +865,11 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
         };
 
         cli::init::entry(&cx, &init.action)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if let Command::Features(features) = &opts.action {
+        cli::features::entry(&features.action)?;
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -1373,6 +1394,9 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
         }
         Command::Config(..) => {
             unreachable!("config is handled before configuration is loaded")
+        }
+        Command::Features(..) => {
+            bail!("features is handled before configuration is loaded")
         }
         Command::Init(..) => {
             bail!("init is handled before configuration is loaded")
