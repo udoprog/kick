@@ -47,7 +47,7 @@ Badges are a good example of configuration with templates in it. Add one to the
 `Kick.toml`:
 
 ```toml
-[[badges]]
+[[badge]]
 id = "github"
 alt = "github"
 src = "https://img.shields.io/badge/github-{{dash_escape package.repo}}-8da0cb?style=for-the-badge&logo=github"

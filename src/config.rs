@@ -991,6 +991,9 @@ pub(crate) struct RepoConfig {
     pub(crate) cargo_toml: Option<RelativePathBuf>,
     /// Disabled modules.
     pub(crate) disabled: BTreeSet<String>,
+    /// Badges used in both the lib file and readmes, applied before
+    /// `lib_badges` and `readme_badges`.
+    pub(crate) select_badges: IdSet,
     /// Badges used in lib file.
     pub(crate) lib_badges: IdSet,
     /// Badges used in readmes.
@@ -1042,6 +1045,15 @@ impl RepoConfig {
         self.badges.append(&mut other.badges);
         self.cargo_toml = other.cargo_toml.or(self.cargo_toml.take());
         self.disabled.extend(other.disabled);
+        // NB: A later layer's `badges` overrides what earlier layers said
+        // about the same badge in `lib_badges` and `readme_badges`, just as it
+        // would if the layers were resolved one after another.
+        for id in other.select_badges.ids() {
+            self.lib_badges.remove(id);
+            self.readme_badges.remove(id);
+        }
+
+        self.select_badges.merge_with(other.select_badges);
         self.lib_badges.merge_with(other.lib_badges);
         self.readme_badges.merge_with(other.readme_badges);
         self.version.extend(other.version);
@@ -1063,6 +1075,7 @@ impl RepoConfig {
             return enabled;
         };
 
+        let enabled = self.select_badges.is_enabled(id, enabled);
         self.lib_badges.is_enabled(id, enabled)
     }
 
@@ -1072,6 +1085,7 @@ impl RepoConfig {
             return enabled;
         };
 
+        let enabled = self.select_badges.is_enabled(id, enabled);
         self.readme_badges.is_enabled(id, enabled)
     }
 }
@@ -1147,10 +1161,18 @@ impl FromStr for Id {
         match (chars.next(), chars.as_str()) {
             (Some('-'), rest) if !rest.is_empty() => Ok(Id::Disabled(rest.to_owned())),
             (Some('+'), rest) if !rest.is_empty() => Ok(Id::Enabled(rest.to_owned())),
-            (_, "") => Err(anyhow!("expected id after `+` and `-`")),
+            (Some('-' | '+'), "") => Err(anyhow!("expected id after `+` and `-`")),
             _ => Err(anyhow!("expected `+` and `-` in id, but got `{s}`")),
         }
     }
+}
+
+/// The value of the `badges` key.
+enum Badges {
+    /// Badge definitions, the older spelling of `[[badge]]`.
+    Definitions(Vec<ConfigBadge>),
+    /// A selection of badges, applied before `lib_badges` and `readme_badges`.
+    Selection(IdSet),
 }
 
 /// Set of identifers.
@@ -1163,10 +1185,32 @@ pub(crate) struct IdSet {
 }
 
 impl IdSet {
-    /// Merge with another set.
+    /// Merge with another set, where the other set takes priority for any id
+    /// it mentions.
     pub(crate) fn merge_with(&mut self, other: Self) {
-        self.enabled.extend(other.enabled);
-        self.disabled.extend(other.disabled);
+        for id in other.enabled {
+            self.disabled.remove(&id);
+            self.enabled.insert(id);
+        }
+
+        for id in other.disabled {
+            self.enabled.remove(&id);
+            self.disabled.insert(id);
+        }
+    }
+
+    /// Forget anything said about the given id.
+    pub(crate) fn remove(&mut self, id: &str) {
+        self.enabled.remove(id);
+        self.disabled.remove(id);
+    }
+
+    /// Iterate over every id mentioned in the set.
+    pub(crate) fn ids(&self) -> impl Iterator<Item = &str> {
+        self.enabled
+            .iter()
+            .chain(&self.disabled)
+            .map(String::as_str)
     }
 
     /// Test if an id is enabled.
@@ -1188,9 +1232,11 @@ impl FromIterator<Id> for IdSet {
         for badge in iter {
             match badge {
                 Id::Enabled(badge) => {
+                    disabled.remove(&badge);
                     enabled.insert(badge);
                 }
                 Id::Disabled(badge) => {
+                    enabled.remove(&badge);
                     disabled.insert(badge);
                 }
             }
@@ -2267,43 +2313,22 @@ impl<'a> Cx<'a> {
             })
         });
 
-        let badges = self.in_array(table, "badges", None, |cx, value| {
-            cx.with_table(value, |cx, table| {
-                let id = cx.in_key(table, "id", Self::string);
-                let alt = cx.in_key(table, "alt", Self::string);
-                let src = cx.in_key(table, "src", Self::string);
-                let href = cx.in_key(table, "href", Self::string);
-                let height = cx.in_key(table, "height", Self::string);
-                let enabled = cx.in_key(table, "enabled", Self::boolean);
+        // NB: `[[badges]]` tables are the older spelling of `[[badge]]`, so
+        // `badges` is either badge definitions or a selection of badges.
+        let has_badge = table.contains_key("badge");
+        let badge: Result<Vec<_>, _> = self.in_array(table, "badge", None, Self::badge);
+        let badges = self.in_key(table, "badges", |cx, value| cx.badges(value, has_badge));
 
-                let (markdown, html) =
-                    if let (Ok(alt), Ok(Some(src)), Ok(Some(href)), Ok(Some(height))) =
-                        (alt, src, href, height)
-                    {
-                        let alt =
-                            FormatOptional(alt.as_ref(), |f, alt| write!(f, " alt=\"{alt}\""));
-
-                        let markdown = cx.compile_str(format!(
-                            "[<img{alt} src=\"{src}\" height=\"{height}\">]({href})"
-                        ));
-
-                        let html = cx.compile_str(format!(
-                            "<a href=\"{href}\"><img{alt} src=\"{src}\" height=\"{height}\"></a>"
-                        ));
-
-                        (Some(markdown), Some(html))
-                    } else {
-                        (None, None)
-                    };
-
-                Ok(ConfigBadge {
-                    id: id?,
-                    enabled: enabled?.unwrap_or(true),
-                    markdown: markdown.transpose()?,
-                    html: html.transpose()?,
-                })
-            })
-        });
+        let (badges, select_badges) = match (badge, badges) {
+            (Ok(mut badge), Ok(Some(Badges::Definitions(mut badges)))) => {
+                badge.append(&mut badges);
+                (Ok(badge), Ok(IdSet::default()))
+            }
+            (badge, Ok(Some(Badges::Selection(select)))) => (badge, Ok(select)),
+            (badge, Ok(None)) => (badge, Ok(IdSet::default())),
+            (badge, Err(error)) => (badge, Err(error)),
+            (Err(error), _) => (Err(error), Ok(IdSet::default())),
+        };
 
         let lib_badges = self.in_array(table, "lib_badges", None, Self::parse);
         let readme_badges = self.in_array(table, "readme_badges", None, Self::parse);
@@ -2375,6 +2400,7 @@ impl<'a> Cx<'a> {
             badges: badges?,
             cargo_toml: cargo_toml?,
             disabled: disabled?,
+            select_badges: select_badges?,
             lib_badges: lib_badges?,
             readme_badges: readme_badges?,
             variables: variables?.unwrap_or_default(),
@@ -2387,6 +2413,75 @@ impl<'a> Cx<'a> {
             deploy: deploy?.unwrap_or_default(),
             install: install?.unwrap_or_default(),
             table: raw,
+        })
+    }
+
+    /// Parse the `badges` key, which is either an array of badge definitions
+    /// (the older spelling of `[[badge]]`) or a selection of `+id` / `-id`
+    /// strings.
+    fn badges(&self, value: toml::Value, has_badge: bool) -> Result<Badges, ErrorMarker> {
+        let toml::Value::Array(array) = &value else {
+            return Err(self.capture(format_args!("expected array, got {}", value.type_str())));
+        };
+
+        let tables = array.iter().filter(|v| v.is_table()).count();
+
+        if tables == 0 {
+            return Ok(Badges::Selection(
+                self.array(value, Self::parse)?.into_iter().collect(),
+            ));
+        }
+
+        if tables != array.len() {
+            return Err(self.capture(
+                "expected either an array of badge tables or of `+id` / `-id` strings, but got a mix of both",
+            ));
+        }
+
+        if has_badge {
+            return Err(self.capture(
+                "badges are defined in both `[[badge]]` and `[[badges]]`, define them all in `[[badge]]`",
+            ));
+        }
+
+        Ok(Badges::Definitions(self.array(value, Self::badge)?))
+    }
+
+    /// Parse a single badge definition.
+    fn badge(&self, value: toml::Value) -> Result<ConfigBadge, ErrorMarker> {
+        self.with_table(value, |cx, table| {
+            let id = cx.in_key(table, "id", Self::string);
+            let alt = cx.in_key(table, "alt", Self::string);
+            let src = cx.in_key(table, "src", Self::string);
+            let href = cx.in_key(table, "href", Self::string);
+            let height = cx.in_key(table, "height", Self::string);
+            let enabled = cx.in_key(table, "enabled", Self::boolean);
+
+            let (markdown, html) =
+                if let (Ok(alt), Ok(Some(src)), Ok(Some(href)), Ok(Some(height))) =
+                    (alt, src, href, height)
+                {
+                    let alt = FormatOptional(alt.as_ref(), |f, alt| write!(f, " alt=\"{alt}\""));
+
+                    let markdown = cx.compile_str(format!(
+                        "[<img{alt} src=\"{src}\" height=\"{height}\">]({href})"
+                    ));
+
+                    let html = cx.compile_str(format!(
+                        "<a href=\"{href}\"><img{alt} src=\"{src}\" height=\"{height}\"></a>"
+                    ));
+
+                    (Some(markdown), Some(html))
+                } else {
+                    (None, None)
+                };
+
+            Ok(ConfigBadge {
+                id: id?,
+                enabled: enabled?.unwrap_or(true),
+                markdown: markdown.transpose()?,
+                html: html.transpose()?,
+            })
         })
     }
 
@@ -4341,5 +4436,233 @@ host = \"moore\"",
         let errors = validate("readme = \"missing.md\"");
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].contains("missing.md"), "{errors:?}");
+    }
+
+    /// Load the given configuration as a project's root `Kick.toml`, returning
+    /// it as a config along with any errors raised.
+    fn load_badges_config(
+        config: &str,
+        defaults: &toml::Table,
+        f: impl FnOnce(&super::Config<'_>),
+    ) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let templating = Templating::new().unwrap();
+
+        let paths = Paths {
+            root: dir.path(),
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+
+        let mut cx = Cx::new(paths, RelativePath::new(""), &templating);
+        cx.home = Some(dir.path().to_owned());
+
+        if let Ok((base, repos)) = load_base(&mut cx, toml::from_str(config).unwrap()) {
+            let config = super::Config {
+                base,
+                repos: repos.into_iter().map(|(path, (_, c))| (path, c)).collect(),
+                defaults,
+            };
+
+            f(&config);
+        }
+
+        cx.errors.borrow().iter().map(|e| e.to_string()).collect()
+    }
+
+    /// The ids of the lib and readme badges for the repo at `path`.
+    fn badge_ids(config: &super::Config<'_>, path: &str) -> (Vec<String>, Vec<String>) {
+        let path = RelativePath::new(path);
+        let ids = |b: &super::ConfigBadge| b.id.clone().unwrap_or_default();
+        let lib = config.lib_badges(path).map(ids).collect();
+        let readme = config.readme_badges(path).map(ids).collect();
+        (lib, readme)
+    }
+
+    const BADGE_DEFINITIONS: &str = r#"
+[[badge]]
+id = "a"
+
+[[badge]]
+id = "b"
+
+[[badge]]
+id = "c"
+enabled = false
+"#;
+
+    #[test]
+    fn badges_selection_applies_before_lib_and_readme_badges() {
+        let defaults = toml::Table::new();
+
+        let config = format!(
+            "badges = [\"-a\", \"+c\"]\nlib_badges = [\"+a\"]\nreadme_badges = [\"-c\"]\n{BADGE_DEFINITIONS}"
+        );
+
+        let mut out = None;
+        let errors = load_badges_config(&config, &defaults, |c| out = Some(badge_ids(c, "")));
+        assert_eq!(errors, Vec::<String>::new());
+        let (lib, readme) = out.unwrap();
+        assert_eq!(lib, ["a", "b", "c"]);
+        assert_eq!(readme, ["b"]);
+    }
+
+    #[test]
+    fn badges_selection_layers_with_repo() {
+        let defaults = toml::Table::new();
+
+        // The repo's `badges` overrides the base's `lib_badges` and
+        // `readme_badges`, and its own `lib_badges` overrides its `badges`.
+        let config = format!(
+            "lib_badges = [\"-a\"]\nreadme_badges = [\"+c\"]\n{BADGE_DEFINITIONS}\n[repo.\"sub\"]\nbadges = [\"+a\", \"-c\"]\nlib_badges = [\"-b\"]\n"
+        );
+
+        let mut out = None;
+        let errors = load_badges_config(&config, &defaults, |c| {
+            out = Some((badge_ids(c, ""), badge_ids(c, "sub")));
+        });
+        assert_eq!(errors, Vec::<String>::new());
+        let ((lib, readme), (sub_lib, sub_readme)) = out.unwrap();
+        assert_eq!(lib, ["b"]);
+        assert_eq!(readme, ["a", "b", "c"]);
+        assert_eq!(sub_lib, ["a"]);
+        assert_eq!(sub_readme, ["a", "b"]);
+    }
+
+    #[test]
+    fn badges_selection_merges_like_layers() {
+        use super::{ConfigBadge, IdSet, RepoConfig};
+
+        let set = |ids: &[&str]| -> IdSet { ids.iter().map(|id| id.parse().unwrap()).collect() };
+
+        let badge = |id: &str, enabled| ConfigBadge {
+            id: Some(id.to_owned()),
+            enabled,
+            markdown: None,
+            html: None,
+        };
+
+        let wants = |c: &RepoConfig, id: &str, enabled| {
+            let b = badge(id, enabled);
+            (
+                c.wants_lib_badge(&b, enabled),
+                c.wants_readme_badge(&b, enabled),
+            )
+        };
+
+        // A later layer's `badges` overrides an earlier `lib_badges`.
+        let mut under = RepoConfig {
+            lib_badges: set(&["-a"]),
+            readme_badges: set(&["+c"]),
+            ..RepoConfig::default()
+        };
+
+        under.merge_with(RepoConfig {
+            select_badges: set(&["+a", "-c"]),
+            ..RepoConfig::default()
+        });
+
+        assert_eq!(wants(&under, "a", true), (true, true));
+        assert_eq!(wants(&under, "c", false), (false, false));
+
+        // A later layer's `lib_badges` overrides an earlier `badges`, in
+        // both directions, leaving the readme alone.
+        let mut under = RepoConfig {
+            select_badges: set(&["-a", "+c"]),
+            ..RepoConfig::default()
+        };
+
+        under.merge_with(RepoConfig {
+            lib_badges: set(&["+a", "-c"]),
+            ..RepoConfig::default()
+        });
+
+        assert_eq!(wants(&under, "a", true), (true, false));
+        assert_eq!(wants(&under, "c", false), (false, true));
+
+        // A later layer's `badges` overrides an earlier `badges`.
+        let mut under = RepoConfig {
+            select_badges: set(&["-a", "+c"]),
+            ..RepoConfig::default()
+        };
+
+        under.merge_with(RepoConfig {
+            select_badges: set(&["+a", "-c"]),
+            ..RepoConfig::default()
+        });
+
+        assert_eq!(wants(&under, "a", true), (true, true));
+        assert_eq!(wants(&under, "a", false), (true, true));
+        assert_eq!(wants(&under, "c", true), (false, false));
+        assert_eq!(wants(&under, "c", false), (false, false));
+    }
+
+    #[test]
+    fn id_set_later_entries_win() {
+        use super::IdSet;
+
+        let set: IdSet = ["-a", "+a", "+b", "-b"]
+            .iter()
+            .map(|id| id.parse().unwrap())
+            .collect();
+
+        assert!(set.is_enabled("a", false));
+        assert!(!set.is_enabled("b", true));
+
+        let mut under: IdSet = ["-a", "+b"].iter().map(|id| id.parse().unwrap()).collect();
+        under.merge_with(["+a", "-b"].iter().map(|id| id.parse().unwrap()).collect());
+
+        for enabled in [true, false] {
+            assert!(under.is_enabled("a", enabled));
+            assert!(!under.is_enabled("b", enabled));
+        }
+    }
+
+    #[test]
+    fn badges_tables_are_still_definitions() {
+        let defaults = toml::Table::new();
+
+        let config = "lib_badges = [\"+c\"]\n[[badges]]\nid = \"a\"\n[[badges]]\nid = \"c\"\nenabled = false\n";
+
+        let mut out = None;
+        let errors = load_badges_config(config, &defaults, |c| out = Some(badge_ids(c, "")));
+        assert_eq!(errors, Vec::<String>::new());
+        let (lib, readme) = out.unwrap();
+        assert_eq!(lib, ["a", "c"]);
+        assert_eq!(readme, ["a"]);
+    }
+
+    #[test]
+    fn badge_and_badges_tables_together_is_an_error() {
+        let defaults = toml::Table::new();
+
+        let config = "[[badge]]\nid = \"a\"\n[[badges]]\nid = \"b\"\n";
+        let errors = load_badges_config(config, &defaults, |_| {});
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("badges are defined in both `[[badge]]` and `[[badges]]`"),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn badges_mixing_tables_and_ids_is_an_error() {
+        let defaults = toml::Table::new();
+
+        let config = "badges = [\"+a\", { id = \"b\" }]\n";
+        let errors = load_badges_config(config, &defaults, |_| {});
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("got a mix of both"), "{errors:?}");
+
+        let config = "badges = [\"a\"]\n";
+        let errors = load_badges_config(config, &defaults, |_| {});
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("expected `+` and `-` in id"),
+            "{errors:?}"
+        );
     }
 }

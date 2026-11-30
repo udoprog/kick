@@ -87,12 +87,20 @@ url = "https://github.com/udoprog/aiocp"
 
 <br>
 
-### `lib_badges` and `readme_badges`
+### `badges`, `lib_badges` and `readme_badges`
 
-Defines set of badges to use, either for the `lib` or `readme` file.
+Defines set of badges to use: `badges` for both the `lib` and `readme` file,
+`lib_badges` only for the `lib` file and `readme_badges` only for the `readme`
+file.
 
 Badges are either included by prefixing them with a `+`, or excluded by
 prefixing them with a `-`. This overrides their default option (see above).
+
+`badges` is applied first, so `lib_badges` and `readme_badges` take priority
+over it. Each configuration layer (the global configuration, then the project
+`Kick.toml`, then a repo's settings) is applied in turn over the one before it,
+so a repo can include a badge with `badges` which the global configuration
+excluded with `lib_badges`.
 
 The identifier used is the one specified in the [badges](./badges.md)
 configuration.
@@ -103,8 +111,8 @@ configuration.
 
 ```toml
 [repo."repos/OxidizeBot"]
-lib_badges = ["-docs.rs", "-crates.io", "+discord"]
-readme_badges = ["-docs.rs", "-crates.io", "+discord"]
+badges = ["-docs.rs", "-crates.io", "+discord"]
+readme_badges = ["+docs.rs"]
 ```
 
 <br>
