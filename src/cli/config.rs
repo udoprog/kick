@@ -1,10 +1,14 @@
 //! The `kick config` command, which manages the projects registered in the
-//! global configuration, that is the global `Kick.toml` and the files under
-//! `user.d/` next to it.
+//! global configuration: the global `Kick.toml` and the files under `user.d/`
+//! next to it, and those of each configuration repo under `repos.d/`.
 //!
-//! When the directory holding the global configuration is a git checkout,
-//! every file changed by this command is committed, and `kick config sync`
-//! synchronizes the checkout with its upstream.
+//! `--id <name>` scopes the command to one configuration repo, or to the
+//! top-level configuration with `--id .`. Without it projects are looked up
+//! in every location, and added to the default one (see
+//! [`Global::default_location`]).
+//!
+//! When a location is a git checkout, every file changed by this command is
+//! committed, and `kick config sync` synchronizes it with its upstream.
 
 use std::ffi::OsString;
 use std::fs;
@@ -15,19 +19,25 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
 use crate::config;
-use crate::global::{self, Global, Project, Projects, USER_D};
+use crate::global::{self, Global, Location, Project, Projects, REPOS_D, USER_D};
 use crate::system::Git;
 use crate::tilde::Tilde;
 
 #[derive(Debug, Parser)]
 pub(crate) struct Opts {
+    /// The configuration repo under `repos.d/` to act on, or `.` for the
+    /// top-level global configuration. Defaults to every location, and to
+    /// the default one when adding a project.
+    #[arg(long, global = true, value_name = "NAME")]
+    id: Option<String>,
     #[command(subcommand)]
     action: Action,
 }
 
 #[derive(Debug, Subcommand)]
 enum Action {
-    /// List the projects registered in every global configuration file.
+    /// List the projects registered in every global configuration file, or
+    /// in those of the repo given with `--id`.
     List,
     /// Register a project directory in the global configuration.
     ///
@@ -43,9 +53,10 @@ enum Action {
         /// of the git checkout.
         #[arg(long)]
         url: Option<String>,
-        /// The global configuration file to register the project in, the
-        /// global `Kick.toml` or a `*.toml` file under `user.d/` next to it.
-        /// Defaults to the global `Kick.toml`.
+        /// The global configuration file to register the project in, a
+        /// `Kick.toml` or a `*.toml` file under the `user.d/` next to it.
+        /// Defaults to the `Kick.toml` of the repo given with `--id`, or of the
+        /// default one.
         #[arg(long, value_name = "PATH")]
         config: Option<PathBuf>,
     },
@@ -91,7 +102,9 @@ enum Action {
     },
     /// Synchronize the global configuration directory with its upstream.
     ///
-    /// The directory must be a git checkout without uncommitted changes, on a
+    /// Without `--id`, the top-level directory if it is a git checkout and
+    /// every repo under `repos.d/` which is a git checkout of its own are
+    /// synchronized. A directory must be a git checkout without uncommitted changes, on a
     /// branch which tracks an upstream branch. After fetching it, a branch
     /// which is behind is fast-forwarded, one which is ahead is pushed, and
     /// one which has diverged has its local commits rebased onto the upstream
@@ -116,21 +129,27 @@ pub(crate) struct Cx<'a> {
 pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
     let global = Global::new(cx.config, cx.home, false);
 
+    let scope = match &opts.id {
+        Some(id) => Some(global.location(id)?),
+        None => None,
+    };
+
+    let files = match scope {
+        Some(location) => location.files(),
+        None => global.files().collect(),
+    };
+
     match &opts.action {
         Action::List => {
             let mut list = Vec::new();
 
-            for path in global.files() {
+            for &path in &files {
                 let projects = Projects::open(path, cx.home)?;
                 list.extend(projects.list().into_iter().map(|p| (path, p)));
             }
 
             if list.is_empty() {
-                println!(
-                    "No projects registered in {} or {}",
-                    cx.config.tilde(),
-                    global.dir().join(USER_D).tilde()
-                );
+                println!("No projects registered in {}", searched(&global, scope));
                 println!("Register one with `kick config add <path>`");
                 return Ok(());
             }
@@ -157,6 +176,10 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
                     None => println!("  url: none, kick ignores projects without a url"),
                 }
 
+                if let Some(repo) = global.location_of(file).and_then(|l| l.repo()) {
+                    println!("  repo: {}", repo.name);
+                }
+
                 if file != cx.config {
                     println!("  config: {}", global::display(cx.home, file));
                 }
@@ -174,8 +197,11 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
             };
 
             let file = match config {
-                Some(config) => config_file(cx, &global, config)?,
-                None => cx.config.to_owned(),
+                Some(config) => config_file(cx, &global, scope, config)?,
+                None => match scope {
+                    Some(location) => location.kick_toml().to_owned(),
+                    None => global.default_location()?.kick_toml().to_owned(),
+                },
             };
 
             for path in global.files().filter(|path| *path != file) {
@@ -200,8 +226,15 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
         }
         Action::Remove { path, config } => {
             let dir = resolve_arg(cx, path);
-            let (mut projects, project) =
-                declaring(cx, &global, config.as_deref(), Some(path), &dir)?;
+            let (mut projects, project) = declaring(
+                cx,
+                &global,
+                scope,
+                &files,
+                config.as_deref(),
+                Some(path),
+                &dir,
+            )?;
             let removed = projects.remove(&project.key, &dir)?;
             projects.save()?;
             commit(
@@ -219,8 +252,15 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
             let old_dir = resolve_arg(cx, old);
             let new_dir = resolve_arg(cx, &new.to_string_lossy());
 
-            let (mut projects, project) =
-                declaring(cx, &global, config.as_deref(), Some(old), &old_dir)?;
+            let (mut projects, project) = declaring(
+                cx,
+                &global,
+                scope,
+                &files,
+                config.as_deref(),
+                Some(old),
+                &old_dir,
+            )?;
 
             for path in global.files() {
                 if let Some(existing) = Projects::open(path, cx.home)?.find(None, &new_dir) {
@@ -252,52 +292,86 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
                 None => (None, checkout_root(cx.current_dir)),
             };
 
-            let (projects, project) = declaring(cx, &global, config.as_deref(), raw, &dir)?;
+            let (projects, project) =
+                declaring(cx, &global, scope, &files, config.as_deref(), raw, &dir)?;
             edit(cx, &global, projects, project)?;
         }
         Action::Sync => {
-            sync(cx, &global)?;
+            sync_locations(cx, &global, scope)?;
         }
     }
 
     Ok(())
 }
 
+/// Describe the locations searched for projects: the one in `scope`, or every
+/// location.
+fn searched(global: &Global, scope: Option<Location<'_>>) -> String {
+    match scope {
+        Some(location) => location.describe(),
+        None => global
+            .locations()
+            .map(|l| l.describe())
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
+}
+
 /// Resolve the `--config` argument `config` to the global configuration file
-/// it names, which must be one kick loads.
-fn config_file(cx: &Cx<'_>, global: &Global, config: &Path) -> Result<PathBuf> {
+/// it names, which must be one kick loads, and one of the location in `scope`
+/// if given.
+fn config_file(
+    cx: &Cx<'_>,
+    global: &Global,
+    scope: Option<Location<'_>>,
+    config: &Path,
+) -> Result<PathBuf> {
     let path = resolve_arg(cx, &config.to_string_lossy());
 
     if !global.loads(&path) {
         bail!(
-            "{} is not a global configuration file, use {} or a `*.toml` file under {}",
+            "{} is not a global configuration file, use {}, a `*.toml` file under {}, or the same files of a repo under {}",
             path.tilde(),
             cx.config.tilde(),
-            global.dir().join(USER_D).tilde()
+            global.dir().join(USER_D).tilde(),
+            global.dir().join(REPOS_D).tilde()
+        );
+    }
+
+    if let Some(location) = scope
+        && !location.owns(&path)
+    {
+        bail!(
+            "{} is not a configuration file of {}, given with --id",
+            path.tilde(),
+            location.describe()
         );
     }
 
     Ok(path)
 }
 
-/// Open the global configuration file which declares the project registered
-/// under the key `raw` or at `dir`, or the file `config` if it is given.
+/// Open the global configuration file among `files` which declares the
+/// project registered under the key `raw` or at `dir`, or the file `config`
+/// if it is given.
 fn declaring(
     cx: &Cx<'_>,
     global: &Global,
+    scope: Option<Location<'_>>,
+    files: &[&Path],
     config: Option<&Path>,
     raw: Option<&str>,
     dir: &Path,
 ) -> Result<(Projects, Project)> {
     if let Some(config) = config {
-        let projects = Projects::open(&config_file(cx, global, config)?, cx.home)?;
+        let projects = Projects::open(&config_file(cx, global, scope, config)?, cx.home)?;
         let project = projects.get(raw, dir)?;
         return Ok((projects, project));
     }
 
     let mut found = Vec::new();
 
-    for path in global.files() {
+    for &path in files {
         let projects = Projects::open(path, cx.home)?;
 
         if let Some(project) = projects.find(raw, dir) {
@@ -312,7 +386,7 @@ fn declaring(
             .collect::<Vec<_>>();
 
         bail!(
-            "{} is registered in more than one global configuration file ({}), pick one with --config",
+            "{} is registered in more than one global configuration file ({}), pick one with --id or --config",
             dir.tilde(),
             files.join(", ")
         );
@@ -321,10 +395,9 @@ fn declaring(
     match found.pop() {
         Some(found) => Ok(found),
         None => bail!(
-            "No project registered at {} in {} or {}, register it with `kick config add`",
+            "No project registered at {} in {}, register it with `kick config add`",
             dir.tilde(),
-            cx.config.tilde(),
-            global.dir().join(USER_D).tilde()
+            searched(global, scope)
         ),
     }
 }
@@ -420,11 +493,68 @@ fn commit(cx: &Cx<'_>, file: &Path, command: &str) -> Result<()> {
     }
 }
 
-/// Synchronize the git checkout holding the global configuration with its
-/// upstream branch.
-fn sync(cx: &Cx<'_>, global: &Global) -> Result<()> {
-    let dir = global.dir();
+/// Synchronize the location in `scope`, or else every location which is a
+/// git checkout, with its upstream branch.
+///
+/// A repo under `repos.d/` is only synchronized on its own if it is a
+/// checkout of its own, otherwise it is part of the top-level checkout.
+fn sync_locations(cx: &Cx<'_>, global: &Global, scope: Option<Location<'_>>) -> Result<()> {
+    if let Some(location) = scope {
+        return sync(cx, location.dir());
+    }
 
+    if global.repos.is_empty() {
+        return sync(cx, global.dir());
+    }
+
+    let git = cx
+        .git
+        .context("Git is not available, it is needed to sync the global configuration")?;
+
+    let mut dirs = Vec::new();
+
+    for location in global.locations() {
+        let dir = location.dir();
+
+        let checkout = match location.repo() {
+            Some(..) => dir.join(".git").exists(),
+            None => dir.is_dir() && git.is_work_tree(dir)?,
+        };
+
+        if checkout {
+            dirs.push(dir);
+        }
+    }
+
+    if dirs.is_empty() {
+        bail!(
+            "None of {} is a git checkout, make one to sync it",
+            searched(global, None)
+        );
+    }
+
+    let mut failed = 0usize;
+
+    for dir in &dirs {
+        if let Err(error) = sync(cx, dir) {
+            tracing::error!("{error:#}");
+            failed = failed.saturating_add(1);
+        }
+    }
+
+    if failed > 0 {
+        bail!(
+            "Failed to sync {failed} of {} configuration checkouts",
+            dirs.len()
+        );
+    }
+
+    Ok(())
+}
+
+/// Synchronize the git checkout `dir` holding global configuration with its
+/// upstream branch.
+fn sync(cx: &Cx<'_>, dir: &Path) -> Result<()> {
     let git = cx
         .git
         .context("Git is not available, it is needed to sync the global configuration")?;
@@ -675,11 +805,52 @@ mod tests {
                 git,
             };
 
-            entry(&cx, &Opts { action })
+            entry(&cx, &Opts { id: None, action })
         }
 
         fn mv(&self, old: &str, new: &str) -> anyhow::Result<()> {
             self.run(None, mv(old, new))
+        }
+
+        fn run_id(&self, git: Option<&Git>, id: &str, action: Action) -> anyhow::Result<()> {
+            let cx = Cx {
+                config: &self.config,
+                home: &self.home,
+                current_dir: &self.home,
+                git,
+            };
+
+            entry(
+                &cx,
+                &Opts {
+                    id: Some(id.to_owned()),
+                    action,
+                },
+            )
+        }
+
+        /// Create the configuration repo `name` under `repos.d/` with the
+        /// given `Kick.toml`, returning its path.
+        fn repo(&self, name: &str, kick: &str) -> PathBuf {
+            let path = self.dir().join("repos.d").join(name).join("Kick.toml");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, kick).unwrap();
+            path
+        }
+    }
+
+    fn add(path: &str) -> Action {
+        Action::Add {
+            path: Some(PathBuf::from(path)),
+            url: Some(format!("https://example.com/{path}")),
+            config: None,
+        }
+    }
+
+    fn remove(path: &str) -> Action {
+        Action::Remove {
+            path: path.to_owned(),
+            config: None,
         }
     }
 
@@ -1043,5 +1214,174 @@ mod tests {
 
         assert_eq!(read(&f.config), kick);
         assert_eq!(read(&f.user_d("work.toml")), user);
+    }
+
+    #[test]
+    fn adds_to_scoped_and_default_repo() {
+        let f = Fixture::new();
+        let work = f.repo("work", "");
+        let private = f.repo("private", "");
+
+        // Several repos and no top-level Kick.toml: no default.
+        let error = format!("{:#}", f.run(None, add("~/a")).unwrap_err());
+        assert!(error.contains("--id"), "{error}");
+        assert!(!f.config.exists());
+
+        f.run_id(None, "work", add("~/a")).unwrap();
+        assert!(read(&work).contains("[repo.\"~/a\"]"));
+
+        // A duplicate in any location is refused.
+        let error = f.run_id(None, "private", add("~/a")).unwrap_err();
+        assert!(error.to_string().contains("already registered"), "{error}");
+
+        fs::write(f.dir().join("repos.toml"), "default = \"private\"\n").unwrap();
+        f.run(None, add("~/b")).unwrap();
+        assert!(read(&private).contains("[repo.\"~/b\"]"));
+
+        // The top-level configuration.
+        f.run_id(None, ".", add("~/c")).unwrap();
+        assert!(read(&f.config).contains("[repo.\"~/c\"]"));
+
+        let error = format!("{:#}", f.run_id(None, "missing", add("~/d")).unwrap_err());
+        assert!(
+            error.contains("No configuration repo named `missing`"),
+            "{error}"
+        );
+        assert!(error.contains("., private, work"), "{error}");
+
+        // A --config outside of the --id location.
+        let error = f
+            .run_id(
+                None,
+                "work",
+                Action::Add {
+                    path: Some(PathBuf::from("~/e")),
+                    url: Some("https://example.com/e".into()),
+                    config: Some(private.clone()),
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("given with --id"), "{error}");
+
+        // A file under the repo's own user.d/.
+        let user_d = work.parent().unwrap().join("user.d/extra.toml");
+        f.run_id(
+            None,
+            "work",
+            Action::Add {
+                path: Some(PathBuf::from("~/e")),
+                url: Some("https://example.com/e".into()),
+                config: Some(user_d.clone()),
+            },
+        )
+        .unwrap();
+        assert!(read(&user_d).contains("[repo.\"~/e\"]"));
+    }
+
+    #[test]
+    fn finds_declaring_repo() {
+        let f = Fixture::new();
+        let a = "[repo.\"~/a\"]\nurl = \"https://example.com/a\"\n";
+        fs::write(&f.config, a).unwrap();
+        let work = f.repo("work", a);
+        let private = f.repo(
+            "private",
+            "[repo.\"~/b\"]\nurl = \"https://example.com/b\"\n",
+        );
+
+        // Declared in the top-level and a repo.
+        let error = f.run(None, remove("~/a")).unwrap_err();
+        assert!(error.to_string().contains("--id"), "{error}");
+
+        f.run_id(None, "work", remove("~/a")).unwrap();
+        assert_eq!(read(&work), "");
+        assert_eq!(read(&f.config), a);
+
+        // Found in a repo without --id.
+        f.mv("~/b", "~/moved/b").unwrap();
+        assert!(read(&private).contains("~/moved/b"));
+
+        // Not in the scoped repo.
+        let error = f.run_id(None, "work", mv("~/moved/b", "~/c")).unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("No project registered"), "{error}");
+        assert!(error.contains("repo `work`"), "{error}");
+        assert!(!error.contains("private"), "{error}");
+    }
+
+    #[test]
+    fn commits_to_repo_checkout() {
+        let f = Fixture::new();
+        let g = Git::new("git".into());
+        let work = f.repo("work", "");
+        let repo = work.parent().unwrap();
+
+        git(repo, &["init", "-q"]);
+        configure(repo);
+        commit_all(repo, "initial");
+
+        f.run_id(Some(&g), "work", add("~/a")).unwrap();
+
+        assert_eq!(
+            output(repo, &["log", "-1", "--format=%s"]),
+            "kick config add ~/a"
+        );
+        assert_eq!(output(repo, &["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn syncs_every_checkout() {
+        let s = Synced::new();
+        let base = s.f._dir.path();
+
+        // A repo with its own checkout, cloned from its own remote.
+        let remote = base.join("work.git");
+        let other = base.join("work-other");
+        git(base, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+        git(
+            base,
+            &[
+                "clone",
+                "-q",
+                remote.to_str().unwrap(),
+                other.to_str().unwrap(),
+            ],
+        );
+        configure(&other);
+        fs::write(other.join("Kick.toml"), "").unwrap();
+        commit_all(&other, "initial");
+        git(&other, &["push", "-q", "origin", "HEAD:main"]);
+
+        let repo = s.f.dir().join("repos.d/work");
+        git(
+            base,
+            &[
+                "clone",
+                "-q",
+                remote.to_str().unwrap(),
+                repo.to_str().unwrap(),
+            ],
+        );
+        configure(&repo);
+        fs::write(s.f.dir().join(".gitignore"), "repos.d/\n").unwrap();
+        s.commit_local(".gitignore", "repos.d/\n");
+
+        fs::write(other.join("Kick.toml"), "# other\n").unwrap();
+        commit_all(&other, "other");
+        git(&other, &["push", "-q", "origin", "HEAD:main"]);
+
+        // Only the scoped repo.
+        s.f.run_id(Some(&s.git), "work", Action::Sync).unwrap();
+        assert_eq!(read(&repo.join("Kick.toml")), "# other\n");
+        assert_ne!(s.remote_head(), s.head(s.f.dir()));
+
+        // Every checkout.
+        fs::write(other.join("Kick.toml"), "# again\n").unwrap();
+        commit_all(&other, "again");
+        git(&other, &["push", "-q", "origin", "HEAD:main"]);
+
+        s.sync().unwrap();
+        assert_eq!(read(&repo.join("Kick.toml")), "# again\n");
+        assert_eq!(s.remote_head(), s.head(s.f.dir()));
     }
 }

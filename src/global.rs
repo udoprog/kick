@@ -244,6 +244,189 @@ impl Global {
     }
 }
 
+/// The machine-local file next to the global `Kick.toml` holding settings for
+/// the configuration repos, such as which one is the default.
+pub(crate) const REPOS_TOML: &str = "repos.toml";
+
+/// The key in `repos.toml` naming the default configuration repo.
+const DEFAULT: &str = "default";
+
+/// The id naming the top-level global configuration, as opposed to a repo
+/// under `repos.d/`. Hidden directories are never repos, so it can't clash.
+pub(crate) const TOP_LEVEL_ID: &str = ".";
+
+/// A place global configuration is stored in: the top-level configuration
+/// directory, or a configuration repo under `repos.d/`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Location<'a> {
+    global: &'a Global,
+    repo: Option<&'a ConfigRepo>,
+}
+
+impl<'a> Location<'a> {
+    /// The id of the location, as given to `--id`.
+    pub(crate) fn id(&self) -> &'a str {
+        match self.repo {
+            Some(repo) => &repo.name,
+            None => TOP_LEVEL_ID,
+        }
+    }
+
+    /// The configuration repo of the location, if it is one.
+    pub(crate) fn repo(&self) -> Option<&'a ConfigRepo> {
+        self.repo
+    }
+
+    /// The `Kick.toml` of the location.
+    pub(crate) fn kick_toml(&self) -> &'a Path {
+        match self.repo {
+            Some(repo) => &repo.path,
+            None => &self.global.path,
+        }
+    }
+
+    /// The directory of the location.
+    pub(crate) fn dir(&self) -> &'a Path {
+        config_dir(self.kick_toml(), &self.global.home)
+    }
+
+    /// The configuration files of the location in load order.
+    pub(crate) fn files(&self) -> Vec<&'a Path> {
+        match self.repo {
+            Some(repo) => repo.files().collect(),
+            None => [self.global.path.as_path()]
+                .into_iter()
+                .chain(self.global.user_d.iter().map(PathBuf::as_path))
+                .collect(),
+        }
+    }
+
+    /// Test if `path` is, or would be, a configuration file of this location:
+    /// its `Kick.toml` or a `*.toml` file under its `user.d/`.
+    pub(crate) fn owns(&self, path: &Path) -> bool {
+        let path = normalize(path);
+        path == normalize(self.kick_toml()) || in_user_d(&normalize(self.dir()), &path)
+    }
+
+    /// Describe the location for messages.
+    pub(crate) fn describe(&self) -> String {
+        let home = &self.global.home;
+
+        match self.repo {
+            Some(repo) => format!("repo `{}` ({})", repo.name, display(home, self.dir())),
+            None => format!(
+                "{} and {}",
+                display(home, &self.global.path),
+                display(home, &self.dir().join(USER_D))
+            ),
+        }
+    }
+}
+
+impl Global {
+    /// Every location of the global configuration in load order, starting
+    /// with the top-level one.
+    pub(crate) fn locations(&self) -> impl Iterator<Item = Location<'_>> {
+        [None]
+            .into_iter()
+            .chain(self.repos.iter().map(Some))
+            .map(|repo| Location { global: self, repo })
+    }
+
+    /// The location named by `id`: [`TOP_LEVEL_ID`] or the name of a repo
+    /// under `repos.d/`.
+    pub(crate) fn location(&self, id: &str) -> Result<Location<'_>> {
+        if let Some(location) = self.locations().find(|l| l.id() == id) {
+            return Ok(location);
+        }
+
+        let ids = self.locations().map(|l| l.id()).collect::<Vec<_>>();
+
+        bail!(
+            "No configuration repo named `{id}` in {}, the ones there are: {}",
+            display(&self.home, &self.dir().join(REPOS_D)),
+            ids.join(", ")
+        );
+    }
+
+    /// The location of the configuration file at `path`, if any.
+    pub(crate) fn location_of(&self, path: &Path) -> Option<Location<'_>> {
+        // Repos are checked first, since `repos.d/` is under the top-level
+        // directory.
+        let mut locations = self.locations().collect::<Vec<_>>();
+        locations.reverse();
+        locations.into_iter().find(|l| l.owns(path))
+    }
+
+    /// The path of the machine-local `repos.toml`.
+    pub(crate) fn repos_toml(&self) -> PathBuf {
+        self.dir().join(REPOS_TOML)
+    }
+
+    /// The id of the default location set in `repos.toml`, if any.
+    fn configured_default(&self) -> Result<Option<String>> {
+        let path = self.repos_toml();
+
+        let string = match fs::read_to_string(&path) {
+            Ok(string) => string,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("Reading {}", path.tilde())),
+        };
+
+        let table = toml::from_str::<toml::Table>(&string)
+            .with_context(|| format!("Parsing {}", path.tilde()))?;
+
+        match table.get(DEFAULT) {
+            None => Ok(None),
+            Some(toml::Value::String(name)) => Ok(Some(name.clone())),
+            Some(_) => bail!("{}: `{DEFAULT}` must be a string", path.tilde()),
+        }
+    }
+
+    /// The location configuration is written to by default.
+    ///
+    /// This is the one named by `default` in `repos.toml`, else the top-level
+    /// configuration if its `Kick.toml` exists or there are no repos, else the
+    /// repo named `default`, else the only repo.
+    pub(crate) fn default_location(&self) -> Result<Location<'_>> {
+        if let Some(id) = self.configured_default()? {
+            return self.location(&id).with_context(|| {
+                format!(
+                    "`{DEFAULT}` in {} names a missing configuration repo",
+                    self.repos_toml().tilde()
+                )
+            });
+        }
+
+        if self.path.is_file() || self.repos.is_empty() {
+            return self.location(TOP_LEVEL_ID);
+        }
+
+        if let Ok(location) = self.location(DEFAULT) {
+            return Ok(location);
+        }
+
+        if let [repo] = self.repos.as_slice() {
+            return Ok(Location {
+                global: self,
+                repo: Some(repo),
+            });
+        }
+
+        let names = self
+            .repos
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>();
+
+        bail!(
+            "No default configuration repo among {}, pick one with --id or set `{DEFAULT} = \"<name>\"` in {}",
+            names.join(", "),
+            self.repos_toml().tilde()
+        );
+    }
+}
+
 /// The name of the configuration file of a configuration repo.
 const KICK_TOML: &str = "Kick.toml";
 
@@ -1283,6 +1466,87 @@ mod tests {
         let d = &repos[5];
         assert_eq!(d.path, repos_d.join("d/Kick.toml"));
         assert_eq!(d.user_d, [repos_d.join("d/user.d/x.toml")]);
+    }
+
+    #[test]
+    fn picks_default_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let kick = dir.path().join("kick");
+        let config = kick.join("Kick.toml");
+
+        let write = |path: &str, contents: &str| {
+            let path = kick.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        };
+
+        let default = || {
+            Global::new(&config, &home, false)
+                .default_location()
+                .map(|l| l.id().to_owned())
+                .map_err(|e| format!("{e:#}"))
+        };
+
+        // Nothing at all: the top-level configuration, which is created.
+        assert_eq!(default().unwrap(), ".");
+
+        // The only repo.
+        write("repos.d/work/Kick.toml", "");
+        assert_eq!(default().unwrap(), "work");
+
+        // Several, without one named `default`.
+        write("repos.d/private/Kick.toml", "");
+        let error = default().unwrap_err();
+        assert!(error.contains("private, work"), "{error}");
+        assert!(error.contains("--id"), "{error}");
+
+        write("repos.d/default/Kick.toml", "");
+        assert_eq!(default().unwrap(), "default");
+
+        // The top-level Kick.toml exists.
+        write("Kick.toml", "");
+        assert_eq!(default().unwrap(), ".");
+
+        // Set in repos.toml.
+        write("repos.toml", "default = \"private\"\n");
+        assert_eq!(default().unwrap(), "private");
+
+        write("repos.toml", "default = \".\"\n");
+        assert_eq!(default().unwrap(), ".");
+
+        write("repos.toml", "default = \"missing\"\n");
+        let error = default().unwrap_err();
+        assert!(
+            error.contains("names a missing configuration repo"),
+            "{error}"
+        );
+
+        write("repos.toml", "default = 1\n");
+        let error = default().unwrap_err();
+        assert!(error.contains("must be a string"), "{error}");
+
+        write("repos.toml", "");
+        assert_eq!(default().unwrap(), ".");
+    }
+
+    #[test]
+    fn finds_location_of_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let kick = dir.path().join("kick");
+        let repo = kick.join("repos.d/work/Kick.toml");
+        fs::create_dir_all(repo.parent().unwrap()).unwrap();
+        fs::write(&repo, "").unwrap();
+
+        let global = Global::new(&kick.join("Kick.toml"), dir.path(), false);
+        let id = |path: &str| global.location_of(&kick.join(path)).map(|l| l.id());
+
+        assert_eq!(id("Kick.toml"), Some("."));
+        assert_eq!(id("user.d/a/b.toml"), Some("."));
+        assert_eq!(id("repos.d/work/Kick.toml"), Some("work"));
+        assert_eq!(id("repos.d/work/user.d/x.toml"), Some("work"));
+        assert_eq!(id("repos.d/work/other.toml"), None);
+        assert_eq!(id("other.toml"), None);
     }
 
     #[test]

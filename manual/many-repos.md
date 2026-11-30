@@ -73,6 +73,30 @@ kick config edit ~/src/beta               # edit its settings in $VISUAL or $EDI
 kick config remove ~/src/beta
 ```
 
+If you split your global configuration over several repositories under
+`repos.d/<name>/` next to the global `Kick.toml`, `--id <name>` picks the one a
+command acts on, and `--id .` picks the top-level configuration (the global
+`Kick.toml` and its `user.d/`):
+
+```sh
+kick config --id work add ~/src/gamma --url https://github.com/example/gamma
+kick config --id work list
+```
+
+Without `--id`, `list` shows the projects of every location, naming the repo
+each comes from, and `remove`, `move` and `edit` find the file declaring the
+project wherever it is, asking for `--id` if more than one does. `add` writes
+to the default location, which is, in order:
+
+1. the repo named by `default = "<name>"` (or `"."`) in the machine-local
+   `repos.toml` next to the global `Kick.toml`;
+2. the top-level configuration, if its `Kick.toml` exists or there are no
+   repos;
+3. the repo named `default`;
+4. the only repo, if there is exactly one.
+
+Otherwise `add` asks you to pick one with `--id`.
+
 If your global configuration directory (`~/.config/kick` on Linux) is a git
 checkout, say to share it between machines, each of these commits the file it
 changed, with a message naming the command such as `kick config add
@@ -84,6 +108,10 @@ onto the upstream before pushing, aborting the rebase if it conflicts:
 ```sh
 kick config sync
 ```
+
+With repos under `repos.d/`, `kick config sync` synchronizes the top-level
+directory if it is a git checkout and each repo which is a checkout of its own;
+`--id <name>` synchronizes just one.
 
 On a new machine, `kick init` sets the directory up from such a repository by
 cloning it into place:
