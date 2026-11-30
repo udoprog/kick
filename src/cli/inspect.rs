@@ -1832,14 +1832,7 @@ mod tests {
         )
         .unwrap();
 
-        let global = Global {
-            path: global_path,
-            home,
-            provides_repos: false,
-            user_d: Vec::new(),
-            repos: Vec::new(),
-            repo: None,
-        };
+        let global = Global::new(&global_path, &home, false);
 
         let templating = Templating::new().unwrap();
         let defaults = config::defaults();

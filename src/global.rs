@@ -100,6 +100,11 @@ pub(crate) struct Global {
     /// The configuration repo under `repos.d/` this layer belongs to, if it is
     /// one of the files of a repo.
     pub(crate) repo: Option<ConfigRepo>,
+    /// The sync root directory from `config.toml` (or legacy `repos.toml`), if
+    /// configured. Relative `[repo."<path>"]` keys resolve against it.
+    pub(crate) root: Option<PathBuf>,
+    /// The path of the top-level machine-local `config.toml`.
+    pub(crate) config_toml_path: PathBuf,
 }
 
 impl Global {
@@ -110,6 +115,8 @@ impl Global {
         let dir = config_dir(path, home);
         let user_d = user_d_files(&dir.join(USER_D));
         let repos = config_repos(&dir.join(REPOS_D));
+        let root = read_sync_root(dir, home);
+        let config_toml_path = dir.join(CONFIG_TOML);
 
         Self {
             path: path.to_owned(),
@@ -118,6 +125,8 @@ impl Global {
             user_d,
             repos,
             repo: None,
+            root,
+            config_toml_path,
         }
     }
 
@@ -141,6 +150,8 @@ impl Global {
             user_d: Vec::new(),
             repos: Vec::new(),
             repo: self.repo_of(path).cloned(),
+            root: self.root.clone(),
+            config_toml_path: self.config_toml_path.clone(),
         }
     }
 
@@ -209,7 +220,7 @@ impl Global {
             .flat_map(|layer| {
                 declared_repos(&layer.path)
                     .into_iter()
-                    .filter_map(move |key| layer.resolve(&key).ok())
+                    .filter_map(move |key| layer.resolve_repo(&key).ok())
             })
             .collect()
     }
@@ -229,8 +240,24 @@ impl Global {
     /// Resolve a path-valued setting from the global configuration,
     /// interpolating `~` and environment variables in it. A relative path is
     /// resolved against the directory holding the global `Kick.toml`.
+    #[cfg(test)]
     pub(crate) fn resolve(&self, value: &str) -> Result<PathBuf, interpolate::Error> {
         resolve_config(&self.home, self.dir(), value, interpolate::env)
+    }
+
+    /// Resolve a `[repo."<key>"]` key from the global configuration.
+    ///
+    /// Keys that expand to an absolute path (including `~/...`) are used
+    /// directly. Relative keys resolve against `root` configured in
+    /// `config.toml`, and fail if `root` is not configured.
+    pub(crate) fn resolve_repo(&self, key: &str) -> Result<PathBuf, ResolveRepoError> {
+        resolve_repo_path(
+            &self.home,
+            self.root.as_deref(),
+            &self.config_toml(),
+            key,
+            interpolate::env,
+        )
     }
 
     /// Resolve the `[repo."<key>"]` key of a repo declared in the global
@@ -239,17 +266,62 @@ impl Global {
         &self,
         root: &Path,
         key: &str,
-    ) -> Result<RelativePathBuf, interpolate::Error> {
-        Ok(relative_to(root, &self.resolve(key)?))
+    ) -> Result<RelativePathBuf, ResolveRepoError> {
+        Ok(relative_to(root, &self.resolve_repo(key)?))
     }
 }
 
-/// The machine-local file next to the global `Kick.toml` holding settings for
-/// the configuration repos, such as which one is the default.
+/// Error raised when resolving a `[repo."<key>"]` key in the global
+/// configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResolveRepoError {
+    /// Failed to interpolate `~` or environment variables in the key.
+    Interpolate(interpolate::Error),
+    /// The key is relative, but no `root` is configured in `config.toml`.
+    MissingRoot { key: String, config_toml: String },
+}
+
+impl From<interpolate::Error> for ResolveRepoError {
+    fn from(error: interpolate::Error) -> Self {
+        Self::Interpolate(error)
+    }
+}
+
+impl fmt::Display for ResolveRepoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Interpolate(error) => error.fmt(f),
+            Self::MissingRoot { key, config_toml } => write!(
+                f,
+                "relative path `{key}` requires `root` to be configured in {config_toml}; set it with `kick config root <path>`"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ResolveRepoError {}
+
+/// The machine-local file next to the global `Kick.toml` holding settings such
+/// as the default configuration repo and the sync root directory.
+pub(crate) const CONFIG_TOML: &str = "config.toml";
+
+/// The current schema version written to [`CONFIG_TOML`] in `<major>.<minor>`
+/// format.
+pub(crate) const CONFIG_VERSION: &str = "1.0";
+
+/// Legacy name for [`CONFIG_TOML`], read as a fallback when `config.toml` does
+/// not exist.
 pub(crate) const REPOS_TOML: &str = "repos.toml";
 
-/// The key in `repos.toml` naming the default configuration repo.
+/// The key in `config.toml` holding the schema version (`<major>.<minor>`).
+const VERSION: &str = "version";
+
+/// The key in `config.toml` naming the default configuration repo.
 const DEFAULT: &str = "default";
+
+/// The key in `config.toml` naming the root directory relative repository
+/// paths resolve against.
+const ROOT: &str = "root";
 
 /// The id naming the top-level global configuration, as opposed to a repo
 /// under `repos.d/`. Hidden directories are never repos, so it can't clash.
@@ -358,14 +430,34 @@ impl Global {
         locations.into_iter().find(|l| l.owns(path))
     }
 
-    /// The path of the machine-local `repos.toml`.
-    pub(crate) fn repos_toml(&self) -> PathBuf {
-        self.dir().join(REPOS_TOML)
+    /// The path of the machine-local `config.toml`.
+    pub(crate) fn config_toml(&self) -> PathBuf {
+        if self.config_toml_path.as_os_str().is_empty() {
+            self.dir().join(CONFIG_TOML)
+        } else {
+            self.config_toml_path.clone()
+        }
     }
 
-    /// The id of the default location set in `repos.toml`, if any.
-    pub(crate) fn configured_default(&self) -> Result<Option<String>> {
-        let path = self.repos_toml();
+    /// The path of the machine-local configuration file to read: `config.toml`
+    /// if it exists, otherwise the legacy `repos.toml` if it exists, otherwise
+    /// `config.toml`.
+    fn local_config_path(&self) -> PathBuf {
+        let path = self.config_toml();
+
+        if path.exists() {
+            return path;
+        }
+
+        let legacy = self.dir().join(REPOS_TOML);
+
+        if legacy.exists() { legacy } else { path }
+    }
+
+    /// Read the machine-local `config.toml` (falling back to `repos.toml`),
+    /// returning `None` if neither exists.
+    fn read_local_config(&self) -> Result<Option<(PathBuf, toml::Table)>> {
+        let path = self.local_config_path();
 
         let string = match fs::read_to_string(&path) {
             Ok(string) => string,
@@ -376,6 +468,36 @@ impl Global {
         let table = toml::from_str::<toml::Table>(&string)
             .with_context(|| format!("Parsing {}", path.tilde()))?;
 
+        if let Some(version) = table.get(VERSION) {
+            let Some(version) = version.as_str() else {
+                bail!("{}: `{VERSION}` must be a string", path.tilde());
+            };
+
+            let (major, _) = parse_config_version(version).with_context(|| {
+                format!(
+                    "{}: `{VERSION}` must be in `<major>.<minor>` format, got `{version}`",
+                    path.tilde()
+                )
+            })?;
+
+            if major != 1 {
+                bail!(
+                    "{}: unsupported `{VERSION}` `{version}`, this version of kick supports 1.x",
+                    path.tilde()
+                );
+            }
+        }
+
+        Ok(Some((path, table)))
+    }
+
+    /// The id of the default location set in `config.toml` (or legacy
+    /// `repos.toml`), if any.
+    pub(crate) fn configured_default(&self) -> Result<Option<String>> {
+        let Some((path, table)) = self.read_local_config()? else {
+            return Ok(None);
+        };
+
         match table.get(DEFAULT) {
             None => Ok(None),
             Some(toml::Value::String(name)) => Ok(Some(name.clone())),
@@ -383,9 +505,23 @@ impl Global {
         }
     }
 
+    /// The raw `root` directory configured in `config.toml` (or legacy
+    /// `repos.toml`), if any.
+    pub(crate) fn configured_root(&self) -> Result<Option<String>> {
+        let Some((path, table)) = self.read_local_config()? else {
+            return Ok(None);
+        };
+
+        match table.get(ROOT) {
+            None => Ok(None),
+            Some(toml::Value::String(root)) => Ok(Some(root.clone())),
+            Some(_) => bail!("{}: `{ROOT}` must be a string", path.tilde()),
+        }
+    }
+
     /// The location configuration is written to by default.
     ///
-    /// This is the one named by `default` in `repos.toml`, else the top-level
+    /// This is the one named by `default` in `config.toml`, else the top-level
     /// configuration if its `Kick.toml` exists or there are no repos, else the
     /// repo named `default`, else the only repo.
     pub(crate) fn default_location(&self) -> Result<Location<'_>> {
@@ -393,7 +529,7 @@ impl Global {
             return self.location(&id).with_context(|| {
                 format!(
                     "`{DEFAULT}` in {} names a missing configuration repo",
-                    self.repos_toml().tilde()
+                    self.local_config_path().tilde()
                 )
             });
         }
@@ -422,53 +558,130 @@ impl Global {
         bail!(
             "No default configuration repo among {}, pick one with --id or set `{DEFAULT} = \"<name>\"` in {}",
             names.join(", "),
-            self.repos_toml().tilde()
+            self.config_toml().tilde()
         );
     }
 }
 
 impl Global {
-    /// Set the id of the default location in `repos.toml` to `id`, or remove
+    /// Set the id of the default location in `config.toml` to `id`, or remove
     /// the setting if `None`, keeping anything else in the file.
     ///
     /// The file is created if missing. The id is not checked against the
     /// locations which exist.
     pub(crate) fn set_default(&self, id: Option<&str>) -> Result<()> {
-        let path = self.repos_toml();
+        self.set_local_key(DEFAULT, id)
+    }
 
-        let string = match fs::read_to_string(&path) {
+    /// Set the sync `root` directory in `config.toml` to `root`, or remove the
+    /// setting if `None`, keeping anything else in the file.
+    pub(crate) fn set_root(&self, root: Option<&str>) -> Result<()> {
+        self.set_local_key(ROOT, root)
+    }
+
+    fn set_local_key(&self, key: &str, value: Option<&str>) -> Result<()> {
+        let read_path = self.local_config_path();
+        let write_path = if value.is_some() {
+            self.config_toml()
+        } else {
+            read_path.clone()
+        };
+
+        let string = match fs::read_to_string(&read_path) {
             Ok(string) => string,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if id.is_none() {
+                if value.is_none() {
                     return Ok(());
                 }
 
                 String::new()
             }
-            Err(e) => return Err(e).with_context(|| format!("Reading {}", path.tilde())),
+            Err(e) => return Err(e).with_context(|| format!("Reading {}", read_path.tilde())),
         };
 
         let mut doc = string
             .parse::<DocumentMut>()
-            .with_context(|| format!("Parsing {}", path.tilde()))?;
+            .with_context(|| format!("Parsing {}", read_path.tilde()))?;
 
-        match id {
-            Some(id) => {
-                doc[DEFAULT] = toml_edit::value(id);
+        match value {
+            Some(value) => {
+                if doc.get(VERSION).is_none() {
+                    doc[VERSION] = toml_edit::value(CONFIG_VERSION);
+                }
+
+                doc[key] = toml_edit::value(value);
             }
             None => {
-                if doc.remove(DEFAULT).is_none() {
+                if doc.remove(key).is_none() {
                     return Ok(());
                 }
             }
         }
 
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = write_path.parent() {
             fs::create_dir_all(parent).with_context(|| format!("Creating {}", parent.tilde()))?;
         }
 
-        fs::write(&path, doc.to_string()).with_context(|| format!("Writing {}", path.tilde()))
+        fs::write(&write_path, doc.to_string())
+            .with_context(|| format!("Writing {}", write_path.tilde()))
     }
+}
+
+/// Parse a `<major>.<minor>` configuration version string.
+fn parse_config_version(value: &str) -> Result<(u32, u32)> {
+    let Some((major, minor)) = value.split_once('.') else {
+        bail!("missing `.` separator");
+    };
+
+    if minor.contains('.') {
+        bail!("expected `<major>.<minor>`");
+    }
+
+    let major = major.parse::<u32>().context("invalid major version")?;
+    let minor = minor.parse::<u32>().context("invalid minor version")?;
+    Ok((major, minor))
+}
+
+/// Read and resolve the `root` setting from `dir/config.toml` (falling back to
+/// `dir/repos.toml`), returning `None` if missing or invalid.
+fn read_sync_root(dir: &Path, home: &Path) -> Option<PathBuf> {
+    let path = {
+        let p = dir.join(CONFIG_TOML);
+        if p.exists() { p } else { dir.join(REPOS_TOML) }
+    };
+
+    let string = fs::read_to_string(path).ok()?;
+    let table = toml::from_str::<toml::Table>(&string).ok()?;
+    let root = table.get(ROOT)?.as_str()?;
+    resolve_config(home, home, root, interpolate::env).ok()
+}
+
+/// Resolve a `[repo."<key>"]` key in the global configuration.
+///
+/// Keys expanding to an absolute path (including `~/...`) are returned
+/// directly. Relative keys resolve against `root`, or return
+/// [`ResolveRepoError::MissingRoot`] when `root` is `None`.
+pub(crate) fn resolve_repo_path(
+    home: &Path,
+    root: Option<&Path>,
+    config_toml: &Path,
+    value: &str,
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf, ResolveRepoError> {
+    let path = interpolate::path(value, Some(home), lookup)?;
+
+    if path.is_absolute() {
+        return Ok(normalize(&path));
+    }
+
+    let Some(root) = root else {
+        return Err(ResolveRepoError::MissingRoot {
+            key: value.to_owned(),
+            config_toml: display(home, config_toml),
+        });
+    };
+
+    Ok(normalize(&root.join(path)))
 }
 
 /// Check that `name` can name a configuration repo under `repos.d/`: a plain
@@ -718,6 +931,23 @@ pub(crate) fn display(home: &Path, path: &Path) -> String {
 }
 
 /// The key a directory is registered under in the global configuration: a
+/// path relative to `root` if `root` is configured and `path` is inside it,
+/// else a path starting with `~/` if it is inside of the home directory,
+/// otherwise the absolute path.
+pub(crate) fn repo_storage_key(home: &Path, root: Option<&Path>, path: &Path) -> String {
+    let path = normalize(path);
+
+    if let Some(root) = root
+        && let Ok(rest) = path.strip_prefix(normalize(root))
+        && !rest.as_os_str().is_empty()
+    {
+        return to_slashes(rest);
+    }
+
+    display(&normalize(home), &path)
+}
+
+/// The key a directory is registered under in the global configuration: a
 /// path starting with `~/` if it is inside of the home directory, otherwise
 /// the absolute path.
 pub(crate) fn storage_key(home: &Path, path: &Path) -> String {
@@ -829,9 +1059,8 @@ pub(crate) fn declared_repos(path: &Path) -> Vec<String> {
 pub(crate) struct Project {
     /// The `[repo."<key>"]` key the project is registered under.
     pub(crate) key: String,
-    /// The resolved path of the project, or the error raised interpolating
-    /// its key.
-    pub(crate) path: Result<PathBuf, interpolate::Error>,
+    /// The resolved path of the project, or the error raised resolving its key.
+    pub(crate) path: Result<PathBuf, ResolveRepoError>,
     /// The url of the project, if any.
     pub(crate) url: Option<String>,
 }
@@ -841,13 +1070,39 @@ pub(crate) struct Project {
 pub(crate) struct Projects {
     path: PathBuf,
     home: PathBuf,
+    root: Option<PathBuf>,
+    config_toml: PathBuf,
     doc: DocumentMut,
 }
 
 impl Projects {
     /// Open the global configuration at `path`. A missing file is treated as
     /// empty.
+    #[cfg(test)]
     pub(crate) fn open(path: &Path, home: &Path) -> Result<Self> {
+        let config_toml = config_dir(path, home).join(CONFIG_TOML);
+        Self::open_with_root(path, home, None, &config_toml)
+    }
+
+    /// Open a global configuration file using `global`'s home directory,
+    /// configured sync `root`, and `config.toml` path.
+    pub(crate) fn open_global(path: &Path, global: &Global) -> Result<Self> {
+        Self::open_with_root(
+            path,
+            &global.home,
+            global.root.as_deref(),
+            &global.config_toml(),
+        )
+    }
+
+    /// Open the global configuration at `path` with an optional sync `root`
+    /// directory used to resolve relative `[repo."<key>"]` keys.
+    pub(crate) fn open_with_root(
+        path: &Path,
+        home: &Path,
+        root: Option<&Path>,
+        config_toml: &Path,
+    ) -> Result<Self> {
         let doc = match fs::read_to_string(path) {
             Ok(string) => string
                 .parse::<DocumentMut>()
@@ -859,12 +1114,15 @@ impl Projects {
         Ok(Self {
             path: path.to_owned(),
             home: home.to_owned(),
+            root: root.map(Path::to_owned),
+            config_toml: config_toml.to_owned(),
             doc,
         })
     }
 
     /// List registered projects in the order they are declared. Relative keys
-    /// are resolved against the directory holding the configuration file.
+    /// are resolved against the configured sync `root` (failing if none is
+    /// set).
     pub(crate) fn list(&self) -> Vec<Project> {
         let Some(repos) = self.doc.get("repo").and_then(|r| r.as_table_like()) else {
             return Vec::new();
@@ -874,9 +1132,10 @@ impl Projects {
             .iter()
             .map(|(key, item)| Project {
                 key: key.to_owned(),
-                path: resolve_config(
+                path: resolve_repo_path(
                     &self.home,
-                    config_dir(&self.path, &self.home),
+                    self.root.as_deref(),
+                    &self.config_toml,
                     key,
                     interpolate::env,
                 ),
@@ -915,7 +1174,7 @@ impl Projects {
             );
         }
 
-        let key = storage_key(&self.home, path);
+        let key = repo_storage_key(&self.home, self.root.as_deref(), path);
 
         let repos = self
             .doc
@@ -1019,7 +1278,7 @@ impl Projects {
             );
         }
 
-        let new = storage_key(&self.home, path);
+        let new = repo_storage_key(&self.home, self.root.as_deref(), path);
         self.repo_item(key)?;
 
         let order = self
@@ -1315,7 +1574,7 @@ mod tests {
     }
 
     #[test]
-    fn relative_keys_resolve_against_config_dir() {
+    fn relative_keys_require_root() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         let config = dir.path().join("config/kick/Kick.toml");
@@ -1327,10 +1586,51 @@ mod tests {
         )
         .unwrap();
 
+        // Without `root` configured, relative keys error while `~/` keys work.
         let list = Projects::open(&config, &home).unwrap().list();
         assert_eq!(list.len(), 2);
-        assert_eq!(list[0].path, Ok(dir.path().join("config/kick/projects/a")));
+        assert!(matches!(
+            list[0].path,
+            Err(super::ResolveRepoError::MissingRoot { .. })
+        ));
         assert_eq!(list[1].path, Ok(home.join("b")));
+
+        // With `root` configured in `config.toml`, relative keys resolve against `root`.
+        let config_toml = dir.path().join("config/kick/config.toml");
+        fs::write(&config_toml, "version = \"1.0\"\nroot = \"~/repo\"\n").unwrap();
+        let global = Global::new(&config, &home, false);
+        let list = Projects::open_global(&config, &global).unwrap().list();
+        assert_eq!(list[0].path, Ok(home.join("repo/projects/a")));
+        assert_eq!(list[1].path, Ok(home.join("b")));
+    }
+
+    #[test]
+    fn config_toml_version_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let config = dir.path().join("config/kick/Kick.toml");
+        let config_toml = dir.path().join("config/kick/config.toml");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+
+        let global = Global::new(&config, &home, false);
+        global.set_root(Some("~/repo")).unwrap();
+        let content = fs::read_to_string(&config_toml).unwrap();
+        assert!(content.contains("version = \"1.0\""), "{content}");
+        assert!(content.contains("root = \"~/repo\""), "{content}");
+
+        // Valid 1.x version.
+        fs::write(&config_toml, "version = \"1.2\"\nroot = \"~/repo\"\n").unwrap();
+        assert_eq!(global.configured_root().unwrap().as_deref(), Some("~/repo"));
+
+        // Unsupported major version.
+        fs::write(&config_toml, "version = \"2.0\"\n").unwrap();
+        let err = global.configured_root().unwrap_err().to_string();
+        assert!(err.contains("unsupported `version`"), "{err}");
+
+        // Invalid format.
+        fs::write(&config_toml, "version = \"1\"\n").unwrap();
+        let err = format!("{:#}", global.configured_root().unwrap_err());
+        assert!(err.contains("<major>.<minor>"), "{err}");
     }
 
     #[test]

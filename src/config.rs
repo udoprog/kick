@@ -1785,17 +1785,22 @@ impl<'a> Cx<'a> {
     /// file, or to the root for the global configuration. A key which
     /// resolves to an absolute path is made relative to it.
     fn repo_key(&self, key: &str) -> Result<RelativePathBuf, ErrorMarker> {
-        let base = match &self.global {
+        if let Some(global) = &self.global {
             // NB: Inside of a project the keys of the global configuration
             // are matched against its repos once they are loaded.
-            Some(global) if !global.provides_repos => return Ok(RelativePathBuf::from(key)),
-            Some(..) => self.paths.root.to_owned(),
-            None => self.base_dir(),
-        };
+            if !global.provides_repos {
+                return Ok(RelativePathBuf::from(key));
+            }
 
+            return global
+                .repo_path(self.paths.root, key)
+                .map_err(|error| self.capture(format_args!("in `{key}`: {error}")));
+        }
+
+        let base = self.base_dir();
         let path = self.interpolate_path(key)?;
 
-        let path = if path.is_absolute() || self.global.is_some() {
+        let path = if path.is_absolute() {
             let path = global::normalize(&self.base_dir().join(path));
             global::relative_to(&base, &path)
         } else {
@@ -1806,7 +1811,7 @@ impl<'a> Cx<'a> {
 
         // A project's own configuration would otherwise be read again as the
         // configuration of the repo, which fails confusingly.
-        if self.global.is_none() && self.current.join(&path).normalize().as_str().is_empty() {
+        if self.current.join(&path).normalize().as_str().is_empty() {
             return Err(self.capture(format_args!(
                 "[repo.\"{key}\"] resolves to the project root, which cannot be declared as one of its own repos (remove the key)"
             )));
@@ -4498,14 +4503,7 @@ host = \"moore\"",
     fn validates_global_repo_settings() {
         let dir = tempfile::tempdir().unwrap();
 
-        let global = Global {
-            path: dir.path().join("Kick.toml"),
-            home: dir.path().to_owned(),
-            provides_repos: false,
-            user_d: Vec::new(),
-            repos: Vec::new(),
-            repo: None,
-        };
+        let global = Global::new(&dir.path().join("Kick.toml"), dir.path(), false);
 
         let validate = |settings: &str| {
             validate_global_repo(&global, toml::from_str(settings).unwrap()).unwrap()

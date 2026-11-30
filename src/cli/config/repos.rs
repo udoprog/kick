@@ -262,7 +262,7 @@ fn remove(cx: &Cx<'_>, global: &Global, name: &str, force: bool) -> Result<()> {
         global.set_default(None)?;
         println!(
             "Removed `default = \"{name}\"` from {}",
-            global::display(cx.home, &global.repos_toml())
+            global::display(cx.home, &global.config_toml())
         );
     }
 
@@ -315,11 +315,11 @@ fn keep_reason(cx: &Cx<'_>, global: &Global, location: Location<'_>) -> Result<O
 }
 
 fn default(cx: &Cx<'_>, global: &Global, name: Option<&str>, clear: bool) -> Result<()> {
-    let repos_toml = global::display(cx.home, &global.repos_toml());
+    let config_toml = global::display(cx.home, &global.config_toml());
 
     if clear {
         global.set_default(None)?;
-        println!("Cleared the default in {repos_toml}");
+        println!("Cleared the default in {config_toml}");
         return Ok(());
     }
 
@@ -327,7 +327,7 @@ fn default(cx: &Cx<'_>, global: &Global, name: Option<&str>, clear: bool) -> Res
         let location = global.default_location()?;
 
         let how = if global.configured_default()?.is_some() {
-            format!("set in {repos_toml}")
+            format!("set in {config_toml}")
         } else {
             String::from("picked since none is set")
         };
@@ -338,6 +338,9 @@ fn default(cx: &Cx<'_>, global: &Global, name: Option<&str>, clear: bool) -> Res
 
     let location = global.location(name)?;
     global.set_default(Some(location.id()))?;
-    println!("Set the default to {} in {repos_toml}", location.describe());
+    println!(
+        "Set the default to {} in {config_toml}",
+        location.describe()
+    );
     Ok(())
 }

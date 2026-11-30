@@ -90,7 +90,7 @@ project wherever it is, asking for `--id` if more than one does. `add` writes
 to the default location, which is, in order:
 
 1. the repo named by `default = "<name>"` (or `"."`) in the machine-local
-   `repos.toml` next to the global `Kick.toml`;
+   `config.toml` next to the global `Kick.toml`;
 2. the top-level configuration, if its `Kick.toml` exists or there are no
    repos;
 3. the repo named `default`;
@@ -104,16 +104,17 @@ Otherwise `add` asks you to pick one with `--id`.
 kick config repos list                  # every location, its path, priority, remote and the default
 kick config repos add work              # a new repos.d/work/ with an empty Kick.toml, made a git repository
 kick config repos add shared https://github.com/example/kick-shared   # or clone one
-kick config repos default work          # write `default = "work"` to repos.toml
+kick config repos default work          # write `default = "work"` to config.toml
 kick config repos default               # show the default and how it was picked
-kick config repos default --clear       # remove it from repos.toml again
+kick config repos default --clear       # remove it from config.toml again
+kick config root ~/repo                 # set `root = "~/repo"` in config.toml for relative repo keys
 kick config repos remove work
 ```
 
 `add` refuses a name which already exists. `remove` deletes the repo's
 directory, so it refuses a repo which isn't a git checkout of its own, has
 uncommitted changes, or has commits which are on no remote, unless you pass
-`--force`; if `repos.toml` named it as the default, that setting goes too.
+`--force`; if `config.toml` named it as the default, that setting goes too.
 
 If the top-level directory is itself a git checkout, it sees each repo under
 `repos.d/` as untracked, which keeps it dirty and stops `kick config sync`, so
@@ -199,7 +200,7 @@ Give the private repo a remote of its own (`git remote add origin <url>` in
 `repos.d/private/`), and `kick config sync` keeps both up to date. On another
 machine, `kick init --id public <url>` and `kick init --id private <url>` bring
 them back, and `kick config repos default public` restores the default, since
-`repos.toml` is machine-local and isn't in either repository.
+`config.toml` is machine-local and isn't in either repository.
 
 ### Migrating a single checkout
 
@@ -221,15 +222,15 @@ Moving ~/.config/kick/user.d to ~/.config/kick/repos.d/public/user.d
 Keeping ~/.config/kick/.github-token as machine-local
 Keeping ~/.config/kick/sets as machine-local
 Moved the configuration checkout to ~/.config/kick/repos.d/public
-Set `default = "public"` in ~/.config/kick/repos.toml
+Set `default = "public"` in ~/.config/kick/config.toml
 ```
 
 Everything at the top level moves, `.git` included, so the history, the
 remote and any uncommitted or untracked files come along. What kick keeps
 there as machine-local state stays: `.github-token`, `sets/`, `changes.gz`,
-`executions/`, `repos.toml` and `repos.d/` itself. kick warns if the checkout
+`executions/`, `config.toml` and `repos.d/` itself. kick warns if the checkout
 tracks one of them, since the moved checkout then sees it as deleted. Unless
-`repos.toml` already names another repo as the default, `default = "<name>"`
+`config.toml` already names another repo as the default, `default = "<name>"`
 is set in it, so `kick config add` keeps writing to the same configuration.
 
 The entries are moved into a hidden `repos.d/.migrate-<name>/` first, which

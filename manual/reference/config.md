@@ -113,7 +113,7 @@ in a file under `user.d/` instead of the global `Kick.toml`, and `kick config
 `--id .` to the top-level configuration; see [Managing many
 repositories](../many-repos.md) for the default one). `kick config repos
 list|add|remove|default` manages the configuration repos themselves and the
-`default` in `repos.toml`, and `kick config migrate [<name>]` moves a
+`default` in `config.toml`, and `kick config migrate [<name>]` moves a
 top-level configuration checkout into `repos.d/<name>/` (see [Migrating a
 single checkout](../many-repos.md#migrating-a-single-checkout)). If the global
 configuration directory is a git checkout, these commit each file they change,

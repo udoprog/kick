@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use crate::GITHUB_TOKEN;
-use crate::global::{self, Global, REPOS_D, REPOS_TOML, TOP_LEVEL_ID};
+use crate::global::{self, CONFIG_TOML, Global, REPOS_D, REPOS_TOML, TOP_LEVEL_ID};
 use crate::tilde::Tilde;
 
 use super::Cx;
@@ -29,13 +29,14 @@ use super::Cx;
 ///   under it where there is no state directory.
 /// * `changes.gz`, staged changes as older versions of kick wrote them.
 /// * `executions/`, the execution store where there is no state directory.
-/// * `repos.toml`, the machine-local settings of the configuration repos.
+/// * `config.toml` (and legacy `repos.toml`), the machine-local settings.
 /// * `repos.d/`, the configuration repos themselves.
 pub(super) const MACHINE_LOCAL: &[&str] = &[
     GITHUB_TOKEN,
     "sets",
     "changes.gz",
     "executions",
+    CONFIG_TOML,
     REPOS_TOML,
     REPOS_D,
 ];
@@ -129,19 +130,19 @@ pub(super) fn entry(cx: &Cx<'_>, opts: &Options<'_>) -> Result<()> {
     }
 
     let configured = global.configured_default()?;
-    let repos_toml = global::display(cx.home, &global.repos_toml());
+    let config_toml = global::display(cx.home, &global.config_toml());
 
     let set_default = match configured.as_deref() {
         None | Some(TOP_LEVEL_ID) => true,
         Some(other) => {
-            println!("Keeping `default = \"{other}\"` in {repos_toml}");
+            println!("Keeping `default = \"{other}\"` in {config_toml}");
             false
         }
     };
 
     if opts.dry_run {
         if set_default {
-            println!("Would set `default = \"{name}\"` in {repos_toml}");
+            println!("Would set `default = \"{name}\"` in {config_toml}");
         }
 
         return Ok(());
@@ -167,7 +168,7 @@ pub(super) fn entry(cx: &Cx<'_>, opts: &Options<'_>) -> Result<()> {
 
     if set_default {
         global.set_default(Some(name))?;
-        println!("Set `default = \"{name}\"` in {repos_toml}");
+        println!("Set `default = \"{name}\"` in {config_toml}");
     }
 
     if fs::read_to_string(target.join(".gitignore"))

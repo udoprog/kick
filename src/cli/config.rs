@@ -143,6 +143,21 @@ enum Action {
     /// branch and is then pushed. If the rebase conflicts it is aborted,
     /// leaving the branch as it was.
     Sync,
+    /// Show or set the root directory relative repository paths resolve
+    /// against.
+    ///
+    /// Stored as `root = "<path>"` in the machine-local `config.toml` next to
+    /// the global `Kick.toml`. Relative `[repo."<path>"]` keys in global
+    /// configuration files resolve against this directory and error if it is
+    /// not configured.
+    Root {
+        /// The directory relative repository paths resolve against. Without it
+        /// the current root is shown.
+        path: Option<PathBuf>,
+        /// Remove `root` from `config.toml`.
+        #[arg(long, conflicts_with = "path")]
+        clear: bool,
+    },
     /// Manage the configuration repos under `repos.d/` themselves: list, add,
     /// remove, and pick the default one.
     #[command(subcommand)]
@@ -237,7 +252,7 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
             let mut list = Vec::new();
 
             for &path in &files {
-                let projects = Projects::open(path, cx.home)?;
+                let projects = Projects::open_global(path, &global)?;
                 list.extend(projects.list().into_iter().map(|p| (path, p)));
             }
 
@@ -298,7 +313,7 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
             };
 
             for path in global.files().filter(|path| *path != file) {
-                if let Some(existing) = Projects::open(path, cx.home)?.find(None, &dir) {
+                if let Some(existing) = Projects::open_global(path, &global)?.find(None, &dir) {
                     bail!(
                         "{} is already registered as [repo.\"{}\"] in {}",
                         dir.tilde(),
@@ -308,7 +323,7 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
                 }
             }
 
-            let mut projects = Projects::open(&file, cx.home)?;
+            let mut projects = Projects::open_global(&file, &global)?;
             let key = projects.add(&dir, &url)?;
             projects.save()?;
             commit(cx, &file, &format!("kick config add {key}"))?;
@@ -356,7 +371,7 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
             )?;
 
             for path in global.files() {
-                if let Some(existing) = Projects::open(path, cx.home)?.find(None, &new_dir) {
+                if let Some(existing) = Projects::open_global(path, &global)?.find(None, &new_dir) {
                     bail!(
                         "{} is already registered as [repo.\"{}\"] in {}",
                         new_dir.tilde(),
@@ -414,6 +429,13 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
                 from_config.as_deref(),
                 to_config.as_deref(),
             )?;
+        }
+        Action::Root { path, clear } => {
+            if opts.id.is_some() {
+                bail!("--id doesn't apply to `kick config root`");
+            }
+
+            root(cx, &global, path.as_deref(), *clear)?;
         }
         Action::Repos(..) | Action::Migrate { .. } => unreachable!("handled above"),
     }
@@ -481,7 +503,7 @@ fn declaring(
     dir: &Path,
 ) -> Result<(Projects, Project)> {
     if let Some(config) = config {
-        let projects = Projects::open(&config_file(cx, global, scope, config)?, cx.home)?;
+        let projects = Projects::open_global(&config_file(cx, global, scope, config)?, global)?;
         let project = projects.get(raw, dir)?;
         return Ok((projects, project));
     }
@@ -489,7 +511,7 @@ fn declaring(
     let mut found = Vec::new();
 
     for &path in files {
-        let projects = Projects::open(path, cx.home)?;
+        let projects = Projects::open_global(path, global)?;
 
         if let Some(project) = projects.find(raw, dir) {
             found.push((projects, project));
@@ -631,7 +653,7 @@ fn transfer(
 
     for &existing_file in &new_loc.files() {
         if let Some(existing) =
-            Projects::open(existing_file, cx.home)?.find(Some(&project.key), target_dir)
+            Projects::open_global(existing_file, global)?.find(Some(&project.key), target_dir)
         {
             bail!(
                 "{} is already registered as [repo.\"{}\"] in {}",
@@ -642,36 +664,26 @@ fn transfer(
         }
     }
 
-    // If the key in the source file was a plain relative path (resolved
-    // against the source file's directory), rewrite it using the standard
-    // storage key so it keeps pointing to the same directory in the
-    // destination.
-    let new_key = if is_plain_relative_key(&project.key)
-        && let Ok(resolved) = &project.path
-    {
-        global::storage_key(cx.home, resolved)
-    } else {
-        project.key.clone()
-    };
-
     let (entry_key, item) = src_projects.take_entry(&project.key)?;
-    let mut dst_projects = Projects::open(&dest_file, cx.home)?;
-    dst_projects.insert_entry(&new_key, entry_key, item)?;
+    let mut dst_projects = Projects::open_global(&dest_file, global)?;
+    dst_projects.insert_entry(&project.key, entry_key, item)?;
 
     // Save the destination first so a failure doesn't lose the entry.
     dst_projects.save()?;
     src_projects.save()?;
 
     let message = format!(
-        "kick config transfer {} {} {new_key}",
+        "kick config transfer {} {} {}",
         old_loc.id(),
-        new_loc.id()
+        new_loc.id(),
+        project.key
     );
     commit(cx, dst_projects.path(), &message)?;
     commit(cx, src_projects.path(), &message)?;
 
     println!(
-        "Transferred {new_key} from {} ({}) to {} ({})",
+        "Transferred {} from {} ({}) to {} ({})",
+        project.key,
         old_loc.id(),
         global::display(cx.home, src_projects.path()),
         new_loc.id(),
@@ -681,10 +693,32 @@ fn transfer(
     Ok(())
 }
 
-/// Test if a `[repo."<key>"]` key is a plain relative path (no leading `~`,
-/// not absolute, and no `$` variable interpolation).
-fn is_plain_relative_key(key: &str) -> bool {
-    !key.starts_with('~') && !key.contains('$') && !Path::new(key).is_absolute()
+/// Show, set, or clear the sync `root` in `config.toml`.
+fn root(cx: &Cx<'_>, global: &Global, path: Option<&Path>, clear: bool) -> Result<()> {
+    let config_toml = global::display(cx.home, &global.config_toml());
+
+    if clear {
+        global.set_root(None)?;
+        println!("Cleared `root` in {config_toml}");
+        return Ok(());
+    }
+
+    let Some(path) = path else {
+        match global.configured_root()? {
+            Some(root) => println!("{root} (set in {config_toml})"),
+            None => println!(
+                "No root configured in {config_toml}, set one with `kick config root <path>`"
+            ),
+        }
+
+        return Ok(());
+    };
+
+    let resolved = resolve_arg(cx, &path.to_string_lossy());
+    let stored = global::storage_key(cx.home, &resolved);
+    global.set_root(Some(&stored))?;
+    println!("Set `root = \"{stored}\"` in {config_toml}");
+    Ok(())
 }
 
 /// Commit the global configuration file `file`, just written by `command`, if
@@ -1930,11 +1964,11 @@ mod tests {
         assert!(!repo.exists());
 
         // The default named it, so it is cleared.
-        let repos_toml = f.dir().join("repos.toml");
+        let config_toml = f.dir().join("config.toml");
         assert!(
-            !read(&repos_toml).contains("default"),
+            !read(&config_toml).contains("default"),
             "{}",
-            read(&repos_toml)
+            read(&config_toml)
         );
     }
 
@@ -1970,14 +2004,16 @@ mod tests {
     #[test]
     fn repos_sets_default() {
         let f = Fixture::new();
-        let repos_toml = f.dir().join("repos.toml");
+        let config_toml = f.dir().join("config.toml");
         f.repo("work", "");
         f.repo("private", "");
 
-        fs::write(&repos_toml, "# machine-local\n").unwrap();
+        fs::write(&config_toml, "# machine-local\n").unwrap();
         f.run(None, repos_default(Some("work"), false)).unwrap();
-        let has = |text: &str| read(&repos_toml).contains(text);
-        assert!(has("default = \"work\"\n") && has("# machine-local"));
+        let has = |text: &str| read(&config_toml).contains(text);
+        assert!(
+            has("version = \"1.0\"\n") && has("default = \"work\"\n") && has("# machine-local")
+        );
 
         f.run(None, repos_default(Some("."), false)).unwrap();
         assert!(has("default = \".\"\n") && !has("work") && has("# machine-local"));
@@ -1996,6 +2032,53 @@ mod tests {
 
         let e = error(f.run_id(None, "work", Action::Repos(repos::Action::List)));
         assert!(e.contains("--id doesn't apply"), "{e}");
+    }
+
+    #[test]
+    fn root_sets_and_stores_relative_keys() {
+        let f = Fixture::new();
+        let config_toml = f.dir().join("config.toml");
+
+        // Set root to `~/repo`.
+        f.run(
+            None,
+            Action::Root {
+                path: Some(PathBuf::from("~/repo")),
+                clear: false,
+            },
+        )
+        .unwrap();
+
+        let text = read(&config_toml);
+        assert!(text.contains("version = \"1.0\""), "{text}");
+        assert!(text.contains("root = \"~/repo\""), "{text}");
+
+        // Adding a project inside `~/repo` stores a relative key.
+        f.run(None, add("~/repo/kick")).unwrap();
+        assert!(
+            read(&f.config).contains("[repo.kick]"),
+            "{}",
+            read(&f.config)
+        );
+
+        // Adding a project outside `~/repo` still uses `~/...`.
+        f.run(None, add("~/other/app")).unwrap();
+        assert!(
+            read(&f.config).contains("[repo.\"~/other/app\"]"),
+            "{}",
+            read(&f.config)
+        );
+
+        // Clearing root removes it from `config.toml`.
+        f.run(
+            None,
+            Action::Root {
+                path: None,
+                clear: true,
+            },
+        )
+        .unwrap();
+        assert!(!read(&config_toml).contains("root"));
     }
 
     fn migrate(name: &str, dry_run: bool, force: bool) -> Action {
@@ -2056,7 +2139,7 @@ mod tests {
         fs::create_dir_all(top.join("sets/tmp")).unwrap();
         fs::write(top.join("sets/good"), "a\n").unwrap();
         fs::write(top.join("changes.gz"), "").unwrap();
-        fs::write(top.join("repos.toml"), "# machine-local\n").unwrap();
+        fs::write(top.join("config.toml"), "# machine-local\n").unwrap();
         s.f.repo("other", "priority = 1\n");
 
         // A dry run changes nothing.
@@ -2097,18 +2180,18 @@ mod tests {
             [
                 ".github-token",
                 "changes.gz",
+                "config.toml",
                 "repos.d",
-                "repos.toml",
                 "sets"
             ]
         );
         assert_eq!(read(&top.join("sets/good")), "a\n");
 
         // The repo is the default, so projects are still added to it.
-        let repos_toml = read(&top.join("repos.toml"));
+        let config_toml = read(&top.join("config.toml"));
         assert!(
-            repos_toml.contains("# machine-local") && repos_toml.contains("default = \"main\""),
-            "{repos_toml}"
+            config_toml.contains("# machine-local") && config_toml.contains("default = \"main\""),
+            "{config_toml}"
         );
         let global = crate::global::Global::new(&s.f.config, &s.f.home, false);
         assert_eq!(global.default_location().unwrap().id(), "main");

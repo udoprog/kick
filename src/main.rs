@@ -3117,6 +3117,14 @@ license = \"private\"\n",
             "license = \"other\"\n[repo.\"~/a\"]\nbranch = \"other\"\n",
         );
 
+        // Configure sync root so relative `[repo."projects/b"]` resolves under it.
+        fs::create_dir_all(&kick).unwrap();
+        fs::write(
+            kick.join("config.toml"),
+            "version = \"1.0\"\nroot = \"~/repo\"\n",
+        )
+        .unwrap();
+
         // Only the repos.d repos declare repos.
         let global = global_config(dir.path(), "license = \"top\"\npriority = 100\n", true);
 
@@ -3149,10 +3157,9 @@ license = \"private\"\n",
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         let config = loaded.config;
 
-        // Relative keys resolve against the directory of the repo declaring
-        // them.
+        // Relative keys resolve against the configured `root` in `config.toml`.
         let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
-        assert_eq!(keys, ["../config/kick/repos.d/public/projects/b", "a"]);
+        assert_eq!(keys, ["a", "repo/projects/b"]);
 
         let (repos, _) = collect_repos(&config, &home, None).unwrap();
         let a = repos.iter().find(|r| r.path() == "a").unwrap();
@@ -3169,7 +3176,7 @@ license = \"private\"\n",
         // apply to it.
         let b = repos
             .iter()
-            .find(|r| r.path() == "../config/kick/repos.d/public/projects/b")
+            .find(|r| r.path() == "repo/projects/b")
             .unwrap();
         assert_eq!(config.license(b), "public");
     }
@@ -3403,27 +3410,46 @@ license = \"private\"\n",
         };
 
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        // Without `root` in `config.toml`, relative repo keys are an error.
+        assert_eq!(loaded.errors.len(), 1, "{:?}", loaded.errors);
+        assert!(
+            loaded.errors[0]
+                .to_string()
+                .contains("requires `root` to be configured"),
+            "{:?}",
+            loaded.errors
+        );
+
+        // With `root` configured, relative repo keys resolve against `root`,
+        // while relative template paths still resolve against the config dir.
+        fs::write(
+            config_dir.join("config.toml"),
+            "version = \"1.0\"\nroot = \"~/sync-root\"\n",
+        )
+        .unwrap();
+        let global = global_config(
+            dir.path(),
+            "lib = \"data/lib.md\"\n\
+             \n\
+             [repo.\"repos/a\"]\n\
+             url = \"https://example.com/a\"\n",
+            true,
+        );
+        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         let config = loaded.config;
 
-        // The relative repo key resolves against the directory of the global
-        // `Kick.toml`, expressed relative to the root.
         let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
-        assert_eq!(keys, ["../config/kick/repos/a"]);
+        assert_eq!(keys, ["sync-root/repos/a"]);
 
         let source = loaded.sources.iter().find(|s| s.global).unwrap();
-        assert!(
-            source
-                .repos
-                .iter()
-                .any(|r| r.path == "../config/kick/repos/a")
-        );
+        assert!(source.repos.iter().any(|r| r.path == "sync-root/repos/a"));
 
         let (repos, _) = collect_repos(&config, &home, None).unwrap();
         let a = &repos[0];
-        assert_eq!(a.path(), "../config/kick/repos/a");
+        assert_eq!(a.path(), "sync-root/repos/a");
 
-        // The template is read from the directory of the global `Kick.toml`.
+        // The template is still read from the directory of the global `Kick.toml`.
         let lib = config.lib(a).expect("lib template");
         let rendered = lib.render(&serde_json::json!({})).unwrap();
         assert_eq!(rendered, "lib template\n");
@@ -3456,6 +3482,12 @@ license = \"private\"\n",
         )
         .unwrap();
 
+        fs::write(
+            config_dir.join("config.toml"),
+            "version = \"1.0\"\nroot = \"~/work\"\n",
+        )
+        .unwrap();
+
         let global = global_config(
             dir.path(),
             "license = \"global\"\n\
@@ -3485,7 +3517,7 @@ license = \"private\"\n",
         let config = loaded.config;
 
         let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
-        assert_eq!(keys, ["../config/kick/user.d/private/repos/army", "a"]);
+        assert_eq!(keys, ["a", "work/repos/army"]);
 
         let (repos, _) = collect_repos(&config, &home, None).unwrap();
         let army = repos.iter().find(|r| r.path() != "a").unwrap();
@@ -3820,6 +3852,13 @@ license = \"private\"\n",
         fs::create_dir_all(home.join("templates")).unwrap();
         fs::write(home.join("templates/lib.md"), "lib template\n").unwrap();
 
+        fs::create_dir_all(dir.path().join("config/kick")).unwrap();
+        fs::write(
+            dir.path().join("config/kick/config.toml"),
+            "version = \"1.0\"\nroot = \"~/repo\"\n",
+        )
+        .unwrap();
+
         let global = global_config(
             dir.path(),
             &format!(
@@ -3852,9 +3891,9 @@ license = \"private\"\n",
 
         // NB: `~` is only expanded at the start of a value, so the fallback
         // `~/other` is a relative path starting with a directory named `~`,
-        // which is resolved against the directory of the global `Kick.toml`.
+        // which resolves against `root` in `config.toml`.
         let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
-        assert_eq!(keys, ["../config/kick/~/other", "src/kick"]);
+        assert_eq!(keys, ["repo/~/other", "src/kick"]);
 
         let (repos, _) = collect_repos(&config, &home, None).unwrap();
         let kick = repos.iter().find(|r| r.path() == "src/kick").unwrap();
