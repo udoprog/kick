@@ -14,7 +14,7 @@ use nondestructive::yaml;
 use relative_path::RelativePathBuf;
 use semver::Version;
 use similar::{ChangeTag, TextDiff};
-use termcolor::WriteColor;
+use termcolor::{Color, ColorSpec, WriteColor};
 
 use crate::cargo::Manifest;
 use crate::cargo::RustVersion;
@@ -352,17 +352,129 @@ pub(crate) fn save_changes_v2(
     Ok(())
 }
 
-/// Report a warning.
-pub(crate) fn report<W>(o: &mut W, cx: &Ctxt<'_>, warning: &Warning) -> Result<()>
+/// Report all warnings collected in `cx`, grouped by feature so each feature's
+/// note is emitted once.
+pub(crate) fn report_warnings<W>(o: &mut W, cx: &Ctxt<'_>) -> Result<()>
 where
     W: ?Sized + WriteColor,
 {
-    let id = warning.feature();
+    let warnings = cx.warnings();
+    report_warning_slice(o, cx, &warnings)
+}
 
+fn report_warning_slice<W>(o: &mut W, cx: &Ctxt<'_>, warnings: &[Warning]) -> Result<()>
+where
+    W: ?Sized + WriteColor,
+{
+    if warnings.is_empty() {
+        return Ok(());
+    }
+
+    let mut groups: Vec<(&'static str, Vec<&Warning>)> = Vec::new();
+
+    for warning in warnings {
+        let id = warning.feature();
+        if let Some((_, list)) = groups.iter_mut().find(|(g, _)| *g == id) {
+            list.push(warning);
+        } else {
+            groups.push((id, vec![warning]));
+        }
+    }
+
+    let mut note_label = ColorSpec::new();
+    note_label.set_fg(Some(Color::Cyan)).set_bold(true);
+
+    let mut bold = ColorSpec::new();
+    bold.set_bold(true);
+
+    let mut dim = ColorSpec::new();
+    dim.set_dimmed(true);
+
+    for (idx, (feature_id, group)) in groups.into_iter().enumerate() {
+        if idx > 0 {
+            writeln!(o)?;
+        }
+
+        for warning in group {
+            report_warning(o, cx, warning)?;
+        }
+
+        o.set_color(&note_label)?;
+        write!(o, "  note")?;
+        o.reset()?;
+        write!(o, ": checked by feature ")?;
+        o.set_color(&bold)?;
+        write!(o, "`{feature_id}`")?;
+        o.reset()?;
+        o.set_color(&dim)?;
+        writeln!(
+            o,
+            " (run `kick features show {feature_id}` to configure or disable)"
+        )?;
+        o.reset()?;
+    }
+
+    Ok(())
+}
+
+fn write_warning_head<W>(
+    o: &mut W,
+    message: std::fmt::Arguments<'_>,
+    location: std::fmt::Arguments<'_>,
+) -> Result<()>
+where
+    W: ?Sized + WriteColor,
+{
+    let mut warn_label = ColorSpec::new();
+    warn_label.set_fg(Some(Color::Yellow)).set_bold(true);
+
+    let mut bold = ColorSpec::new();
+    bold.set_bold(true);
+
+    let mut arrow = ColorSpec::new();
+    arrow.set_fg(Some(Color::Cyan)).set_bold(true);
+
+    o.set_color(&warn_label)?;
+    write!(o, "warning")?;
+    o.reset()?;
+    o.set_color(&bold)?;
+    writeln!(o, ": {message}")?;
+    o.reset()?;
+
+    o.set_color(&arrow)?;
+    write!(o, "  --> ")?;
+    o.reset()?;
+    writeln!(o, "{location}")?;
+    Ok(())
+}
+
+fn write_help<W>(o: &mut W, help: std::fmt::Arguments<'_>) -> Result<()>
+where
+    W: ?Sized + WriteColor,
+{
+    let mut help_label = ColorSpec::new();
+    help_label.set_fg(Some(Color::Green)).set_bold(true);
+
+    o.set_color(&help_label)?;
+    write!(o, "  help")?;
+    o.reset()?;
+    writeln!(o, ": {help}")?;
+    Ok(())
+}
+
+/// Report a single warning.
+fn report_warning<W>(o: &mut W, cx: &Ctxt<'_>, warning: &Warning) -> Result<()>
+where
+    W: ?Sized + WriteColor,
+{
     match warning {
         Warning::MissingReadme { path } => {
             let path = cx.to_path(path);
-            writeln!(o, "{}: Missing README [{id}]", path.tilde())?;
+            write_warning_head(
+                o,
+                format_args!("Missing README"),
+                format_args!("{}", path.tilde()),
+            )?;
         }
         Warning::WrongWorkflowName {
             path,
@@ -370,10 +482,10 @@ where
             expected,
         } => {
             let path = cx.to_path(path);
-            writeln!(
+            write_warning_head(
                 o,
-                "{}: Wrong workflow name: {actual} (actual) != {expected} (expected) [{id}]",
-                path.tilde()
+                format_args!("Wrong workflow name: {actual} (actual) != {expected} (expected)"),
+                format_args!("{}", path.tilde()),
             )?;
         }
         Warning::ToplevelHeadings {
@@ -384,10 +496,10 @@ where
         } => {
             let (line, column, string) = temporary_line_fix(file, range.start, *line_offset)?;
             let path = cx.to_path(path);
-            writeln!(
+            write_warning_head(
                 o,
-                "{}:{line}:{column}: doc comment has toplevel headings [{id}]",
-                path.tilde()
+                format_args!("doc comment has toplevel headings"),
+                format_args!("{}:{line}:{column}", path.tilde()),
             )?;
             writeln!(o, "{string}")?;
         }
@@ -399,49 +511,60 @@ where
         } => {
             let (line, column, string) = temporary_line_fix(file, range.start, *line_offset)?;
             let path = cx.to_path(path);
-            writeln!(
+            write_warning_head(
                 o,
-                "{}:{line}:{column}: missing preceeding <br> [{id}]",
-                path.tilde()
+                format_args!("missing preceeding <br>"),
+                format_args!("{}:{line}:{column}", path.tilde()),
             )?;
             writeln!(o, "{string}")?;
         }
         Warning::MissingFeature { path, feature } => {
             let path = cx.to_path(path);
-            writeln!(o, "{}: missing features `{feature}` [{id}]", path.tilde())?;
+            write_warning_head(
+                o,
+                format_args!("missing feature `{feature}`"),
+                format_args!("{}", path.tilde()),
+            )?;
         }
         Warning::NoFeatures { path } => {
             let path = cx.to_path(path);
-            writeln!(
+            write_warning_head(
                 o,
-                "{}: trying featured build (--all-features, --no-default-features), but no features present [{id}]",
-                path.tilde()
+                format_args!(
+                    "trying featured build (--all-features, --no-default-features), but no features present"
+                ),
+                format_args!("{}", path.tilde()),
             )?;
-            writeln!(
+            write_help(
                 o,
-                "  suggest: remove `--all-features` and `--no-default-features` from the build commands"
+                format_args!(
+                    "remove `--all-features` and `--no-default-features` from the build commands"
+                ),
             )?;
         }
         Warning::MissingEmptyFeatures { path, command } => {
             let path = cx.to_path(path);
-            writeln!(
+            write_warning_head(
                 o,
-                "{}: missing empty features `--lib` build [{id}]",
-                path.tilde()
+                format_args!("missing empty features `--lib` build"),
+                format_args!("{}", path.tilde()),
             )?;
-            writeln!(
+            write_help(
                 o,
-                "  suggest: add `cargo {command} --lib --no-default-features`"
+                format_args!("add `cargo {command} --lib --no-default-features`"),
             )?;
         }
         Warning::MissingAllFeatures { path, command } => {
             let path = cx.to_path(path);
-            writeln!(
+            write_warning_head(
                 o,
-                "{}: missing all features `--lib` build [{id}]",
-                path.tilde()
+                format_args!("missing all features `--lib` build"),
+                format_args!("{}", path.tilde()),
             )?;
-            writeln!(o, "  suggest: add `cargo {command} --lib --all-features`")?;
+            write_help(
+                o,
+                format_args!("add `cargo {command} --lib --all-features`"),
+            )?;
         }
         Warning::UncoveredFeatures {
             path,
@@ -456,25 +579,29 @@ where
                 .join(", ");
 
             if let [feature] = features.as_slice() {
-                writeln!(
+                write_warning_head(
                     o,
-                    "{}: feature not covered by `--lib` builds: {list} [{id}]",
-                    path.tilde()
+                    format_args!("feature not covered by `--lib` builds: {list}"),
+                    format_args!("{}", path.tilde()),
                 )?;
-                writeln!(
+                write_help(
                     o,
-                    "  suggest: add `cargo {command} --lib --no-default-features --features {feature}`"
+                    format_args!(
+                        "add `cargo {command} --lib --no-default-features --features {feature}`"
+                    ),
                 )?;
             } else {
-                writeln!(
+                write_warning_head(
                     o,
-                    "{}: features not covered by `--lib` builds: {list} [{id}]",
-                    path.tilde()
+                    format_args!("features not covered by `--lib` builds: {list}"),
+                    format_args!("{}", path.tilde()),
                 )?;
                 let matrix = features.join(", ");
-                writeln!(
+                write_help(
                     o,
-                    "  suggest: add `cargo {command} --lib --no-default-features --features ${{{{ matrix.feature }}}}` with `feature: [{matrix}]`"
+                    format_args!(
+                        "add `cargo {command} --lib --no-default-features --features ${{{{ matrix.feature }}}}` with `feature: [{matrix}]`"
+                    ),
                 )?;
             }
         }
@@ -485,24 +612,28 @@ where
         } => {
             let path = cx.to_path(path);
             if *is_test {
-                writeln!(
+                write_warning_head(
                     o,
-                    "{}: tests run with feature combinations: `{command}` [{id}]",
-                    path.tilde()
+                    format_args!("tests run with feature combinations: `{command}`"),
+                    format_args!("{}", path.tilde()),
                 )?;
-                writeln!(
+                write_help(
                     o,
-                    "  suggest: use `--all-features` for tests, and test feature combinations with `cargo check --lib`"
+                    format_args!(
+                        "use `--all-features` for tests, and test feature combinations with `cargo check --lib`"
+                    ),
                 )?;
             } else {
-                writeln!(
+                write_warning_head(
                     o,
-                    "{}: non-`--lib` build run with feature combinations: `{command}` [{id}]",
-                    path.tilde()
+                    format_args!("non-`--lib` build run with feature combinations: `{command}`"),
+                    format_args!("{}", path.tilde()),
                 )?;
-                writeln!(
+                write_help(
                     o,
-                    "  suggest: use `--all-features` for non-`--lib` builds, or add `--lib` if testing feature combinations"
+                    format_args!(
+                        "use `--all-features` for non-`--lib` builds, or add `--lib` if testing feature combinations"
+                    ),
                 )?;
             }
         }
@@ -513,19 +644,19 @@ where
         } => {
             let path = cx.to_path(path);
             if *is_test {
-                writeln!(
+                write_warning_head(
                     o,
-                    "{}: tests run without `--all-features`: `{command}` [{id}]",
-                    path.tilde()
+                    format_args!("tests run without `--all-features`: `{command}`"),
+                    format_args!("{}", path.tilde()),
                 )?;
             } else {
-                writeln!(
+                write_warning_head(
                     o,
-                    "{}: non-`--lib` build run without `--all-features`: `{command}` [{id}]",
-                    path.tilde()
+                    format_args!("non-`--lib` build run without `--all-features`: `{command}`"),
+                    format_args!("{}", path.tilde()),
                 )?;
             }
-            writeln!(o, "  suggest: add `--all-features`")?;
+            write_help(o, format_args!("add `--all-features`"))?;
         }
         Warning::ActionMissingKey {
             path,
@@ -535,10 +666,10 @@ where
             actual,
         } => {
             let path = cx.to_path(path);
-            writeln!(
+            write_warning_head(
                 o,
-                "{}: {key}: action missing key, expected {expected} [{id}]",
-                path.tilde()
+                format_args!("{key}: action missing key, expected {expected}"),
+                format_args!("{}", path.tilde()),
             )?;
 
             match actual {
@@ -554,10 +685,10 @@ where
         }
         Warning::ActionExpectedEmptyMapping { path, key } => {
             let path = cx.to_path(path);
-            writeln!(
+            write_warning_head(
                 o,
-                "{}: {key}: action expected empty mapping [{id}]",
-                path.tilde()
+                format_args!("{key}: action expected empty mapping"),
+                format_args!("{}", path.tilde()),
             )?;
         }
     }

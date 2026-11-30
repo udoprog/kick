@@ -1461,9 +1461,7 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
 
     let mut o = StandardStream::stdout(ColorChoice::Auto);
 
-    for warning in cx.warnings().iter() {
-        changes::report(&mut o, &cx, warning)?;
-    }
+    changes::report_warnings(&mut o, &cx)?;
 
     if shared.save && read_only && cx.can_save() {
         tracing::warn!("Not saving changes since they are only being shown");

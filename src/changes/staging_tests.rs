@@ -799,3 +799,55 @@ fn changes_list_empty_when_no_staged_changes() {
     crate::cli::changes::list_repos(&mut repos, &cx).unwrap();
     assert!(repos.is_empty());
 }
+
+#[test]
+fn report_warnings_groups_by_feature_with_deduplicated_note() {
+    let project = Project::new();
+    let ((), cx) = project.with_cx(|r| {
+        let path = relative_path::RelativePathBuf::from("proj/.github/workflows/ci.yml");
+        r.cx.warning(crate::changes::Warning::MissingEmptyFeatures {
+            path: path.clone(),
+            command: "check",
+        });
+        r.cx.warning(crate::changes::Warning::NonLibMissingAllFeatures {
+            path: path.clone(),
+            command: "cargo test --workspace".into(),
+            is_test: true,
+        });
+        r.cx.warning(crate::changes::Warning::MissingAllFeatures {
+            path,
+            command: "check",
+        });
+        Ok(())
+    });
+
+    let mut out = NoColor::new(Vec::new());
+    crate::changes::report_warnings(&mut out, &cx).unwrap();
+    let text = String::from_utf8(out.into_inner()).unwrap();
+
+    assert_eq!(
+        text.matches("checked by feature `ci-feature-combos`")
+            .count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("checked by feature `ci-non-lib-all-features`")
+            .count(),
+        1,
+        "{text}"
+    );
+    assert!(!text.contains("[ci-feature-combos]"), "{text}");
+    assert!(
+        text.contains("warning: missing empty features `--lib` build"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  help: add `cargo check --lib --no-default-features`"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  note: checked by feature `ci-feature-combos` (run `kick features show ci-feature-combos` to configure or disable)"),
+        "{text}"
+    );
+}
