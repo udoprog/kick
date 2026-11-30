@@ -185,7 +185,8 @@ The following options are available:
   deploying as `root`. See [sudo and interactivity](#sudo-and-interactivity),
   since sudo must not require a password over ssh.
 * `bin_dir` the directory the binary is installed into. Defaults to
-  `/usr/local/bin` over ssh, and to `$CARGO_HOME/bin` or `~/.cargo/bin` for a
+  `/usr/local/bin` over ssh, and to `$XDG_BIN_HOME` (or the XDG executable
+  directory, falling back to `~/.local/bin`) for a
   [local deployment](#local-deployments). A leading `~`
   [expands](#home-directories) to the home directory of the user deploying.
   Also available as `--bin-dir <dir>`.
@@ -365,8 +366,8 @@ rather than over ssh:
 * `sudo` defaults to `false`, since installing locally usually means installing
   into your own home directory. When it is enabled, sudo is run without `-n`,
   since there is a terminal to prompt on.
-* `bin_dir` defaults to `$CARGO_HOME/bin`, or `~/.cargo/bin`, the same as for
-  [`kick install`](./install.md).
+* `bin_dir` defaults to `$XDG_BIN_HOME` (or the XDG executable directory, falling
+  back to `~/.local/bin`), the same as for [`kick install`](./install.md).
 * The unit is a [user unit](#user-units) unless `scope` says otherwise, since
   it needs neither root nor sudo.
 

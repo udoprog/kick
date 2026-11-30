@@ -14,9 +14,9 @@ use super::Common;
 
 /// The remote directory binaries are installed into by default.
 const DEFAULT_BIN_DIR: &str = "/usr/local/bin";
-/// The directory a local install puts binaries into by default, unless
-/// `CARGO_HOME` says otherwise.
-const DEFAULT_CARGO_BIN_DIR: &str = "~/.cargo/bin";
+/// The directory a local install puts binaries into by default, unless the XDG
+/// executable directory says otherwise.
+const DEFAULT_LOCAL_BIN_DIR: &str = "~/.local/bin";
 /// The directory system units are installed into by default.
 const DEFAULT_UNIT_DIR: &str = "/etc/systemd/system";
 /// The directory user units are installed into by default.
@@ -389,7 +389,7 @@ fn default_sysusers_home(unit_name: &str) -> String {
 pub(crate) fn default_bin_dir(kind: DeployKind) -> String {
     match kind {
         DeployKind::Ssh => DEFAULT_BIN_DIR.to_owned(),
-        DeployKind::Local => cargo_bin_dir(),
+        DeployKind::Local => local_bin_dir(),
     }
 }
 
@@ -401,13 +401,24 @@ pub(crate) fn default_unit_dir(scope: SystemdScope) -> &'static str {
     }
 }
 
-/// The directory cargo installs binaries into, which is where something
-/// installed on the machine kick runs on goes by default.
-fn cargo_bin_dir() -> String {
-    match std::env::var("CARGO_HOME") {
-        Ok(home) if !home.is_empty() => format!("{}/bin", home.trim_end_matches('/')),
-        _ => String::from(DEFAULT_CARGO_BIN_DIR),
+/// The local XDG executable directory (`$XDG_BIN_HOME`, else
+/// `BaseDirs::executable_dir`, else `~/.local/bin`).
+fn local_bin_dir() -> String {
+    if let Ok(dir) = std::env::var("XDG_BIN_HOME")
+        && !dir.is_empty()
+    {
+        return trim_dir(&dir).to_owned();
     }
+
+    if let Some(dir) = directories::BaseDirs::new().and_then(|dirs| {
+        dirs.executable_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+    }) && !dir.is_empty()
+    {
+        return trim_dir(&dir).to_owned();
+    }
+
+    String::from(DEFAULT_LOCAL_BIN_DIR)
 }
 
 /// Trim any trailing slashes from a directory so that it can be consistently

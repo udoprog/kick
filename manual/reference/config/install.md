@@ -5,7 +5,7 @@ project on the machine `kick` is running on.
 
 An install is the simple case of a [deployment](./deploy.md): the project is
 [built](./build.md) as described by the `[build]` section, and the binary is
-installed into `~/.cargo/bin`. It runs the same install script as a [local
+installed into `~/.local/bin`. It runs the same install script as a [local
 deployment](./deploy.md#local-deployments) through the local shell, and takes
 the same options, so anything a deployment can install, an install can too.
 Only the defaults differ.
@@ -24,14 +24,13 @@ Which runs:
 
 ```sh
 cargo build --release
-mkdir -p ~/.cargo/bin
-install -m 0755 target/release/<binary> ~/.cargo/bin/<binary>
+mkdir -p ~/.local/bin
+install -m 0755 target/release/<binary> ~/.local/bin/<binary>
 ```
 
 The binary is named after the primary crate of the project, see
-[`[build]`](./build.md#build-section). `~/.cargo/bin` follows `CARGO_HOME` if it
-is set, which is where `cargo install` puts binaries too, so it is already in
-your `PATH`.
+[`[build]`](./build.md#build-section). `~/.local/bin` follows `$XDG_BIN_HOME`
+(or the XDG executable directory) if set.
 
 A project which builds its binary in some other way says so in the `[build]`
 section, which is shared with `kick deploy`:
@@ -53,7 +52,8 @@ apply over ssh: `kind`, `host`, `user`, `port`, `identity_file`, `options` and
 `staging_dir`. The ones you are most likely to use are:
 
 * `bin_dir` the directory the binary is installed into. Defaults to
-  `$CARGO_HOME/bin`, or `~/.cargo/bin`.
+  `$XDG_BIN_HOME` (or the XDG executable directory), falling back to
+  `~/.local/bin`.
 * `post_install` and `post_start` [commands](./deploy.md#target-commands) run
   once everything has been installed, such as a command which refreshes
   something with the new binary.
@@ -108,8 +108,8 @@ Which runs:
 ```sh
 trunk build --release
 cargo build --release --features bundle
-mkdir -p ~/.cargo/bin
-install -m 0755 target/release/kanban ~/.cargo/bin/kanban
+mkdir -p ~/.local/bin
+install -m 0755 target/release/kanban ~/.local/bin/kanban
 kanban install
 ```
 

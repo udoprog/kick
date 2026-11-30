@@ -18,7 +18,7 @@ kick install
 ```
 
 This builds with `cargo build --release` and installs the binary, named after
-the primary crate, into `~/.cargo/bin`, where `cargo install` would put it too.
+the primary crate, into `~/.local/bin` (or `$XDG_BIN_HOME` if set).
 To see what it would do first, add `--dry-run`:
 
 ```sh
@@ -31,9 +31,9 @@ cargo build --release
 #   binary: tool
 #   cargo profile: release
 #   sudo: no
-#   bin_dir: /home/me/.cargo/bin
+#   bin_dir: /home/me/.local/bin
 # installs:
-#   /home/me/src/tool/target/release/tool -> /home/me/.cargo/bin/tool (0755)
+#   /home/me/src/tool/target/release/tool -> /home/me/.local/bin/tool (0755)
 # local script:
 ...
 ```
