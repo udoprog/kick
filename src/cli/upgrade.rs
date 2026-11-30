@@ -77,7 +77,7 @@ fn upgrade(cx: &Ctxt<'_>, opts: &Opts, repo: &Repo) -> Result<()> {
     command.current_dir(&current_dir);
 
     let upgraded = run_staged(&cx.overlay, &paths, || {
-        if !command.status()?.success() {
+        if !crate::cargo::runner::run(&mut command)?.status.success() {
             bail!("Command failed");
         }
 

@@ -220,13 +220,21 @@ fn msrv(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
             rustup.args([OsStr::new("--manifest-path"), manifest_path.as_os_str()]);
             rustup.current_dir(&current_dir);
 
-            if !opts.verbose {
-                rustup.stdout(Stdio::null()).stderr(Stdio::null());
-            }
-
             tracing::info!("{}", rustup.display_with(cx.os.shell()));
 
-            let status = rustup.status().context("Command through `rustup run`")?;
+            let step_prefix = format!("Rust {version}");
+            crate::tui::set_step(&step_prefix);
+
+            let status = crate::cargo::runner::run_with(
+                &mut rustup,
+                crate::cargo::runner::RunOptions {
+                    step_prefix: Some(&step_prefix),
+                    quiet: !opts.verbose,
+                    ..Default::default()
+                },
+            )
+            .context("Command through `rustup run`")?
+            .status;
 
             if !status.success() {
                 failures.push((status, rustup));

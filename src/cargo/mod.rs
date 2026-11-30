@@ -19,6 +19,8 @@ mod dependency_item;
 pub(crate) use self::rust_version::RustVersion;
 pub(crate) mod rust_version;
 
+pub(crate) mod runner;
+
 use std::collections::HashSet;
 use std::{fs, io};
 

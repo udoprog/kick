@@ -222,6 +222,25 @@ struct TaskRef {
     id: u64,
 }
 
+/// A cloneable handle to the current thread's active TUI task, allowing helper
+/// threads (such as subprocess output readers) to update the task's live step.
+#[derive(Clone)]
+pub(crate) struct TaskHandle(Option<TaskRef>);
+
+impl TaskHandle {
+    /// Capture the current thread's active task handle.
+    pub(crate) fn current() -> Self {
+        Self(CURRENT_TASK.with(|cell| cell.borrow().clone()))
+    }
+
+    /// Update this task's active step description in the live TUI.
+    pub(crate) fn set_step(&self, step: impl Into<String>) {
+        if let Some(task) = &self.0 {
+            update_task_step(&task.state, task.id, Some(step.into()));
+        }
+    }
+}
+
 thread_local! {
     static CURRENT_TASK: RefCell<Option<TaskRef>> = const { RefCell::new(None) };
 }

@@ -2359,12 +2359,16 @@ fn cargo_build(
             );
         }
 
+        crate::tui::set_step("building");
+
         for command in &build.commands {
             run(o, opts, &mut command.to_command(root))?;
         }
 
         return Ok(());
     }
+
+    crate::tui::set_step("building");
 
     let mut command = Command::new("cargo");
     command.arg("build");
@@ -2441,16 +2445,11 @@ fn target_dir(manifest_dir: &Path) -> PathBuf {
         .stderr(Stdio::null())
         .output();
 
-    #[derive(serde::Deserialize)]
-    struct Metadata {
-        target_directory: PathBuf,
-    }
-
     if let Ok(output) = output
         && output.status.success()
-        && let Ok(metadata) = serde_json::from_slice::<Metadata>(&output.stdout)
+        && let Ok(metadata) = crate::cargo::runner::decode_metadata(&output.stdout)
     {
-        return metadata.target_directory;
+        return PathBuf::from(metadata.target_directory);
     }
 
     manifest_dir.join("target")
@@ -2720,7 +2719,11 @@ fn run_as(o: &mut dyn WriteColor, opts: &Opts, command: &mut Command, repr: &str
 
     tracing::info!("{repr}");
 
-    let status = command.status()?;
+    let status = if crate::cargo::runner::is_cargo_command(command) {
+        crate::cargo::runner::run(command)?.status
+    } else {
+        command.status()?
+    };
 
     if !status.success() {
         bail!("Command failed with {status}: {repr}");

@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 
@@ -704,43 +703,14 @@ pub(crate) fn trug_build_args(name: &str) -> Vec<String> {
     args
 }
 
-/// Find the `.wasm` built for the package at `manifest` among the JSON
-/// messages cargo printed.
+#[cfg(test)]
 fn wasm_artifact(messages: &str, manifest: &Path) -> Option<PathBuf> {
-    let manifest = fs::canonicalize(manifest).unwrap_or_else(|_| manifest.to_owned());
-    let mut found = None;
+    let decoded: Vec<_> = messages
+        .lines()
+        .filter_map(|line| crate::cargo::runner::decode_message(line).ok())
+        .collect();
 
-    for line in messages.lines() {
-        let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-
-        if message.get("reason").and_then(|r| r.as_str()) != Some("compiler-artifact") {
-            continue;
-        }
-
-        let Some(path) = message.get("manifest_path").and_then(|p| p.as_str()) else {
-            continue;
-        };
-
-        let path = Path::new(path);
-
-        if path != manifest && fs::canonicalize(path).ok().as_deref() != Some(&manifest) {
-            continue;
-        }
-
-        let filenames = message.get("filenames").and_then(|f| f.as_array());
-
-        for filename in filenames.into_iter().flatten() {
-            if let Some(filename) = filename.as_str()
-                && filename.ends_with(".wasm")
-            {
-                found = Some(PathBuf::from(filename));
-            }
-        }
-    }
-
-    found
+    crate::cargo::runner::find_wasm_artifact(&decoded, manifest)
 }
 
 /// Fail unless the toolchain cargo uses in `dir` has the wasm target.
@@ -778,20 +748,21 @@ fn check_wasm_target(dir: &Path) -> Result<()> {
 pub(crate) fn build_trug_module(dir: &Path, name: &str, wasm: &RelativePathBuf) -> Result<()> {
     check_wasm_target(dir)?;
 
-    let output = Command::new("cargo")
+    let mut command = Command::new("cargo");
+    command
         .args(trug_build_args(name))
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .current_dir(dir)
-        .output()?;
+        .current_dir(dir);
+
+    let output = crate::cargo::runner::run(&mut command)?;
 
     if !output.status.success() {
         bail!("Failed to build the trug module: {}", output.status);
     }
 
-    let messages = String::from_utf8_lossy(&output.stdout);
-
-    let Some(artifact) = wasm_artifact(&messages, &dir.join(CARGO_TOML)) else {
+    let Some(artifact) =
+        crate::cargo::runner::find_wasm_artifact(&output.messages, &dir.join(CARGO_TOML))
+    else {
         bail!(
             "Building the trug module produced no `.wasm`, the crate needs `crate-type = [\"cdylib\", \"rlib\"]` in `[lib]`"
         );
@@ -874,35 +845,21 @@ pub(crate) struct CargoPublish {
 /// Run a `cargo publish` command for the crate `name`, passing its output
 /// through while checking whether the crate is already published.
 pub(crate) fn run_cargo_publish(command: &mut Command, name: &str) -> Result<CargoPublish> {
-    if io::stderr().is_terminal() && std::env::var_os("CARGO_TERM_COLOR").is_none() {
-        command.env("CARGO_TERM_COLOR", "always");
-    }
-
-    command.stderr(Stdio::piped());
-
-    let mut child = command.spawn()?;
-    let stderr = child.stderr()?;
-
     let mut already_exists = false;
-    let mut reader = BufReader::new(stderr);
-    let mut line = Vec::new();
-    let mut out = io::stderr();
+    let mut check_line = |line: &str| {
+        already_exists |= is_already_exists(line, name);
+    };
 
-    loop {
-        line.clear();
-
-        if reader.read_until(b'\n', &mut line)? == 0 {
-            break;
-        }
-
-        _ = out.write_all(&line);
-        already_exists |= is_already_exists(&String::from_utf8_lossy(&line), name);
-    }
-
-    let status = child.wait()?;
+    let output = crate::cargo::runner::run_with(
+        command,
+        crate::cargo::runner::RunOptions {
+            on_stderr_line: Some(&mut check_line),
+            ..Default::default()
+        },
+    )?;
 
     Ok(CargoPublish {
-        status,
+        status: output.status,
         already_exists,
     })
 }

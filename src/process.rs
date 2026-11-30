@@ -222,6 +222,26 @@ impl Command {
         self
     }
 
+    /// Clone the command's program, arguments, working directory, and
+    /// environment variables, leaving stdio handles unset.
+    pub(crate) fn clone_config(&self) -> Self {
+        Self {
+            command: self.command.clone(),
+            args: self.args.clone(),
+            current_dir: self.current_dir.clone(),
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            env: self.env.clone(),
+            env_remove: self.env_remove.clone(),
+        }
+    }
+
+    /// Take the configured stdin handle, if any.
+    pub(crate) fn take_stdin(&mut self) -> Option<Stdio> {
+        self.stdin.take()
+    }
+
     #[tracing::instrument(skip_all, fields(command = self.display().abbreviated().to_string(), current_dir = ?self.current_dir_repr()))]
     pub(crate) fn spawn(&mut self) -> Result<Child> {
         let mut command = self.command();

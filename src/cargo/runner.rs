@@ -1,0 +1,864 @@
+//! Running `cargo` commands integrated with Cargo's JSON message stream and
+//! kick's TUI.
+
+use std::ffi::OsStr;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+use anyhow::{Result, anyhow};
+use musli::Decode;
+
+use crate::process::{Command, OsArg};
+use crate::tui::{self, TaskHandle};
+
+const JSON_SUBCOMMANDS: &[&str] = &[
+    "build", "b", "check", "c", "test", "t", "bench", "doc", "d", "clippy", "fix", "install",
+    "run", "r", "rustc", "rustdoc",
+];
+
+const CARGO_STATUS_VERBS: &[&str] = &[
+    "Archiving",
+    "Blocking",
+    "Checking",
+    "Compiling",
+    "Dirty",
+    "Documenting",
+    "Downloaded",
+    "Downloading",
+    "Fetching",
+    "Finished",
+    "Fresh",
+    "Installed",
+    "Installing",
+    "Locking",
+    "Packaged",
+    "Packaging",
+    "Removing",
+    "Replaced",
+    "Running",
+    "Unpacking",
+    "Updated",
+    "Updating",
+    "Uploaded",
+    "Uploading",
+    "Upgrading",
+    "Verifying",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Message {
+    CompilerArtifact(CompilerArtifact),
+    CompilerMessage(CompilerMessage),
+    BuildScriptExecuted(BuildScriptExecuted),
+    BuildFinished(BuildFinished),
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompilerArtifact {
+    pub(crate) package_id: Option<String>,
+    pub(crate) manifest_path: Option<String>,
+    pub(crate) target: Target,
+    pub(crate) filenames: Vec<String>,
+    pub(crate) executable: Option<String>,
+    pub(crate) fresh: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Decode)]
+#[musli(Text)]
+pub(crate) struct Target {
+    #[musli(default)]
+    pub(crate) name: String,
+    #[musli(default)]
+    pub(crate) kind: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompilerMessage {
+    pub(crate) package_id: Option<String>,
+    pub(crate) manifest_path: Option<String>,
+    pub(crate) target: Target,
+    pub(crate) message: Diagnostic,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Decode)]
+#[musli(Text)]
+pub(crate) struct Diagnostic {
+    #[musli(default)]
+    pub(crate) rendered: Option<String>,
+    #[musli(default)]
+    pub(crate) level: Option<String>,
+    #[musli(default)]
+    pub(crate) message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BuildScriptExecuted {
+    pub(crate) package_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BuildFinished {
+    pub(crate) success: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Decode)]
+#[musli(Text)]
+pub(crate) struct Metadata {
+    pub(crate) target_directory: String,
+}
+
+// Single-pass wire representation for Cargo's `--message-format=json*` lines so
+// unknown fields and unknown `reason` values are skipped without buffering.
+#[derive(Decode)]
+#[musli(Text)]
+struct RawMessage {
+    reason: String,
+    #[musli(default)]
+    package_id: Option<String>,
+    #[musli(default)]
+    manifest_path: Option<String>,
+    #[musli(default)]
+    target: Target,
+    #[musli(default)]
+    filenames: Vec<String>,
+    #[musli(default)]
+    executable: Option<String>,
+    #[musli(default)]
+    fresh: bool,
+    #[musli(default)]
+    message: Option<Diagnostic>,
+    #[musli(default)]
+    success: bool,
+}
+
+pub(crate) fn decode_message(line: &str) -> Result<Message, musli::json::Error> {
+    let raw: RawMessage = musli::json::from_str(line)?;
+
+    let message = match raw.reason.as_str() {
+        "compiler-artifact" => Message::CompilerArtifact(CompilerArtifact {
+            package_id: raw.package_id,
+            manifest_path: raw.manifest_path,
+            target: raw.target,
+            filenames: raw.filenames,
+            executable: raw.executable,
+            fresh: raw.fresh,
+        }),
+        "compiler-message" => Message::CompilerMessage(CompilerMessage {
+            package_id: raw.package_id,
+            manifest_path: raw.manifest_path,
+            target: raw.target,
+            message: raw.message.unwrap_or_default(),
+        }),
+        "build-script-executed" => Message::BuildScriptExecuted(BuildScriptExecuted {
+            package_id: raw.package_id,
+        }),
+        "build-finished" => Message::BuildFinished(BuildFinished {
+            success: raw.success,
+        }),
+        _ => Message::Other,
+    };
+
+    Ok(message)
+}
+
+pub(crate) fn decode_metadata(bytes: &[u8]) -> Result<Metadata, musli::json::Error> {
+    musli::json::from_slice(bytes)
+}
+
+#[derive(Default)]
+pub(crate) struct RunOptions<'a> {
+    pub(crate) step_prefix: Option<&'a str>,
+    pub(crate) quiet: bool,
+    pub(crate) on_stderr_line: Option<&'a mut (dyn FnMut(&str) + Send)>,
+}
+
+pub(crate) struct RunOutput {
+    pub(crate) status: ExitStatus,
+    pub(crate) messages: Vec<Message>,
+}
+
+pub(crate) fn is_cargo_command(command: &Command) -> bool {
+    cargo_args_start(command).is_some()
+}
+
+pub(crate) fn run(command: &mut Command) -> Result<RunOutput> {
+    run_with(command, RunOptions::default())
+}
+
+/// Run a `cargo` command with stdout and stderr piped so output never
+/// interleaves with kick's TUI, decoding Cargo's JSON messages via `musli::json`.
+pub(crate) fn run_with(command: &mut Command, mut opts: RunOptions<'_>) -> Result<RunOutput> {
+    let colored = tui::is_colored();
+    let (mut cmd, json_mode) = prepare_command(command, colored);
+
+    if let Some(stdin) = command.take_stdin() {
+        cmd.stdin(stdin);
+    }
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout()?;
+    let stderr = child.stderr()?;
+
+    let task = TaskHandle::current();
+    let quiet = opts.quiet;
+    let step_prefix = opts.step_prefix;
+    let tui_enabled = tui::is_enabled();
+    let warnings = AtomicUsize::new(0);
+    let errors = AtomicUsize::new(0);
+
+    let (stdout_res, stderr_res) = thread::scope(|scope| {
+        let stderr_task = task.clone();
+        let on_stderr_line = &mut opts.on_stderr_line;
+        let warnings_ref = &warnings;
+        let errors_ref = &errors;
+
+        let stderr_handle = scope.spawn(move || -> Result<()> {
+            let mut reader = BufReader::new(stderr);
+            let mut buf = Vec::new();
+
+            loop {
+                buf.clear();
+
+                if reader.read_until(b'\n', &mut buf)? == 0 {
+                    break;
+                }
+
+                let text = String::from_utf8_lossy(&buf);
+
+                if let Some(cb) = on_stderr_line.as_deref_mut() {
+                    cb(&text);
+                }
+
+                let plain = strip_ansi(&text);
+                let trimmed = plain.trim();
+
+                if let Some(status) = parse_cargo_status(trimmed) {
+                    let w = warnings_ref.load(Ordering::Relaxed);
+                    let e = errors_ref.load(Ordering::Relaxed);
+                    stderr_task.set_step(format_step(step_prefix, &status, w, e));
+
+                    if !tui_enabled && !quiet {
+                        write_stderr_line(&buf);
+                    }
+                } else if !quiet {
+                    write_stderr_line(&buf);
+                }
+            }
+
+            Ok(())
+        });
+
+        let stdout_res = (|| -> Result<Vec<Message>> {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            let mut messages = Vec::new();
+
+            loop {
+                line.clear();
+
+                if reader.read_line(&mut line)? == 0 {
+                    break;
+                }
+
+                if json_mode {
+                    let trimmed = line.trim();
+
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+
+                    match decode_message(trimmed) {
+                        Ok(Message::CompilerMessage(msg)) => {
+                            match msg.message.level.as_deref() {
+                                Some("warning") => {
+                                    warnings.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Some("error") => {
+                                    errors.fetch_add(1, Ordering::Relaxed);
+                                }
+                                _ => {}
+                            }
+
+                            if !quiet
+                                && let Some(rendered) = &msg.message.rendered
+                                && !rendered.is_empty()
+                            {
+                                write_stderr_line(rendered.as_bytes());
+                            }
+
+                            messages.push(Message::CompilerMessage(msg));
+                        }
+                        Ok(Message::CompilerArtifact(artifact)) => {
+                            if !artifact.fresh && !artifact.target.name.is_empty() {
+                                let w = warnings.load(Ordering::Relaxed);
+                                let e = errors.load(Ordering::Relaxed);
+                                let label = format_artifact_step(&artifact.target);
+                                task.set_step(format_step(step_prefix, &label, w, e));
+                            }
+
+                            messages.push(Message::CompilerArtifact(artifact));
+                        }
+                        Ok(Message::BuildScriptExecuted(script)) => {
+                            if let Some(pkg) = script.package_id.as_deref().and_then(short_pkg_name)
+                            {
+                                let w = warnings.load(Ordering::Relaxed);
+                                let e = errors.load(Ordering::Relaxed);
+                                task.set_step(format_step(
+                                    step_prefix,
+                                    &format!("ran build script ({pkg})"),
+                                    w,
+                                    e,
+                                ));
+                            }
+
+                            messages.push(Message::BuildScriptExecuted(script));
+                        }
+                        Ok(Message::BuildFinished(finished)) => {
+                            messages.push(Message::BuildFinished(finished));
+                        }
+                        Ok(Message::Other) => {}
+                        Err(_) => {
+                            if !quiet {
+                                tui::write_output(line.as_bytes(), &[]);
+                            }
+                        }
+                    }
+                } else if !quiet {
+                    tui::write_output(line.as_bytes(), &[]);
+                }
+            }
+
+            Ok(messages)
+        })();
+
+        let stderr_res = stderr_handle
+            .join()
+            .unwrap_or_else(|_| Err(anyhow!("Cargo stderr reader thread panicked")));
+
+        (stdout_res, stderr_res)
+    });
+
+    let messages = stdout_res?;
+    stderr_res?;
+    let status = child.wait()?;
+
+    Ok(RunOutput { status, messages })
+}
+
+fn write_stderr_line(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+
+    if bytes.ends_with(b"\n") {
+        tui::write_stderr(bytes);
+    } else {
+        let mut owned = Vec::with_capacity(bytes.len().saturating_add(1));
+        owned.extend_from_slice(bytes);
+        owned.push(b'\n');
+        tui::write_stderr(&owned);
+    }
+}
+
+/// Prepare a cloned command with `--message-format=json*` injected for
+/// supported Cargo subcommands unless already specified.
+fn prepare_command(command: &Command, colored: bool) -> (Command, bool) {
+    let mut cmd = command.clone_config();
+
+    if colored
+        && std::env::var_os("CARGO_TERM_COLOR").is_none()
+        && !cmd
+            .env
+            .iter()
+            .any(|(k, _)| k.as_os_str() == OsStr::new("CARGO_TERM_COLOR"))
+    {
+        cmd.env("CARGO_TERM_COLOR", "always");
+    }
+
+    let Some(start) = cargo_args_start(&cmd) else {
+        return (cmd, false);
+    };
+
+    let Some((subcommand_idx, subcommand)) = find_subcommand(&cmd.args, start) else {
+        return (cmd, false);
+    };
+
+    if !JSON_SUBCOMMANDS.contains(&subcommand) {
+        return (cmd, false);
+    }
+
+    let after_subcommand = subcommand_idx.saturating_add(1);
+    let tail = cmd.args.get(after_subcommand..).unwrap_or_default();
+
+    let scan_end = tail
+        .iter()
+        .position(|a| a.to_string_lossy() == "--")
+        .map(|pos| after_subcommand.saturating_add(pos))
+        .unwrap_or(cmd.args.len());
+
+    let sub_args = cmd.args.get(after_subcommand..scan_end).unwrap_or_default();
+
+    if let Some(existing) = find_message_format(sub_args) {
+        return (cmd, existing.starts_with("json"));
+    }
+
+    let format = if colored {
+        "--message-format=json-diagnostic-rendered-ansi"
+    } else {
+        "--message-format=json"
+    };
+
+    let insert_at = scan_end.min(cmd.args.len());
+    cmd.args.insert(insert_at, OsArg::from(format));
+    (cmd, true)
+}
+
+fn cargo_args_start(command: &Command) -> Option<usize> {
+    let program = command.command.to_string_lossy();
+
+    if is_binary_named(&program, "cargo") {
+        return Some(0);
+    }
+
+    if is_binary_named(&program, "rustup") {
+        let mut idx = 0usize;
+
+        while let Some(arg) = command.args.get(idx) {
+            let arg = arg.to_string_lossy();
+
+            if arg == "run" {
+                idx = idx.saturating_add(1);
+
+                while let Some(flag) = command.args.get(idx) {
+                    if flag.to_string_lossy().starts_with('-') {
+                        idx = idx.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
+
+                // Skip `<toolchain>`.
+                idx = idx.saturating_add(1);
+
+                if command
+                    .args
+                    .get(idx)
+                    .is_some_and(|a| a.to_string_lossy() == "--")
+                {
+                    idx = idx.saturating_add(1);
+                }
+
+                if command
+                    .args
+                    .get(idx)
+                    .is_some_and(|a| is_binary_named(&a.to_string_lossy(), "cargo"))
+                {
+                    return Some(idx.saturating_add(1));
+                }
+
+                return None;
+            }
+
+            if arg.starts_with('-') {
+                idx = idx.saturating_add(1);
+                continue;
+            }
+
+            return None;
+        }
+    }
+
+    None
+}
+
+fn is_binary_named(program: &str, expected: &str) -> bool {
+    let path = Path::new(program);
+    let stem = path.file_stem().and_then(OsStr::to_str).unwrap_or(program);
+    stem.eq_ignore_ascii_case(expected)
+}
+
+fn find_subcommand(args: &[OsArg], start: usize) -> Option<(usize, &'static str)> {
+    let mut idx = start;
+
+    if args
+        .get(idx)
+        .is_some_and(|a| a.to_string_lossy().starts_with('+'))
+    {
+        idx = idx.saturating_add(1);
+    }
+
+    while let Some(arg) = args.get(idx) {
+        let s = arg.to_string_lossy();
+
+        match s.as_ref() {
+            "--color" | "-C" | "--config" | "-Z" => {
+                idx = idx.saturating_add(2);
+                continue;
+            }
+            s if s.starts_with('-') => {
+                idx = idx.saturating_add(1);
+                continue;
+            }
+            other => {
+                let matched = JSON_SUBCOMMANDS.iter().copied().find(|&c| c == other)?;
+                return Some((idx, matched));
+            }
+        }
+    }
+
+    None
+}
+
+fn find_message_format(args: &[OsArg]) -> Option<String> {
+    let mut idx = 0usize;
+
+    while let Some(arg) = args.get(idx) {
+        let arg = arg.to_string_lossy();
+
+        if let Some(rest) = arg.strip_prefix("--message-format=") {
+            return Some(rest.to_owned());
+        }
+
+        if arg == "--message-format" {
+            return args
+                .get(idx.saturating_add(1))
+                .map(|v| v.to_string_lossy().into_owned());
+        }
+
+        idx = idx.saturating_add(1);
+    }
+
+    None
+}
+
+fn short_pkg_name(package_id: &str) -> Option<&str> {
+    if let Some((_, fragment)) = package_id.rsplit_once('#') {
+        return Some(fragment.split('@').next().unwrap_or(fragment));
+    }
+
+    package_id.split_whitespace().next()
+}
+
+fn format_artifact_step(target: &Target) -> String {
+    match target.kind.first().map(String::as_str) {
+        Some("bin") => format!("built {} (bin)", target.name),
+        Some("test") => format!("built {} (test)", target.name),
+        Some("example") => format!("built {} (example)", target.name),
+        _ => format!("built {}", target.name),
+    }
+}
+
+fn parse_cargo_status(trimmed: &str) -> Option<String> {
+    let (verb, rest) = trimmed.split_once(' ')?;
+
+    if !CARGO_STATUS_VERBS.contains(&verb) {
+        return None;
+    }
+
+    let verb_lower = verb.to_ascii_lowercase();
+    let rest = rest.trim();
+
+    if rest.is_empty() {
+        Some(verb_lower)
+    } else {
+        Some(format!("{verb_lower} {rest}"))
+    }
+}
+
+fn format_step(prefix: Option<&str>, step: &str, warnings: usize, errors: usize) -> String {
+    let mut out = match prefix {
+        Some(prefix) if !prefix.is_empty() => format!("{prefix} · {step}"),
+        _ => step.to_owned(),
+    };
+
+    match (warnings, errors) {
+        (0, 0) => {}
+        (w, 0) => {
+            let noun = if w == 1 { "warning" } else { "warnings" };
+            out.push_str(&format!(" ({w} {noun})"));
+        }
+        (0, e) => {
+            let noun = if e == 1 { "error" } else { "errors" };
+            out.push_str(&format!(" ({e} {noun})"));
+        }
+        (w, e) => {
+            let w_noun = if w == 1 { "warning" } else { "warnings" };
+            let e_noun = if e == 1 { "error" } else { "errors" };
+            out.push_str(&format!(" ({w} {w_noun}, {e} {e_noun})"));
+        }
+    }
+
+    out
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+        } else if c != '\r' {
+            out.push(c);
+        }
+    }
+
+    out
+}
+
+pub(crate) fn find_wasm_artifact(messages: &[Message], manifest: &Path) -> Option<PathBuf> {
+    let manifest = std::fs::canonicalize(manifest).unwrap_or_else(|_| manifest.to_owned());
+    let mut found = None;
+
+    for message in messages {
+        let Message::CompilerArtifact(artifact) = message else {
+            continue;
+        };
+
+        let Some(path) = artifact.manifest_path.as_deref() else {
+            continue;
+        };
+
+        let path = Path::new(path);
+
+        if path != manifest && std::fs::canonicalize(path).ok().as_deref() != Some(&manifest) {
+            continue;
+        }
+
+        for filename in &artifact.filenames {
+            if filename.ends_with(".wasm") {
+                found = Some(PathBuf::from(filename));
+            }
+        }
+    }
+
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_compiler_artifact() {
+        let line = r#"{"reason":"compiler-artifact","package_id":"path+file:///repo#kick@0.3.1","manifest_path":"/repo/Cargo.toml","target":{"kind":["bin"],"crate_types":["bin"],"name":"kick","src_path":"/repo/src/main.rs","edition":"2024","doc":true,"doctest":false,"test":true},"profile":{"opt_level":"0","debuginfo":2,"debug_assertions":true,"overflow_checks":true,"test":false},"features":[],"filenames":["/repo/target/debug/kick"],"executable":"/repo/target/debug/kick","fresh":false}"#;
+
+        let msg = decode_message(line).unwrap();
+        let Message::CompilerArtifact(artifact) = msg else {
+            panic!("expected compiler-artifact, got {msg:?}");
+        };
+
+        assert_eq!(
+            artifact.package_id.as_deref(),
+            Some("path+file:///repo#kick@0.3.1")
+        );
+        assert_eq!(artifact.manifest_path.as_deref(), Some("/repo/Cargo.toml"));
+        assert_eq!(artifact.target.name, "kick");
+        assert_eq!(artifact.target.kind, ["bin"]);
+        assert_eq!(artifact.filenames, ["/repo/target/debug/kick"]);
+        assert_eq!(
+            artifact.executable.as_deref(),
+            Some("/repo/target/debug/kick")
+        );
+        assert!(!artifact.fresh);
+    }
+
+    #[test]
+    fn decodes_compiler_message() {
+        let line = r#"{"reason":"compiler-message","package_id":"path+file:///repo#kick@0.3.1","manifest_path":"/repo/Cargo.toml","target":{"kind":["bin"],"name":"kick"},"message":{"rendered":"warning: unused variable\n","level":"warning","message":"unused variable","children":[],"spans":[]}}"#;
+
+        let msg = decode_message(line).unwrap();
+        let Message::CompilerMessage(cm) = msg else {
+            panic!("expected compiler-message, got {msg:?}");
+        };
+
+        assert_eq!(cm.target.name, "kick");
+        assert_eq!(
+            cm.message.rendered.as_deref(),
+            Some("warning: unused variable\n")
+        );
+        assert_eq!(cm.message.level.as_deref(), Some("warning"));
+    }
+
+    #[test]
+    fn decodes_build_script_and_finished_and_unknown() {
+        let script = r#"{"reason":"build-script-executed","package_id":"registry+https://github.com/rust-lang/crates.io-index#ring@0.17.0","linked_libs":[]}"#;
+        let Message::BuildScriptExecuted(bs) = decode_message(script).unwrap() else {
+            panic!("expected build-script-executed");
+        };
+        assert_eq!(
+            short_pkg_name(bs.package_id.as_deref().unwrap()),
+            Some("ring")
+        );
+
+        let finished = r#"{"reason":"build-finished","success":true}"#;
+        let Message::BuildFinished(bf) = decode_message(finished).unwrap() else {
+            panic!("expected build-finished");
+        };
+        assert!(bf.success);
+
+        let unknown = r#"{"reason":"future-cargo-event","extra":123}"#;
+        assert_eq!(decode_message(unknown).unwrap(), Message::Other);
+    }
+
+    #[test]
+    fn decodes_cargo_metadata() {
+        let json = br#"{"packages":[],"workspace_members":[],"target_directory":"/repo/target","version":1,"workspace_root":"/repo"}"#;
+        let metadata = decode_metadata(json).unwrap();
+        assert_eq!(metadata.target_directory, "/repo/target");
+    }
+
+    #[test]
+    fn prepares_cargo_build_and_inserts_before_separator() {
+        let mut cmd = Command::new("cargo");
+        cmd.args(["test", "--lib", "--", "--nocapture"]);
+
+        let (prepared, json_mode) = prepare_command(&cmd, true);
+        assert!(json_mode);
+        let args: Vec<_> = prepared
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "test",
+                "--lib",
+                "--message-format=json-diagnostic-rendered-ansi",
+                "--",
+                "--nocapture",
+            ]
+        );
+    }
+
+    #[test]
+    fn respects_existing_message_format() {
+        let mut cmd = Command::new("cargo");
+        cmd.args(["build", "--message-format", "json-render-diagnostics"]);
+
+        let (prepared, json_mode) = prepare_command(&cmd, true);
+        assert!(json_mode);
+        assert_eq!(prepared.args.len(), 3);
+
+        let mut cmd = Command::new("cargo");
+        cmd.args(["build", "--message-format=short"]);
+
+        let (prepared, json_mode) = prepare_command(&cmd, false);
+        assert!(!json_mode);
+        assert_eq!(prepared.args.len(), 2);
+    }
+
+    #[test]
+    fn detects_rustup_run_cargo() {
+        let mut cmd = Command::new("rustup");
+        cmd.args(["run", "1.80.0", "--", "cargo", "build", "--all-features"]);
+
+        assert!(is_cargo_command(&cmd));
+        let (prepared, json_mode) = prepare_command(&cmd, false);
+        assert!(json_mode);
+        let args: Vec<_> = prepared
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "run",
+                "1.80.0",
+                "--",
+                "cargo",
+                "build",
+                "--all-features",
+                "--message-format=json",
+            ]
+        );
+    }
+
+    #[test]
+    fn skips_message_format_for_unsupported_subcommands() {
+        let mut cmd = Command::new("cargo");
+        cmd.args(["publish", "--dry-run"]);
+
+        assert!(is_cargo_command(&cmd));
+        let (prepared, json_mode) = prepare_command(&cmd, true);
+        assert!(!json_mode);
+        assert_eq!(prepared.args.len(), 2);
+
+        let mut cmd = Command::new("cargo");
+        cmd.args(["upgrade", "--workspace"]);
+        assert!(is_cargo_command(&cmd));
+        let (prepared, json_mode) = prepare_command(&cmd, true);
+        assert!(!json_mode);
+        assert_eq!(prepared.args.len(), 2);
+    }
+
+    #[test]
+    fn parses_cargo_status_lines_and_strips_ansi() {
+        let line = "\x1b[1;32m   Compiling\x1b[0m kick v0.3.1 (/repo)\n";
+        let plain = strip_ansi(line);
+        assert_eq!(
+            parse_cargo_status(plain.trim()).as_deref(),
+            Some("compiling kick v0.3.1 (/repo)")
+        );
+
+        let err = "\x1b[1;31merror\x1b[0m: could not compile `kick`";
+        let plain = strip_ansi(err);
+        assert_eq!(parse_cargo_status(plain.trim()), None);
+    }
+
+    #[test]
+    fn formats_step_with_diagnostics_counts() {
+        assert_eq!(format_step(None, "compiling kick", 0, 0), "compiling kick");
+        assert_eq!(
+            format_step(Some("Rust 1.80.0"), "compiling kick", 1, 0),
+            "Rust 1.80.0 · compiling kick (1 warning)"
+        );
+        assert_eq!(
+            format_step(None, "built kick (bin)", 2, 1),
+            "built kick (bin) (2 warnings, 1 error)"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runs_command_and_captures_stderr_lines() {
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            r#"printf '   Compiling demo v0.1.0\nwarning: test\n' >&2; printf '{"reason":"build-finished","success":true}\n'"#,
+        ]);
+
+        let mut seen = Vec::new();
+        let mut on_line = |line: &str| {
+            seen.push(line.to_owned());
+        };
+
+        let out = run_with(
+            &mut cmd,
+            RunOptions {
+                quiet: true,
+                on_stderr_line: Some(&mut on_line),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(out.status.success());
+        assert_eq!(seen, ["   Compiling demo v0.1.0\n", "warning: test\n"]);
+    }
+}

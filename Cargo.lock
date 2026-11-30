@@ -3751,8 +3751,10 @@ version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "303c96ae1ca1fdc937b7bbb2a28962b86d0d4cf222dc9d43a04577b9de83a359"
 dependencies = [
+ "itoa",
  "loom",
  "musli-core",
+ "ryu",
  "serde",
  "simdutf8",
 ]
