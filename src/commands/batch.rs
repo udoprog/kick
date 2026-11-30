@@ -7,15 +7,17 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::rc::Rc;
 use std::str;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail};
 use relative_path::{Component, RelativePath};
-use termcolor::{ColorSpec, WriteColor};
+use termcolor::WriteColor;
 
 use crate::Distribution;
+use crate::cli::ReportedError;
 use crate::config::Os;
 use crate::process::{Command, OsArg};
 use crate::rstr::{RStr, RString};
@@ -23,8 +25,8 @@ use crate::shell::Shell;
 use crate::workflows::{Matrix, Step};
 
 use super::{
-    ActionConfig, Env, Run, RunKind, RunOn, Schedule, ScheduleBasicCommand, ScheduleUse, Scheduler,
-    Session, SessionConfig,
+    ActionConfig, Colors, Env, Run, RunKind, RunOn, Schedule, ScheduleBasicCommand, ScheduleUse,
+    Scheduler, Session, SessionConfig,
 };
 use crate::tilde::Tilde;
 
@@ -37,12 +39,20 @@ To install it, consider:
 If you install it in a non-standard location (other than C:\\msys64),
 make sure that its usr/bin directory is in the system PATH."#;
 
+enum BatchKind {
+    /// A plain command run via `kick run <cmd> [args...]`.
+    Command,
+    /// A workflow job or GitHub action.
+    Workflow { label: Option<String> },
+}
+
 /// A constructed workflow batch.
 pub(crate) struct Batch {
     run_on: RunOn,
     os: Os,
     commands: Vec<Schedule>,
     matrix: Option<Matrix>,
+    kind: BatchKind,
     /// Whether this batch requires host system build packages to be checked
     /// (workflows and GitHub actions do; plain `kick run <cmd>` does not).
     prepare_system: bool,
@@ -54,12 +64,14 @@ impl Batch {
         os: Os,
         commands: Vec<Schedule>,
         matrix: Option<Matrix>,
+        label: Option<String>,
     ) -> Self {
         Self {
             run_on,
             os,
             commands,
             matrix,
+            kind: BatchKind::Workflow { label },
             prepare_system: true,
         }
     }
@@ -71,6 +83,7 @@ impl Batch {
         id: impl AsRef<RStr>,
     ) -> Result<Self> {
         let env = Env::new(batch, None, Some(c))?;
+        let label = id.as_ref().to_string();
 
         let u = Schedule::Use(ScheduleUse::new(
             id.as_ref().as_rc(),
@@ -83,6 +96,7 @@ impl Batch {
             os: batch.cx.os.clone(),
             commands: vec![u],
             matrix: None,
+            kind: BatchKind::Workflow { label: Some(label) },
             prepare_system: true,
         })
     }
@@ -100,43 +114,20 @@ impl Batch {
                 command, args,
             ))],
             matrix: None,
+            kind: BatchKind::Command,
             prepare_system: false,
         }
     }
 
-    /// Commit a batch, streaming command stdio directly.
+    /// Commit a batch, writing formatted output to `o`.
+    ///
+    /// Unless `c.interactive` is set, child stdout and stderr are captured and
+    /// merged in chronological order so each command's exit status and output
+    /// can be rendered compactly (and safely buffered when running repos in
+    /// parallel).
     pub(crate) async fn commit<O>(
         self,
         o: &mut O,
-        c: &SessionConfig<'_, '_>,
-        session: &mut Session,
-    ) -> Result<()>
-    where
-        O: ?Sized + WriteColor,
-    {
-        self.commit_inner(o, None, c, session).await
-    }
-
-    /// Commit a batch, capturing command stdout into `o` and stderr into
-    /// `stderr_out` so multiple repos can run in parallel without interleaving
-    /// output.
-    pub(crate) async fn commit_buffered<O>(
-        self,
-        o: &mut O,
-        stderr_out: &mut Vec<u8>,
-        c: &SessionConfig<'_, '_>,
-        session: &mut Session,
-    ) -> Result<()>
-    where
-        O: ?Sized + WriteColor,
-    {
-        self.commit_inner(o, Some(stderr_out), c, session).await
-    }
-
-    async fn commit_inner<O>(
-        self,
-        o: &mut O,
-        mut stderr_out: Option<&mut Vec<u8>>,
         c: &SessionConfig<'_, '_>,
         session: &mut Session,
     ) -> Result<()>
@@ -156,6 +147,13 @@ impl Batch {
             Ok(scripts_dir.get_or_init(|| dir.join("scripts")))
         };
 
+        let is_plain_command = matches!(self.kind, BatchKind::Command);
+        let repo_name = if c.display_path.is_empty() {
+            String::from(".")
+        } else {
+            c.display_path.to_string()
+        };
+
         for (run_on, os) in self.runners(&c.run_on) {
             match run_on {
                 RunOn::Same => {
@@ -168,33 +166,16 @@ impl Batch {
                 }
             }
 
-            write!(o, "# In ")?;
-
-            o.set_color(&c.colors.title)?;
-            if c.display_path.is_empty() {
-                write!(o, ".")?;
-            } else {
-                write!(o, "{}", c.display_path)?;
+            if let BatchKind::Workflow { label } = &self.kind {
+                write_workflow_header(
+                    o,
+                    &c.colors,
+                    &repo_name,
+                    run_on,
+                    label.as_deref(),
+                    self.matrix.as_ref(),
+                )?;
             }
-            o.reset()?;
-
-            if let RunOn::Wsl(dist) = run_on {
-                write!(o, " on ")?;
-
-                o.set_color(&c.colors.title)?;
-                write!(o, "{dist} (WSL)")?;
-                o.reset()?;
-            }
-
-            if let Some(matrix) = &self.matrix {
-                write!(o, " ")?;
-
-                o.set_color(&c.colors.matrix)?;
-                write!(o, "{}", matrix.display())?;
-                o.reset()?;
-            }
-
-            writeln!(o)?;
 
             for run in self.commands.iter() {
                 scheduler.push_back(run.clone());
@@ -347,224 +328,282 @@ impl Batch {
                     run_command.env_remove("PATH");
                 }
 
-                let display_impl;
+                let indent = if is_plain_command { "" } else { "  " };
 
-                let display: &dyn fmt::Display;
-                let shell;
-                let display_env;
-                let display_env_remove;
+                let (display_text, step_name, command_details) = {
+                    let display_impl;
 
-                'display: {
-                    if c.verbose >= 2 {
-                        display_impl = run_command.display_with(c.shell).with_exposed(c.exposed);
+                    let display: &dyn fmt::Display;
+                    let shell;
+                    let display_env;
+                    let display_env_remove;
+
+                    'display: {
+                        if c.verbose >= 2 {
+                            display_impl = run_command.display_with(c.shell).with_exposed(c.exposed);
+                            display = &display_impl;
+                            shell = c.shell;
+                            display_env = &run_command.env;
+                            display_env_remove = &run_command.env_remove;
+                            break 'display;
+                        }
+
+                        let current_command = display_command.as_ref().unwrap_or(&run_command);
+
+                        display_env = &current_command.env;
+                        display_env_remove = &current_command.env_remove;
+
+                        if let Some((ref script_source, this_shell)) = script_source {
+                            display = script_source;
+                            shell = this_shell;
+                            break 'display;
+                        }
+
+                        display_impl = display_command
+                            .as_ref()
+                            .unwrap_or(&run_command)
+                            .display_with(c.shell)
+                            .with_exposed(c.exposed);
+
                         display = &display_impl;
                         shell = c.shell;
-                        display_env = &run_command.env;
-                        display_env_remove = &run_command.env_remove;
-                        break 'display;
-                    }
-
-                    let current_command = display_command.as_ref().unwrap_or(&run_command);
-
-                    display_env = &current_command.env;
-                    display_env_remove = &current_command.env_remove;
-
-                    if let Some((ref script_source, this_shell)) = script_source {
-                        display = script_source;
-                        shell = this_shell;
-                        break 'display;
-                    }
-
-                    display_impl = display_command
-                        .as_ref()
-                        .unwrap_or(&run_command)
-                        .display_with(c.shell)
-                        .with_exposed(c.exposed);
-
-                    display = &display_impl;
-                    shell = c.shell;
-                };
-
-                let mut line = Line::new(o);
-
-                if let Some(name) = scheduler.name(" / ", run.name.as_deref()) {
-                    line.write(&c.colors.title, format_args!("{name}"))?;
-                }
-
-                if let Some(skipped) = skipped {
-                    line.write(&c.colors.skip_cond, format_args!("(skipped: {skipped})"))?;
-                }
-
-                if c.verbose == 0 && !display_env.is_empty() && !display_env_remove.is_empty() {
-                    let plural = pluralize(display_env.len(), "variable", "variables");
-
-                    line.write(
-                        &c.colors.warn,
-                        format_args!("(see {} env {plural} with `-VV`)", display_env.len()),
-                    )?;
-                }
-
-                line.finish()?;
-
-                if c.verbose >= 1 || run.name.is_none() {
-                    match shell {
-                        Shell::Bash => {
-                            if c.verbose >= 2 {
-                                for (key, value) in display_env {
-                                    let key = key.to_string_lossy();
-
-                                    let value = if c.exposed {
-                                        value.to_exposed_lossy()
-                                    } else {
-                                        value.to_string_lossy()
-                                    };
-
-                                    let value = shell.escape(value.as_ref());
-                                    write!(o, "{key}={value} ")?;
-                                }
-
-                                for key in display_env_remove {
-                                    let key = key.to_string_lossy();
-                                    write!(o, "{key}=\"\" ")?;
-                                }
-                            }
-
-                            writeln!(o, "{display}")?;
-                        }
-                        Shell::Powershell => {
-                            if c.verbose >= 2 && !display_env.is_empty() {
-                                writeln!(o, "powershell -Command {{")?;
-
-                                for (key, value) in display_env {
-                                    let key = key.to_string_lossy();
-
-                                    let value = if c.exposed {
-                                        value.to_exposed_lossy()
-                                    } else {
-                                        value.to_string_lossy()
-                                    };
-
-                                    let value = shell.escape_string(value.as_ref());
-
-                                    if shell.is_env_literal(key.as_ref()) {
-                                        writeln!(o, r#"  $Env:{key}={value};"#)?;
-                                    } else {
-                                        writeln!(o, r#"  ${{Env:{key}={value}}};"#)?;
-                                    }
-                                }
-
-                                for key in display_env_remove {
-                                    let key = key.to_string_lossy();
-                                    writeln!(o, r#"  Remove-Item Env:{key};"#)?;
-                                }
-
-                                writeln!(o, "  {display}")?;
-                                writeln!(o, "}}")?;
-                            } else {
-                                writeln!(o, "{display}")?;
-                            }
-                        }
-                    }
-
-                    if c.verbose >= 2
-                        && let Some((source, shell)) = &script_source
-                    {
-                        o.set_color(&c.colors.title)?;
-                        writeln!(o, "# {shell} script:")?;
-                        o.reset()?;
-                        writeln!(o, "{source}")?;
-                    }
-                }
-
-                if skipped.is_none() && !c.dry_run {
-                    truncate(run.files())?;
-
-                    make_dirs(
-                        run.dirs()
-                            .chain(make_script.as_ref().and_then(|(s, _)| s.parent())),
-                    )?;
-
-                    if let Some((p, contents)) = make_script.take() {
-                        tracing::trace!(?p, "Writing temporary script");
-
-                        fs::write(&p, contents.to_exposed().as_bytes()).with_context(|| {
-                            anyhow!("Failed to write script file: {}", p.tilde())
-                        })?;
-
-                        session.remove_path(&p);
-                    }
-
-                    set_interactive(&mut run_command, c.interactive);
-
-                    let status = if let Some(stderr_buf) = stderr_out.as_deref_mut() {
-                        let output = run_command.output_async().await?;
-
-                        if !output.stdout.is_empty() {
-                            o.write_all(&output.stdout)?;
-                        }
-
-                        if !output.stderr.is_empty() {
-                            stderr_buf.extend_from_slice(&output.stderr);
-                        }
-
-                        output.status
-                    } else {
-                        run_command.status()?
                     };
 
-                    ensure!(status.success(), status);
+                    let display_text = if is_plain_command && c.interactive {
+                        Some(display.to_string())
+                    } else {
+                        None
+                    };
 
-                    let mut new_env = Vec::new();
-                    let mut new_paths = Vec::new();
-                    let mut new_outputs = Vec::new();
+                    let step_name = if is_plain_command {
+                        None
+                    } else {
+                        Some(step_label(
+                            scheduler.name(" / ", run.name.as_deref()),
+                            display,
+                        ))
+                    };
 
-                    if let Some(env_file) = &run.env_file
-                        && let Ok(contents) = fs::read(env_file)
-                    {
-                        new_env = parse_key_values(&contents)?;
+                    let command_details = if c.dry_run || c.verbose >= 1 {
+                        Some(render_command_details(
+                            c,
+                            shell,
+                            display,
+                            display_env,
+                            display_env_remove,
+                        ))
+                    } else {
+                        None
+                    };
+
+                    (display_text, step_name, command_details)
+                };
+
+                if let Some(skipped) = skipped {
+                    if is_plain_command {
+                        write_plain_skipped(o, &c.colors, &repo_name, run_on, skipped)?;
+                    } else {
+                        write_step_skipped(
+                            o,
+                            &c.colors,
+                            step_name.as_deref().unwrap_or_default(),
+                            skipped,
+                        )?;
                     }
-
-                    if let Some(path_file) = &run.path_file
-                        && let Ok(contents) = fs::read(path_file)
-                    {
-                        new_paths = parse_lines(&contents)?;
-
-                        if c.cx.os == Os::Windows && matches!(run_on, RunOn::Wsl(..)) {
-                            for path in &mut new_paths {
-                                *path = translate_path_to_windows(path)?;
-                            }
-                        }
-                    }
-
-                    if let Some(output_file) = &run.output_file
-                        && let Ok(contents) = fs::read(output_file)
-                    {
-                        new_outputs = parse_key_values(&contents)?;
-                    }
-
-                    tracing::debug!(?new_env, ?new_paths, ?new_outputs);
-
-                    for (key, value) in new_env {
-                        scheduler.env_mut().insert(key, value);
-                    }
-
-                    for line in new_paths {
-                        scheduler.paths_mut().push(OsString::from(line));
-                    }
-
-                    if !new_outputs.is_empty() {
-                        if let Some(id) = &run.id {
-                            let id = id.to_exposed();
-                            scheduler
-                                .insert_new_outputs(id.as_ref(), &new_outputs)
-                                .with_context(|| anyhow!("New outputs {new_outputs:?}"))?;
-                        } else {
-                            tracing::warn!("Outputs produced, but no id to store them");
-                        }
-                    }
-
-                    purge_dirs(run.purge_dirs())?;
+                    continue;
                 }
+
+                if c.dry_run {
+                    if is_plain_command {
+                        write_plain_dry_run(o, &c.colors, &repo_name, run_on)?;
+                    } else {
+                        write_step_dry_run(
+                            o,
+                            &c.colors,
+                            step_name.as_deref().unwrap_or_default(),
+                        )?;
+                    }
+
+                    if let Some(details) = &command_details {
+                        write_command_details(
+                            o,
+                            c,
+                            indent,
+                            details,
+                            script_source.as_ref(),
+                        )?;
+                    }
+                    continue;
+                }
+
+                truncate(run.files())?;
+
+                make_dirs(
+                    run.dirs()
+                        .chain(make_script.as_ref().and_then(|(s, _)| s.parent())),
+                )?;
+
+                if let Some((p, contents)) = make_script.take() {
+                    tracing::trace!(?p, "Writing temporary script");
+
+                    fs::write(&p, contents.to_exposed().as_bytes())
+                        .with_context(|| anyhow!("Failed to write script file: {}", p.tilde()))?;
+
+                    session.remove_path(&p);
+                }
+
+                set_interactive(&mut run_command, c.interactive);
+
+                let status = if c.interactive {
+                    if is_plain_command {
+                        write_plain_interactive_header(
+                            o,
+                            &c.colors,
+                            &repo_name,
+                            run_on,
+                            display_text.as_deref().unwrap_or_default(),
+                        )?;
+                    } else {
+                        write_step_running(
+                            o,
+                            &c.colors,
+                            step_name.as_deref().unwrap_or_default(),
+                        )?;
+                    }
+
+                    if c.verbose >= 1
+                        && let Some(details) = &command_details
+                    {
+                        write_command_details(
+                            o,
+                            c,
+                            indent,
+                            details,
+                            script_source.as_ref(),
+                        )?;
+                    }
+
+                    let started = Instant::now();
+                    let status = run_command.status()?;
+                    let elapsed = started.elapsed();
+
+                    if !status.success() {
+                        if is_plain_command {
+                            write_plain_status(o, &c.colors, &repo_name, run_on, status, elapsed)?;
+                        } else {
+                            write_step_status(
+                                o,
+                                &c.colors,
+                                step_name.as_deref().unwrap_or_default(),
+                                status,
+                                elapsed,
+                            )?;
+                        }
+                    }
+
+                    status
+                } else {
+                    let started = Instant::now();
+                    let merged = run_command.merged_output_async().await?;
+                    let elapsed = started.elapsed();
+
+                    if is_plain_command {
+                        write_plain_status(
+                            o,
+                            &c.colors,
+                            &repo_name,
+                            run_on,
+                            merged.status,
+                            elapsed,
+                        )?;
+                    } else {
+                        write_step_status(
+                            o,
+                            &c.colors,
+                            step_name.as_deref().unwrap_or_default(),
+                            merged.status,
+                            elapsed,
+                        )?;
+                    }
+
+                    if c.verbose >= 1
+                        && let Some(details) = &command_details
+                    {
+                        write_command_details(
+                            o,
+                            c,
+                            indent,
+                            details,
+                            script_source.as_ref(),
+                        )?;
+                    }
+
+                    // For plain commands, always show merged output. For
+                    // workflows/actions, show merged output on failure or when
+                    // verbose (`-V` / `-VV`) is requested.
+                    let show_output = is_plain_command || !merged.status.success() || c.verbose >= 1;
+
+                    if show_output && !merged.output.is_empty() {
+                        write_gutter_output(o, &c.colors, indent, &merged.output)?;
+                    }
+
+                    merged.status
+                };
+
+                if !status.success() {
+                    return Err(anyhow::Error::new(ReportedError::new(status.to_string())));
+                }
+
+                let mut new_env = Vec::new();
+                let mut new_paths = Vec::new();
+                let mut new_outputs = Vec::new();
+
+                if let Some(env_file) = &run.env_file
+                    && let Ok(contents) = fs::read(env_file)
+                {
+                    new_env = parse_key_values(&contents)?;
+                }
+
+                if let Some(path_file) = &run.path_file
+                    && let Ok(contents) = fs::read(path_file)
+                {
+                    new_paths = parse_lines(&contents)?;
+
+                    if c.cx.os == Os::Windows && matches!(run_on, RunOn::Wsl(..)) {
+                        for path in &mut new_paths {
+                            *path = translate_path_to_windows(path)?;
+                        }
+                    }
+                }
+
+                if let Some(output_file) = &run.output_file
+                    && let Ok(contents) = fs::read(output_file)
+                {
+                    new_outputs = parse_key_values(&contents)?;
+                }
+
+                tracing::debug!(?new_env, ?new_paths, ?new_outputs);
+
+                for (key, value) in new_env {
+                    scheduler.env_mut().insert(key, value);
+                }
+
+                for line in new_paths {
+                    scheduler.paths_mut().push(OsString::from(line));
+                }
+
+                if !new_outputs.is_empty() {
+                    if let Some(id) = &run.id {
+                        let id = id.to_exposed();
+                        scheduler
+                            .insert_new_outputs(id.as_ref(), &new_outputs)
+                            .with_context(|| anyhow!("New outputs {new_outputs:?}"))?;
+                    } else {
+                        tracing::warn!("Outputs produced, but no id to store them");
+                    }
+                }
+
+                purge_dirs(run.purge_dirs())?;
             }
         }
 
@@ -950,50 +989,455 @@ fn translate_path_to_windows(path: &str) -> Result<String> {
     Ok(out)
 }
 
-fn pluralize<T>(len: usize, singular: T, plural: T) -> T {
-    if len == 1 { singular } else { plural }
+fn format_duration(d: Duration) -> String {
+    let ms = d.as_millis();
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else if d.as_secs() < 60 {
+        format!("{:.1}s", d.as_secs_f32())
+    } else {
+        let total = d.as_secs();
+        let mins = total / 60;
+        let rem = total % 60;
+        format!("{mins}m{rem:02}s")
+    }
 }
 
-struct Line<'a, O>
-where
-    O: ?Sized,
-{
-    out: &'a mut O,
-    written: bool,
+fn format_exit_status(status: ExitStatus) -> String {
+    if let Some(code) = status.code() {
+        format!("exit {code}")
+    } else {
+        status.to_string()
+    }
 }
 
-impl<'a, O> Line<'a, O>
+fn step_label(name: Option<RString>, display: &dyn fmt::Display) -> String {
+    if let Some(name) = name {
+        return name.to_string();
+    }
+
+    let raw = display.to_string();
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("(command)");
+
+    const MAX_CHARS: usize = 60;
+    if first_line.chars().count() <= MAX_CHARS {
+        first_line.to_owned()
+    } else {
+        let mut truncated: String = first_line.chars().take(MAX_CHARS - 1).collect();
+        truncated.push('…');
+        truncated
+    }
+}
+
+fn write_run_on_suffix<O>(o: &mut O, colors: &Colors, run_on: RunOn) -> Result<()>
 where
     O: ?Sized + WriteColor,
 {
-    fn new(out: &'a mut O) -> Self {
-        Self {
-            out,
-            written: false,
+    if let RunOn::Wsl(dist) = run_on {
+        o.set_color(&colors.muted)?;
+        write!(o, " on ")?;
+        o.reset()?;
+        o.set_color(&colors.accent)?;
+        write!(o, "{dist} (WSL)")?;
+        o.reset()?;
+    }
+
+    Ok(())
+}
+
+fn write_workflow_header<O>(
+    o: &mut O,
+    colors: &Colors,
+    repo_name: &str,
+    run_on: RunOn,
+    label: Option<&str>,
+    matrix: Option<&Matrix>,
+) -> Result<()>
+where
+    O: ?Sized + WriteColor,
+{
+    o.set_color(&colors.accent)?;
+    write!(o, "▸ ")?;
+    o.reset()?;
+
+    o.set_color(&colors.title)?;
+    write!(o, "{repo_name}")?;
+    o.reset()?;
+
+    write_run_on_suffix(o, colors, run_on)?;
+
+    if let Some(label) = label {
+        o.set_color(&colors.muted)?;
+        write!(o, " · ")?;
+        o.reset()?;
+        o.set_color(&colors.accent)?;
+        write!(o, "{label}")?;
+        o.reset()?;
+    }
+
+    if let Some(matrix) = matrix {
+        write!(o, " ")?;
+        o.set_color(&colors.matrix)?;
+        write!(o, "{}", matrix.display())?;
+        o.reset()?;
+    }
+
+    writeln!(o)?;
+    Ok(())
+}
+
+fn write_status_suffix<O>(
+    o: &mut O,
+    colors: &Colors,
+    status: ExitStatus,
+    elapsed: Duration,
+) -> Result<()>
+where
+    O: ?Sized + WriteColor,
+{
+    let dur = format_duration(elapsed);
+
+    if status.success() {
+        o.set_color(&colors.muted)?;
+        writeln!(o, " ({dur})")?;
+        o.reset()?;
+    } else {
+        o.set_color(&colors.muted)?;
+        write!(o, " (")?;
+        o.reset()?;
+        o.set_color(&colors.err)?;
+        write!(o, "{}", format_exit_status(status))?;
+        o.reset()?;
+        o.set_color(&colors.muted)?;
+        writeln!(o, ", {dur})")?;
+        o.reset()?;
+    }
+
+    Ok(())
+}
+
+fn write_plain_status<O>(
+    o: &mut O,
+    colors: &Colors,
+    repo_name: &str,
+    run_on: RunOn,
+    status: ExitStatus,
+    elapsed: Duration,
+) -> Result<()>
+where
+    O: ?Sized + WriteColor,
+{
+    if status.success() {
+        o.set_color(&colors.ok)?;
+        write!(o, "✓ ")?;
+    } else {
+        o.set_color(&colors.err)?;
+        write!(o, "✗ ")?;
+    }
+    o.reset()?;
+
+    o.set_color(&colors.title)?;
+    write!(o, "{repo_name}")?;
+    o.reset()?;
+
+    write_run_on_suffix(o, colors, run_on)?;
+    write_status_suffix(o, colors, status, elapsed)
+}
+
+fn write_plain_skipped<O>(
+    o: &mut O,
+    colors: &Colors,
+    repo_name: &str,
+    run_on: RunOn,
+    skipped: &str,
+) -> Result<()>
+where
+    O: ?Sized + WriteColor,
+{
+    o.set_color(&colors.skip_cond)?;
+    write!(o, "○ ")?;
+    o.reset()?;
+
+    o.set_color(&colors.title)?;
+    write!(o, "{repo_name}")?;
+    o.reset()?;
+
+    write_run_on_suffix(o, colors, run_on)?;
+
+    write!(o, " ")?;
+    o.set_color(&colors.skip_cond)?;
+    writeln!(o, "(skipped: {skipped})")?;
+    o.reset()?;
+    Ok(())
+}
+
+fn write_plain_dry_run<O>(
+    o: &mut O,
+    colors: &Colors,
+    repo_name: &str,
+    run_on: RunOn,
+) -> Result<()>
+where
+    O: ?Sized + WriteColor,
+{
+    o.set_color(&colors.warn)?;
+    write!(o, "○ ")?;
+    o.reset()?;
+
+    o.set_color(&colors.title)?;
+    write!(o, "{repo_name}")?;
+    o.reset()?;
+
+    write_run_on_suffix(o, colors, run_on)?;
+
+    o.set_color(&colors.muted)?;
+    writeln!(o, " (dry-run)")?;
+    o.reset()?;
+    Ok(())
+}
+
+fn write_plain_interactive_header<O>(
+    o: &mut O,
+    colors: &Colors,
+    repo_name: &str,
+    run_on: RunOn,
+    display: &str,
+) -> Result<()>
+where
+    O: ?Sized + WriteColor,
+{
+    o.set_color(&colors.accent)?;
+    write!(o, "▸ ")?;
+    o.reset()?;
+
+    o.set_color(&colors.title)?;
+    write!(o, "{repo_name}")?;
+    o.reset()?;
+
+    write_run_on_suffix(o, colors, run_on)?;
+
+    o.set_color(&colors.muted)?;
+    writeln!(o, " · {display}")?;
+    o.reset()?;
+    Ok(())
+}
+
+fn write_step_status<O>(
+    o: &mut O,
+    colors: &Colors,
+    step_name: &str,
+    status: ExitStatus,
+    elapsed: Duration,
+) -> Result<()>
+where
+    O: ?Sized + WriteColor,
+{
+    write!(o, "  ")?;
+    if status.success() {
+        o.set_color(&colors.ok)?;
+        write!(o, "✓ ")?;
+    } else {
+        o.set_color(&colors.err)?;
+        write!(o, "✗ ")?;
+    }
+    o.reset()?;
+
+    if !status.success() {
+        o.set_color(&colors.title)?;
+        write!(o, "{step_name}")?;
+        o.reset()?;
+    } else {
+        write!(o, "{step_name}")?;
+    }
+
+    write_status_suffix(o, colors, status, elapsed)
+}
+
+fn write_step_skipped<O>(o: &mut O, colors: &Colors, step_name: &str, skipped: &str) -> Result<()>
+where
+    O: ?Sized + WriteColor,
+{
+    write!(o, "  ")?;
+    o.set_color(&colors.skip_cond)?;
+    write!(o, "○ ")?;
+    o.reset()?;
+
+    o.set_color(&colors.muted)?;
+    write!(o, "{step_name} ")?;
+    o.reset()?;
+
+    o.set_color(&colors.skip_cond)?;
+    writeln!(o, "(skipped: {skipped})")?;
+    o.reset()?;
+    Ok(())
+}
+
+fn write_step_dry_run<O>(o: &mut O, colors: &Colors, step_name: &str) -> Result<()>
+where
+    O: ?Sized + WriteColor,
+{
+    write!(o, "  ")?;
+    o.set_color(&colors.warn)?;
+    write!(o, "○ ")?;
+    o.reset()?;
+
+    write!(o, "{step_name}")?;
+
+    o.set_color(&colors.muted)?;
+    writeln!(o, " (dry-run)")?;
+    o.reset()?;
+    Ok(())
+}
+
+fn write_step_running<O>(o: &mut O, colors: &Colors, step_name: &str) -> Result<()>
+where
+    O: ?Sized + WriteColor,
+{
+    write!(o, "  ")?;
+    o.set_color(&colors.accent)?;
+    write!(o, "▸ ")?;
+    o.reset()?;
+    o.set_color(&colors.title)?;
+    writeln!(o, "{step_name}")?;
+    o.reset()?;
+    Ok(())
+}
+
+fn render_command_details(
+    c: &SessionConfig<'_, '_>,
+    shell: Shell,
+    display: &dyn fmt::Display,
+    display_env: &[(OsString, OsArg)],
+    display_env_remove: &[OsString],
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut rendered = String::new();
+
+    match shell {
+        Shell::Bash => {
+            if c.verbose >= 2 {
+                for (key, value) in display_env {
+                    let key = key.to_string_lossy();
+                    let value = if c.exposed {
+                        value.to_exposed_lossy()
+                    } else {
+                        value.to_string_lossy()
+                    };
+                    let value = shell.escape(value.as_ref());
+                    let _ = write!(rendered, "{key}={value} ");
+                }
+
+                for key in display_env_remove {
+                    let key = key.to_string_lossy();
+                    let _ = write!(rendered, "{key}=\"\" ");
+                }
+            }
+
+            let _ = write!(rendered, "{display}");
+        }
+        Shell::Powershell => {
+            if c.verbose >= 2 && !display_env.is_empty() {
+                let _ = writeln!(rendered, "powershell -Command {{");
+
+                for (key, value) in display_env {
+                    let key = key.to_string_lossy();
+                    let value = if c.exposed {
+                        value.to_exposed_lossy()
+                    } else {
+                        value.to_string_lossy()
+                    };
+                    let value = shell.escape_string(value.as_ref());
+
+                    if shell.is_env_literal(key.as_ref()) {
+                        let _ = writeln!(rendered, r#"  $Env:{key}={value};"#);
+                    } else {
+                        let _ = writeln!(rendered, r#"  ${{Env:{key}={value}}};"#);
+                    }
+                }
+
+                for key in display_env_remove {
+                    let key = key.to_string_lossy();
+                    let _ = writeln!(rendered, r#"  Remove-Item Env:{key};"#);
+                }
+
+                let _ = writeln!(rendered, "  {display}");
+                let _ = write!(rendered, "}}");
+            } else {
+                let _ = write!(rendered, "{display}");
+            }
         }
     }
 
-    fn write(&mut self, color: &ColorSpec, args: impl fmt::Display) -> Result<()> {
-        if !self.written {
-            write!(self.out, "# ")?;
+    rendered
+}
+
+fn write_command_details<O>(
+    o: &mut O,
+    c: &SessionConfig<'_, '_>,
+    indent: &str,
+    rendered: &str,
+    script_source: Option<&(Cow<'_, RStr>, Shell)>,
+) -> Result<()>
+where
+    O: ?Sized + WriteColor,
+{
+    for (idx, line) in rendered.lines().enumerate() {
+        write!(o, "{indent}")?;
+        o.set_color(&c.colors.muted)?;
+        if idx == 0 {
+            write!(o, "│ $ ")?;
         } else {
-            write!(self.out, " ")?;
+            write!(o, "│   ")?;
         }
-
-        self.out.set_color(color)?;
-        write!(self.out, "{args}")?;
-        self.out.reset()?;
-        self.written = true;
-        Ok(())
+        writeln!(o, "{line}")?;
+        o.reset()?;
     }
 
-    fn finish(self) -> Result<()> {
-        if self.written {
-            writeln!(self.out)?;
-        }
-
-        Ok(())
+    if c.verbose >= 2
+        && let Some((source, shell)) = script_source
+    {
+        write!(o, "{indent}")?;
+        o.set_color(&c.colors.muted)?;
+        writeln!(o, "│ # {shell} script:")?;
+        o.reset()?;
+        write_gutter_output(o, &c.colors, indent, source.to_string().as_bytes())?;
     }
+
+    Ok(())
+}
+
+fn write_gutter_output<O>(o: &mut O, colors: &Colors, indent: &str, bytes: &[u8]) -> Result<()>
+where
+    O: ?Sized + WriteColor,
+{
+    if bytes.is_empty() {
+        return Ok(());
+    }
+
+    let trimmed = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+
+    for line in trimmed.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        o.reset()?;
+        write!(o, "{indent}")?;
+        o.set_color(&colors.muted)?;
+        write!(o, "│")?;
+        o.reset()?;
+        if !line.is_empty() {
+            write!(o, " ")?;
+            o.write_all(line)?;
+        }
+        writeln!(o)?;
+    }
+
+    o.reset()?;
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
@@ -1049,5 +1493,104 @@ mod tests {
         let mut command = Command::new("sh");
         set_interactive(&mut command, true);
         assert!(command.env.is_empty());
+    }
+
+    #[test]
+    fn format_durations() {
+        assert_eq!(format_duration(Duration::from_millis(0)), "0ms");
+        assert_eq!(format_duration(Duration::from_millis(42)), "42ms");
+        assert_eq!(format_duration(Duration::from_millis(1250)), "1.2s");
+        assert_eq!(format_duration(Duration::from_secs(65)), "1m05s");
+    }
+
+    #[test]
+    fn plain_status_and_gutter_output() {
+        use std::os::unix::process::ExitStatusExt;
+        use termcolor::Buffer;
+
+        let colors = Colors::new();
+        let mut buf = Buffer::no_color();
+
+        write_plain_status(
+            &mut buf,
+            &colors,
+            "repos/foo",
+            RunOn::Same,
+            ExitStatus::from_raw(0),
+            Duration::from_millis(15),
+        )
+        .unwrap();
+        write_gutter_output(&mut buf, &colors, "", b"line 1\r\n\r\nline 2\n").unwrap();
+
+        write_plain_status(
+            &mut buf,
+            &colors,
+            "repos/bar",
+            RunOn::Same,
+            ExitStatus::from_raw(2 << 8),
+            Duration::from_millis(1200),
+        )
+        .unwrap();
+        write_gutter_output(&mut buf, &colors, "", b"boom").unwrap();
+
+        assert_eq!(
+            String::from_utf8(buf.into_inner()).unwrap(),
+            "✓ repos/foo (15ms)\n│ line 1\n│\n│ line 2\n✗ repos/bar (exit 2, 1.2s)\n│ boom\n"
+        );
+    }
+
+    #[test]
+    fn workflow_header_and_steps_formatting() {
+        use std::os::unix::process::ExitStatusExt;
+        use termcolor::Buffer;
+
+        let colors = Colors::new();
+        let mut buf = Buffer::no_color();
+
+        write_workflow_header(
+            &mut buf,
+            &colors,
+            "repos/foo",
+            RunOn::Same,
+            Some("ci / build"),
+            None,
+        )
+        .unwrap();
+        write_step_status(
+            &mut buf,
+            &colors,
+            "Checkout",
+            ExitStatus::from_raw(0),
+            Duration::from_millis(80),
+        )
+        .unwrap();
+        write_step_skipped(&mut buf, &colors, "Clippy", "incompatible with distro").unwrap();
+        write_step_status(
+            &mut buf,
+            &colors,
+            "Test",
+            ExitStatus::from_raw(101 << 8),
+            Duration::from_millis(2500),
+        )
+        .unwrap();
+        write_gutter_output(&mut buf, &colors, "  ", b"test foo ... FAILED\n").unwrap();
+
+        assert_eq!(
+            String::from_utf8(buf.into_inner()).unwrap(),
+            "▸ repos/foo · ci / build\n  ✓ Checkout (80ms)\n  ○ Clippy (skipped: incompatible with distro)\n  ✗ Test (exit 101, 2.5s)\n  │ test foo ... FAILED\n"
+        );
+    }
+
+    #[test]
+    fn step_label_falls_back_to_truncated_command() {
+        assert_eq!(
+            step_label(Some(RString::from("Build".to_owned())), &"cargo build"),
+            "Build"
+        );
+        assert_eq!(step_label(None, &"\n  cargo test --workspace\n"), "cargo test --workspace");
+        let long = "a".repeat(80);
+        let label = step_label(None, &long);
+        assert_eq!(label.chars().count(), 60);
+        assert!(label.ends_with('…'));
     }
 }

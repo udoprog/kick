@@ -1,6 +1,6 @@
 pub(crate) mod config;
 mod with_repos;
-pub(crate) use self::with_repos::WithRepos;
+pub(crate) use self::with_repos::{ReportedError, WithRepos};
 
 pub(crate) mod actions;
 pub(crate) mod cat;

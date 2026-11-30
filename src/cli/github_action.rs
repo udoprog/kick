@@ -104,7 +104,7 @@ async fn run_plan<'repo>(
         with_repos
             .run_direct_async(&label, format_args!("for: {opts:?}"), async |cx, repo| {
                 let started = Instant::now();
-                let result = action_with(&mut o, None, cx, repo, opts).await;
+                let result = action_with(&mut o, cx, repo, opts).await;
                 let duration_ms = started.elapsed().as_millis() as u64;
 
                 if let Some(exec) = execution.as_deref_mut() {
@@ -133,19 +133,17 @@ async fn run_plan<'repo>(
                 async |cx, repo| {
                     let started = Instant::now();
                     let mut stdout = tui::stdout_buffer();
-                    let mut stderr = Vec::new();
-                    let result = action_with(&mut stdout, Some(&mut stderr), cx, repo, opts).await;
+                    let result = action_with(&mut stdout, cx, repo, opts).await;
                     let duration_ms = started.elapsed().as_millis() as u64;
-                    Ok::<(RelativePathBuf, Buffer, Vec<u8>, u64, Result<()>), anyhow::Error>((
+                    Ok::<(RelativePathBuf, Buffer, u64, Result<()>), anyhow::Error>((
                         repo.path().to_owned(),
                         stdout,
-                        stderr,
                         duration_ms,
                         result,
                     ))
                 },
-                |(repo_path, stdout, stderr, duration_ms, result)| {
-                    tui::write_output(stdout.as_slice(), &stderr);
+                |(repo_path, stdout, duration_ms, result)| {
+                    tui::write_output(stdout.as_slice(), &[]);
 
                     if let Some(exec) = execution.as_deref_mut() {
                         let (status, error) = match &result {
@@ -156,7 +154,7 @@ async fn run_plan<'repo>(
                             &repo_path,
                             status,
                             stdout.into_inner(),
-                            stderr,
+                            Vec::new(),
                             error,
                             duration_ms,
                         );
@@ -185,13 +183,7 @@ async fn run_plan<'repo>(
 }
 
 #[tracing::instrument(skip_all)]
-async fn action_with<O>(
-    o: &mut O,
-    stderr: Option<&mut Vec<u8>>,
-    cx: &Ctxt<'_>,
-    repo: &Repo,
-    opts: &Opts,
-) -> Result<()>
+async fn action_with<O>(o: &mut O, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()>
 where
     O: ?Sized + WriteColor,
 {
@@ -217,13 +209,7 @@ where
 
     let mut session = Session::new(&c);
 
-    if let Some(stderr_buf) = stderr {
-        batch
-            .commit_buffered(o, stderr_buf, &c, &mut session)
-            .await?;
-    } else {
-        batch.commit(o, &c, &mut session).await?;
-    }
+    batch.commit(o, &c, &mut session).await?;
 
     Ok(())
 }

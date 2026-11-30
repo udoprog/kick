@@ -11,6 +11,39 @@ use anyhow::Result;
 use futures_util::stream::StreamExt;
 use tracing::Instrument;
 
+/// Marker error indicating that the failure has already been rendered cleanly
+/// to the user, so `WithRepos` should record the repo as failed without logging
+/// a duplicate `ERROR` line.
+#[derive(Debug)]
+pub(crate) struct ReportedError(String);
+
+impl ReportedError {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl fmt::Display for ReportedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ReportedError {}
+
+fn log_repo_error(error: &anyhow::Error) {
+    if error.downcast_ref::<ReportedError>().is_some() {
+        tracing::debug!("{error}");
+        return;
+    }
+
+    tracing::error!("{error}");
+
+    for cause in error.chain().skip(1) {
+        tracing::error!("Caused by: {cause}");
+    }
+}
+
 fn repo_label(cx: &Ctxt<'_>, repo: &Repo) -> String {
     let display = cx.display(repo.path()).to_string();
     if display.is_empty() {
@@ -92,11 +125,7 @@ async fn with_repos_async<'repo, T>(
                 }
                 Err(error) => {
                     task.finish_err();
-                    tracing::error!("{error}");
-
-                    for cause in error.chain().skip(1) {
-                        tracing::error!("Caused by: {cause}");
-                    }
+                    log_repo_error(&error);
 
                     repo.set_error();
                     bad.insert(repo);
@@ -153,11 +182,7 @@ async fn with_repos_direct_async<'repo, T>(
         let _span = span.enter();
 
         if let Err(error) = result {
-            tracing::error!("{error}");
-
-            for cause in error.chain().skip(1) {
-                tracing::error!("Caused by: {cause}");
-            }
+            log_repo_error(&error);
 
             repo.set_error();
             bad.insert(repo);
@@ -244,11 +269,7 @@ fn with_repos<'repo, T>(
 
                         if let Err(error) = result {
                             task.finish_err();
-                            tracing::error!("{error}");
-
-                            for cause in error.chain().skip(1) {
-                                tracing::error!("Caused by: {cause}");
-                            }
+                            log_repo_error(&error);
 
                             repo.set_error();
                             bad.lock().unwrap_or_else(|e| e.into_inner()).insert(repo);

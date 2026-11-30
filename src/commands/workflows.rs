@@ -24,8 +24,10 @@ impl<'cx> LoadedWorkflow<'_, 'cx> {
 
     /// Iterate over all jobs in the current workflow.
     pub(crate) fn jobs(&self) -> impl Iterator<Item = LoadedJob<'_, 'cx>> + '_ {
-        self.jobs.iter().map(|job| LoadedJob {
+        let workflow_id = self.manifest.id();
+        self.jobs.iter().map(move |job| LoadedJob {
             workflows: self.workflows,
+            workflow_id,
             job,
         })
     }
@@ -34,6 +36,7 @@ impl<'cx> LoadedWorkflow<'_, 'cx> {
 /// A single loaded job.
 pub(crate) struct LoadedJob<'a, 'cx> {
     workflows: &'a LoadedWorkflows<'a, 'cx>,
+    workflow_id: &'a str,
     job: &'a Job,
 }
 
@@ -45,11 +48,15 @@ impl<'cx> LoadedJob<'_, 'cx> {
 
     /// Iterate over all matrices of the current job.
     pub(crate) fn matrices(&self) -> impl Iterator<Item = LoadedJobMatrix<'_, 'cx>> + '_ {
+        let workflow_id = self.workflow_id;
+        let job_id = self.job.id.as_str();
         self.job
             .matrices
             .iter()
-            .map(|(matrix, steps)| LoadedJobMatrix {
+            .map(move |(matrix, steps)| LoadedJobMatrix {
                 workflows: self.workflows,
+                workflow_id,
+                job_id,
                 matrix,
                 steps,
             })
@@ -59,6 +66,8 @@ impl<'cx> LoadedJob<'_, 'cx> {
 /// A single loaded job.
 pub(crate) struct LoadedJobMatrix<'a, 'cx> {
     workflows: &'a LoadedWorkflows<'a, 'cx>,
+    workflow_id: &'a str,
+    job_id: &'a str,
     matrix: &'a Matrix,
     steps: &'a Steps,
 }
@@ -81,8 +90,15 @@ impl LoadedJobMatrix<'_, '_> {
         same_os: bool,
         current_os: &Os,
     ) -> Result<Batch> {
-        self.workflows
-            .build_batch(self.matrix, self.steps, parent_step_id, same_os, current_os)
+        let label = format!("{} / {}", self.workflow_id, self.job_id);
+        self.workflows.build_batch(
+            Some(label),
+            self.matrix,
+            self.steps,
+            parent_step_id,
+            same_os,
+            current_os,
+        )
     }
 }
 
@@ -115,6 +131,7 @@ impl<'a, 'cx> LoadedWorkflows<'a, 'cx> {
     /// Add jobs from a workflows, matrix, and associated steps.
     pub(super) fn build_batch(
         &self,
+        label: Option<String>,
         matrix: &Matrix,
         steps: &Steps,
         parent_step_id: Option<&Rc<RStr>>,
@@ -147,6 +164,7 @@ impl<'a, 'cx> LoadedWorkflows<'a, 'cx> {
             } else {
                 None
             },
+            label,
         ))
     }
 }

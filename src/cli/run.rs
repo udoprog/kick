@@ -7,7 +7,7 @@ use relative_path::RelativePathBuf;
 use termcolor::{Buffer, StandardStream, WriteColor};
 
 use crate::cli::WithRepos;
-use crate::commands::{Batch, BatchOptions, Session};
+use crate::commands::{Batch, BatchOptions, Colors, Session};
 use crate::ctxt::Ctxt;
 use crate::execution::{
     Execution, ExecutionItem, ExecutionSpec, ExecutionStore, ItemStatus, RunSpec,
@@ -215,12 +215,12 @@ async fn run_plan<'repo>(
                 format_args!("for: {opts:?}"),
                 async |cx, repo| {
                     let started = Instant::now();
-                    let (stdout, stderr, result) = run_buffered(cx, repo, opts, version).await;
+                    let (stdout, result) = run_buffered(cx, repo, opts, version).await;
                     let duration_ms = started.elapsed().as_millis() as u64;
-                    Ok((repo.path().to_owned(), stdout, stderr, duration_ms, result))
+                    Ok((repo.path().to_owned(), stdout, duration_ms, result))
                 },
-                |(repo_path, stdout, stderr, duration_ms, result)| {
-                    tui::write_output(stdout.as_slice(), &stderr);
+                |(repo_path, stdout, duration_ms, result)| {
+                    tui::write_output(stdout.as_slice(), &[]);
 
                     if let Some(exec) = execution.as_deref_mut() {
                         let (status, error) = match &result {
@@ -231,7 +231,7 @@ async fn run_plan<'repo>(
                             &repo_path,
                             status,
                             stdout.into_inner(),
-                            stderr,
+                            Vec::new(),
                             error,
                             duration_ms,
                         );
@@ -285,7 +285,7 @@ async fn run_direct(
     opts: &Opts,
     version: Option<(&str, &str)>,
 ) -> Result<()> {
-    run_with(o, None, cx, repo, opts, version).await
+    run_with(o, cx, repo, opts, version).await
 }
 
 #[tracing::instrument(skip_all)]
@@ -294,16 +294,14 @@ async fn run_buffered(
     repo: &Repo,
     opts: &Opts,
     version: Option<(&str, &str)>,
-) -> (Buffer, Vec<u8>, Result<()>) {
+) -> (Buffer, Result<()>) {
     let mut stdout = tui::stdout_buffer();
-    let mut stderr = Vec::new();
-    let result = run_with(&mut stdout, Some(&mut stderr), cx, repo, opts, version).await;
-    (stdout, stderr, result)
+    let result = run_with(&mut stdout, cx, repo, opts, version).await;
+    (stdout, result)
 }
 
 async fn run_with<O>(
     o: &mut O,
-    mut stderr: Option<&mut Vec<u8>>,
     cx: &Ctxt<'_>,
     repo: &Repo,
     opts: &Opts,
@@ -358,25 +356,73 @@ where
         let w = c.load_github_workflows(repo)?;
 
         if opts.list_jobs {
-            for workflow in w.iter() {
-                writeln!(o, "Workflow: {}", workflow.id())?;
+            let colors = Colors::new();
+            let repo_display = cx.display(repo.path()).to_string();
+            let repo_display = if repo_display.is_empty() {
+                "."
+            } else {
+                repo_display.as_str()
+            };
 
+            let workflows: Vec<_> = w.iter().collect();
+            if !workflows.is_empty() {
+                o.set_color(&colors.accent)?;
+                write!(o, "▸ ")?;
+                o.reset()?;
+                o.set_color(&colors.title)?;
+                writeln!(o, "{repo_display}")?;
+                o.reset()?;
+            }
+
+            for workflow in workflows {
+                write!(o, "  ")?;
+                o.set_color(&colors.accent)?;
+                writeln!(o, "{}", workflow.id())?;
+                o.reset()?;
+
+                let mut entries = Vec::new();
                 for job in workflow.jobs() {
+                    let job_id = job.id().to_owned();
                     for matrix in job.matrices() {
-                        write!(o, "  Job: {}", job.id())?;
-
-                        if let Some(name) = matrix.name()
-                            && name != job.id()
-                        {
-                            write!(o, " ({name})")?;
-                        }
-
-                        if matrix.matrix().is_empty() {
-                            writeln!(o)?;
+                        let name = matrix
+                            .name()
+                            .filter(|n| *n != job_id.as_str())
+                            .map(|n| n.to_string());
+                        let matrix_str = if matrix.matrix().is_empty() {
+                            None
                         } else {
-                            writeln!(o, " {}", matrix.matrix().display())?;
-                        }
+                            Some(matrix.matrix().display().to_string())
+                        };
+                        entries.push((job_id.clone(), name, matrix_str));
                     }
+                }
+
+                let len = entries.len();
+                for (idx, (job_id, name, matrix_str)) in entries.into_iter().enumerate() {
+                    let connector = if idx + 1 == len { "└─" } else { "├─" };
+                    write!(o, "    ")?;
+                    o.set_color(&colors.muted)?;
+                    write!(o, "{connector} ")?;
+                    o.reset()?;
+
+                    o.set_color(&colors.title)?;
+                    write!(o, "{job_id}")?;
+                    o.reset()?;
+
+                    if let Some(name) = name {
+                        o.set_color(&colors.muted)?;
+                        write!(o, " ({name})")?;
+                        o.reset()?;
+                    }
+
+                    if let Some(matrix_str) = matrix_str {
+                        write!(o, " ")?;
+                        o.set_color(&colors.matrix)?;
+                        write!(o, "{matrix_str}")?;
+                        o.reset()?;
+                    }
+
+                    writeln!(o)?;
                 }
             }
         }
@@ -416,13 +462,7 @@ where
     let mut session = Session::new(&c);
 
     for batch in batches {
-        if let Some(stderr_buf) = stderr.as_deref_mut() {
-            batch
-                .commit_buffered(o, stderr_buf, &c, &mut session)
-                .await?;
-        } else {
-            batch.commit(o, &c, &mut session).await?;
-        }
+        batch.commit(o, &c, &mut session).await?;
     }
 
     Ok(())

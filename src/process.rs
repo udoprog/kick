@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fmt::Write;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, ChildStdin, ChildStdout, ExitStatus, Output, Stdio};
 use std::rc::Rc;
@@ -250,11 +251,13 @@ impl Command {
         Ok(output)
     }
 
+    /// Run the command and capture its stdout and stderr merged into a single
+    /// byte stream in chronological order.
     #[tracing::instrument(skip_all, fields(command = self.display().abbreviated().to_string(), current_dir = ?self.current_dir_repr()))]
-    pub(crate) async fn output_async(&mut self) -> Result<Output> {
-        let mut command = self.command();
+    pub(crate) async fn merged_output_async(&mut self) -> Result<MergedOutput> {
+        let command = self.command();
         let display = self.display().abbreviated().to_string();
-        let output = tokio::task::spawn_blocking(move || command.output())
+        let output = tokio::task::spawn_blocking(move || run_merged(command))
             .await
             .context("Command worker panicked")?
             .with_context(|| anyhow!("Executing `{display}`"))?;
@@ -485,6 +488,31 @@ impl fmt::Display for Display<'_> {
     }
 }
 
+/// Captured exit status and merged stdout+stderr output of a process.
+pub(crate) struct MergedOutput {
+    pub(crate) status: ExitStatus,
+    pub(crate) output: Vec<u8>,
+}
+
+fn run_merged(mut command: std::process::Command) -> io::Result<MergedOutput> {
+    let (mut reader, writer) = io::pipe()?;
+    let writer_err = writer.try_clone()?;
+
+    command.stdout(Stdio::from(writer));
+    command.stderr(Stdio::from(writer_err));
+
+    let mut child = command.spawn()?;
+    // Drop the parent's copies of the pipe write ends so `read_to_end` observes
+    // EOF once the child exits.
+    drop(command);
+
+    let mut output = Vec::new();
+    reader.read_to_end(&mut output)?;
+    let status = child.wait()?;
+
+    Ok(MergedOutput { status, output })
+}
+
 #[cfg(test)]
 mod tests {
     use super::Command;
@@ -520,6 +548,20 @@ mod tests {
                 "ssh host <remote script, 18 bytes> <remote script, 101 bytes> {}",
                 "x".repeat(100)
             )
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn merged_output_combines_stdout_and_stderr() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo out1; echo err1 >&2; echo out2; exit 3"]);
+
+        let merged = command.merged_output_async().await.unwrap();
+        assert_eq!(merged.status.code(), Some(3));
+        assert_eq!(
+            String::from_utf8(merged.output).unwrap(),
+            "out1\nerr1\nout2\n"
         );
     }
 }
