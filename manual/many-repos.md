@@ -97,6 +97,27 @@ to the default location, which is, in order:
 
 Otherwise `add` asks you to pick one with `--id`.
 
+`kick config repos` manages the repos themselves:
+
+```sh
+kick config repos list                  # every location, its path, priority, remote and the default
+kick config repos add work              # a new repos.d/work/ with an empty Kick.toml, made a git repository
+kick config repos add shared https://github.com/example/kick-shared   # or clone one
+kick config repos default work          # write `default = "work"` to repos.toml
+kick config repos default               # show the default and how it was picked
+kick config repos default --clear       # remove it from repos.toml again
+kick config repos remove work
+```
+
+`add` refuses a name which already exists. `remove` deletes the repo's
+directory, so it refuses a repo which isn't a git checkout of its own, has
+uncommitted changes, or has commits which are on no remote, unless you pass
+`--force`; if `repos.toml` named it as the default, that setting goes too.
+
+If the top-level directory is itself a git checkout, it sees each repo under
+`repos.d/` as untracked, which keeps it dirty and stops `kick config sync`, so
+add `/repos.d/` to its `.gitignore`; kick points this out when it adds a repo.
+
 If your global configuration directory (`~/.config/kick` on Linux) is a git
 checkout, say to share it between machines, each of these commits the file it
 changed, with a message naming the command such as `kick config add
@@ -130,6 +151,11 @@ init` refuses, unless you pass `--force`, which moves the existing directory
 aside to `~/.config/kick.bak-<timestamp>` before cloning; nothing is deleted.
 kick warns if the repository has no `Kick.toml` at its root, but keeps the
 clone.
+
+`kick init --id <name> <url>` clones a repository into `repos.d/<name>/`
+instead, next to whatever the directory already holds, the same as `kick config
+repos add <name> <url>`; with `--force` an existing repo of that name is moved
+aside to a hidden `repos.d/.<name>.bak-<timestamp>`, which kick doesn't load.
 
 When you run kick *outside* of any project, that is with no `Kick.toml` or git
 checkout in the current directory or its parents, it acts on these global

@@ -111,7 +111,9 @@ registered at) to manage them; `kick config add --config <path>` registers a pro
 in a file under `user.d/` instead of the global `Kick.toml`, and `kick config
 --id <name>` scopes any of them to the configuration repo `repos.d/<name>/` (or
 `--id .` to the top-level configuration; see [Managing many
-repositories](../many-repos.md) for the default one). If the global
+repositories](../many-repos.md) for the default one). `kick config repos
+list|add|remove|default` manages the configuration repos themselves and the
+`default` in `repos.toml`. If the global
 configuration directory is a git checkout, these commit each file they change,
 and `kick config sync` synchronizes the checkout with its upstream branch.
 

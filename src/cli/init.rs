@@ -1,5 +1,6 @@
 //! The `kick init` command, which sets up the user configuration directory by
-//! cloning a git repository holding kick configuration into it.
+//! cloning a git repository holding kick configuration into it, or a
+//! configuration repo under `repos.d/<name>/` in it with `--id <name>`.
 
 use std::fs;
 use std::io;
@@ -10,6 +11,7 @@ use chrono::Local;
 use clap::Parser;
 
 use crate::KICK_TOML;
+use crate::global::{self, REPOS_D, TOP_LEVEL_ID};
 use crate::system::Git;
 use crate::tilde::Tilde;
 
@@ -18,6 +20,11 @@ pub(crate) struct Opts {
     /// The url of a git repository holding kick configuration, such as a
     /// global `Kick.toml` and a `user.d/` directory.
     url: String,
+    /// Clone into the configuration repo `repos.d/<NAME>/` of the user
+    /// configuration directory instead of the directory itself. `.` names
+    /// the directory itself.
+    #[arg(long, value_name = "NAME")]
+    id: Option<String>,
     /// Move an existing, non-empty configuration directory aside to
     /// `<dir>.bak-<timestamp>` before cloning. Nothing is deleted.
     #[arg(long)]
@@ -33,7 +40,16 @@ pub(crate) struct Cx<'a> {
 }
 
 pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
-    let dir = cx.dir;
+    let repo_dir;
+
+    let dir = match opts.id.as_deref() {
+        None | Some(TOP_LEVEL_ID) => cx.dir,
+        Some(name) => {
+            global::check_repo_name(name)?;
+            repo_dir = cx.dir.join(REPOS_D).join(name);
+            &repo_dir
+        }
+    };
 
     let git = cx
         .git
@@ -49,7 +65,7 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
             );
         }
 
-        let path = backup_path(dir)?;
+        let path = backup_path(dir, dir != cx.dir)?;
 
         fs::rename(dir, &path)
             .with_context(|| format!("Moving {} aside to {}", dir.tilde(), path.tilde()))?;
@@ -92,6 +108,14 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
         );
     }
 
+    if dir != cx.dir && git.is_work_tree(cx.dir)? && !git.is_ignored(cx.dir, dir)? {
+        println!(
+            "Note: {} is a git checkout which doesn't ignore {}, add `/{REPOS_D}/` to its .gitignore so it stays clean",
+            cx.dir.tilde(),
+            dir.tilde()
+        );
+    }
+
     println!("Run `kick config sync` to bring it up to date with its upstream later");
     Ok(())
 }
@@ -106,14 +130,16 @@ fn is_missing_or_empty(dir: &Path) -> Result<bool> {
     }
 }
 
-/// Pick a path which doesn't exist to move `dir` aside to.
-fn backup_path(dir: &Path) -> Result<PathBuf> {
+/// Pick a path which doesn't exist to move `dir` aside to, hidden if
+/// `hidden` so that a configuration repo moved aside is not loaded.
+fn backup_path(dir: &Path, hidden: bool) -> Result<PathBuf> {
     let Some(name) = dir.file_name() else {
         bail!("{} has no file name", dir.tilde());
     };
 
     let stamp = Local::now().format("%Y%m%d%H%M%S");
-    let base = format!("{}.bak-{stamp}", name.to_string_lossy());
+    let dot = if hidden { "." } else { "" };
+    let base = format!("{dot}{}.bak-{stamp}", name.to_string_lossy());
 
     for n in 0..100u32 {
         let name = if n == 0 {
@@ -181,6 +207,10 @@ mod tests {
         }
 
         fn run(&self, force: bool) -> anyhow::Result<()> {
+            self.run_id(None, force)
+        }
+
+        fn run_id(&self, id: Option<&str>, force: bool) -> anyhow::Result<()> {
             let config = self.config();
 
             let cx = Cx {
@@ -190,6 +220,7 @@ mod tests {
 
             let opts = Opts {
                 url: self.remote.to_str().unwrap().to_owned(),
+                id: id.map(str::to_owned),
                 force,
             };
 
@@ -293,5 +324,44 @@ mod tests {
         assert!(f.run(true).is_err());
         assert_eq!(read(&f.config().join("Kick.toml")), "# old\n");
         assert!(f.backups().is_empty());
+    }
+
+    #[test]
+    fn clones_into_config_repo() {
+        let f = Fixture::new(&[("Kick.toml", KICK)]);
+        fs::create_dir_all(f.config()).unwrap();
+        fs::write(f.config().join("Kick.toml"), "old\n").unwrap();
+
+        // The top-level directory is not empty, but the repo is cloned next
+        // to what it holds.
+        f.run_id(Some("work"), false).unwrap();
+        let repo = f.config().join("repos.d/work");
+        assert_eq!(read(&repo.join("Kick.toml")), KICK);
+        assert!(repo.join(".git").is_dir());
+        assert_eq!(read(&f.config().join("Kick.toml")), "old\n");
+
+        let error = f.run_id(Some("work"), false).unwrap_err().to_string();
+        assert!(error.contains("already exists"), "{error}");
+
+        // Moved aside to a hidden directory, which is not loaded as a repo.
+        fs::write(repo.join("Kick.toml"), "changed\n").unwrap();
+        f.run_id(Some("work"), true).unwrap();
+        assert_eq!(read(&repo.join("Kick.toml")), KICK);
+
+        let hidden = fs::read_dir(f.config().join("repos.d"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".work.bak-"))
+            .collect::<Vec<_>>();
+        assert_eq!(hidden.len(), 1, "{hidden:?}");
+
+        // `.` is the top-level directory itself.
+        let error = f.run_id(Some("."), false).unwrap_err().to_string();
+        assert!(error.contains("already exists"), "{error}");
+
+        for name in ["../x", ".x", "a/b"] {
+            let error = f.run_id(Some(name), false).unwrap_err().to_string();
+            assert!(error.contains("can't name a configuration repo"), "{error}");
+        }
     }
 }

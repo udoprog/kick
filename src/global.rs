@@ -364,7 +364,7 @@ impl Global {
     }
 
     /// The id of the default location set in `repos.toml`, if any.
-    fn configured_default(&self) -> Result<Option<String>> {
+    pub(crate) fn configured_default(&self) -> Result<Option<String>> {
         let path = self.repos_toml();
 
         let string = match fs::read_to_string(&path) {
@@ -425,6 +425,68 @@ impl Global {
             self.repos_toml().tilde()
         );
     }
+}
+
+impl Global {
+    /// Set the id of the default location in `repos.toml` to `id`, or remove
+    /// the setting if `None`, keeping anything else in the file.
+    ///
+    /// The file is created if missing. The id is not checked against the
+    /// locations which exist.
+    pub(crate) fn set_default(&self, id: Option<&str>) -> Result<()> {
+        let path = self.repos_toml();
+
+        let string = match fs::read_to_string(&path) {
+            Ok(string) => string,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if id.is_none() {
+                    return Ok(());
+                }
+
+                String::new()
+            }
+            Err(e) => return Err(e).with_context(|| format!("Reading {}", path.tilde())),
+        };
+
+        let mut doc = string
+            .parse::<DocumentMut>()
+            .with_context(|| format!("Parsing {}", path.tilde()))?;
+
+        match id {
+            Some(id) => {
+                doc[DEFAULT] = toml_edit::value(id);
+            }
+            None => {
+                if doc.remove(DEFAULT).is_none() {
+                    return Ok(());
+                }
+            }
+        }
+
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("Creating {}", parent.tilde()))?;
+        }
+
+        fs::write(&path, doc.to_string()).with_context(|| format!("Writing {}", path.tilde()))
+    }
+}
+
+/// Check that `name` can name a configuration repo under `repos.d/`: a plain
+/// directory name which is not hidden.
+pub(crate) fn check_repo_name(name: &str) -> Result<()> {
+    let mut components = Path::new(name).components();
+
+    let plain = matches!(components.next(), Some(Component::Normal(..)))
+        && components.next().is_none()
+        && !name.contains(['/', '\\']);
+
+    if !plain || name.starts_with('.') {
+        bail!(
+            "`{name}` can't name a configuration repo, it must be a plain directory name which doesn't start with `.`"
+        );
+    }
+
+    Ok(())
 }
 
 /// The name of the configuration file of a configuration repo.

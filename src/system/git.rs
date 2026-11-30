@@ -665,6 +665,55 @@ impl Git {
         Ok(())
     }
 
+    /// Get the url of `remote` as it is configured, without parsing it, or
+    /// `None` if the remote does not exist.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn remote_url_raw(
+        &self,
+        dir: impl AsRef<Path>,
+        remote: &str,
+    ) -> Result<Option<String>> {
+        let dir = dir.as_ref();
+        let args = ["remote", "get-url", remote];
+        let output = self.run(dir, &args)?;
+
+        if !output.status.success() {
+            // NB: git exits with 2 when the remote does not exist.
+            if output.status.code() == Some(2) {
+                return Ok(None);
+            }
+
+            return Err(failed(&output)).with_context(|| running(dir, &args));
+        }
+
+        let url = str::from_utf8(&output.stdout)
+            .context("Output is not valid UTF-8")
+            .with_context(|| running(dir, &args))?;
+        Ok(Some(url.trim().to_owned()))
+    }
+
+    /// Count the commits on local branches which are on no remote-tracking
+    /// branch, that is which have not been pushed anywhere as far as is known
+    /// without fetching.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn unpushed(&self, dir: impl AsRef<Path>) -> Result<usize> {
+        let dir = dir.as_ref();
+        let args = ["rev-list", "--count", "--branches", "--not", "--remotes"];
+        let output = self.run_checked(dir, &args)?;
+
+        let stdout = str::from_utf8(&output.stdout)
+            .context("Output is not valid UTF-8")
+            .with_context(|| running(dir, &args))?;
+
+        stdout.trim().parse().with_context(|| {
+            format!(
+                "{}: Unexpected output `{}`",
+                running(dir, &args),
+                stdout.trim()
+            )
+        })
+    }
+
     /// Get remote url.
     pub(crate) fn get_url(&self, dir: impl AsRef<Path>, remote: &str) -> Result<Url> {
         let dir = dir.as_ref();

@@ -23,6 +23,8 @@ use crate::global::{self, Global, Location, Project, Projects, REPOS_D, USER_D};
 use crate::system::Git;
 use crate::tilde::Tilde;
 
+mod repos;
+
 #[derive(Debug, Parser)]
 pub(crate) struct Opts {
     /// The configuration repo under `repos.d/` to act on, or `.` for the
@@ -111,6 +113,10 @@ enum Action {
     /// branch and is then pushed. If the rebase conflicts it is aborted,
     /// leaving the branch as it was.
     Sync,
+    /// Manage the configuration repos under `repos.d/` themselves: list, add,
+    /// remove, and pick the default one.
+    #[command(subcommand)]
+    Repos(repos::Action),
 }
 
 /// What the `config` command needs to run.
@@ -127,6 +133,16 @@ pub(crate) struct Cx<'a> {
 }
 
 pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
+    if let Action::Repos(action) = &opts.action {
+        if opts.id.is_some() {
+            bail!(
+                "--id doesn't apply to `kick config repos`, name the repo after the command instead"
+            );
+        }
+
+        return repos::entry(cx, action);
+    }
+
     let global = Global::new(cx.config, cx.home, false);
 
     let scope = match &opts.id {
@@ -299,6 +315,7 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
         Action::Sync => {
             sync_locations(cx, &global, scope)?;
         }
+        Action::Repos(..) => unreachable!("handled above"),
     }
 
     Ok(())
@@ -764,7 +781,7 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use super::{Action, Cx, Opts, entry};
+    use super::{Action, Cx, Opts, entry, repos};
     use crate::system::Git;
     use crate::worktree::tests::git;
 
@@ -1383,5 +1400,173 @@ mod tests {
         s.sync().unwrap();
         assert_eq!(read(&repo.join("Kick.toml")), "# again\n");
         assert_eq!(s.remote_head(), s.head(s.f.dir()));
+    }
+
+    fn repos_add(name: &str, url: Option<&str>) -> Action {
+        Action::Repos(repos::Action::Add {
+            name: name.to_owned(),
+            url: url.map(str::to_owned),
+        })
+    }
+
+    fn repos_remove(name: &str, force: bool) -> Action {
+        Action::Repos(repos::Action::Remove {
+            name: name.to_owned(),
+            force,
+        })
+    }
+
+    fn repos_default(name: Option<&str>, clear: bool) -> Action {
+        Action::Repos(repos::Action::Default {
+            name: name.map(str::to_owned),
+            clear,
+        })
+    }
+
+    fn error(result: anyhow::Result<()>) -> String {
+        format!("{:#}", result.unwrap_err())
+    }
+
+    #[test]
+    fn repos_add_creates_new_repo() {
+        let f = Fixture::new();
+        let g = Git::new("git".into());
+
+        f.run(Some(&g), repos_add("work", None)).unwrap();
+
+        let repo = f.dir().join("repos.d/work");
+        assert!(read(&repo.join("Kick.toml")).contains("priority"));
+        assert!(repo.join(".git").is_dir());
+
+        // It is loaded as a repo and listed.
+        let global = crate::global::Global::new(&f.config, &f.home, false);
+        assert_eq!(global.repos.len(), 1);
+        f.run(Some(&g), Action::Repos(repos::Action::List)).unwrap();
+
+        let e = error(f.run(Some(&g), repos_add("work", None)));
+        assert!(e.contains("already exists"), "{e}");
+
+        for name in [".hidden", "a/b", "..", ""] {
+            let e = error(f.run(Some(&g), repos_add(name, None)));
+            assert!(e.contains("can't name a configuration repo"), "{name}: {e}");
+        }
+
+        assert!(!f.dir().join("repos.d/a").exists());
+    }
+
+    #[test]
+    fn repos_add_clones_and_remove_checks_changes() {
+        let f = Fixture::new();
+        let g = Git::new("git".into());
+        let base = f._dir.path();
+        let remote = base.join("shared.git");
+        let seed = base.join("seed");
+
+        git(base, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+        git(base, &["init", "-q", seed.to_str().unwrap()]);
+        configure(&seed);
+        fs::write(seed.join("Kick.toml"), "priority = 5\n").unwrap();
+        commit_all(&seed, "initial");
+        git(
+            &seed,
+            &["push", "-q", remote.to_str().unwrap(), "HEAD:main"],
+        );
+
+        f.run(
+            Some(&g),
+            repos_add("shared", Some(remote.to_str().unwrap())),
+        )
+        .unwrap();
+
+        let repo = f.dir().join("repos.d/shared");
+        assert_eq!(read(&repo.join("Kick.toml")), "priority = 5\n");
+        configure(&repo);
+
+        // Uncommitted changes.
+        fs::write(repo.join("Kick.toml"), "priority = 6\n").unwrap();
+        let e = error(f.run(Some(&g), repos_remove("shared", false)));
+        assert!(e.contains("uncommitted changes"), "{e}");
+        assert!(e.contains("--force"), "{e}");
+
+        // Unpushed commits.
+        commit_all(&repo, "local");
+        let e = error(f.run(Some(&g), repos_remove("shared", false)));
+        assert!(e.contains("1 commit which are on no remote"), "{e}");
+        assert!(repo.is_dir());
+
+        // Pushed.
+        git(&repo, &["push", "-q", "origin", "HEAD:main"]);
+        f.run(Some(&g), repos_default(Some("shared"), false))
+            .unwrap();
+        f.run(Some(&g), repos_remove("shared", false)).unwrap();
+        assert!(!repo.exists());
+
+        // The default named it, so it is cleared.
+        let repos_toml = f.dir().join("repos.toml");
+        assert!(
+            !read(&repos_toml).contains("default"),
+            "{}",
+            read(&repos_toml)
+        );
+    }
+
+    #[test]
+    fn repos_remove_refuses_local_only_repos() {
+        let f = Fixture::new();
+        let g = Git::new("git".into());
+
+        // Not a checkout of its own.
+        f.repo("plain", "");
+        let e = error(f.run(Some(&g), repos_remove("plain", false)));
+        assert!(e.contains("not a git checkout"), "{e}");
+        f.run(Some(&g), repos_remove("plain", true)).unwrap();
+        assert!(!f.dir().join("repos.d/plain").exists());
+
+        // A new repo whose commits were never pushed anywhere.
+        f.run(Some(&g), repos_add("work", None)).unwrap();
+        let repo = f.dir().join("repos.d/work");
+        configure(&repo);
+        let e = error(f.run(Some(&g), repos_remove("work", false)));
+        assert!(e.contains("uncommitted changes"), "{e}");
+        commit_all(&repo, "initial");
+        let e = error(f.run(Some(&g), repos_remove("work", false)));
+        assert!(e.contains("on no remote"), "{e}");
+
+        let e = error(f.run(Some(&g), repos_remove(".", true)));
+        assert!(e.contains("can't be removed"), "{e}");
+
+        let e = error(f.run(Some(&g), repos_remove("missing", true)));
+        assert!(e.contains("No configuration repo named `missing`"), "{e}");
+    }
+
+    #[test]
+    fn repos_sets_default() {
+        let f = Fixture::new();
+        let repos_toml = f.dir().join("repos.toml");
+        f.repo("work", "");
+        f.repo("private", "");
+
+        fs::write(&repos_toml, "# machine-local\n").unwrap();
+        f.run(None, repos_default(Some("work"), false)).unwrap();
+        let has = |text: &str| read(&repos_toml).contains(text);
+        assert!(has("default = \"work\"\n") && has("# machine-local"));
+
+        f.run(None, repos_default(Some("."), false)).unwrap();
+        assert!(has("default = \".\"\n") && !has("work") && has("# machine-local"));
+
+        let e = error(f.run(None, repos_default(Some("missing"), false)));
+        assert!(e.contains("No configuration repo named `missing`"), "{e}");
+
+        f.run(None, repos_default(None, false)).unwrap();
+        f.run(None, repos_default(None, true)).unwrap();
+        assert!(!has("default") && has("# machine-local"));
+
+        // Adding a project now goes to the repo set as the default.
+        f.run(None, repos_default(Some("private"), false)).unwrap();
+        f.run(None, add("~/a")).unwrap();
+        assert!(read(&f.dir().join("repos.d/private/Kick.toml")).contains("~/a"));
+
+        let e = error(f.run_id(None, "work", Action::Repos(repos::Action::List)));
+        assert!(e.contains("--id doesn't apply"), "{e}");
     }
 }
