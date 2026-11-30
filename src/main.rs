@@ -386,9 +386,10 @@ impl Command {
     #[inline]
     fn needs_ctrlc_handler(&self) -> bool {
         match self {
-            Command::Login(..) | Command::Config(..) | Command::Features(..) | Command::Init(..) => {
-                false
-            }
+            Command::Login(..)
+            | Command::Config(..)
+            | Command::Features(..)
+            | Command::Init(..) => false,
             Command::Set(c) => !c.action.is_edit(),
             _ => true,
         }

@@ -423,7 +423,10 @@ where
         Warning::MissingEmptyFeatures { path, command } => {
             let path = cx.to_path(path);
             writeln!(o, "{}: missing empty features `--lib` build", path.tilde())?;
-            writeln!(o, "  suggest: add `cargo {command} --lib --no-default-features`")?;
+            writeln!(
+                o,
+                "  suggest: add `cargo {command} --lib --no-default-features`"
+            )?;
         }
         Warning::MissingAllFeatures { path, command } => {
             let path = cx.to_path(path);

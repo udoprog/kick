@@ -925,11 +925,7 @@ fn evaluate_args(eval: &Eval, command: &str) -> Vec<Option<String>> {
     out
 }
 
-fn identify_command(
-    raw: &str,
-    args: &[Option<String>],
-    features: &HashSet<String>,
-) -> RunIdentity {
+fn identify_command(raw: &str, args: &[Option<String>], features: &HashSet<String>) -> RunIdentity {
     let mut it = args.iter().map(Option::as_deref).peekable();
 
     if matches!(it.next(), Some(Some("cargo"))) {

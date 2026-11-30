@@ -1550,7 +1550,7 @@ impl Config<'_> {
 
     /// Test if a named feature is enabled for the given repo.
     pub(crate) fn is_enabled(&self, repo: &RepoRef, feature: &str) -> bool {
-        let mut enabled = crate::features::get(feature).map_or(true, |f| f.default_enabled);
+        let mut enabled = crate::features::get(feature).is_none_or(|f| f.default_enabled);
 
         for layer in self.repos(repo) {
             if layer.disabled.contains(feature) {
@@ -1564,12 +1564,7 @@ impl Config<'_> {
     }
 
     /// Get a variable configured under `[feature.<id>]` for the given repo.
-    pub(crate) fn feature_var(
-        &self,
-        repo: &RepoRef,
-        id: &str,
-        key: &str,
-    ) -> Option<&toml::Value> {
+    pub(crate) fn feature_var(&self, repo: &RepoRef, id: &str, key: &str) -> Option<&toml::Value> {
         self.repos(repo)
             .rev()
             .find_map(|r| r.feature.get(id)?.get(key))
@@ -4920,7 +4915,8 @@ level = \"standard\"
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].contains("unknown feature `bogus`"), "{errors:?}");
 
-        let errors = load_badges_config("[feature.bogus]\nlevel = \"pedantic\"\n", &defaults, |_| {});
+        let errors =
+            load_badges_config("[feature.bogus]\nlevel = \"pedantic\"\n", &defaults, |_| {});
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].contains("unknown feature `bogus`"), "{errors:?}");
 

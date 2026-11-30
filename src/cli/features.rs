@@ -24,26 +24,16 @@ enum Action {
 pub(crate) fn entry(opts: &Opts) -> Result<()> {
     match &opts.action {
         Action::Ls => {
-            let width = features::ALL
-                .iter()
-                .map(|f| f.id.len())
-                .max()
-                .unwrap_or(0);
+            let width = features::ALL.iter().map(|f| f.id.len()).max().unwrap_or(0);
 
             for feature in features::ALL {
-                let state = if feature.default_enabled {
-                    "on"
-                } else {
-                    "off"
-                };
+                let state = if feature.default_enabled { "on" } else { "off" };
                 println!("{:<width$}  [{state:<3}]  {}", feature.id, feature.summary);
             }
         }
         Action::Show { id } => {
             let Some(feature) = features::get(id) else {
-                bail!(
-                    "Unknown feature `{id}`, run `kick features ls` to list available features"
-                );
+                bail!("Unknown feature `{id}`, run `kick features ls` to list available features");
             };
 
             let state = if feature.default_enabled {
