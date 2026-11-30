@@ -340,7 +340,8 @@ impl Batch {
 
                     'display: {
                         if c.verbose >= 2 {
-                            display_impl = run_command.display_with(c.shell).with_exposed(c.exposed);
+                            display_impl =
+                                run_command.display_with(c.shell).with_exposed(c.exposed);
                             display = &display_impl;
                             shell = c.shell;
                             display_env = &run_command.env;
@@ -417,21 +418,11 @@ impl Batch {
                     if is_plain_command {
                         write_plain_dry_run(o, &c.colors, &repo_name, run_on)?;
                     } else {
-                        write_step_dry_run(
-                            o,
-                            &c.colors,
-                            step_name.as_deref().unwrap_or_default(),
-                        )?;
+                        write_step_dry_run(o, &c.colors, step_name.as_deref().unwrap_or_default())?;
                     }
 
                     if let Some(details) = &command_details {
-                        write_command_details(
-                            o,
-                            c,
-                            indent,
-                            details,
-                            script_source.as_ref(),
-                        )?;
+                        write_command_details(o, c, indent, details, script_source.as_ref())?;
                     }
                     continue;
                 }
@@ -464,23 +455,13 @@ impl Batch {
                             display_text.as_deref().unwrap_or_default(),
                         )?;
                     } else {
-                        write_step_running(
-                            o,
-                            &c.colors,
-                            step_name.as_deref().unwrap_or_default(),
-                        )?;
+                        write_step_running(o, &c.colors, step_name.as_deref().unwrap_or_default())?;
                     }
 
                     if c.verbose >= 1
                         && let Some(details) = &command_details
                     {
-                        write_command_details(
-                            o,
-                            c,
-                            indent,
-                            details,
-                            script_source.as_ref(),
-                        )?;
+                        write_command_details(o, c, indent, details, script_source.as_ref())?;
                     }
 
                     let started = Instant::now();
@@ -529,19 +510,14 @@ impl Batch {
                     if c.verbose >= 1
                         && let Some(details) = &command_details
                     {
-                        write_command_details(
-                            o,
-                            c,
-                            indent,
-                            details,
-                            script_source.as_ref(),
-                        )?;
+                        write_command_details(o, c, indent, details, script_source.as_ref())?;
                     }
 
                     // For plain commands, always show merged output. For
                     // workflows/actions, show merged output on failure or when
                     // verbose (`-V` / `-VV`) is requested.
-                    let show_output = is_plain_command || !merged.status.success() || c.verbose >= 1;
+                    let show_output =
+                        is_plain_command || !merged.status.success() || c.verbose >= 1;
 
                     if show_output && !merged.output.is_empty() {
                         write_gutter_output(o, &c.colors, indent, &merged.output)?;
@@ -1175,12 +1151,7 @@ where
     Ok(())
 }
 
-fn write_plain_dry_run<O>(
-    o: &mut O,
-    colors: &Colors,
-    repo_name: &str,
-    run_on: RunOn,
-) -> Result<()>
+fn write_plain_dry_run<O>(o: &mut O, colors: &Colors, repo_name: &str, run_on: RunOn) -> Result<()>
 where
     O: ?Sized + WriteColor,
 {
@@ -1587,7 +1558,10 @@ mod tests {
             step_label(Some(RString::from("Build".to_owned())), &"cargo build"),
             "Build"
         );
-        assert_eq!(step_label(None, &"\n  cargo test --workspace\n"), "cargo test --workspace");
+        assert_eq!(
+            step_label(None, &"\n  cargo test --workspace\n"),
+            "cargo test --workspace"
+        );
         let long = "a".repeat(80);
         let label = step_label(None, &long);
         assert_eq!(label.chars().count(), 60);
