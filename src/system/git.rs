@@ -648,11 +648,83 @@ impl Git {
         Ok(Some(message))
     }
 
+    /// Test if `rev` resolves to an existing object in `dir`.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn rev_exists(&self, dir: impl AsRef<Path>, rev: &str) -> Result<bool> {
+        let output = self.run(dir.as_ref(), &["rev-parse", "--verify", "--quiet", rev])?;
+        Ok(output.status.success())
+    }
+
+    /// Count the commits reachable from `rev`.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn commit_count(&self, dir: impl AsRef<Path>, rev: &str) -> Result<usize> {
+        let dir = dir.as_ref();
+        let args = ["rev-list", "--count", rev];
+        let output = self.run_checked(dir, &args)?;
+
+        let stdout = str::from_utf8(&output.stdout)
+            .context("Output is not valid UTF-8")
+            .with_context(|| running(dir, &args))?;
+
+        stdout.trim().parse().with_context(|| {
+            format!(
+                "{}: Unexpected output `{}`",
+                running(dir, &args),
+                stdout.trim()
+            )
+        })
+    }
+
+    /// List the configured remotes in `dir`.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn remotes(&self, dir: impl AsRef<Path>) -> Result<Vec<String>> {
+        let dir = dir.as_ref();
+        let args = ["remote"];
+        let output = self.run_checked(dir, &args)?;
+
+        let stdout = str::from_utf8(&output.stdout)
+            .context("Output is not valid UTF-8")
+            .with_context(|| running(dir, &args))?;
+
+        Ok(stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// Test if `remote` has any remote-tracking refs locally (after fetching).
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn has_remote_refs(&self, dir: impl AsRef<Path>, remote: &str) -> Result<bool> {
+        let dir = dir.as_ref();
+        let prefix = format!("refs/remotes/{remote}");
+        let output = self.run_checked(dir, &["for-each-ref", "--count=1", &prefix])?;
+        Ok(!output.stdout.is_empty())
+    }
+
     /// Push `HEAD` to the branch `merge` on `remote`.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
     pub(crate) fn push_head(&self, dir: impl AsRef<Path>, remote: &str, merge: &str) -> Result<()> {
         let refspec = format!("HEAD:{merge}");
         self.run_checked(dir.as_ref(), &["push", "--quiet", remote, &refspec])?;
+        Ok(())
+    }
+
+    /// Push `HEAD` to the branch `merge` on `remote` and set it as the
+    /// upstream of the current branch.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn push_head_set_upstream(
+        &self,
+        dir: impl AsRef<Path>,
+        remote: &str,
+        merge: &str,
+    ) -> Result<()> {
+        let refspec = format!("HEAD:{merge}");
+        self.run_checked(
+            dir.as_ref(),
+            &["push", "--quiet", "--set-upstream", remote, &refspec],
+        )?;
         Ok(())
     }
 

@@ -952,6 +952,58 @@ impl Projects {
         Ok(project)
     }
 
+    /// Remove the project registered under `key` and return its formatted key
+    /// and TOML item so it can be inserted into another configuration file
+    /// without losing settings or comments.
+    pub(crate) fn take_entry(&mut self, key: &str) -> Result<(Key, Item)> {
+        self.repo_item(key)?;
+
+        match self.doc.get_mut("repo") {
+            Some(Item::Table(table)) => {
+                let (k, item) = table.remove_entry(key).context("Missing project")?;
+                Ok((k, item))
+            }
+            Some(Item::Value(Value::InlineTable(table))) => {
+                let (k, value) = table.remove_entry(key).context("Missing project")?;
+                let item = match value {
+                    Value::InlineTable(t) => Item::Table(t.into_table()),
+                    other => Item::Value(other),
+                };
+                Ok((k, item))
+            }
+            _ => bail!("`repo` in {} is not a table", self.path.tilde()),
+        }
+    }
+
+    /// Insert a project entry taken from another configuration file under
+    /// `key`, preserving its settings and comments.
+    pub(crate) fn insert_entry(&mut self, key: &str, entry_key: Key, item: Item) -> Result<()> {
+        let mut item = match item {
+            Item::Value(Value::InlineTable(table)) => Item::Table(table.into_table()),
+            other => other,
+        };
+
+        if let Item::Table(table) = &mut item {
+            table.set_implicit(false);
+            table.set_position(None);
+            clear_positions(table);
+        }
+
+        let repos = self
+            .doc
+            .entry("repo")
+            .or_insert_with(|| {
+                let mut table = Table::new();
+                table.set_implicit(true);
+                Item::Table(table)
+            })
+            .as_table_mut()
+            .with_context(|| format!("`repo` in {} is not a table", self.path.tilde()))?;
+
+        repos.insert_formatted(&renamed(&entry_key, key), item);
+        Ok(())
+    }
+
     /// Register the project registered under `key` at the directory `path`
     /// instead, returning its new key.
     ///

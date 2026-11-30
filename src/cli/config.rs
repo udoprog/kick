@@ -12,16 +12,20 @@
 
 use std::ffi::OsString;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use termcolor::{Color, ColorSpec, WriteColor};
 
 use crate::config;
 use crate::global::{self, Global, Location, Project, Projects, REPOS_D, USER_D};
 use crate::system::Git;
 use crate::tilde::Tilde;
+use crate::tui;
 
 mod migrate;
 mod repos;
@@ -86,6 +90,31 @@ enum Action {
         /// more than one declares it.
         #[arg(long, value_name = "PATH")]
         config: Option<PathBuf>,
+    },
+    /// Transfer a project's configuration from one configuration repo to
+    /// another.
+    ///
+    /// The `[repo."<key>"]` table and all of its settings and comments are
+    /// moved from `<old-id>` to `<new-id>`. Use `.` for the top-level global
+    /// configuration.
+    Transfer {
+        /// The id of the configuration repo to transfer the project from, or
+        /// `.` for the top-level configuration.
+        old_id: String,
+        /// The id of the configuration repo to transfer the project to, or `.`
+        /// for the top-level configuration.
+        new_id: String,
+        /// The directory of the project, or the key it is registered under.
+        /// Defaults to the git checkout containing the current directory.
+        path: Option<String>,
+        /// The configuration file in `<old-id>` to transfer the project from,
+        /// needed if more than one file in `<old-id>` declares it.
+        #[arg(long, value_name = "PATH")]
+        from_config: Option<PathBuf>,
+        /// The configuration file in `<new-id>` to transfer the project into.
+        /// Defaults to the `Kick.toml` of `<new-id>`.
+        #[arg(long, value_name = "PATH")]
+        to_config: Option<PathBuf>,
     },
     /// Edit the settings of a project in the global configuration.
     ///
@@ -363,6 +392,29 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
         Action::Sync => {
             sync_locations(cx, &global, scope)?;
         }
+        Action::Transfer {
+            old_id,
+            new_id,
+            path,
+            from_config,
+            to_config,
+        } => {
+            if opts.id.is_some() {
+                bail!(
+                    "--id doesn't apply to `kick config transfer`, pass the source and destination ids as arguments instead"
+                );
+            }
+
+            transfer(
+                cx,
+                &global,
+                old_id,
+                new_id,
+                path.as_deref(),
+                from_config.as_deref(),
+                to_config.as_deref(),
+            )?;
+        }
         Action::Repos(..) | Action::Migrate { .. } => unreachable!("handled above"),
     }
 
@@ -531,6 +583,110 @@ fn edit(cx: &Cx<'_>, global: &Global, mut projects: Projects, project: Project) 
     Ok(())
 }
 
+/// Transfer a project's `[repo."<key>"]` configuration from `old_id` to
+/// `new_id`, preserving its settings and comments and committing both files
+/// if they are in git checkouts.
+fn transfer(
+    cx: &Cx<'_>,
+    global: &Global,
+    old_id: &str,
+    new_id: &str,
+    path: Option<&str>,
+    from_config: Option<&Path>,
+    to_config: Option<&Path>,
+) -> Result<()> {
+    let old_loc = global.location(old_id)?;
+    let new_loc = global.location(new_id)?;
+
+    let (raw, dir) = match path {
+        Some(path) => (Some(path), resolve_arg(cx, path)),
+        None => (None, checkout_root(cx.current_dir)),
+    };
+
+    let old_files = old_loc.files();
+    let (mut src_projects, project) = declaring(
+        cx,
+        global,
+        Some(old_loc),
+        &old_files,
+        from_config,
+        raw,
+        &dir,
+    )?;
+
+    let dest_file = match to_config {
+        Some(config) => config_file(cx, global, Some(new_loc), config)?,
+        None => new_loc.kick_toml().to_owned(),
+    };
+
+    if global::normalize(src_projects.path()) == global::normalize(&dest_file) {
+        bail!(
+            "{} is already in {}",
+            project.key,
+            global::display(cx.home, &dest_file)
+        );
+    }
+
+    let target_dir = project.path.as_deref().unwrap_or(&dir);
+
+    for &existing_file in &new_loc.files() {
+        if let Some(existing) =
+            Projects::open(existing_file, cx.home)?.find(Some(&project.key), target_dir)
+        {
+            bail!(
+                "{} is already registered as [repo.\"{}\"] in {}",
+                target_dir.tilde(),
+                existing.key,
+                existing_file.tilde()
+            );
+        }
+    }
+
+    // If the key in the source file was a plain relative path (resolved
+    // against the source file's directory), rewrite it using the standard
+    // storage key so it keeps pointing to the same directory in the
+    // destination.
+    let new_key = if is_plain_relative_key(&project.key)
+        && let Ok(resolved) = &project.path
+    {
+        global::storage_key(cx.home, resolved)
+    } else {
+        project.key.clone()
+    };
+
+    let (entry_key, item) = src_projects.take_entry(&project.key)?;
+    let mut dst_projects = Projects::open(&dest_file, cx.home)?;
+    dst_projects.insert_entry(&new_key, entry_key, item)?;
+
+    // Save the destination first so a failure doesn't lose the entry.
+    dst_projects.save()?;
+    src_projects.save()?;
+
+    let message = format!(
+        "kick config transfer {} {} {new_key}",
+        old_loc.id(),
+        new_loc.id()
+    );
+    commit(cx, dst_projects.path(), &message)?;
+    commit(cx, src_projects.path(), &message)?;
+
+    println!(
+        "Transferred {new_key} from {} ({}) to {} ({})",
+        old_loc.id(),
+        global::display(cx.home, src_projects.path()),
+        new_loc.id(),
+        global::display(cx.home, dst_projects.path()),
+    );
+
+    Ok(())
+}
+
+/// Test if a `[repo."<key>"]` key is a plain relative path (no leading `~`,
+/// not absolute, and no `$` variable interpolation).
+fn is_plain_relative_key(key: &str) -> bool {
+    !key.starts_with('~') && !key.contains('$') && !Path::new(key).is_absolute()
+}
+
 /// Commit the global configuration file `file`, just written by `command`, if
 /// it is inside of a git work tree and not ignored.
 ///
@@ -558,78 +714,244 @@ fn commit(cx: &Cx<'_>, file: &Path, command: &str) -> Result<()> {
     }
 }
 
+/// The result of synchronizing a single configuration checkout.
+enum SyncOutcome {
+    UpToDate {
+        upstream: String,
+    },
+    Empty {
+        upstream: String,
+    },
+    FastForwarded {
+        upstream: String,
+        behind: usize,
+    },
+    Pushed {
+        upstream: String,
+        ahead: usize,
+    },
+    Rebased {
+        upstream: String,
+        ahead: usize,
+        behind: usize,
+    },
+}
+
 /// Synchronize the location in `scope`, or else every location which is a
 /// git checkout, with its upstream branch.
 ///
 /// A repo under `repos.d/` is only synchronized on its own if it is a
 /// checkout of its own, otherwise it is part of the top-level checkout.
 fn sync_locations(cx: &Cx<'_>, global: &Global, scope: Option<Location<'_>>) -> Result<()> {
-    if let Some(location) = scope {
-        return sync(cx, location.dir());
-    }
-
-    if global.repos.is_empty() {
-        return sync(cx, global.dir());
-    }
-
     let git = cx
         .git
         .context("Git is not available, it is needed to sync the global configuration")?;
 
-    let mut dirs = Vec::new();
+    let targets: Vec<(String, PathBuf)> = if let Some(location) = scope {
+        vec![(location.id().to_owned(), location.dir().to_owned())]
+    } else if global.repos.is_empty() {
+        vec![(global::TOP_LEVEL_ID.to_owned(), global.dir().to_owned())]
+    } else {
+        let mut dirs = Vec::new();
 
-    for location in global.locations() {
-        let dir = location.dir();
+        for location in global.locations() {
+            let dir = location.dir();
 
-        let checkout = match location.repo() {
-            Some(..) => dir.join(".git").exists(),
-            None => dir.is_dir() && git.is_work_tree(dir)?,
-        };
+            let checkout = match location.repo() {
+                Some(..) => dir.join(".git").exists(),
+                None => dir.is_dir() && git.is_work_tree(dir)?,
+            };
 
-        if checkout {
-            dirs.push(dir);
+            if checkout {
+                dirs.push((location.id().to_owned(), dir.to_owned()));
+            }
         }
-    }
 
-    if dirs.is_empty() {
-        bail!(
-            "None of {} is a git checkout, make one to sync it",
-            searched(global, None)
-        );
-    }
-
-    let mut failed = 0usize;
-
-    for dir in &dirs {
-        if let Err(error) = sync(cx, dir) {
-            tracing::error!("{error:#}");
-            failed = failed.saturating_add(1);
+        if dirs.is_empty() {
+            bail!(
+                "None of {} is a git checkout, make one to sync it",
+                searched(global, None)
+            );
         }
+
+        dirs
+    };
+
+    let single = targets.len() == 1;
+    let progress = tui::Progress::new("Synchronizing configuration", targets.len());
+
+    let results: Vec<(String, PathBuf, Result<SyncOutcome>)> = thread::scope(|s| {
+        let handles: Vec<_> = targets
+            .into_iter()
+            .map(|(id, dir)| {
+                let progress = &progress;
+                s.spawn(move || {
+                    let task = progress.start_task(id.clone());
+                    let _current = task.enter();
+                    let result = sync_checkout(git, &dir);
+                    match &result {
+                        Ok(..) => task.finish_ok(),
+                        Err(..) => task.finish_err(),
+                    }
+                    (id, dir, result)
+                })
+            })
+            .collect();
+
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("sync worker panicked"))
+            .collect()
+    });
+
+    progress.finish();
+
+    if single {
+        let mut results = results;
+        let (id, dir, result) = results.pop().expect("single target");
+        let outcome = result?;
+        let rendered = [(id, dir, Ok(outcome))];
+        render_sync_results(cx.home, &rendered)?;
+        return Ok(());
     }
+
+    render_sync_results(cx.home, &results)?;
+
+    let failed = results.iter().filter(|(_, _, r)| r.is_err()).count();
 
     if failed > 0 {
         bail!(
             "Failed to sync {failed} of {} configuration checkouts",
-            dirs.len()
+            results.len()
         );
     }
 
     Ok(())
 }
 
+/// Write a formatted, colorized summary of configuration sync outcomes.
+fn render_sync_results(
+    home: &Path,
+    results: &[(String, PathBuf, Result<SyncOutcome>)],
+) -> Result<()> {
+    let mut buf = tui::stdout_buffer();
+    let id_width = results.iter().map(|(id, ..)| id.len()).max().unwrap_or(0);
+
+    let mut bold = ColorSpec::new();
+    bold.set_bold(true);
+
+    let mut dim = ColorSpec::new();
+    dim.set_dimmed(true);
+
+    let mut green = ColorSpec::new();
+    green.set_fg(Some(Color::Green));
+
+    let mut green_bold = ColorSpec::new();
+    green_bold.set_fg(Some(Color::Green)).set_bold(true);
+
+    let mut cyan = ColorSpec::new();
+    cyan.set_fg(Some(Color::Cyan));
+
+    let mut cyan_bold = ColorSpec::new();
+    cyan_bold.set_fg(Some(Color::Cyan)).set_bold(true);
+
+    let mut yellow_bold = ColorSpec::new();
+    yellow_bold.set_fg(Some(Color::Yellow)).set_bold(true);
+
+    let mut red = ColorSpec::new();
+    red.set_fg(Some(Color::Red));
+
+    let mut red_bold = ColorSpec::new();
+    red_bold.set_fg(Some(Color::Red)).set_bold(true);
+
+    for (id, dir, result) in results {
+        let path = global::display(home, dir);
+
+        match result {
+            Ok(outcome) => {
+                let (icon, icon_color, message) = match outcome {
+                    SyncOutcome::UpToDate { upstream } => {
+                        ("✓", &green, format!("up to date with {upstream}"))
+                    }
+                    SyncOutcome::Empty { upstream } => (
+                        "·",
+                        &cyan,
+                        format!("up to date with {upstream} (no commits yet)"),
+                    ),
+                    SyncOutcome::FastForwarded { upstream, behind } => (
+                        "↓",
+                        &green_bold,
+                        format!("fast-forwarded {} from {upstream}", commits(*behind)),
+                    ),
+                    SyncOutcome::Pushed { upstream, ahead } => (
+                        "↑",
+                        &cyan_bold,
+                        format!("pushed {} to {upstream}", commits(*ahead)),
+                    ),
+                    SyncOutcome::Rebased {
+                        upstream,
+                        ahead,
+                        behind,
+                    } => (
+                        "⇅",
+                        &yellow_bold,
+                        format!(
+                            "rebased {} onto {} from {upstream} and pushed",
+                            commits(*ahead),
+                            commits(*behind),
+                        ),
+                    ),
+                };
+
+                write!(buf, "  ")?;
+                buf.set_color(icon_color)?;
+                write!(buf, "{icon}")?;
+                buf.reset()?;
+                write!(buf, "  ")?;
+                buf.set_color(&bold)?;
+                write!(buf, "{id:<id_width$}")?;
+                buf.reset()?;
+                write!(buf, "  {message}  ")?;
+                buf.set_color(&dim)?;
+                writeln!(buf, "({path})")?;
+                buf.reset()?;
+            }
+            Err(error) => {
+                write!(buf, "  ")?;
+                buf.set_color(&red_bold)?;
+                write!(buf, "✗")?;
+                buf.reset()?;
+                write!(buf, "  ")?;
+                buf.set_color(&bold)?;
+                write!(buf, "{id:<id_width$}")?;
+                buf.reset()?;
+                write!(buf, "  ")?;
+                buf.set_color(&red)?;
+                write!(buf, "{error:#}")?;
+                buf.reset()?;
+                write!(buf, "  ")?;
+                buf.set_color(&dim)?;
+                writeln!(buf, "({path})")?;
+                buf.reset()?;
+            }
+        }
+    }
+
+    tui::write_output(buf.as_slice(), &[]);
+    Ok(())
+}
+
 /// Synchronize the git checkout `dir` holding global configuration with its
 /// upstream branch.
-fn sync(cx: &Cx<'_>, dir: &Path) -> Result<()> {
-    let git = cx
-        .git
-        .context("Git is not available, it is needed to sync the global configuration")?;
-
+fn sync_checkout(git: &Git, dir: &Path) -> Result<SyncOutcome> {
     if !dir.is_dir() || !git.is_work_tree(dir)? {
         bail!(
             "{} is not a git checkout, make it one to sync it",
             dir.tilde()
         );
     }
+
+    tui::set_step("checking status");
 
     if git.is_dirty(dir)? {
         bail!(
@@ -645,12 +967,45 @@ fn sync(cx: &Cx<'_>, dir: &Path) -> Result<()> {
         );
     };
 
-    let Some((remote, merge)) = tracking.upstream else {
-        bail!(
-            "Branch `{}` in {} has no upstream branch, set one with `git branch --set-upstream-to <remote>/<branch>`",
-            tracking.branch,
-            dir.tilde()
-        );
+    let (remote, merge, already_fetched, set_upstream) = match tracking.upstream {
+        Some((remote, merge)) => (remote, merge, false, false),
+        None => {
+            // If the branch has no upstream configured yet, check if there is
+            // an empty remote (such as a newly added `origin` with no commits)
+            // so the initial push can set up tracking automatically.
+            let remotes = git.remotes(dir)?;
+            let candidate = remotes
+                .iter()
+                .find(|r| r.as_str() == "origin")
+                .or_else(|| (remotes.len() == 1).then(|| &remotes[0]));
+
+            let Some(remote) = candidate else {
+                bail!(
+                    "Branch `{}` in {} has no upstream branch, set one with `git branch --set-upstream-to <remote>/<branch>`",
+                    tracking.branch,
+                    dir.tilde()
+                );
+            };
+
+            tui::set_step(format!("fetching {remote}"));
+            git.fetch_remote(dir, remote)
+                .with_context(|| format!("Fetching {remote}"))?;
+
+            if git.has_remote_refs(dir, remote)? {
+                bail!(
+                    "Branch `{}` in {} has no upstream branch, set one with `git branch --set-upstream-to <remote>/<branch>`",
+                    tracking.branch,
+                    dir.tilde()
+                );
+            }
+
+            (
+                remote.clone(),
+                format!("refs/heads/{}", tracking.branch),
+                true,
+                true,
+            )
+        }
     };
 
     let upstream = format!(
@@ -658,54 +1013,79 @@ fn sync(cx: &Cx<'_>, dir: &Path) -> Result<()> {
         merge.strip_prefix("refs/heads/").unwrap_or(&merge)
     );
 
-    git.fetch_remote(dir, &remote)
-        .with_context(|| format!("Fetching {upstream}"))?;
-
-    let (ahead, behind) = git
-        .ahead_behind(dir)
-        .with_context(|| format!("Comparing `{}` with {upstream}", tracking.branch))?;
-
-    let push = || {
-        git.push_head(dir, &remote, &merge)
-            .with_context(|| format!("Pushing `{}` to {upstream}", tracking.branch))
-    };
-
-    match (ahead, behind) {
-        (0, 0) => {
-            println!("{} is up to date with {upstream}", dir.tilde());
-        }
-        (0, behind) => {
-            git.fast_forward_upstream(dir)
-                .with_context(|| format!("Fast-forwarding to {upstream}"))?;
-            println!(
-                "Fast-forwarded {} by {} from {upstream}",
-                dir.tilde(),
-                commits(behind)
-            );
-        }
-        (ahead, 0) => {
-            push()?;
-            println!("Pushed {} to {upstream}", commits(ahead));
-        }
-        (ahead, behind) => {
-            if let Some(output) = git.rebase_upstream(dir)? {
-                bail!(
-                    "Rebasing {} in {} onto {upstream} conflicts, the rebase was aborted and nothing was changed; resolve it by hand:\n{output}",
-                    commits(ahead),
-                    dir.tilde()
-                );
-            }
-
-            push()?;
-            println!(
-                "Rebased {} onto {} from {upstream} and pushed them",
-                commits(ahead),
-                commits(behind)
-            );
-        }
+    if !already_fetched {
+        tui::set_step(format!("fetching {upstream}"));
+        git.fetch_remote(dir, &remote)
+            .with_context(|| format!("Fetching {upstream}"))?;
     }
 
-    Ok(())
+    let has_head = git.rev_exists(dir, "HEAD")?;
+    let has_upstream = !set_upstream && git.rev_exists(dir, "@{upstream}")?;
+
+    match (has_head, has_upstream) {
+        (false, false) => Ok(SyncOutcome::Empty { upstream }),
+        (true, false) => {
+            let ahead = git
+                .commit_count(dir, "HEAD")
+                .with_context(|| format!("Counting commits on `{}`", tracking.branch))?;
+            tui::set_step(format!("pushing {} to {upstream}", commits(ahead)));
+            git.push_head_set_upstream(dir, &remote, &merge)
+                .with_context(|| format!("Pushing `{}` to {upstream}", tracking.branch))?;
+            Ok(SyncOutcome::Pushed { upstream, ahead })
+        }
+        (false, true) => {
+            let behind = git
+                .commit_count(dir, "@{upstream}")
+                .with_context(|| format!("Counting commits on {upstream}"))?;
+            tui::set_step(format!("fast-forwarding from {upstream}"));
+            git.fast_forward_upstream(dir)
+                .with_context(|| format!("Fast-forwarding to {upstream}"))?;
+            Ok(SyncOutcome::FastForwarded { upstream, behind })
+        }
+        (true, true) => {
+            let (ahead, behind) = git
+                .ahead_behind(dir)
+                .with_context(|| format!("Comparing `{}` with {upstream}", tracking.branch))?;
+
+            let push = || {
+                tui::set_step(format!("pushing {} to {upstream}", commits(ahead)));
+                git.push_head(dir, &remote, &merge)
+                    .with_context(|| format!("Pushing `{}` to {upstream}", tracking.branch))
+            };
+
+            match (ahead, behind) {
+                (0, 0) => Ok(SyncOutcome::UpToDate { upstream }),
+                (0, behind) => {
+                    tui::set_step(format!("fast-forwarding from {upstream}"));
+                    git.fast_forward_upstream(dir)
+                        .with_context(|| format!("Fast-forwarding to {upstream}"))?;
+                    Ok(SyncOutcome::FastForwarded { upstream, behind })
+                }
+                (ahead, 0) => {
+                    push()?;
+                    Ok(SyncOutcome::Pushed { upstream, ahead })
+                }
+                (ahead, behind) => {
+                    tui::set_step(format!("rebasing onto {upstream}"));
+
+                    if let Some(output) = git.rebase_upstream(dir)? {
+                        bail!(
+                            "Rebasing {} in {} onto {upstream} conflicts, the rebase was aborted and nothing was changed; resolve it by hand:\n{output}",
+                            commits(ahead),
+                            dir.tilde()
+                        );
+                    }
+
+                    push()?;
+                    Ok(SyncOutcome::Rebased {
+                        upstream,
+                        ahead,
+                        behind,
+                    })
+                }
+            }
+        }
+    }
 }
 
 /// Describe a number of commits.
@@ -1771,5 +2151,192 @@ mod tests {
         assert!(f.dir().join("repos.d/plain/user.d").is_dir());
         assert_eq!(read(&f.dir().join("repos.toml")), "default = \"default\"\n");
         assert!(!f.config.exists());
+    }
+
+    #[test]
+    fn sync_empty_remote() {
+        let f = Fixture::new();
+        let g = Git::new("git".into());
+        let base = f._dir.path();
+
+        // 1. Cloned from an empty bare remote.
+        let remote = base.join("empty.git");
+        git(base, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+
+        let repo_a = f.dir().join("repos.d/a");
+        let repo_b = f.dir().join("repos.d/b");
+        fs::create_dir_all(f.dir().join("repos.d")).unwrap();
+
+        git(
+            base,
+            &[
+                "clone",
+                "-q",
+                remote.to_str().unwrap(),
+                repo_a.to_str().unwrap(),
+            ],
+        );
+        configure(&repo_a);
+        git(
+            base,
+            &[
+                "clone",
+                "-q",
+                remote.to_str().unwrap(),
+                repo_b.to_str().unwrap(),
+            ],
+        );
+        configure(&repo_b);
+
+        // Both repos have unborn HEAD and empty remote; sync_checkout reports Empty.
+        let outcome = super::sync_checkout(&g, &repo_a).unwrap();
+        assert!(matches!(outcome, super::SyncOutcome::Empty { .. }));
+
+        // Commit Kick.toml in repo_a and sync: pushes initial commit to empty remote.
+        fs::write(repo_a.join("Kick.toml"), "# a\n").unwrap();
+        commit_all(&repo_a, "initial");
+        f.run_id(Some(&g), "a", Action::Sync).unwrap();
+
+        // Subsequent sync is up to date.
+        let outcome = super::sync_checkout(&g, &repo_a).unwrap();
+        assert!(matches!(outcome, super::SyncOutcome::UpToDate { .. }));
+
+        // repo_b still has unborn HEAD while remote now has commits: fast-forwards.
+        let outcome = super::sync_checkout(&g, &repo_b).unwrap();
+        assert!(matches!(
+            outcome,
+            super::SyncOutcome::FastForwarded { behind: 1, .. }
+        ));
+        assert_eq!(read(&repo_b.join("Kick.toml")), "# a\n");
+
+        // 2. Local repo initialized with `git init`, then `git remote add origin <empty>`.
+        let remote_c = base.join("empty-c.git");
+        git(base, &["init", "-q", "--bare", remote_c.to_str().unwrap()]);
+        let kick_c = f.repo("c", "# c\n");
+        let repo_c = kick_c.parent().unwrap();
+        git(repo_c, &["init", "-q"]);
+        configure(repo_c);
+        commit_all(repo_c, "initial");
+        git(
+            repo_c,
+            &["remote", "add", "origin", remote_c.to_str().unwrap()],
+        );
+
+        // Sync detects the empty remote, pushes, and sets up upstream tracking.
+        f.run_id(Some(&g), "c", Action::Sync).unwrap();
+        assert!(g.tracking(repo_c).unwrap().unwrap().upstream.is_some());
+
+        // Subsequent sync works normally.
+        let outcome = super::sync_checkout(&g, repo_c).unwrap();
+        assert!(matches!(outcome, super::SyncOutcome::UpToDate { .. }));
+    }
+
+    fn transfer_action(old_id: &str, new_id: &str, path: Option<&str>) -> Action {
+        Action::Transfer {
+            old_id: old_id.to_owned(),
+            new_id: new_id.to_owned(),
+            path: path.map(str::to_owned),
+            from_config: None,
+            to_config: None,
+        }
+    }
+
+    #[test]
+    fn transfer_moves_project_between_config_repos() {
+        let f = Fixture::new();
+        let g = Git::new("git".into());
+
+        let public = f.repo(
+            "public",
+            concat!(
+                "# Public config\n",
+                "\n",
+                "[repo.\"~/a\"]\n",
+                "# keep this comment\n",
+                "url = \"https://example.com/a\"\n",
+                "branch = \"main\"\n",
+                "\n",
+                "[repo.\"~/a\".env]\n",
+                "FOO = \"bar\"\n",
+                "\n",
+                "[repo.\"~/b\"]\n",
+                "url = \"https://example.com/b\"\n",
+            ),
+        );
+        let private = f.repo("private", "# Private config\npriority = 10\n");
+
+        let pub_dir = public.parent().unwrap();
+        let priv_dir = private.parent().unwrap();
+        for dir in [pub_dir, priv_dir] {
+            git(dir, &["init", "-q"]);
+            configure(dir);
+            commit_all(dir, "initial");
+        }
+
+        // `--id` is refused.
+        let e = error(f.run_id(
+            Some(&g),
+            "public",
+            transfer_action("public", "private", Some("~/a")),
+        ));
+        assert!(e.contains("--id doesn't apply"), "{e}");
+
+        // Transfer `~/a` from `public` to `private`.
+        f.run(Some(&g), transfer_action("public", "private", Some("~/a")))
+            .unwrap();
+
+        let pub_text = read(&public);
+        let priv_text = read(&private);
+
+        assert!(!pub_text.contains("~/a"), "{pub_text}");
+        assert!(pub_text.contains("[repo.\"~/b\"]"), "{pub_text}");
+
+        assert!(priv_text.contains("[repo.\"~/a\"]"), "{priv_text}");
+        assert!(priv_text.contains("# keep this comment"), "{priv_text}");
+        assert!(
+            priv_text.contains("url = \"https://example.com/a\""),
+            "{priv_text}"
+        );
+        assert!(priv_text.contains("FOO = \"bar\""), "{priv_text}");
+
+        // Both repos got a commit.
+        assert_eq!(
+            output(pub_dir, &["log", "-1", "--format=%s"]),
+            "kick config transfer public private ~/a"
+        );
+        assert_eq!(
+            output(priv_dir, &["log", "-1", "--format=%s"]),
+            "kick config transfer public private ~/a"
+        );
+        assert_eq!(output(pub_dir, &["status", "--porcelain"]), "");
+        assert_eq!(output(priv_dir, &["status", "--porcelain"]), "");
+
+        // Refuses when already registered in destination or missing in source.
+        let e = error(f.run(Some(&g), transfer_action("public", "private", Some("~/a"))));
+        assert!(e.contains("No project registered"), "{e}");
+
+        let e = error(f.run(Some(&g), transfer_action("private", "private", Some("~/a"))));
+        assert!(e.contains("already in"), "{e}");
+
+        // Defaulting `[path]` to the current checkout.
+        let checkout = f.home.join("a");
+        fs::create_dir_all(checkout.join(".git")).unwrap();
+        let cx = Cx {
+            config: &f.config,
+            home: &f.home,
+            current_dir: &checkout,
+            git: Some(&g),
+        };
+        entry(
+            &cx,
+            &Opts {
+                id: None,
+                action: transfer_action("private", ".", None),
+            },
+        )
+        .unwrap();
+
+        assert!(!read(&private).contains("~/a"));
+        assert!(read(&f.config).contains("[repo.\"~/a\"]"));
     }
 }

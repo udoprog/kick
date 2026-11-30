@@ -187,9 +187,10 @@ repository, anything private can go in `*.toml` files under
 `~/.config/kick/user.d/` instead, which are loaded after the global `Kick.toml`.
 
 To split your configuration over several repositories, such as a public and a
-private one, check each out under `~/.config/kick/repos.d/<name>/`. Each is
-loaded after the files above, like a global configuration of its own, in the
-order of the `priority` set in its `Kick.toml`:
+private one, check each out under `~/.config/kick/repos.d/<name>/`. Top-level
+settings in a configuration repo only apply to the repositories listed in it,
+and when a repository is listed in more than one, they are layered in the order
+of the `priority` set in each `Kick.toml`:
 
 ```toml
 # ~/.config/kick/repos.d/private/Kick.toml
@@ -201,7 +202,7 @@ authors = ["Jane Doe <jane@private.example.com>"]
 
 ```text
   4. /home/me/.config/kick/repos.d/private/Kick.toml (loaded)
-       global user configuration from repos.d/private, priority 10, applies to every repo as the least specific layer
+       global user configuration from repos.d/private, priority 10, applies to repos listed in it
        sets: authors
 ```
 

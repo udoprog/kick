@@ -3164,6 +3164,161 @@ license = \"private\"\n",
             config.repos[RelativePath::new("a")].branch.as_deref(),
             Some("public")
         );
+
+        // `projects/b` is only listed in `public`, so `a-private` does not
+        // apply to it.
+        let b = repos
+            .iter()
+            .find(|r| r.path() == "../config/kick/repos.d/public/projects/b")
+            .unwrap();
+        assert_eq!(config.license(b), "public");
+    }
+
+    #[test]
+    fn global_config_repo_applies_only_to_listed_repos() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let kick = dir.path().join("config/kick");
+        let repos_d = kick.join("repos.d");
+
+        let pub_dir = home.join("pub");
+        let priv_dir = home.join("priv");
+        let unlisted_dir = home.join("unlisted");
+        fs::create_dir_all(&pub_dir).unwrap();
+        fs::create_dir_all(&priv_dir).unwrap();
+        fs::create_dir_all(&unlisted_dir).unwrap();
+
+        let write = |path: &str, contents: &str| {
+            let path = repos_d.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        };
+
+        write(
+            "public/Kick.toml",
+            concat!(
+                "license = \"public\"\n",
+                "badges = [\"+crates-io\", \"+docs-rs\"]\n",
+                "\n",
+                "[repo.\"~/pub\"]\n",
+                "url = \"https://example.com/pub\"\n",
+            ),
+        );
+        write(
+            "private/Kick.toml",
+            concat!(
+                "license = \"private\"\n",
+                "badges = [\"+github\"]\n",
+                "\n",
+                "[repo.\"~/priv\"]\n",
+                "url = \"https://example.com/priv\"\n",
+            ),
+        );
+
+        let templating = Templating::new().unwrap();
+        let defaults = config::defaults();
+
+        let top_kick = concat!(
+            "license = \"top\"\n",
+            "\n",
+            "[[badge]]\n",
+            "id = \"crates-io\"\n",
+            "enabled = false\n",
+            "alt = \"crates\"\n",
+            "src = \"https://example.com/crates\"\n",
+            "href = \"https://example.com/crates\"\n",
+            "\n",
+            "[[badge]]\n",
+            "id = \"docs-rs\"\n",
+            "enabled = false\n",
+            "alt = \"docs\"\n",
+            "src = \"https://example.com/docs\"\n",
+            "href = \"https://example.com/docs\"\n",
+            "\n",
+            "[[badge]]\n",
+            "id = \"github\"\n",
+            "enabled = false\n",
+            "alt = \"github\"\n",
+            "src = \"https://example.com/github\"\n",
+            "href = \"https://example.com/github\"\n",
+        );
+
+        let badge_ids = |config: &config::Config<'_>, repo: &Repo| -> Vec<String> {
+            config
+                .lib_badges(repo.path())
+                .filter_map(|b| b.id.clone())
+                .collect()
+        };
+
+        // 1. Running globally (outside of any project): each repo only gets
+        //    the settings of the config repo(s) listing it.
+        let global = global_config(dir.path(), top_kick, true);
+        let paths = Paths {
+            root: &home,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        let config = loaded.config;
+
+        let (repos, _) = collect_repos(&config, &home, None).unwrap();
+        let pub_repo = repos.iter().find(|r| r.path() == "pub").unwrap();
+        let priv_repo = repos.iter().find(|r| r.path() == "priv").unwrap();
+
+        assert_eq!(config.license(pub_repo), "public");
+        assert_eq!(badge_ids(&config, pub_repo), ["crates-io", "docs-rs"]);
+
+        assert_eq!(config.license(priv_repo), "private");
+        assert_eq!(badge_ids(&config, priv_repo), ["github"]);
+
+        // 2. Running inside `~/priv`: only `private` applies, not `public`.
+        let global_in_project = global_config(dir.path(), top_kick, false);
+        let priv_paths = Paths {
+            root: &priv_dir,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+        let loaded =
+            config::load_all_with(priv_paths, &templating, &defaults, Some(&global_in_project));
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert_eq!(loaded.config.base.license.as_deref(), Some("private"));
+        let priv_badges: Vec<_> = loaded
+            .config
+            .lib_badges(RelativePath::new(""))
+            .filter_map(|b| b.id.as_deref())
+            .collect();
+        assert_eq!(priv_badges, ["github"]);
+
+        // 3. Running inside an unlisted repo: only top-level `Kick.toml` applies.
+        let unlisted_paths = Paths {
+            root: &unlisted_dir,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+        let loaded = config::load_all_with(
+            unlisted_paths,
+            &templating,
+            &defaults,
+            Some(&global_in_project),
+        );
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert_eq!(loaded.config.base.license.as_deref(), Some("top"));
+        let unlisted_badges: Vec<_> = loaded
+            .config
+            .lib_badges(RelativePath::new(""))
+            .filter_map(|b| b.id.as_deref())
+            .collect();
+        assert!(unlisted_badges.is_empty());
     }
 
     #[test]

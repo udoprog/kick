@@ -954,7 +954,7 @@ impl fmt::Display for Distribution {
     }
 }
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub(crate) struct RepoConfig {
     /// Sources for this repo.
     pub(crate) sources: BTreeSet<RepoSource>,
@@ -1176,7 +1176,7 @@ enum Badges {
 }
 
 /// Set of identifers.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct IdSet {
     /// Explicit allowlist for badges to enabled which are already disabled.
     enabled: HashSet<String>,
@@ -1584,7 +1584,7 @@ impl Config<'_> {
 }
 
 /// A wordmark configuration, rendered above the badges.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct ConfigWordmark {
     markdown: Template,
     html: Template,
@@ -1600,7 +1600,7 @@ impl ConfigWordmark {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct ConfigBadge {
     pub(crate) id: Option<String>,
     enabled: bool,
@@ -3393,7 +3393,49 @@ fn load_global(
     let mut base = None::<RepoConfig>;
     let mut repos = BTreeMap::<RelativePathBuf, RepoConfig>::new();
 
+    // Per-config-repo accumulator: settings from `repos.d/<id>/Kick.toml` and
+    // its `user.d/` only apply to repos listed in that configuration repo.
+    let mut current_repo: Option<(
+        String,
+        Option<RepoConfig>,
+        BTreeMap<RelativePathBuf, RepoConfig>,
+    )> = None;
+
+    let flush_repo = |current: &mut Option<(
+        String,
+        Option<RepoConfig>,
+        BTreeMap<RelativePathBuf, RepoConfig>,
+    )>,
+                      repos: &mut BTreeMap<RelativePathBuf, RepoConfig>| {
+        let Some((_, repo_base, repo_declared)) = current.take() else {
+            return;
+        };
+
+        for (path, section) in repo_declared {
+            let config = match &repo_base {
+                Some(repo_base) => merge_under(repo_base.clone(), section),
+                None => section,
+            };
+
+            let config = match repos.remove(&path) {
+                Some(under) => merge_under(under, config),
+                None => config,
+            };
+
+            repos.insert(path, config);
+        }
+    };
+
     for layer in global.layers() {
+        let layer_repo_name = layer.repo.as_ref().map(|r| r.name.as_str());
+
+        if current_repo
+            .as_ref()
+            .is_some_and(|(name, ..)| Some(name.as_str()) != layer_repo_name)
+        {
+            flush_repo(&mut current_repo, &mut repos);
+        }
+
         let config_path = RelativePathBuf::from(layer.display_path());
         let old_config_path = mem::replace(&mut cx.config_path, config_path);
         let old_keys = mem::take(&mut cx.keys);
@@ -3431,10 +3473,24 @@ fn load_global(
             continue;
         };
 
-        base = Some(match base {
-            Some(under) => merge_under(under, layer_base),
-            None => layer_base,
-        });
+        let target_repos = if let Some(repo) = &layer.repo {
+            let (_, repo_base, repo_declared) =
+                current_repo.get_or_insert_with(|| (repo.name.clone(), None, BTreeMap::new()));
+
+            *repo_base = Some(match repo_base.take() {
+                Some(under) => merge_under(under, layer_base),
+                None => layer_base,
+            });
+
+            repo_declared
+        } else {
+            base = Some(match base {
+                Some(under) => merge_under(under, layer_base),
+                None => layer_base,
+            });
+
+            &mut repos
+        };
 
         for (path, (key, mut config)) in declared {
             let path = if loaded.is_some() {
@@ -3451,14 +3507,16 @@ fn load_global(
                 path
             };
 
-            let config = match repos.remove(&path) {
+            let config = match target_repos.remove(&path) {
                 Some(under) => merge_under(under, config),
                 None => config,
             };
 
-            repos.insert(path, config);
+            target_repos.insert(path, config);
         }
     }
+
+    flush_repo(&mut current_repo, &mut repos);
 
     (base, repos)
 }

@@ -599,11 +599,25 @@ fn layers(
         let dir = source.dir.normalize();
 
         if dir.as_str().is_empty() {
-            layers.push((
-                source.config_path.to_string(),
-                state_name(source.state),
-                source.keys.clone(),
-            ));
+            let applies = match &source.config_repo {
+                None => true,
+                Some(config_repo) => sources.iter().any(|s| {
+                    s.config_repo
+                        .as_ref()
+                        .is_some_and(|r| r.name == config_repo.name)
+                        && s.repos
+                            .iter()
+                            .any(|r| !r.ignored && r.path.normalize() == path)
+                }),
+            };
+
+            if applies {
+                layers.push((
+                    source.config_path.to_string(),
+                    state_name(source.state),
+                    source.keys.clone(),
+                ));
+            }
 
             for repo in source.repos.iter().filter(|r| !r.ignored) {
                 if repo.path.normalize() == path {
@@ -1090,19 +1104,17 @@ fn write_text(o: &mut impl Write, r: &Report) -> io::Result<()> {
         match &source.applies_to {
             Some(repo) => writeln!(o, "       applies to repo {repo}")?,
             None if source.kind == "file" => writeln!(o, "       applies to every repo")?,
-            None if source.kind == "global" => {
-                let from = match &source.config_repo {
-                    Some(repo) => {
-                        format!(" from {REPOS_D}/{}, priority {}", repo.name, repo.priority)
-                    }
-                    None => String::new(),
-                };
-
-                writeln!(
+            None if source.kind == "global" => match &source.config_repo {
+                Some(repo) => writeln!(
                     o,
-                    "       global user configuration{from}, applies to every repo as the least specific layer"
-                )?
-            }
+                    "       global user configuration from {REPOS_D}/{}, priority {}, applies to repos listed in it",
+                    repo.name, repo.priority
+                )?,
+                None => writeln!(
+                    o,
+                    "       global user configuration, applies to every repo as the least specific layer"
+                )?,
+            },
             None => {}
         }
 

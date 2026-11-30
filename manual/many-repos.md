@@ -68,8 +68,9 @@ The rest of the family manages the list:
 ```sh
 kick config list
 kick config add ~/src/beta --url https://github.com/example/beta
-kick config move ~/src/beta ~/work/beta   # after moving the checkout yourself
-kick config edit ~/src/beta               # edit its settings in $VISUAL or $EDITOR
+kick config move ~/src/beta ~/work/beta            # after moving the checkout yourself
+kick config transfer public private ~/src/beta     # move its config to another config repo
+kick config edit ~/src/beta                        # edit its settings in $VISUAL or $EDITOR
 kick config remove ~/src/beta
 ```
 
@@ -166,8 +167,12 @@ for the global ones with `--all`.
 
 Say you keep `~/.config/kick` in a public repository, and want somewhere for
 the projects and settings you can't publish. Put each in a configuration repo
-of its own under `repos.d/`, and give the private one the higher
-[priority](reference/config.md#global-configuration) so its settings win:
+of its own under `repos.d/`. Top-level settings in a `repos.d/<name>/Kick.toml`
+only apply to the repositories listed in that configuration repo, so you can
+for example enable `crates-io` and `docs-rs` badges in `public` without them
+applying to repositories in `private`. If a repository is listed in more than
+one configuration repo, the one with the higher
+[priority](reference/config.md#global-configuration) wins:
 
 ```sh
 kick config repos add public https://github.com/example/kick-public
