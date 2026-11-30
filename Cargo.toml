@@ -67,6 +67,5 @@ version = "0.90.0"
 features = [
     "blocking-http-transport-reqwest",
     "blocking-http-transport-reqwest-rust-tls-trust-dns",
-    "blocking-http-transport-reqwest-native-tls",
     "worktree-mutation",
 ]
