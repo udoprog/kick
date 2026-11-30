@@ -541,8 +541,16 @@ where
             let path = cx.to_path(path);
             write_warning_head(
                 o,
-                format_args!("missing feature `{feature}`"),
+                format_args!(
+                    "workflow references unknown feature `{feature}` (not defined in `Cargo.toml`)"
+                ),
                 format_args!("{}", path.tilde()),
+            )?;
+            write_help(
+                o,
+                format_args!(
+                    "remove `{feature}` from the workflow, or run `kick check -F ci-feature-exists-fix`"
+                ),
             )?;
         }
         Warning::NoFeatures { path } => {
