@@ -206,7 +206,10 @@ authors = ["Jane Doe <jane@private.example.com>"]
 ```
 
 See [global configuration](reference/config.md#global-configuration) for the
-details.
+details, and [splitting public and private
+configuration](many-repos.md#splitting-public-and-private-configuration) for a
+walkthrough, including moving an existing `~/.config/kick` checkout into
+`repos.d/` with `kick config migrate`.
 
 ## Paths and environment variables
 

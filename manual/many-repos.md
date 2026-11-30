@@ -162,6 +162,84 @@ checkout in the current directory or its parents, it acts on these global
 repos. Inside of a project it acts on the project's own repos, unless you ask
 for the global ones with `--all`.
 
+## Splitting public and private configuration
+
+Say you keep `~/.config/kick` in a public repository, and want somewhere for
+the projects and settings you can't publish. Put each in a configuration repo
+of its own under `repos.d/`, and give the private one the higher
+[priority](reference/config.md#global-configuration) so its settings win:
+
+```sh
+kick config repos add public https://github.com/example/kick-public
+kick config repos add private               # new, with an empty Kick.toml
+```
+
+```toml
+# ~/.config/kick/repos.d/private/Kick.toml
+priority = 10
+authors = ["Jane Doe <jane@private.example.com>"]
+```
+
+Pick where `kick config add` writes by default, and name the other with `--id`
+when a project belongs there:
+
+```sh
+kick config repos default public
+kick config add ~/src/alpha                 # into repos.d/public
+kick config --id private add ~/work/secret  # into repos.d/private
+kick config repos list
+```
+
+Give the private repo a remote of its own (`git remote add origin <url>` in
+`repos.d/private/`), and `kick config sync` keeps both up to date. On another
+machine, `kick init --id public <url>` and `kick init --id private <url>` bring
+them back, and `kick config repos default public` restores the default, since
+`repos.toml` is machine-local and isn't in either repository.
+
+### Migrating a single checkout
+
+If `~/.config/kick` is itself the checkout of your configuration, `kick config
+migrate` moves it into `repos.d/<name>/` (`repos.d/default/` without a name),
+so it sits next to the others. Try it with `--dry-run` first, which prints
+every move and changes nothing:
+
+```sh
+kick config migrate public --dry-run
+kick config migrate public
+```
+
+```text
+Moving ~/.config/kick/.git to ~/.config/kick/repos.d/public/.git
+Moving ~/.config/kick/.gitignore to ~/.config/kick/repos.d/public/.gitignore
+Moving ~/.config/kick/Kick.toml to ~/.config/kick/repos.d/public/Kick.toml
+Moving ~/.config/kick/user.d to ~/.config/kick/repos.d/public/user.d
+Keeping ~/.config/kick/.github-token as machine-local
+Keeping ~/.config/kick/sets as machine-local
+Moved the configuration checkout to ~/.config/kick/repos.d/public
+Set `default = "public"` in ~/.config/kick/repos.toml
+```
+
+Everything at the top level moves, `.git` included, so the history, the
+remote and any uncommitted or untracked files come along. What kick keeps
+there as machine-local state stays: `.github-token`, `sets/`, `changes.gz`,
+`executions/`, `repos.toml` and `repos.d/` itself. kick warns if the checkout
+tracks one of them, since the moved checkout then sees it as deleted. Unless
+`repos.toml` already names another repo as the default, `default = "<name>"`
+is set in it, so `kick config add` keeps writing to the same configuration.
+
+The entries are moved into a hidden `repos.d/.migrate-<name>/` first, which
+kick doesn't load, and that is renamed into place once all of them are there;
+if a move fails, the ones already moved are moved back. `migrate` refuses if
+there is no top-level `Kick.toml`, if `repos.d/<name>/` exists, or if the
+top level isn't a git checkout of its own (or is a linked worktree), unless
+you pass `--force` for the last.
+
+Afterwards the top level is no longer a checkout, so the `/repos.d/` entry its
+`.gitignore` needed is unnecessary; kick points it out, and you can remove it
+from the moved `.gitignore` and commit that. kick versions before support for
+`repos.d/` don't load it, so upgrade kick on every machine sharing the
+configuration before migrating.
+
 ## Clone what's missing
 
 On a new machine, `kick sync --init` clones every declared repo which doesn't

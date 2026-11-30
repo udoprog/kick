@@ -23,6 +23,7 @@ use crate::global::{self, Global, Location, Project, Projects, REPOS_D, USER_D};
 use crate::system::Git;
 use crate::tilde::Tilde;
 
+mod migrate;
 mod repos;
 
 #[derive(Debug, Parser)]
@@ -117,6 +118,31 @@ enum Action {
     /// remove, and pick the default one.
     #[command(subcommand)]
     Repos(repos::Action),
+    /// Move a legacy configuration checkout at the top level of the global
+    /// configuration directory into the configuration repo
+    /// `repos.d/<name>/`.
+    ///
+    /// Everything at the top level moves, including `.git` with its history
+    /// and any uncommitted or untracked files, except what kick keeps there
+    /// as machine-local state: `.github-token`, `sets/`, `changes.gz`,
+    /// `executions/`, `repos.toml` and `repos.d/`. Unless `repos.toml` names
+    /// another repo as the default, `default = "<name>"` is set in it so
+    /// projects keep being added to the same place.
+    ///
+    /// The top level must hold a `Kick.toml` and, unless `--force` is given,
+    /// be a git checkout of its own. Nothing is moved if `repos.d/<name>/`
+    /// exists.
+    Migrate {
+        /// The name of the repo to move the configuration into.
+        #[arg(default_value = "default")]
+        name: String,
+        /// Print what would be moved without changing anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Migrate a top level which is not a git checkout of its own.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 /// What the `config` command needs to run.
@@ -141,6 +167,28 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
         }
 
         return repos::entry(cx, action);
+    }
+
+    if let Action::Migrate {
+        name,
+        dry_run,
+        force,
+    } = &opts.action
+    {
+        if opts.id.is_some() {
+            bail!(
+                "--id doesn't apply to `kick config migrate`, name the repo after the command instead"
+            );
+        }
+
+        return migrate::entry(
+            cx,
+            &migrate::Options {
+                name,
+                dry_run: *dry_run,
+                force: *force,
+            },
+        );
     }
 
     let global = Global::new(cx.config, cx.home, false);
@@ -315,7 +363,7 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
         Action::Sync => {
             sync_locations(cx, &global, scope)?;
         }
-        Action::Repos(..) => unreachable!("handled above"),
+        Action::Repos(..) | Action::Migrate { .. } => unreachable!("handled above"),
     }
 
     Ok(())
@@ -1568,5 +1616,160 @@ mod tests {
 
         let e = error(f.run_id(None, "work", Action::Repos(repos::Action::List)));
         assert!(e.contains("--id doesn't apply"), "{e}");
+    }
+
+    fn migrate(name: &str, dry_run: bool, force: bool) -> Action {
+        Action::Migrate {
+            name: name.to_owned(),
+            dry_run,
+            force,
+        }
+    }
+
+    /// Every path under `dir`, relative to it, with the content of files,
+    /// skipping `.git`.
+    fn tree(dir: &Path) -> Vec<(PathBuf, Option<String>)> {
+        let mut out = Vec::new();
+        let mut queue = vec![dir.to_owned()];
+
+        while let Some(current) = queue.pop() {
+            for e in fs::read_dir(&current).unwrap() {
+                let path = e.unwrap().path();
+                let rel = path.strip_prefix(dir).unwrap().to_owned();
+
+                if rel.starts_with(".git") && path.is_dir() {
+                    out.push((rel, None));
+                } else if path.is_dir() {
+                    out.push((rel, None));
+                    queue.push(path);
+                } else {
+                    out.push((rel, Some(read(&path))));
+                }
+            }
+        }
+
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn migrate_moves_checkout_into_repo() {
+        let s = Synced::new();
+        let top = s.f.dir();
+        let g = &s.git;
+
+        fs::write(top.join(".gitignore"), "/repos.d/\n/sets/\n").unwrap();
+        fs::write(
+            s.f.user_d("work.toml"),
+            "[repo.\"~/b\"]\nurl = \"https://example.com/b\"\n",
+        )
+        .unwrap();
+        commit_all(top, "user.d");
+        let head = s.head(top);
+
+        // Uncommitted and untracked changes.
+        fs::write(&s.f.config, "# changed\n").unwrap();
+        fs::write(top.join("notes.txt"), "untracked\n").unwrap();
+
+        // Machine-local state.
+        fs::write(top.join(".github-token"), "secret\n").unwrap();
+        fs::create_dir_all(top.join("sets/tmp")).unwrap();
+        fs::write(top.join("sets/good"), "a\n").unwrap();
+        fs::write(top.join("changes.gz"), "").unwrap();
+        fs::write(top.join("repos.toml"), "# machine-local\n").unwrap();
+        s.f.repo("other", "priority = 1\n");
+
+        // A dry run changes nothing.
+        let before = tree(top);
+        s.f.run(Some(g), migrate("main", true, false)).unwrap();
+        assert_eq!(tree(top), before);
+
+        let e = error(s.f.run_id(Some(g), "other", migrate("main", false, false)));
+        assert!(e.contains("--id doesn't apply"), "{e}");
+
+        s.f.run(Some(g), migrate("main", false, false)).unwrap();
+
+        let repo = top.join("repos.d/main");
+        assert_eq!(read(&repo.join("Kick.toml")), "# changed\n");
+        assert_eq!(read(&repo.join("notes.txt")), "untracked\n");
+        assert!(repo.join("user.d/work.toml").is_file());
+        assert!(repo.join(".gitignore").is_file());
+
+        // History and the remote are kept, and the changes are still
+        // uncommitted.
+        assert_eq!(s.head(&repo), head);
+        assert_eq!(
+            output(&repo, &["remote", "get-url", "origin"]),
+            output(&s.other, &["remote", "get-url", "origin"])
+        );
+        let status = output(&repo, &["status", "--porcelain"]);
+        assert!(status.contains("M Kick.toml"), "{status}");
+        assert!(status.contains("?? notes.txt"), "{status}");
+
+        // Machine-local state stays at the top level, and nothing else does.
+        let mut left = fs::read_dir(top)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                ".github-token",
+                "changes.gz",
+                "repos.d",
+                "repos.toml",
+                "sets"
+            ]
+        );
+        assert_eq!(read(&top.join("sets/good")), "a\n");
+
+        // The repo is the default, so projects are still added to it.
+        let repos_toml = read(&top.join("repos.toml"));
+        assert!(
+            repos_toml.contains("# machine-local") && repos_toml.contains("default = \"main\""),
+            "{repos_toml}"
+        );
+        let global = crate::global::Global::new(&s.f.config, &s.f.home, false);
+        assert_eq!(global.default_location().unwrap().id(), "main");
+        assert_eq!(global.repos.len(), 2);
+
+        // Migrating again finds nothing to migrate.
+        let e = error(s.f.run(Some(g), migrate("main", false, false)));
+        assert!(e.contains("no top-level"), "{e}");
+    }
+
+    #[test]
+    fn migrate_refuses() {
+        let f = Fixture::new();
+        let g = Git::new("git".into());
+
+        // Nothing to migrate.
+        let e = error(f.run(Some(&g), migrate("default", false, false)));
+        assert!(e.contains("no top-level"), "{e}");
+
+        // Not a checkout.
+        fs::write(&f.config, "# top\n").unwrap();
+        let e = error(f.run(Some(&g), migrate("default", false, false)));
+        assert!(
+            e.contains("not a git checkout") && e.contains("--force"),
+            "{e}"
+        );
+
+        // The repo exists.
+        f.repo("default", "");
+        let e = error(f.run(Some(&g), migrate("default", false, true)));
+        assert!(e.contains("already exists"), "{e}");
+
+        let e = error(f.run(Some(&g), migrate(".hidden", false, true)));
+        assert!(e.contains("can't name a configuration repo"), "{e}");
+
+        // A default naming another repo is kept.
+        fs::write(f.dir().join("repos.toml"), "default = \"default\"\n").unwrap();
+        f.run(Some(&g), migrate("plain", false, true)).unwrap();
+        assert_eq!(read(&f.dir().join("repos.d/plain/Kick.toml")), "# top\n");
+        assert!(f.dir().join("repos.d/plain/user.d").is_dir());
+        assert_eq!(read(&f.dir().join("repos.toml")), "default = \"default\"\n");
+        assert!(!f.config.exists());
     }
 }
