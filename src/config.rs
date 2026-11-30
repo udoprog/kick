@@ -991,6 +991,10 @@ pub(crate) struct RepoConfig {
     pub(crate) cargo_toml: Option<RelativePathBuf>,
     /// Disabled modules.
     pub(crate) disabled: BTreeSet<String>,
+    /// Selection of kick check features (`+id` / `-id`).
+    pub(crate) features: IdSet,
+    /// Per-feature configuration variables (`[feature.<id>]`).
+    pub(crate) feature: BTreeMap<String, toml::Table>,
     /// Badges used in both the lib file and readmes, applied before
     /// `lib_badges` and `readme_badges`.
     pub(crate) select_badges: IdSet,
@@ -1045,6 +1049,11 @@ impl RepoConfig {
         self.badges.append(&mut other.badges);
         self.cargo_toml = other.cargo_toml.or(self.cargo_toml.take());
         self.disabled.extend(other.disabled);
+        self.features.merge_with(other.features);
+
+        for (id, vars) in other.feature {
+            merge_map(self.feature.entry(id).or_default(), vars);
+        }
         // NB: A later layer's `badges` overrides what earlier layers said
         // about the same badge in `lib_badges` and `readme_badges`, just as it
         // would if the layers were resolved one after another.
@@ -1539,15 +1548,36 @@ impl Config<'_> {
             .next()
     }
 
-    /// Get Cargo.toml path for the given repo.
+    /// Test if a named feature is enabled for the given repo.
     pub(crate) fn is_enabled(&self, repo: &RepoRef, feature: &str) -> bool {
-        let base = !self.base.disabled.contains(feature);
+        let mut enabled = crate::features::get(feature).map_or(true, |f| f.default_enabled);
 
-        let Some(repo) = self.repos.get(repo.path()) else {
-            return base;
-        };
+        for layer in self.repos(repo) {
+            if layer.disabled.contains(feature) {
+                enabled = false;
+            }
 
-        base && !repo.disabled.contains(feature)
+            enabled = layer.features.is_enabled(feature, enabled);
+        }
+
+        enabled
+    }
+
+    /// Get a variable configured under `[feature.<id>]` for the given repo.
+    pub(crate) fn feature_var(
+        &self,
+        repo: &RepoRef,
+        id: &str,
+        key: &str,
+    ) -> Option<&toml::Value> {
+        self.repos(repo)
+            .rev()
+            .find_map(|r| r.feature.get(id)?.get(key))
+    }
+
+    /// Get a string variable configured under `[feature.<id>]` for the given repo.
+    pub(crate) fn feature_str(&self, repo: &RepoRef, id: &str, key: &str) -> Option<&str> {
+        self.feature_var(repo, id, key)?.as_str()
     }
 
     /// Get version replacements.
@@ -2392,6 +2422,8 @@ impl<'a> Cx<'a> {
         let upgrade = self.in_key(table, "upgrade", Self::upgrade);
 
         let disabled = self.in_array(table, "disabled", None, Self::string);
+        let features = self.in_array(table, "features", None, Self::feature_id);
+        let feature = self.in_key(table, "feature", Self::feature_tables);
 
         let package = self.in_key(table, "package", Self::package);
 
@@ -2425,6 +2457,8 @@ impl<'a> Cx<'a> {
             badges: badges?,
             cargo_toml: cargo_toml?,
             disabled: disabled?,
+            features: features?,
+            feature: feature?.unwrap_or_default(),
             select_badges: select_badges?,
             lib_badges: lib_badges?,
             readme_badges: readme_badges?,
@@ -2438,6 +2472,92 @@ impl<'a> Cx<'a> {
             deploy: deploy?.unwrap_or_default(),
             install: install?.unwrap_or_default(),
             table: raw,
+        })
+    }
+
+    /// Parse a single `+id` / `-id` entry in `features = [...]`.
+    fn feature_id(&self, value: toml::Value) -> Result<Id, ErrorMarker> {
+        let id: Id = self.parse(value)?;
+        let name = match &id {
+            Id::Enabled(name) | Id::Disabled(name) => name.as_str(),
+        };
+
+        if crate::features::get(name).is_none() {
+            return Err(self.capture(format_args!(
+                "unknown feature `{name}`, run `kick features ls` to list available features"
+            )));
+        }
+
+        Ok(id)
+    }
+
+    /// Parse `[feature.<id>]` variable tables.
+    fn feature_tables(
+        &self,
+        value: toml::Value,
+    ) -> Result<BTreeMap<String, toml::Table>, ErrorMarker> {
+        let mut out = BTreeMap::new();
+
+        self.with_table(value, |cx, table| {
+            let mut failed = false;
+
+            for (id, value) in std::mem::take(table) {
+                let Some(feature) = crate::features::get(&id) else {
+                    cx.capture(format_args!(
+                        "unknown feature `{id}`, run `kick features ls` to list available features"
+                    ));
+                    failed = true;
+                    continue;
+                };
+
+                let toml::Value::Table(vars) = value else {
+                    cx.capture(format_args!(
+                        "expected table for `feature.{id}`, got {}",
+                        value.type_str()
+                    ));
+                    failed = true;
+                    continue;
+                };
+
+                for (key, val) in &vars {
+                    let Some(var) = feature.var(key) else {
+                        cx.capture(format_args!(
+                            "unknown variable `{key}` for feature `{id}`, run `kick features show {id}`"
+                        ));
+                        failed = true;
+                        continue;
+                    };
+
+                    if !var.values.is_empty() {
+                        match val.as_str() {
+                            Some(s) if var.values.contains(&s) => {}
+                            Some(s) => {
+                                let allowed = var
+                                    .values
+                                    .iter()
+                                    .map(|v| format!("`{v}`"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                cx.capture(format_args!(
+                                    "invalid value `{s}` for `feature.{id}.{key}`, expected one of: {allowed}"
+                                ));
+                                failed = true;
+                            }
+                            None => {
+                                cx.capture(format_args!(
+                                    "expected string for `feature.{id}.{key}`, got {}",
+                                    val.type_str()
+                                ));
+                                failed = true;
+                            }
+                        }
+                    }
+                }
+
+                out.insert(id, vars);
+            }
+
+            if failed { Err(ErrorMarker) } else { Ok(out) }
         })
     }
 
@@ -4750,5 +4870,77 @@ enabled = false
             errors[0].contains("expected `+` and `-` in id"),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn features_selection_and_variables_layer_with_repo() {
+        let defaults = toml::Table::new();
+        let config = "\
+features = [\"-ci-non-lib-all-features\"]
+
+[feature.ci-feature-combos]
+level = \"pedantic\"
+
+[repo.\"sub\"]
+features = [\"+ci-non-lib-all-features\", \"-ci-feature-exists\"]
+
+[repo.\"sub\".feature.ci-feature-combos]
+level = \"standard\"
+";
+        let mut root_state = None;
+        let mut sub_state = None;
+
+        let errors = load_badges_config(config, &defaults, |c| {
+            let root = crate::model::RepoRef::for_test("", None);
+            let sub = crate::model::RepoRef::for_test("sub", None);
+            root_state = Some((
+                c.is_enabled(&root, "ci-non-lib-all-features"),
+                c.is_enabled(&root, "ci-feature-exists"),
+                c.feature_str(&root, "ci-feature-combos", "level")
+                    .map(str::to_owned),
+            ));
+            sub_state = Some((
+                c.is_enabled(&sub, "ci-non-lib-all-features"),
+                c.is_enabled(&sub, "ci-feature-exists"),
+                c.feature_str(&sub, "ci-feature-combos", "level")
+                    .map(str::to_owned),
+            ));
+        });
+
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(root_state, Some((false, true, Some("pedantic".into()))));
+        assert_eq!(sub_state, Some((true, false, Some("standard".into()))));
+    }
+
+    #[test]
+    fn features_validation_rejects_unknown_ids_and_vars() {
+        let defaults = toml::Table::new();
+
+        let errors = load_badges_config("features = [\"-bogus\"]\n", &defaults, |_| {});
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("unknown feature `bogus`"), "{errors:?}");
+
+        let errors = load_badges_config("[feature.bogus]\nlevel = \"pedantic\"\n", &defaults, |_| {});
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("unknown feature `bogus`"), "{errors:?}");
+
+        let errors = load_badges_config(
+            "[feature.ci-feature-combos]\nunknown = \"x\"\n",
+            &defaults,
+            |_| {},
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("unknown variable `unknown`"),
+            "{errors:?}"
+        );
+
+        let errors = load_badges_config(
+            "[feature.ci-feature-combos]\nlevel = \"ultra\"\n",
+            &defaults,
+            |_| {},
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("invalid value `ultra`"), "{errors:?}");
     }
 }
