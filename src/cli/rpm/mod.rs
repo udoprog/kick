@@ -36,6 +36,7 @@ pub(crate) struct Opts {
 
 pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
     with_repos.run("build .rpm", format_args!("rpm: {opts:?}"), |cx, repo| {
+        crate::tui::set_step("building .rpm package");
         rpm(cx, repo, opts)
     })?;
 

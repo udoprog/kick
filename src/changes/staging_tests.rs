@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -183,8 +182,8 @@ impl Project {
             config,
             repos,
             rustc_version: None,
-            warnings: RefCell::new(Vec::new()),
-            changes: RefCell::new(Vec::new()),
+            warnings: std::sync::Mutex::new(Vec::new()),
+            changes: std::sync::Mutex::new(Vec::new()),
             sets,
             env: Box::leak(Box::new(Env::new())),
             overlay: Overlay::new(),

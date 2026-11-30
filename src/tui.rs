@@ -6,6 +6,7 @@
 //! temporarily clears the live region, writes cleanly, and redraws below it so
 //! output is never interleaved or corrupted.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::env;
 use std::io::{self, IsTerminal, Write};
@@ -210,7 +211,68 @@ impl Drop for LogBuffer {
 struct ActiveTask {
     id: u64,
     label: String,
+    detail: Option<String>,
+    sub_progress: Option<(usize, usize)>,
     started: Instant,
+}
+
+#[derive(Clone)]
+struct TaskRef {
+    state: Arc<Mutex<State>>,
+    id: u64,
+}
+
+thread_local! {
+    static CURRENT_TASK: RefCell<Option<TaskRef>> = const { RefCell::new(None) };
+}
+
+/// Update the current repo's active step description in the live TUI.
+///
+/// No-op when the TUI is disabled or called outside of a tracked task.
+pub(crate) fn set_step(step: impl Into<String>) {
+    let task = CURRENT_TASK.with(|cell| cell.borrow().clone());
+    if let Some(task) = task {
+        update_task_step(&task.state, task.id, Some(step.into()));
+    }
+}
+
+/// Update the current repo's incremental sub-progress `(done, total)` in the
+/// live TUI (for example, crate `2/5` or toolchain `3/6`).
+pub(crate) fn set_sub_progress(done: usize, total: usize) {
+    let task = CURRENT_TASK.with(|cell| cell.borrow().clone());
+    if let Some(task) = task {
+        update_task_progress(&task.state, task.id, Some((done, total)));
+    }
+}
+
+/// Clear the current repo's incremental sub-progress indicator.
+pub(crate) fn clear_sub_progress() {
+    let task = CURRENT_TASK.with(|cell| cell.borrow().clone());
+    if let Some(task) = task {
+        update_task_progress(&task.state, task.id, None);
+    }
+}
+
+fn update_task_step(state_arc: &Arc<Mutex<State>>, id: u64, detail: Option<String>) {
+    let _guard = lock(output_lock());
+    let mut state = lock(state_arc);
+    if let Some(task) = state.active.iter_mut().find(|t| t.id == id) {
+        task.detail = detail;
+    }
+    state.draw();
+}
+
+fn update_task_progress(
+    state_arc: &Arc<Mutex<State>>,
+    id: u64,
+    sub_progress: Option<(usize, usize)>,
+) {
+    let _guard = lock(output_lock());
+    let mut state = lock(state_arc);
+    if let Some(task) = state.active.iter_mut().find(|t| t.id == id) {
+        task.sub_progress = sub_progress;
+    }
+    state.draw();
 }
 
 struct State {
@@ -341,11 +403,31 @@ impl State {
             let is_last = !overflow && idx + 1 == show_count;
             let connector = if is_last { "└─" } else { "├─" };
             let task_elapsed = format_duration(task.started.elapsed());
-            let plain = format!("  {connector} {} ({task_elapsed})", task.label);
+
+            let detail_plain = match (&task.detail, task.sub_progress) {
+                (Some(detail), Some((done, total))) => format!(" · {detail} [{done}/{total}]"),
+                (Some(detail), None) => format!(" · {detail}"),
+                (None, Some((done, total))) => format!(" [{done}/{total}]"),
+                (None, None) => String::new(),
+            };
+
+            let plain = format!(
+                "  {connector} {}{detail_plain} ({task_elapsed})",
+                task.label
+            );
 
             if self.colored && plain.chars().count() <= max_width {
+                let detail_colored = match (&task.detail, task.sub_progress) {
+                    (Some(detail), Some((done, total))) => {
+                        format!(" \x1b[90m·\x1b[0m \x1b[33m{detail}\x1b[0m \x1b[32m[{done}/{total}]\x1b[0m")
+                    }
+                    (Some(detail), None) => format!(" \x1b[90m·\x1b[0m \x1b[33m{detail}\x1b[0m"),
+                    (None, Some((done, total))) => format!(" \x1b[32m[{done}/{total}]\x1b[0m"),
+                    (None, None) => String::new(),
+                };
+
                 lines.push(format!(
-                    "  \x1b[90m{connector}\x1b[0m \x1b[36m{}\x1b[0m \x1b[90m({task_elapsed})\x1b[0m",
+                    "  \x1b[90m{connector}\x1b[0m \x1b[36m{}\x1b[0m{detail_colored} \x1b[90m({task_elapsed})\x1b[0m",
                     task.label
                 ));
             } else {
@@ -485,6 +567,8 @@ impl Progress {
         let task = ActiveTask {
             id,
             label: label.into(),
+            detail: None,
+            sub_progress: None,
             started: Instant::now(),
         };
 
@@ -572,7 +656,31 @@ pub(crate) struct TaskGuard {
     finished: bool,
 }
 
+/// Scope guard restoring the previous thread-local active task on drop.
+pub(crate) struct CurrentTaskGuard {
+    previous: Option<TaskRef>,
+}
+
+impl Drop for CurrentTaskGuard {
+    fn drop(&mut self) {
+        CURRENT_TASK.with(|cell| {
+            *cell.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
 impl TaskGuard {
+    /// Bind this task as the current thread's active task so nested code can
+    /// report incremental progress via [`set_step`] and [`set_sub_progress`].
+    pub(crate) fn enter(&self) -> CurrentTaskGuard {
+        let next = self.state.as_ref().map(|state| TaskRef {
+            state: state.clone(),
+            id: self.id,
+        });
+        let previous = CURRENT_TASK.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), next));
+        CurrentTaskGuard { previous }
+    }
+
     /// Mark the task as completed successfully.
     pub(crate) fn finish_ok(mut self) {
         self.complete(true);
@@ -660,6 +768,8 @@ mod tests {
             state.active.push_back(ActiveTask {
                 id: i,
                 label: format!("repos/r{i}"),
+                detail: (i == 0).then(|| String::from("checking Cargo.toml")),
+                sub_progress: (i == 1).then_some((2, 5)),
                 started: Instant::now(),
             });
         }
@@ -669,8 +779,8 @@ mod tests {
         assert_eq!(lines.len(), 4);
         assert!(lines[0].contains("Checking @outdated"));
         assert!(lines[0].contains("4/10 (1 failed)"));
-        assert!(lines[1].contains("├─ repos/r0"));
-        assert!(lines[2].contains("├─ repos/r1"));
+        assert!(lines[1].contains("├─ repos/r0 · checking Cargo.toml"));
+        assert!(lines[2].contains("├─ repos/r1 [2/5]"));
         assert!(lines[3].contains("└─ ... and 3 more"));
     }
 }

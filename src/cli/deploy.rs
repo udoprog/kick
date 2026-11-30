@@ -9,7 +9,7 @@ use std::process::Stdio;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser};
-use termcolor::{ColorChoice, StandardStream};
+use termcolor::WriteColor;
 
 use crate::cli::WithRepos;
 use crate::config::{Build, ConfigCommand, Deploy, DeployKind, Section, SystemdScope};
@@ -212,7 +212,7 @@ impl Deref for Opts {
 
 /// Print a block of `#` prefixed lines describing what is being done.
 fn details<'a>(
-    o: &mut StandardStream,
+    o: &mut dyn WriteColor,
     title: &str,
     lines: impl IntoIterator<Item = &'a str>,
 ) -> Result<()> {
@@ -230,10 +230,11 @@ fn details<'a>(
 }
 
 pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
-    let mut o = StandardStream::stdout(ColorChoice::Auto);
-
     with_repos.run("deploy", format_args!("deploy: {opts:?}"), |cx, repo| {
-        deploy(&mut o, cx, opts, repo, Section::Deploy)
+        let mut buf = crate::tui::stdout_buffer();
+        let result = deploy(&mut buf, cx, opts, repo, Section::Deploy);
+        crate::tui::write_output(buf.as_slice(), &[]);
+        result
     })?;
 
     Ok(())
@@ -425,7 +426,7 @@ fn warn_ignored_for_local(layer: &Deploy, opts: &Opts, what: &str) {
 /// it.
 #[tracing::instrument(skip_all)]
 pub(crate) fn deploy(
-    o: &mut StandardStream,
+    o: &mut dyn WriteColor,
     cx: &Ctxt<'_>,
     opts: &Opts,
     repo: &Repo,
@@ -738,7 +739,7 @@ fn check_systemd(plan: &Plan, opts: &Opts) -> Result<()> {
 /// The check also reports the home directory of the user being logged in as,
 /// which is what a leading `~` in a path expands to.
 fn check_access(
-    o: &mut StandardStream,
+    o: &mut dyn WriteColor,
     opts: &Opts,
     plan: &Plan,
     targets: &[Target],
@@ -785,7 +786,7 @@ fn check_access(
 
 /// Build the project, with cargo or the configured commands.
 fn build_project(
-    o: &mut StandardStream,
+    o: &mut dyn WriteColor,
     opts: &Opts,
     plan: &Plan,
     root: &Path,
@@ -1359,7 +1360,7 @@ fn host_script(plan: &Plan, opts: &Opts, host: &HostDeployment<'_>) -> Result<St
 /// Print what is deployed to a host, which is what `--verbose` and
 /// `--dry-run` show.
 fn print_details(
-    o: &mut StandardStream,
+    o: &mut dyn WriteColor,
     plan: &Plan,
     binary: Option<&str>,
     host: &HostDeployment<'_>,
@@ -1521,7 +1522,7 @@ fn print_details(
 /// Run the install script for a host.
 #[allow(clippy::too_many_arguments)]
 fn run_script(
-    o: &mut StandardStream,
+    o: &mut dyn WriteColor,
     opts: &Opts,
     plan: &Plan,
     ssh: &Ssh,
@@ -1559,7 +1560,7 @@ fn run_script(
 /// staging directory before it installs anything.
 #[allow(clippy::too_many_arguments)]
 fn run_remote(
-    o: &mut StandardStream,
+    o: &mut dyn WriteColor,
     opts: &Opts,
     config: &Deploy,
     ssh: &Ssh,
@@ -2316,7 +2317,7 @@ fn script(
 }
 
 /// Run the `pre_build` commands, followed by any passed with `--pre-build`.
-fn pre_build(o: &mut StandardStream, opts: &Opts, build: &Build, root: &Path) -> Result<()> {
+fn pre_build(o: &mut dyn WriteColor, opts: &Opts, build: &Build, root: &Path) -> Result<()> {
     let extra = opts
         .pre_build
         .iter()
@@ -2334,7 +2335,7 @@ fn pre_build(o: &mut StandardStream, opts: &Opts, build: &Build, root: &Path) ->
 /// The build command is generated from the profile, the package and the
 /// features being enabled unless it has been replaced through `commands`.
 fn cargo_build(
-    o: &mut StandardStream,
+    o: &mut dyn WriteColor,
     opts: &Opts,
     build: &Build,
     root: &Path,
@@ -2705,13 +2706,13 @@ fn options(command: &mut Command, opts: &Opts, config: &Deploy) {
 ///
 /// Long arguments are abbreviated in what is printed and logged, see
 /// [`Display::abbreviated`](crate::process::Display::abbreviated).
-fn run(o: &mut StandardStream, opts: &Opts, command: &mut Command) -> Result<()> {
+fn run(o: &mut dyn WriteColor, opts: &Opts, command: &mut Command) -> Result<()> {
     let repr = command.display().abbreviated().to_string();
     run_as(o, opts, command, &repr)
 }
 
 /// Run a command, printing and logging it as `repr`.
-fn run_as(o: &mut StandardStream, opts: &Opts, command: &mut Command, repr: &str) -> Result<()> {
+fn run_as(o: &mut dyn WriteColor, opts: &Opts, command: &mut Command, repr: &str) -> Result<()> {
     if opts.dry_run {
         writeln!(o, "{repr}")?;
         return Ok(());
@@ -2733,7 +2734,7 @@ fn run_as(o: &mut StandardStream, opts: &Opts, command: &mut Command, repr: &str
 /// A dry run only prints the command, since the files being sent are listed
 /// with the rest of the deployment.
 fn run_with_payload(
-    o: &mut StandardStream,
+    o: &mut dyn WriteColor,
     opts: &Opts,
     command: &mut Command,
     repr: &str,
@@ -2811,7 +2812,7 @@ where
 /// determined.
 #[allow(clippy::too_many_arguments)]
 fn check(
-    o: &mut StandardStream,
+    o: &mut dyn WriteColor,
     opts: &Opts,
     config: &Deploy,
     ssh: &mut Ssh,

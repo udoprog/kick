@@ -79,6 +79,7 @@ pub(crate) struct Opts {
 
 pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
     with_repos.run("find msrv", format_args!("msrv: {opts:?}"), |cx, repo| {
+        crate::tui::set_step("probing toolchains");
         msrv(cx, repo, opts)
     })?;
 

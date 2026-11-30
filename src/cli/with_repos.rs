@@ -1,4 +1,7 @@
 use core::fmt;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use crate::ctxt::Ctxt;
 use crate::model::Repo;
@@ -175,57 +178,105 @@ async fn with_repos_direct_async<'repo, T>(
     Ok(())
 }
 
-/// Run over repos.
+/// Run over repos in parallel across up to `parallelism` worker threads with
+/// live TUI progress.
 fn with_repos<'repo, T>(
     cx: &mut Ctxt<'repo>,
-    what: impl fmt::Display,
+    what: impl fmt::Display + Sync,
     hint: impl fmt::Display,
-    mut f: impl FnMut(&Ctxt<'repo>, &'repo Repo) -> Result<T>,
+    parallelism: usize,
+    f: impl Fn(&Ctxt<'repo>, &'repo Repo) -> Result<T> + Sync,
 ) -> Result<()> {
-    let mut good = crate::repo_sets::RepoSet::default();
-    let mut bad = crate::repo_sets::RepoSet::default();
+    let repos: Vec<&'repo Repo> = cx.repos().collect();
+    let total = repos.len();
 
-    let mut it = cx.repos();
-
-    loop {
-        if cx.is_terminated() {
-            break;
-        }
-
-        let Some(repo) = it.next() else {
-            break;
-        };
-
-        let span = tracing::info_span!(
-            "repo",
-            sources = repo.sources().to_string(),
-            path = cx.display(repo.path()).to_string()
-        );
-        let _span = span.enter();
-
-        let result = f(cx, repo);
-
-        tracing::trace!("Running `{what}`");
-
-        if let Err(error) = result {
-            tracing::error!("{error}");
-
-            for cause in error.chain().skip(1) {
-                tracing::error!("Caused by: {cause}");
-            }
-
-            repo.set_error();
-            bad.insert(repo);
-        } else {
-            repo.set_success();
-            good.insert(repo);
-        }
+    if total == 0 {
+        cx.sets
+            .save_temporary("good", crate::repo_sets::RepoSet::default(), &hint);
+        cx.sets
+            .save_temporary("bad", crate::repo_sets::RepoSet::default(), &hint);
+        return Ok(());
     }
 
-    for repo in it {
+    let workers = parallelism.max(1).min(total);
+    let progress = Progress::new(what.to_string(), total);
+
+    let good = Mutex::new(crate::repo_sets::RepoSet::default());
+    let bad = Mutex::new(crate::repo_sets::RepoSet::default());
+    let next = AtomicUsize::new(0);
+
+    {
+        let cx = &*cx;
+        let what = &what;
+        let f = &f;
+        let progress = &progress;
+        let repos = &repos;
+        let good = &good;
+        let bad = &bad;
+        let next = &next;
+
+        thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(move || {
+                    loop {
+                        if cx.is_terminated() {
+                            break;
+                        }
+
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&repo) = repos.get(idx) else {
+                            break;
+                        };
+
+                        let label = repo_label(cx, repo);
+                        let span = tracing::info_span!(
+                            "repo",
+                            sources = repo.sources().to_string(),
+                            path = label.as_str()
+                        );
+                        let _span = span.enter();
+
+                        let task = progress.start_task(label);
+                        let _task_scope = task.enter();
+
+                        tracing::trace!("Running `{what}`");
+                        let result = f(cx, repo);
+
+                        if let Err(error) = result {
+                            task.finish_err();
+                            tracing::error!("{error}");
+
+                            for cause in error.chain().skip(1) {
+                                tracing::error!("Caused by: {cause}");
+                            }
+
+                            repo.set_error();
+                            bad.lock().unwrap_or_else(|e| e.into_inner()).insert(repo);
+                        } else {
+                            task.finish_ok();
+                            repo.set_success();
+                            good.lock().unwrap_or_else(|e| e.into_inner()).insert(repo);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    progress.finish();
+
+    let mut good = good.into_inner().unwrap_or_else(|e| e.into_inner());
+    let mut bad = bad.into_inner().unwrap_or_else(|e| e.into_inner());
+
+    // Any repos not reached due to termination are recorded in `bad`.
+    let reached = next.load(Ordering::Relaxed).min(total);
+    for &repo in &repos[reached..] {
         repo.set_error();
         bad.insert(repo);
     }
+
+    // Silence unused mut warning if no repos were skipped.
+    let _ = &mut good;
 
     cx.sets.save_temporary("good", good, &hint);
     cx.sets.save_temporary("bad", bad, &hint);
@@ -259,11 +310,11 @@ impl<'repo> WithRepos<'repo> {
     #[inline]
     pub(crate) fn run(
         &mut self,
-        what: impl fmt::Display,
+        what: impl fmt::Display + Sync,
         hint: impl fmt::Display,
-        f: impl FnMut(&Ctxt<'repo>, &'repo Repo) -> Result<()>,
+        f: impl Fn(&Ctxt<'repo>, &'repo Repo) -> Result<()> + Sync,
     ) -> Result<()> {
-        with_repos(&mut self.cx, what, hint, f)
+        with_repos(&mut self.cx, what, hint, self.parallelism, f)
     }
 
     #[inline]

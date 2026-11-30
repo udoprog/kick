@@ -135,7 +135,10 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
     with_repos.run(
         "bump version",
         format_args!("version: {opts:?}"),
-        |cx, repo| version(cx, opts, repo, &version_set, &filter),
+        |cx, repo| {
+            crate::tui::set_step("processing versions");
+            version(cx, opts, repo, &version_set, &filter)
+        },
     )?;
 
     Ok(())

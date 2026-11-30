@@ -77,7 +77,10 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
     with_repos.run(
         "cargo publish",
         format_args!("publish: {opts:?}"),
-        |cx, repo| publish(cx, opts, repo),
+        |cx, repo| {
+            crate::tui::set_step("planning publish");
+            publish(cx, opts, repo)
+        },
     )?;
 
     Ok(())

@@ -30,6 +30,7 @@ pub(crate) struct Opts {
 
 pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
     with_repos.run("build .deb", format_args!("deb: {opts:?}"), |cx, repo| {
+        crate::tui::set_step("building .deb package");
         deb(cx, repo, opts)
     })?;
 

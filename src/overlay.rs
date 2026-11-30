@@ -4,12 +4,12 @@
 //! of a file the first time it is read so that a write derived from it can be
 //! verified against the filesystem before it is saved.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use crate::tilde::Tilde;
 use anyhow::{Context, Result, anyhow};
@@ -37,7 +37,7 @@ struct Entry {
 /// An in-memory filesystem overlay.
 #[derive(Default)]
 pub(crate) struct Overlay {
-    files: RefCell<BTreeMap<PathBuf, Entry>>,
+    files: Mutex<BTreeMap<PathBuf, Entry>>,
 }
 
 /// A file which is expected to have the given content before a pending write
@@ -77,6 +77,10 @@ impl Overlay {
         Self::default()
     }
 
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<PathBuf, Entry>> {
+        self.files.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Record the content a file is expected to have, as when loading staged
     /// changes. Reads through the overlay see this content instead of what is
     /// on disk, so that changes are derived from what they were staged
@@ -84,7 +88,7 @@ impl Overlay {
     pub(crate) fn expect(&self, expected: Expected) {
         let path = key(&expected.path);
         let display = display(&path);
-        let mut files = self.files.borrow_mut();
+        let mut files = self.lock();
         let entry = files.entry(path).or_default();
         entry.display = display;
         entry.original = expected.original;
@@ -96,7 +100,7 @@ impl Overlay {
     /// How every file with a pending write is displayed which was not
     /// recorded with [`Overlay::expect`].
     pub(crate) fn unexpected(&self) -> Vec<PathBuf> {
-        let files = self.files.borrow();
+        let files = self.lock();
 
         files
             .values()
@@ -108,7 +112,7 @@ impl Overlay {
     /// Read a file through the overlay, `None` if it does not exist.
     pub(crate) fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
         let key = key(path);
-        let mut files = self.files.borrow_mut();
+        let mut files = self.lock();
 
         if let Some(entry) = files.get(&key) {
             return Ok(entry.pending.as_ref().or(entry.original.as_ref()).cloned());
@@ -141,7 +145,7 @@ impl Overlay {
 
     /// Test if the given path is a file as seen through the overlay.
     pub(crate) fn is_file(&self, path: &Path) -> bool {
-        let files = self.files.borrow();
+        let files = self.lock();
 
         match files.get(&key(path)) {
             Some(entry) => entry.pending.is_some() || entry.original.is_some(),
@@ -151,7 +155,7 @@ impl Overlay {
 
     /// Test if the given path has a pending write.
     pub(crate) fn is_pending(&self, path: &Path) -> bool {
-        let files = self.files.borrow();
+        let files = self.lock();
         files.get(&key(path)).is_some_and(|e| e.pending.is_some())
     }
 
@@ -159,7 +163,7 @@ impl Overlay {
     /// the given directory.
     pub(crate) fn pending_in(&self, dir: &Path) -> Vec<PathBuf> {
         let dir = key(dir);
-        let files = self.files.borrow();
+        let files = self.lock();
 
         files
             .iter()
@@ -172,7 +176,7 @@ impl Overlay {
     /// given index.
     pub(crate) fn write(&self, path: &Path, content: Vec<u8>, change: usize) -> Result<()> {
         let key = key(path);
-        let mut files = self.files.borrow_mut();
+        let mut files = self.lock();
 
         let entry = match files.entry(key) {
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
@@ -194,7 +198,7 @@ impl Overlay {
 
     /// Get every pending write.
     pub(crate) fn pending(&self) -> Vec<PendingWrite> {
-        let files = self.files.borrow();
+        let files = self.lock();
         let mut writes = Vec::new();
 
         for (path, entry) in files.iter() {
@@ -216,7 +220,7 @@ impl Overlay {
 
     /// Mark the given write as saved, so its content is the new original.
     pub(crate) fn saved(&self, path: &Path) {
-        if let Some(entry) = self.files.borrow_mut().get_mut(&key(path)) {
+        if let Some(entry) = self.lock().get_mut(&key(path)) {
             entry.original = entry.pending.take();
             entry.changes.clear();
         }
@@ -225,7 +229,7 @@ impl Overlay {
     /// The expected original content of every file with a pending write, to be
     /// stored with staged changes.
     pub(crate) fn expected(&self) -> Vec<Expected> {
-        let files = self.files.borrow();
+        let files = self.lock();
 
         files
             .iter()

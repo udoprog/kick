@@ -1,5 +1,5 @@
 use core::fmt;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -130,25 +130,27 @@ pub(crate) async fn entry(with_repos: &mut WithRepos<'_>, opts: &Opts) -> Result
     }
 
     let spec = parse_spec(&opts.spec.join(" ")).map_err(anyhow::Error::msg)?;
-    let matches = Cell::new(0usize);
-    let repos = Cell::new(0usize);
+    let matches = std::sync::atomic::AtomicUsize::new(0);
+    let repos = std::sync::atomic::AtomicUsize::new(0);
 
     with_repos.run(
         "find dependents",
         format_args!("deps: {spec:?}"),
         |cx, repo| {
+            crate::tui::set_step("scanning manifests");
             let count = deps(cx, repo, &spec)?;
 
             if count > 0 {
-                matches.set(matches.get() + count);
-                repos.set(repos.get() + 1);
+                matches.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+                repos.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
 
             Ok(())
         },
     )?;
 
-    let (matches, repos) = (matches.get(), repos.get());
+    let matches = matches.load(std::sync::atomic::Ordering::Relaxed);
+    let repos = repos.load(std::sync::atomic::Ordering::Relaxed);
     let s = |n: usize| if n == 1 { "" } else { "s" };
     println!(
         "{matches} declaration{} in {repos} repo{}",
@@ -159,19 +161,25 @@ pub(crate) async fn entry(with_repos: &mut WithRepos<'_>, opts: &Opts) -> Result
 }
 
 fn deps(cx: &Ctxt<'_>, repo: &Repo, spec: &Spec) -> Result<usize> {
+    use std::fmt::Write as _;
+
     let Some(crates) = workspace::open(cx, repo)? else {
         return Ok(0);
     };
 
     let found = find(&crates, Some(spec))?;
 
-    for found in &found {
-        let manifest = found
-            .manifest
-            .strip_prefix(repo.path())
-            .unwrap_or(found.manifest);
+    if !found.is_empty() {
+        let mut out = String::new();
+        for found in &found {
+            let manifest = found
+                .manifest
+                .strip_prefix(repo.path())
+                .unwrap_or(found.manifest);
 
-        println!("{}: {manifest} {found}", cx.display(repo.path()));
+            let _ = writeln!(out, "{}: {manifest} {found}", cx.display(repo.path()));
+        }
+        crate::tui::write_output(out.as_bytes(), &[]);
     }
 
     Ok(found.len())
@@ -188,39 +196,45 @@ fn optional_spec(opts: &Opts) -> Result<Option<Spec>> {
 }
 
 fn patched_entry(with_repos: &mut WithRepos<'_>, opts: &Opts) -> Result<()> {
+    use std::fmt::Write as _;
+
     let spec = optional_spec(opts)?;
-    let matches = Cell::new(0usize);
-    let repos = Cell::new(0usize);
+    let matches = std::sync::atomic::AtomicUsize::new(0);
+    let repos = std::sync::atomic::AtomicUsize::new(0);
 
     with_repos.run(
         "find patched dependencies",
         format_args!("deps --patched: {spec:?}"),
         |cx, repo| {
+            crate::tui::set_step("scanning patches");
             let Some(crates) = workspace::open(cx, repo)? else {
                 return Ok(());
             };
 
             let found = find_patched(&crates, spec.as_ref())?;
 
-            for found in &found {
-                let manifest = found
-                    .manifest
-                    .strip_prefix(repo.path())
-                    .unwrap_or(found.manifest);
-
-                println!("{}: {manifest} {found}", cx.display(repo.path()));
-            }
-
             if !found.is_empty() {
-                matches.set(matches.get() + found.len());
-                repos.set(repos.get() + 1);
+                let mut out = String::new();
+                for found in &found {
+                    let manifest = found
+                        .manifest
+                        .strip_prefix(repo.path())
+                        .unwrap_or(found.manifest);
+
+                    let _ = writeln!(out, "{}: {manifest} {found}", cx.display(repo.path()));
+                }
+                crate::tui::write_output(out.as_bytes(), &[]);
+
+                matches.fetch_add(found.len(), std::sync::atomic::Ordering::Relaxed);
+                repos.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
 
             Ok(())
         },
     )?;
 
-    let (matches, repos) = (matches.get(), repos.get());
+    let matches = matches.load(std::sync::atomic::Ordering::Relaxed);
+    let repos = repos.load(std::sync::atomic::Ordering::Relaxed);
     let s = |n: usize| if n == 1 { "" } else { "s" };
     println!(
         "{matches} patched declaration{} in {repos} repo{}",

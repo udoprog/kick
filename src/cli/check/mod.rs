@@ -32,12 +32,19 @@ pub(crate) struct Opts {
 ///
 /// Returns the number of bad URLs found, which are left for the user to fix.
 pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<usize> {
-    let mut urls = Urls::default();
+    let urls = std::sync::Mutex::new(Urls::default());
     let latest = latest_actions(&with_repos.cx);
 
     with_repos.run("check", format_args!("check: {opts:?}"), |cx, repo| {
-        check(cx, repo, &mut urls, latest.as_ref())
+        let mut local_urls = Urls::default();
+        let result = check(cx, repo, &mut local_urls, latest.as_ref());
+        urls.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(local_urls);
+        result
     })?;
+
+    let urls = urls.into_inner().unwrap_or_else(|e| e.into_inner());
 
     let paths = with_repos.cx.paths;
     let o = std::io::stdout();
@@ -127,6 +134,7 @@ fn check(
     urls: &mut Urls,
     latest: Option<&LatestVersions>,
 ) -> Result<()> {
+    crate::tui::set_step("opening workspace");
     let crates = repo.workspace(cx)?;
     check_crates(cx, repo, crates, urls, latest)
 }
@@ -163,7 +171,16 @@ pub(crate) fn check_crates(
 
     let group_versions = version_group_mismatches(cx, repo, crates)?;
 
-    for manifest in crates.packages() {
+    let packages: Vec<_> = crates.packages().collect();
+    let pkg_total = packages.len();
+
+    crate::tui::set_step("checking Cargo.toml");
+
+    for (idx, manifest) in packages.iter().enumerate() {
+        if pkg_total > 1 {
+            crate::tui::set_sub_progress(idx + 1, pkg_total);
+        }
+
         let rust_version = primary_package.rust_version();
 
         let group_version = match manifest.as_package() {
@@ -181,11 +198,15 @@ pub(crate) fn check_crates(
         )?;
     }
 
+    crate::tui::clear_sub_progress();
+
     if cx.config.is_enabled(repo, "ci") {
+        crate::tui::set_step("checking CI workflows");
         ci::build(cx, primary_manifest, repo, crates, latest).context("ci change")?;
     }
 
     if cx.config.is_enabled(repo, "readme") {
+        crate::tui::set_step("checking README.md");
         readme::build(
             cx,
             repo.path(),
@@ -199,13 +220,17 @@ pub(crate) fn check_crates(
             true,
         )?;
 
-        for manifest in crates.packages() {
+        for (idx, manifest) in packages.iter().enumerate() {
             let Some(package) = manifest.as_package() else {
                 continue;
             };
 
             if !package.is_publish() {
                 continue;
+            }
+
+            if pkg_total > 1 {
+                crate::tui::set_sub_progress(idx + 1, pkg_total);
             }
 
             let params = cx.repo_params(package, repo)?;
@@ -223,6 +248,8 @@ pub(crate) fn check_crates(
                 manifest.dir() == primary_manifest.dir(),
             )?;
         }
+
+        crate::tui::clear_sub_progress();
     }
 
     Ok(())
@@ -323,7 +350,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
     use std::fs;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
@@ -395,8 +421,8 @@ mod tests {
             config: &loaded.config,
             repos: &repos,
             rustc_version: None,
-            warnings: RefCell::new(Vec::new()),
-            changes: RefCell::new(Vec::new()),
+            warnings: std::sync::Mutex::new(Vec::new()),
+            changes: std::sync::Mutex::new(Vec::new()),
             sets: &mut sets,
             env: &env,
             overlay: Overlay::new(),

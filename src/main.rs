@@ -142,7 +142,6 @@ mod workflows;
 mod workspace;
 mod worktree;
 
-use std::cell::RefCell;
 use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
@@ -193,7 +192,7 @@ const KICK_TOML: &str = "Kick.toml";
 const GITHUB_TOKEN: &str = ".github-token";
 
 /// Default parallelism to use.
-const PARALLELISM: &str = "8";
+const PARALLELISM: usize = 8;
 
 /// User agent to use for http requests.
 static USER_AGENT: reqwest::header::HeaderValue =
@@ -444,9 +443,12 @@ struct SharedOptions {
     /// List all found system tools.
     #[arg(long)]
     list_tools: bool,
-    /// The number of operations to do in parallel if applicable.
-    #[arg(long, default_value = PARALLELISM)]
-    parallelism: usize,
+    /// The number of operations to do in parallel.
+    ///
+    /// Defaults to 8. Can also be configured via the `KICK_PARALLELISM`
+    /// environment variable.
+    #[arg(long, short = 'j', global = true)]
+    parallelism: Option<usize>,
     /// Disable the interactive terminal UI.
     ///
     /// Can also be disabled by setting the `KICK_NO_TUI` environment variable,
@@ -456,6 +458,20 @@ struct SharedOptions {
 }
 
 impl SharedOptions {
+    fn parallelism(&self) -> usize {
+        if let Some(n) = self.parallelism {
+            return n.max(1);
+        }
+
+        if let Ok(raw) = std::env::var("KICK_PARALLELISM")
+            && let Ok(n) = raw.trim().parse::<usize>()
+        {
+            return n.max(1);
+        }
+
+        PARALLELISM
+    }
+
     fn directive(&self) -> &'static str {
         if self.trace {
             return "kick=trace";
@@ -1137,7 +1153,7 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
             &sets,
             in_repo_path,
             from_group,
-            shared.parallelism,
+            shared.parallelism(),
         );
 
         match result {
@@ -1219,14 +1235,14 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
         config: &config,
         repos: &repos,
         rustc_version: ctxt::rustc_version(),
-        warnings: RefCell::new(Vec::new()),
-        changes: RefCell::new(Vec::new()),
+        warnings: std::sync::Mutex::new(Vec::new()),
+        changes: std::sync::Mutex::new(Vec::new()),
         sets: &mut sets,
         env: &env,
         overlay: overlay::Overlay::new(),
     };
 
-    let mut with_repos = WithRepos::new(cx, shared.parallelism);
+    let mut with_repos = WithRepos::new(cx, shared.parallelism());
     // Commands which only show changes neither save them nor touch an
     // existing changes.gz.
     let mut read_only = false;
@@ -1321,7 +1337,7 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
         }
         Command::Set(opts) => {
             read_only = true;
-            cli::set::entry(&mut with_repos.cx, &opts.action, opts.shared.parallelism)?;
+            cli::set::entry(&mut with_repos.cx, &opts.action, opts.shared.parallelism())?;
         }
         Command::Config(..) => {
             unreachable!("config is handled before configuration is loaded")

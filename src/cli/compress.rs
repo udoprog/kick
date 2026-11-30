@@ -66,7 +66,10 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, ty: Kind, opts: &O
     with_repos.run(
         format!("compress {}", ty.extension()),
         format_args!("compress: {opts:?}"),
-        |cx, repo| compress(cx, ty, opts, repo),
+        |cx, repo| {
+            crate::tui::set_step(format!("creating {} archive", ty.extension()));
+            compress(cx, ty, opts, repo)
+        },
     )?;
 
     Ok(())

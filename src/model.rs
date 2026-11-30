@@ -1,10 +1,10 @@
-use std::cell::{Cell, OnceCell};
 use std::collections::BTreeSet;
 use std::env;
 use std::fmt;
 use std::ops::Deref;
 use std::path::Path;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, anyhow, bail};
 use musli::{Decode, Encode};
@@ -234,16 +234,28 @@ impl RepoRef {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub(crate) enum State {
     /// The repository is pending.
-    Pending,
+    Pending = 0,
     /// The repository operation exited successfully.
-    Success,
+    Success = 1,
     /// An error occured while processing the repository.
-    Error,
+    Error = 2,
     /// The repository is disabled.
-    Disabled,
+    Disabled = 3,
+}
+
+impl State {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Success,
+            2 => Self::Error,
+            3 => Self::Disabled,
+            _ => Self::Pending,
+        }
+    }
 }
 
 struct RepoInner {
@@ -252,15 +264,15 @@ struct RepoInner {
     /// Interior module stuff.
     symbolic: RepoRef,
     /// Running the repo operation errored.
-    state: Cell<State>,
+    state: AtomicU8,
     /// Initialized workspace, set once we've successfully tried to open it.
-    crates: OnceCell<Option<Crates>>,
+    crates: OnceLock<Option<Crates>>,
 }
 
 /// A git module.
 #[derive(Clone)]
 pub(crate) struct Repo {
-    inner: Rc<RepoInner>,
+    inner: Arc<RepoInner>,
 }
 
 impl fmt::Debug for Repo {
@@ -268,7 +280,7 @@ impl fmt::Debug for Repo {
         f.debug_struct("Repo")
             .field("sources", &self.inner.sources)
             .field("symbolic", &self.inner.symbolic)
-            .field("state", &self.inner.state)
+            .field("state", &self.state())
             .field("init", &self.inner.crates.get().is_some())
             .field("workspace", &self.inner.crates.get().map(Option::is_some))
             .finish()
@@ -282,41 +294,47 @@ impl Repo {
         url: impl Into<Option<Url>>,
     ) -> Self {
         Self {
-            inner: Rc::new(RepoInner {
+            inner: Arc::new(RepoInner {
                 sources: sources.into_iter().collect(),
                 symbolic: RepoRef {
                     path,
                     url: url.into(),
                 },
-                state: Cell::new(State::Pending),
-                crates: OnceCell::new(),
+                state: AtomicU8::new(State::Pending as u8),
+                crates: OnceLock::new(),
             }),
         }
     }
 
     /// Test if module is disabled.
     pub(crate) fn is_disabled(&self) -> bool {
-        matches!(self.inner.state.get(), State::Disabled)
+        matches!(self.state(), State::Disabled)
     }
 
     /// Set if module is disabled.
     pub(crate) fn disable(&self) {
-        self.inner.state.set(State::Disabled);
+        self.inner
+            .state
+            .store(State::Disabled as u8, Ordering::Relaxed);
     }
 
     /// Set the repo as errored.
     pub(crate) fn set_error(&self) {
-        self.inner.state.set(State::Error);
+        self.inner
+            .state
+            .store(State::Error as u8, Ordering::Relaxed);
     }
 
     /// Set the repo as succeeded.
     pub(crate) fn set_success(&self) {
-        self.inner.state.set(State::Success);
+        self.inner
+            .state
+            .store(State::Success as u8, Ordering::Relaxed);
     }
 
     /// Test if module errored.
     pub(crate) fn state(&self) -> State {
-        self.inner.state.get()
+        State::from_u8(self.inner.state.load(Ordering::Relaxed))
     }
 
     /// Iterate over the sources of a module.

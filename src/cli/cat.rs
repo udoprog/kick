@@ -1,8 +1,9 @@
 //! The `kick cat` command, which prints the effective name, configuration and
 //! templating variables of each repo.
 
-use std::io::{self, Write};
+use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use clap::Parser;
@@ -11,26 +12,29 @@ use crate::cli::WithRepos;
 use crate::config::Config;
 use crate::ctxt::Ctxt;
 use crate::model::{Repo, RepoRef};
+use crate::tui;
 
 #[derive(Default, Debug, Parser)]
 pub(crate) struct Opts {}
 
 pub(crate) fn entry(with_repos: &mut WithRepos<'_>, _: &Opts) -> Result<()> {
-    let mut first = true;
+    let first = AtomicBool::new(true);
 
     with_repos.run("cat", "cat", |cx, repo| {
+        tui::set_step("rendering config");
         let variables = variables(cx, repo)?;
         let document = document(cx.config, cx.paths.root, repo, variables);
         let document = toml::to_string(&document)?;
 
-        let mut o = io::stdout().lock();
+        let mut out = String::new();
 
-        if !std::mem::take(&mut first) {
-            writeln!(o)?;
+        if !first.swap(false, Ordering::AcqRel) {
+            out.push('\n');
         }
 
-        writeln!(o, "# {}", cx.display(repo.path()))?;
-        write!(o, "{document}")?;
+        let _ = writeln!(out, "# {}", cx.display(repo.path()));
+        out.push_str(&document);
+        tui::write_output(out.as_bytes(), &[]);
         Ok(())
     })
 }

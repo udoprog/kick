@@ -1,11 +1,10 @@
-use std::cell::{Ref, RefCell, RefMut};
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::{ExitCode, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
 use relative_path::{RelativePath, RelativePathBuf};
@@ -190,8 +189,8 @@ pub(crate) struct Ctxt<'a> {
     pub(crate) config: &'a Config<'a>,
     pub(crate) repos: &'a [Repo],
     pub(crate) rustc_version: Option<RustVersion>,
-    pub(crate) warnings: RefCell<Vec<Warning>>,
-    pub(crate) changes: RefCell<Vec<ChangeWrapper>>,
+    pub(crate) warnings: Mutex<Vec<Warning>>,
+    pub(crate) changes: Mutex<Vec<ChangeWrapper>>,
     pub(crate) sets: &'a mut RepoSets,
     pub(crate) env: &'a Env,
     /// Pending file writes of staged changes.
@@ -286,7 +285,10 @@ impl<'a> Ctxt<'a> {
 
     /// Push a change.
     pub(crate) fn warning(&self, warning: Warning) {
-        self.warnings.borrow_mut().push(warning);
+        self.warnings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(warning);
     }
 
     /// Stage a change, adding the files it writes to the overlay.
@@ -306,7 +308,7 @@ impl<'a> Ctxt<'a> {
             changes::stage(self, &change.change)?
         };
 
-        let mut changes = self.changes.borrow_mut();
+        let mut changes = self.changes.lock().unwrap_or_else(|e| e.into_inner());
         let index = changes.len();
 
         for (path, content) in writes {
@@ -346,23 +348,27 @@ impl<'a> Ctxt<'a> {
     }
 
     /// Get a list of warnings.
-    pub(crate) fn warnings(&self) -> Ref<'_, [Warning]> {
-        Ref::map(self.warnings.borrow(), Vec::as_slice)
+    pub(crate) fn warnings(&self) -> MutexGuard<'_, Vec<Warning>> {
+        self.warnings.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Get a list of proposed changes.
-    pub(crate) fn changes(&self) -> Ref<'_, [ChangeWrapper]> {
-        Ref::map(self.changes.borrow(), Vec::as_slice)
+    pub(crate) fn changes(&self) -> MutexGuard<'_, Vec<ChangeWrapper>> {
+        self.changes.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Get a list of proposed changes.
-    pub(crate) fn changes_mut(&self) -> RefMut<'_, [ChangeWrapper]> {
-        RefMut::map(self.changes.borrow_mut(), Vec::as_mut_slice)
+    /// Get a mutable list of proposed changes.
+    pub(crate) fn changes_mut(&self) -> MutexGuard<'_, Vec<ChangeWrapper>> {
+        self.changes.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Check if there's changes to save.
     pub(crate) fn can_save(&self) -> bool {
-        self.changes.borrow().iter().any(|c| !c.written)
+        self.changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|c| !c.written)
     }
 }
 

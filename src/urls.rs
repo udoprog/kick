@@ -44,6 +44,26 @@ pub struct Urls {
 }
 
 impl Urls {
+    /// Merge another [`Urls`] collection into this one.
+    pub(crate) fn extend(&mut self, other: Self) {
+        let offset = self.tests.len();
+        self.tests.extend(other.tests);
+
+        for (url, indices) in other.urls {
+            self.urls
+                .entry(url)
+                .or_default()
+                .extend(indices.into_iter().map(|i| i + offset));
+        }
+
+        for (url, indices) in other.bad_urls {
+            self.bad_urls
+                .entry(url)
+                .or_default()
+                .extend(indices.into_iter().map(|i| i + offset));
+        }
+    }
+
     /// The number of urls to check.
     pub(crate) fn check_urls(&self) -> usize {
         self.urls.len()

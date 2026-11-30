@@ -22,6 +22,7 @@ pub(crate) struct Opts {
 
 pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
     with_repos.run("build .msi", format_args!("msi: {opts:?}"), |cx, repo| {
+        crate::tui::set_step("building .msi package");
         msi(cx, repo, opts)
     })?;
 
