@@ -209,9 +209,31 @@ fn build_job(
         matrices.push((matrix, steps));
     }
 
+    let steps_id = value
+        .get("steps")
+        .and_then(|steps| steps.as_sequence())
+        .map(|steps| steps.id());
+
+    let mut matrix_sequences = BTreeMap::new();
+
+    if let Some(matrix) = value
+        .get("strategy")
+        .and_then(|s| s.as_mapping())
+        .and_then(|s| s.get("matrix"))
+        .and_then(|m| m.as_mapping())
+    {
+        for (key, value) in matrix {
+            if let (Ok(key), Some(seq)) = (str::from_utf8(key), value.as_sequence()) {
+                matrix_sequences.insert(key.to_owned(), seq.id());
+            }
+        }
+    }
+
     Ok(Job {
         id: id.to_owned(),
         name: name.map(str::to_owned),
+        steps_id,
+        matrix_sequences,
         matrices,
     })
 }
@@ -274,7 +296,14 @@ pub(crate) fn load_steps(
         let id = value.get("id").and_then(|v| v.as_str());
         let id = id.map(|id| eval.eval(id)).transpose()?;
         let name = value.get("name").and_then(|v| v.as_str());
-        let run = value.get("run").and_then(|v| v.as_str());
+        let mut run = None;
+        let mut run_mapping = None;
+
+        if let Some((id, s)) = value.get("run").and_then(|v| Some((v.id(), v.as_str()?))) {
+            run = Some(s);
+            run_mapping = Some(id);
+        }
+
         let shell = value.get("shell").and_then(|v| v.as_str());
 
         steps.push(Rc::new(Step {
@@ -294,6 +323,7 @@ pub(crate) fn load_steps(
             id: value.id(),
             condition: condition_mapping,
             uses: uses_mapping,
+            run: run_mapping,
         });
     }
 
@@ -576,6 +606,8 @@ pub(crate) struct Job {
     pub(crate) id: String,
     #[allow(unused)]
     pub(crate) name: Option<String>,
+    pub(crate) steps_id: Option<yaml::Id>,
+    pub(crate) matrix_sequences: BTreeMap<String, yaml::Id>,
     pub(crate) matrices: Vec<(Matrix, Steps)>,
 }
 
@@ -590,6 +622,7 @@ pub(crate) struct StepMapping {
     pub(crate) id: yaml::Id,
     pub(crate) condition: Option<yaml::Id>,
     pub(crate) uses: Option<yaml::Id>,
+    pub(crate) run: Option<yaml::Id>,
 }
 
 #[derive(Default, Debug, Clone)]

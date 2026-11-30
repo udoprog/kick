@@ -1259,6 +1259,7 @@ pub(crate) struct Config<'a> {
     pub(crate) base: RepoConfig,
     pub(crate) repos: BTreeMap<RelativePathBuf, RepoConfig>,
     pub(crate) defaults: &'a toml::Table,
+    pub(crate) feature_overrides: IdSet,
 }
 
 impl Config<'_> {
@@ -1560,7 +1561,38 @@ impl Config<'_> {
             enabled = layer.features.is_enabled(feature, enabled);
         }
 
-        enabled
+        self.feature_overrides.is_enabled(feature, enabled)
+    }
+
+    /// Apply ad-hoc feature overrides (`id`, `+id`, or `-id`) from CLI flags.
+    pub(crate) fn apply_feature_overrides(&mut self, overrides: &[String]) -> Result<()> {
+        let mut parsed = Vec::with_capacity(overrides.len());
+
+        for raw in overrides {
+            let (enabled, name) = if let Some(name) = raw.strip_prefix('+') {
+                (true, name)
+            } else if let Some(name) = raw.strip_prefix('-') {
+                (false, name)
+            } else {
+                (true, raw.as_str())
+            };
+
+            if crate::features::get(name).is_none() {
+                bail!(
+                    "unknown feature `{name}`, run `kick features ls` to list available features"
+                );
+            }
+
+            parsed.push(if enabled {
+                Id::Enabled(name.to_owned())
+            } else {
+                Id::Disabled(name.to_owned())
+            });
+        }
+
+        self.feature_overrides
+            .merge_with(parsed.into_iter().collect());
+        Ok(())
     }
 
     /// Get a variable configured under `[feature.<id>]` for the given repo.
@@ -3406,6 +3438,7 @@ pub(crate) fn load_all_with<'a>(
             base,
             repos,
             defaults,
+            feature_overrides: IdSet::default(),
         },
         sources: cx.sources.into_inner(),
         errors: cx.errors.into_inner(),
@@ -4666,6 +4699,7 @@ host = \"moore\"",
                 base,
                 repos: repos.into_iter().map(|(path, (_, c))| (path, c)).collect(),
                 defaults,
+                feature_overrides: super::IdSet::default(),
             };
 
             f(&config);
@@ -4905,6 +4939,41 @@ level = \"standard\"
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(root_state, Some((false, true, Some("pedantic".into()))));
         assert_eq!(sub_state, Some((true, false, Some("standard".into()))));
+    }
+
+    #[test]
+    fn feature_overrides_apply_on_top_of_config() {
+        let defaults = toml::Table::new();
+        let mut config = super::Config {
+            base: super::RepoConfig::default(),
+            repos: std::collections::BTreeMap::new(),
+            defaults: &defaults,
+            feature_overrides: super::IdSet::default(),
+        };
+        let root = crate::model::RepoRef::for_test("", None);
+
+        assert!(!config.is_enabled(&root, "ci-feature-matrix"));
+        assert!(config.is_enabled(&root, "ci-non-lib-all-features"));
+
+        config
+            .apply_feature_overrides(&[
+                "ci-feature-matrix".into(),
+                "+ci-feature-exists-fix".into(),
+                "-ci-non-lib-all-features".into(),
+            ])
+            .unwrap();
+
+        assert!(config.is_enabled(&root, "ci-feature-matrix"));
+        assert!(config.is_enabled(&root, "ci-feature-exists-fix"));
+        assert!(!config.is_enabled(&root, "ci-non-lib-all-features"));
+
+        let err = config
+            .apply_feature_overrides(&["no-such-feature".into()])
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unknown feature `no-such-feature`")
+        );
     }
 
     #[test]

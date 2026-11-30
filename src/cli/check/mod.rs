@@ -26,6 +26,15 @@ pub(crate) struct Opts {
     /// URL.
     #[arg(long)]
     url_checks: bool,
+    /// Enable or disable check features for this run (`id`, `+id`, or `-id`).
+    #[arg(
+        long = "feature",
+        short = 'F',
+        value_name = "FEATURE",
+        value_delimiter = ',',
+        allow_hyphen_values = true
+    )]
+    pub(crate) features: Vec<String>,
 }
 
 /// Check the selected repos, staging changes for what needs fixing.

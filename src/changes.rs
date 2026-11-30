@@ -1014,6 +1014,24 @@ fn edited_workflow(path: &Path, doc: &yaml::Document, edits: &Edits) -> Result<y
                     bail!("{}: failed to remove key `{key}`", path.tilde());
                 }
             }
+            edits::Change::Push { at, value, .. } => {
+                if let Some(mut sequence) = doc.value_mut(*at).into_sequence_mut() {
+                    let id = sequence.push(yaml::Separator::Auto).as_ref().id();
+                    value.replace(&mut doc, id);
+                }
+            }
+            edits::Change::RemoveItem { sequence, item, .. } => {
+                let index = doc
+                    .value(*sequence)
+                    .as_sequence()
+                    .and_then(|seq| seq.iter().position(|v| v.id() == *item));
+
+                if let Some(index) = index
+                    && let Some(mut seq) = doc.value_mut(*sequence).into_sequence_mut()
+                {
+                    seq.remove(index);
+                }
+            }
         }
     }
 
@@ -1044,7 +1062,9 @@ where
             for change in edits.changes() {
                 let (edits::Change::Insert { reason, .. }
                 | edits::Change::Set { reason, .. }
-                | edits::Change::RemoveKey { reason, .. }) = change;
+                | edits::Change::RemoveKey { reason, .. }
+                | edits::Change::Push { reason, .. }
+                | edits::Change::RemoveItem { reason, .. }) = change;
 
                 writeln!(o, "{}: {reason}", path.tilde())?;
             }
@@ -2221,6 +2241,50 @@ mod tests {
         };
 
         assert_eq!(edit(doc), edit(expected));
+    }
+
+    #[test]
+    fn edited_workflow_pushes_and_removes_sequence_items() {
+        let doc = nondestructive::yaml::from_slice(
+            b"jobs:\n  msrv:\n    steps:\n    - run: cargo build --lib\n    - run: cargo test --no-default-features\n",
+        )
+        .unwrap();
+
+        let steps = doc
+            .as_ref()
+            .as_mapping()
+            .unwrap()
+            .get("jobs")
+            .unwrap()
+            .as_mapping()
+            .unwrap()
+            .get("msrv")
+            .unwrap()
+            .as_mapping()
+            .unwrap()
+            .get("steps")
+            .unwrap()
+            .as_sequence()
+            .unwrap();
+        let steps_id = steps.id();
+        let second_step_id = steps.get(1).unwrap().id();
+
+        let mut edits = crate::edits::Edits::default();
+        edits.remove_item(steps_id, second_step_id, "remove redundant step");
+        edits.push(
+            steps_id,
+            "add all-features step",
+            crate::edits::Value::Mapping(vec![(
+                "run".into(),
+                crate::edits::Value::String("cargo build --lib --all-features".into()),
+            )]),
+        );
+
+        let updated = super::edited_workflow(Path::new("ci.yml"), &doc, &edits).unwrap();
+        let out = updated.to_string();
+        assert!(out.contains("cargo build --lib\n"));
+        assert!(!out.contains("cargo test --no-default-features"));
+        assert!(out.contains("cargo build --lib --all-features"));
     }
 
     #[test]

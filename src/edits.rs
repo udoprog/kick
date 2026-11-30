@@ -46,6 +46,34 @@ impl Edits {
         });
     }
 
+    /// Push the given value onto a sequence identified by `at`.
+    pub(crate) fn push(
+        &mut self,
+        at: yaml::Id,
+        reason: impl fmt::Display,
+        value: impl Into<Value>,
+    ) {
+        self.changes.push(Change::Push {
+            reason: reason.to_string(),
+            value: value.into(),
+            at,
+        });
+    }
+
+    /// Remove the item identified by `item` from `sequence`.
+    pub(crate) fn remove_item(
+        &mut self,
+        sequence: yaml::Id,
+        item: yaml::Id,
+        reason: impl fmt::Display,
+    ) {
+        self.changes.push(Change::RemoveItem {
+            sequence,
+            item,
+            reason: reason.to_string(),
+        });
+    }
+
     /// Get an iterator over changes.
     pub(crate) fn changes(&self) -> impl Iterator<Item = &'_ Change> {
         self.changes.iter()
@@ -167,6 +195,18 @@ pub(crate) enum Change {
         mapping: yaml::Id,
         reason: String,
         key: String,
+    },
+    /// Push a value onto a sequence.
+    Push {
+        at: yaml::Id,
+        reason: String,
+        value: Value,
+    },
+    /// Remove an item from a sequence.
+    RemoveItem {
+        sequence: yaml::Id,
+        item: yaml::Id,
+        reason: String,
     },
 }
 

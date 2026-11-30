@@ -21,8 +21,11 @@ pub(crate) struct Feature {
 pub(crate) const CI: &str = "ci";
 pub(crate) const README: &str = "readme";
 pub(crate) const CI_FEATURE_EXISTS: &str = "ci-feature-exists";
+pub(crate) const CI_FEATURE_EXISTS_FIX: &str = "ci-feature-exists-fix";
 pub(crate) const CI_FEATURE_COMBOS: &str = "ci-feature-combos";
+pub(crate) const CI_FEATURE_MATRIX: &str = "ci-feature-matrix";
 pub(crate) const CI_NON_LIB_FEATURE_COMBOS: &str = "ci-non-lib-feature-combos";
+pub(crate) const CI_NON_LIB_FEATURE_COMBOS_FIX: &str = "ci-non-lib-feature-combos-fix";
 pub(crate) const CI_NON_LIB_ALL_FEATURES: &str = "ci-non-lib-all-features";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -69,7 +72,22 @@ Disabling `ci` skips all workflow checks, including all `ci-*` features.",
 Inspects every `cargo` invocation across all jobs in a workflow. Warns when
 `--features` / `-F` names a feature that is not defined in `Cargo.toml`, or
 when `--all-features` / `--no-default-features` is used on a crate that defines
-no features.",
+no features.
+
+Enable `ci-feature-exists-fix` to automatically remove unknown features from
+matrix entries or `--features` lists.",
+        vars: &[],
+    },
+    Feature {
+        id: CI_FEATURE_EXISTS_FIX,
+        default_enabled: false,
+        summary: "Remove unknown cargo features from CI workflows.",
+        docs: "\
+Opt-in auto-fix for `ci-feature-exists`. Automatically removes unknown features
+from `strategy.matrix` lists and `--features` / `-F` arguments.
+
+Disabled by default because an unknown feature name may be a typo rather than a
+deleted feature.",
         vars: &[],
     },
     Feature {
@@ -85,9 +103,23 @@ job in a workflow (ignoring tests and non-`--lib` targets) and verifies that:
 - when the crate defines more than one feature, each feature is covered in at
   least one `--lib` build.
 
-Suggests concrete `cargo check --lib` / `cargo build --lib` commands for any
-missing coverage.",
+Stages workflow edits for unambiguous additions (appending missing `--lib` steps
+to an existing `--lib` job, or appending uncovered features to an existing
+feature matrix). Enable `ci-feature-matrix` to also insert a new `feature`
+matrix job when many features are uncovered.",
         vars: CI_FEATURE_COMBOS_VARS,
+    },
+    Feature {
+        id: CI_FEATURE_MATRIX,
+        default_enabled: false,
+        summary: "Insert a `feature` matrix job when many features are uncovered.",
+        docs: "\
+Opt-in auto-fix for `ci-feature-combos`. When a workflow has more than two
+uncovered features and no existing feature matrix job, inserts a `feature`
+matrix job running `cargo check --lib --no-default-features --features ${{ matrix.feature }}`.
+
+Disabled by default because adding a new CI job is opinionated.",
+        vars: &[],
     },
     Feature {
         id: CI_NON_LIB_FEATURE_COMBOS,
@@ -99,7 +131,21 @@ Warns when `cargo test` or any non-`--lib` `cargo build`, `cargo check`, or
 crate that defines features.
 
 Only `--lib` builds are part of the downstream feature-combination contract;
-tests and other targets should run with `--all-features` instead.",
+tests and other targets should run with `--all-features` instead. Enable
+`ci-non-lib-feature-combos-fix` to automatically rewrite or remove these steps.",
+        vars: &[],
+    },
+    Feature {
+        id: CI_NON_LIB_FEATURE_COMBOS_FIX,
+        default_enabled: false,
+        summary: "Rewrite or remove non-`--lib` commands that use feature combinations.",
+        docs: "\
+Opt-in auto-fix for `ci-non-lib-feature-combos`. Adds `--lib` to non-`--lib`
+`cargo build` / `cargo check` commands that specify feature combinations, and
+removes redundant `cargo test` feature-combo steps (or switches them to
+`--all-features` when no `--all-features` test step exists in the job).
+
+Disabled by default because the intended replacement can be ambiguous.",
         vars: &[],
     },
     Feature {
@@ -107,9 +153,10 @@ tests and other targets should run with `--all-features` instead.",
         default_enabled: true,
         summary: "Warn when tests or non-`--lib` builds omit `--all-features`.",
         docs: "\
-Warns when `cargo test` or any non-`--lib` `cargo build`, `cargo check`, or
-`cargo clippy` command runs without `--all-features` on a crate that defines
-features (plain `cargo build --release` artifact builds are excluded).
+Checks that `cargo test` and non-`--lib` `cargo build`, `cargo check`, and
+`cargo clippy` commands run with `--all-features` on a crate that defines
+features (plain `cargo build --release` artifact builds are excluded), and
+stages workflow edits to add `--all-features` where unambiguous.
 
 Running tests and non-`--lib` targets with `--all-features` ensures that
 feature-gated tests and targets are always compiled and executed.",

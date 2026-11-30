@@ -53,11 +53,17 @@ enum CargoKind {
 struct Cargo {
     kind: CargoKind,
     lib: bool,
+    workspace: bool,
     release: bool,
     raw: String,
     features: CargoFeatures,
     missing_features: Vec<String>,
     features_list: Vec<String>,
+    job_id: String,
+    steps_id: Option<yaml::Id>,
+    step_id: Option<yaml::Id>,
+    run_id: Option<yaml::Id>,
+    single_literal_run: bool,
 }
 
 impl Cargo {
@@ -227,6 +233,7 @@ fn validate_jobs(
     // Missing features reported for this workflow, so that each is reported
     // at most once even if it appears in multiple jobs or matrix entries.
     let mut missing_features = HashSet::new();
+    let mut edited_ids = HashSet::new();
     let features = if ci.crates.is_single_crate() {
         Some(ci.package.features())
     } else {
@@ -234,26 +241,59 @@ fn validate_jobs(
     };
     let feature_opts = FeatureCheckOptions::from_config(cx, ci.repo);
     let mut cargos = Vec::new();
+    let mut layout = WorkflowLayout {
+        jobs_id: table
+            .get("jobs")
+            .and_then(|v| v.as_mapping())
+            .map(|m| m.id()),
+        ..WorkflowLayout::default()
+    };
 
     for job in w.jobs(&HashSet::new(), &[])? {
         check_strategy_rust_version(ci, &job);
         check_actions(ci, &job)?;
 
+        if job.id == "feature" || job.id == "features" {
+            layout.has_feature_job = true;
+        }
+
+        if layout.checkout_uses.is_none() {
+            layout.checkout_uses = job
+                .matrices
+                .iter()
+                .flat_map(|(_, steps)| steps.steps.iter())
+                .filter_map(|step| step.uses.as_deref())
+                .map(|uses| uses.to_exposed().into_owned())
+                .find(|uses| uses.starts_with("actions/checkout@"));
+        }
+
         if let Some(features) = &features {
             collect_job_cargos(
                 cx,
+                ci,
                 w,
                 &job,
                 features,
-                feature_opts.feature_exists,
+                &feature_opts,
                 &mut missing_features,
+                &mut edited_ids,
+                &mut layout,
                 &mut cargos,
             );
         }
     }
 
     if let Some(features) = &features {
-        verify_feature_combos(cx, w, features, &cargos, &feature_opts);
+        verify_feature_combos(
+            cx,
+            ci,
+            w,
+            features,
+            &cargos,
+            &feature_opts,
+            &layout,
+            &mut edited_ids,
+        );
     }
 
     Ok(())
@@ -503,9 +543,12 @@ fn validate_on(
 #[derive(Debug, Clone, Copy)]
 struct FeatureCheckOptions {
     feature_exists: bool,
+    feature_exists_fix: bool,
     feature_combos: bool,
     feature_combos_level: FeatureLevel,
+    feature_matrix: bool,
     non_lib_feature_combos: bool,
+    non_lib_feature_combos_fix: bool,
     non_lib_all_features: bool,
 }
 
@@ -513,9 +556,12 @@ impl Default for FeatureCheckOptions {
     fn default() -> Self {
         Self {
             feature_exists: true,
+            feature_exists_fix: false,
             feature_combos: true,
             feature_combos_level: FeatureLevel::Standard,
+            feature_matrix: false,
             non_lib_feature_combos: true,
+            non_lib_feature_combos_fix: false,
             non_lib_all_features: true,
         }
     }
@@ -525,15 +571,20 @@ impl FeatureCheckOptions {
     fn from_config(cx: &Ctxt<'_>, repo: &Repo) -> Self {
         Self {
             feature_exists: cx.config.is_enabled(repo, features::CI_FEATURE_EXISTS),
+            feature_exists_fix: cx.config.is_enabled(repo, features::CI_FEATURE_EXISTS_FIX),
             feature_combos: cx.config.is_enabled(repo, features::CI_FEATURE_COMBOS),
             feature_combos_level: cx
                 .config
                 .feature_str(repo, features::CI_FEATURE_COMBOS, "level")
                 .and_then(FeatureLevel::parse)
                 .unwrap_or_default(),
+            feature_matrix: cx.config.is_enabled(repo, features::CI_FEATURE_MATRIX),
             non_lib_feature_combos: cx
                 .config
                 .is_enabled(repo, features::CI_NON_LIB_FEATURE_COMBOS),
+            non_lib_feature_combos_fix: cx
+                .config
+                .is_enabled(repo, features::CI_NON_LIB_FEATURE_COMBOS_FIX),
             non_lib_all_features: cx
                 .config
                 .is_enabled(repo, features::CI_NON_LIB_ALL_FEATURES),
@@ -541,33 +592,80 @@ impl FeatureCheckOptions {
     }
 }
 
+#[derive(Default)]
+struct WorkflowLayout {
+    jobs_id: Option<yaml::Id>,
+    has_feature_job: bool,
+    checkout_uses: Option<String>,
+    lib_job_steps: Option<(yaml::Id, bool, &'static str)>,
+    feature_matrix_seq: Option<yaml::Id>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_job_cargos(
     cx: &Ctxt<'_>,
+    ci: &mut Ci<'_>,
     w: &WorkflowManifest<'_, '_>,
     job: &Job,
     features: &HashSet<String>,
-    report_missing_features: bool,
+    opts: &FeatureCheckOptions,
     reported: &mut HashSet<String>,
+    edited_ids: &mut HashSet<yaml::Id>,
+    layout: &mut WorkflowLayout,
     cargos: &mut Vec<Cargo>,
 ) {
-    for (_, step) in &job.matrices {
-        for step in &step.steps {
+    for (matrix, steps) in &job.matrices {
+        for (step, mapping) in steps.steps.iter().zip(&steps.step_mappings) {
             if let Some(run) = &step.run {
-                for command in split_commands(run) {
+                let commands = split_commands(run);
+                let single_literal_run = commands.len() == 1 && !run.contains("${{");
+
+                for command in commands {
                     let args = evaluate_args(Eval::new(&step.tree), &command);
                     let identity = identify_command(&command, &args, features);
 
-                    if let RunIdentity::Cargo(cargo) = identity {
-                        if report_missing_features {
-                            for feature in &cargo.missing_features {
-                                if !reported.insert(feature.clone()) {
-                                    continue;
-                                }
+                    if let RunIdentity::Cargo(mut cargo) = identity {
+                        cargo.job_id.clone_from(&job.id);
+                        cargo.steps_id = job.steps_id;
+                        cargo.step_id = Some(mapping.id);
+                        cargo.run_id = mapping.run;
+                        cargo.single_literal_run = single_literal_run;
 
-                                cx.warning(Warning::MissingFeature {
-                                    path: w.path.clone(),
-                                    feature: feature.clone(),
-                                });
+                        if cargo.is_lib_build() {
+                            if layout.lib_job_steps.is_none()
+                                && let Some(steps_id) = job.steps_id
+                            {
+                                let verb = if cargo.kind == CargoKind::Build {
+                                    "build"
+                                } else {
+                                    "check"
+                                };
+                                layout.lib_job_steps = Some((steps_id, cargo.workspace, verb));
+                            }
+
+                            if layout.feature_matrix_seq.is_none()
+                                && let Some(var) = extract_matrix_feature_var(&command)
+                                && let Some(&seq_id) = job.matrix_sequences.get(var)
+                            {
+                                layout.feature_matrix_seq = Some(seq_id);
+                            }
+                        }
+
+                        if opts.feature_exists && !cargo.missing_features.is_empty() {
+                            let fixed = opts.feature_exists_fix
+                                && try_fix_missing_features(ci, job, matrix, &cargo, edited_ids);
+
+                            if !fixed {
+                                for feature in &cargo.missing_features {
+                                    if !reported.insert(feature.clone()) {
+                                        continue;
+                                    }
+
+                                    cx.warning(Warning::MissingFeature {
+                                        path: w.path.clone(),
+                                        feature: feature.clone(),
+                                    });
+                                }
                             }
                         }
 
@@ -577,6 +675,82 @@ fn collect_job_cargos(
             }
         }
     }
+}
+
+fn try_fix_missing_features(
+    ci: &mut Ci<'_>,
+    job: &Job,
+    matrix: &crate::workflows::Matrix,
+    cargo: &Cargo,
+    edited_ids: &mut HashSet<yaml::Id>,
+) -> bool {
+    let missing_set: HashSet<&str> = cargo.missing_features.iter().map(String::as_str).collect();
+
+    if cargo.single_literal_run {
+        if let Some(run_id) = cargo.run_id
+            && let Some(rewritten) = remove_missing_features_from_cmd(&cargo.raw, &missing_set)
+        {
+            if edited_ids.insert(run_id) {
+                ci.edits.set(
+                    run_id,
+                    format_args!("remove unknown feature(s) from `{}`", cargo.raw),
+                    rewritten,
+                );
+            }
+            return true;
+        }
+        return false;
+    }
+
+    // Matrix-driven feature or args entry.
+    for (key, &seq_id) in &job.matrix_sequences {
+        let Some((val, item_id)) = matrix.get_with_id(key) else {
+            continue;
+        };
+
+        let val = val.to_exposed();
+        let val = val.as_ref();
+
+        if missing_set.contains(val) {
+            if edited_ids.insert(item_id) {
+                ci.edits.remove_item(
+                    seq_id,
+                    item_id,
+                    format_args!("remove unknown feature `{val}` from matrix.{key}"),
+                );
+            }
+            return true;
+        }
+
+        if let Some(rewritten) = remove_missing_features_from_cmd(val, &missing_set) {
+            let duplicate = job.matrices.iter().any(|(other, _)| {
+                other.get_with_id(key).is_some_and(|(other_val, other_id)| {
+                    other_id != item_id && other_val.to_exposed().as_ref() == rewritten
+                })
+            });
+
+            if edited_ids.insert(item_id) {
+                if duplicate {
+                    ci.edits.remove_item(
+                        seq_id,
+                        item_id,
+                        format_args!(
+                            "remove matrix.{key} entry `{val}` (duplicates `{rewritten}` after removing unknown feature)"
+                        ),
+                    );
+                } else {
+                    ci.edits.set(
+                        item_id,
+                        format_args!("remove unknown feature(s) from matrix.{key} entry `{val}`"),
+                        rewritten,
+                    );
+                }
+            }
+            return true;
+        }
+    }
+
+    false
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -706,14 +880,18 @@ fn check_feature_combos(
     report
 }
 
-/// Emit warnings and suggested fixes for feature combination coverage across
-/// all jobs of a workflow.
+/// Emit warnings and stage workflow edits for feature combination coverage
+/// across all jobs of a workflow.
+#[allow(clippy::too_many_arguments)]
 fn verify_feature_combos(
     cx: &Ctxt<'_>,
+    ci: &mut Ci<'_>,
     w: &WorkflowManifest<'_, '_>,
     features: &HashSet<String>,
     cargos: &[Cargo],
     opts: &FeatureCheckOptions,
+    layout: &WorkflowLayout,
+    edited_ids: &mut HashSet<yaml::Id>,
 ) {
     let report = check_feature_combos(features, cargos, opts);
 
@@ -723,29 +901,237 @@ fn verify_feature_combos(
         });
     }
 
+    let lib_job_steps = layout.lib_job_steps.or_else(|| {
+        if !opts.non_lib_feature_combos_fix {
+            return None;
+        }
+
+        cargos
+            .iter()
+            .find(|c| {
+                c.is_build_or_check()
+                    && !c.lib
+                    && c.has_feature_combo_flags()
+                    && c.single_literal_run
+            })
+            .and_then(|c| {
+                let verb = if c.kind == CargoKind::Build {
+                    "build"
+                } else {
+                    "check"
+                };
+                Some((c.steps_id?, c.workspace, verb))
+            })
+    });
+
     if report.missing_empty {
-        cx.warning(Warning::MissingEmptyFeatures {
-            path: w.path.clone(),
-            command: report.command,
-        });
+        if let Some((steps_id, uses_workspace, verb)) = lib_job_steps {
+            let ws = if uses_workspace { "--workspace " } else { "" };
+            let cmd = format!("cargo {verb} {ws}--lib --no-default-features");
+            let reason = format!("add `{cmd}`");
+            ci.edits.push(
+                steps_id,
+                reason,
+                edits::Value::Mapping(vec![("run".into(), edits::Value::String(cmd))]),
+            );
+        } else {
+            cx.warning(Warning::MissingEmptyFeatures {
+                path: w.path.clone(),
+                command: report.command,
+            });
+        }
     }
 
     if report.missing_all {
-        cx.warning(Warning::MissingAllFeatures {
-            path: w.path.clone(),
-            command: report.command,
-        });
+        if let Some((steps_id, uses_workspace, verb)) = lib_job_steps {
+            let ws = if uses_workspace { "--workspace " } else { "" };
+            let cmd = format!("cargo {verb} {ws}--lib --all-features");
+            let reason = format!("add `{cmd}`");
+            ci.edits.push(
+                steps_id,
+                reason,
+                edits::Value::Mapping(vec![("run".into(), edits::Value::String(cmd))]),
+            );
+        } else {
+            cx.warning(Warning::MissingAllFeatures {
+                path: w.path.clone(),
+                command: report.command,
+            });
+        }
     }
 
     if !report.uncovered.is_empty() {
-        cx.warning(Warning::UncoveredFeatures {
-            path: w.path.clone(),
-            features: report.uncovered,
-            command: report.command,
-        });
+        if let Some(seq_id) = layout.feature_matrix_seq {
+            for feat in &report.uncovered {
+                ci.edits.push(
+                    seq_id,
+                    format_args!("add uncovered feature `{feat}` to matrix"),
+                    feat.as_str(),
+                );
+            }
+        } else if report.uncovered.len() <= 2
+            && let Some((steps_id, uses_workspace, verb)) = lib_job_steps
+        {
+            let ws = if uses_workspace { "--workspace " } else { "" };
+            for feat in &report.uncovered {
+                let cmd = format!("cargo {verb} {ws}--lib --no-default-features --features {feat}");
+                let reason = format!("add `{cmd}`");
+                ci.edits.push(
+                    steps_id,
+                    reason,
+                    edits::Value::Mapping(vec![("run".into(), edits::Value::String(cmd))]),
+                );
+            }
+        } else if opts.feature_matrix
+            && !layout.has_feature_job
+            && let Some(jobs_id) = layout.jobs_id
+        {
+            let checkout = layout
+                .checkout_uses
+                .as_deref()
+                .unwrap_or("actions/checkout@v7");
+            let uses_workspace =
+                lib_job_steps.is_some_and(|(_, ws, _)| ws) || cargos.iter().any(|c| c.workspace);
+            let ws = if uses_workspace { "--workspace " } else { "" };
+            let run_cmd = format!(
+                "cargo check {ws}--lib --no-default-features --features ${{{{ matrix.feature }}}}"
+            );
+            let job_val = edits::Value::Mapping(vec![
+                (
+                    "runs-on".into(),
+                    edits::Value::String("ubuntu-latest".into()),
+                ),
+                (
+                    "strategy".into(),
+                    edits::Value::Mapping(vec![(
+                        "matrix".into(),
+                        edits::Value::Mapping(vec![(
+                            "feature".into(),
+                            edits::Value::Array(
+                                report
+                                    .uncovered
+                                    .iter()
+                                    .cloned()
+                                    .map(edits::Value::String)
+                                    .collect(),
+                            ),
+                        )]),
+                    )]),
+                ),
+                (
+                    "steps".into(),
+                    edits::Value::Array(vec![
+                        edits::Value::Mapping(vec![(
+                            "uses".into(),
+                            edits::Value::String(checkout.to_owned()),
+                        )]),
+                        edits::Value::Mapping(vec![(
+                            "uses".into(),
+                            edits::Value::String("dtolnay/rust-toolchain@stable".into()),
+                        )]),
+                        edits::Value::Mapping(vec![("run".into(), edits::Value::String(run_cmd))]),
+                    ]),
+                ),
+            ]);
+            ci.edits.insert(
+                jobs_id,
+                format_args!(
+                    "add `feature` matrix job covering {}",
+                    report.uncovered.join(", ")
+                ),
+                "feature".into(),
+                job_val,
+            );
+        } else {
+            cx.warning(Warning::UncoveredFeatures {
+                path: w.path.clone(),
+                features: report.uncovered,
+                command: report.command,
+            });
+        }
+    }
+
+    let mut fixed_combos = HashSet::new();
+
+    if !features.is_empty() && opts.non_lib_feature_combos && opts.non_lib_feature_combos_fix {
+        for cargo in cargos {
+            if !cargo.is_non_lib_target()
+                || !cargo.has_feature_combo_flags()
+                || !cargo.single_literal_run
+            {
+                continue;
+            }
+
+            match cargo.kind {
+                CargoKind::Build | CargoKind::Check => {
+                    if let Some(run_id) = cargo.run_id {
+                        if edited_ids.insert(run_id) {
+                            let rewritten = insert_cargo_flag(&cargo.raw, "--lib");
+                            ci.edits.set(
+                                run_id,
+                                format_args!("add `--lib` to `{}`", cargo.raw),
+                                rewritten,
+                            );
+                        }
+                        fixed_combos.insert(cargo.raw.clone());
+                    }
+                }
+                CargoKind::Test => {
+                    let job_has_all_features_test = cargos.iter().any(|other| {
+                        other.job_id == cargo.job_id
+                            && other.kind == CargoKind::Test
+                            && matches!(other.features, CargoFeatures::AllFeatures)
+                    });
+
+                    if job_has_all_features_test {
+                        if let (Some(steps_id), Some(step_id)) = (cargo.steps_id, cargo.step_id) {
+                            if edited_ids.insert(step_id) {
+                                ci.edits.remove_item(
+                                    steps_id,
+                                    step_id,
+                                    format_args!(
+                                        "remove redundant test feature-combo step `{}`",
+                                        cargo.raw
+                                    ),
+                                );
+                            }
+                            fixed_combos.insert(cargo.raw.clone());
+                        }
+                    } else if let Some(run_id) = cargo.run_id {
+                        if edited_ids.insert(run_id) {
+                            let rewritten = replace_feature_flags_with_all(&cargo.raw);
+                            ci.edits.set(
+                                run_id,
+                                format_args!("use `--all-features` in `{}`", cargo.raw),
+                                rewritten,
+                            );
+                        }
+                        fixed_combos.insert(cargo.raw.clone());
+                    }
+                }
+                CargoKind::Clippy => {
+                    if let Some(run_id) = cargo.run_id {
+                        if edited_ids.insert(run_id) {
+                            let rewritten = replace_feature_flags_with_all(&cargo.raw);
+                            ci.edits.set(
+                                run_id,
+                                format_args!("use `--all-features` in `{}`", cargo.raw),
+                                rewritten,
+                            );
+                        }
+                        fixed_combos.insert(cargo.raw.clone());
+                    }
+                }
+                CargoKind::None => {}
+            }
+        }
     }
 
     for (command, is_test) in report.non_lib_feature_combos {
+        if fixed_combos.contains(&command) {
+            continue;
+        }
+
         cx.warning(Warning::NonLibFeatureCombo {
             path: w.path.clone(),
             command,
@@ -753,13 +1139,179 @@ fn verify_feature_combos(
         });
     }
 
+    let mut fixed_missing_all = HashSet::new();
+
+    if !features.is_empty() && opts.non_lib_all_features {
+        for cargo in cargos {
+            if !cargo.is_non_lib_target()
+                || cargo.has_feature_combo_flags()
+                || !matches!(cargo.features, CargoFeatures::Default)
+                || (cargo.kind == CargoKind::Build && cargo.release)
+                || !cargo.single_literal_run
+            {
+                continue;
+            }
+
+            if let Some(run_id) = cargo.run_id {
+                if edited_ids.insert(run_id) {
+                    let rewritten = insert_cargo_flag(&cargo.raw, "--all-features");
+                    ci.edits.set(
+                        run_id,
+                        format_args!("add `--all-features` to `{}`", cargo.raw),
+                        rewritten,
+                    );
+                }
+                fixed_missing_all.insert(cargo.raw.clone());
+            }
+        }
+    }
+
     for (command, is_test) in report.non_lib_missing_all_features {
+        if fixed_missing_all.contains(&command) {
+            continue;
+        }
+
         cx.warning(Warning::NonLibMissingAllFeatures {
             path: w.path.clone(),
             command,
             is_test,
         });
     }
+}
+
+fn insert_cargo_flag(cmd: &str, flag: &str) -> String {
+    if let Some((before, after)) = cmd.split_once(" -- ") {
+        format!("{before} {flag} -- {after}")
+    } else if let Some(before) = cmd.strip_suffix(" --") {
+        format!("{before} {flag} --")
+    } else {
+        format!("{cmd} {flag}")
+    }
+}
+
+fn replace_feature_flags_with_all(cmd: &str) -> String {
+    let mut out = Vec::new();
+    let mut it = split_args(cmd).into_iter();
+    let mut after_sep = false;
+
+    while let Some(arg) = it.next() {
+        if after_sep {
+            out.push(arg);
+            continue;
+        }
+
+        if arg == "--" {
+            after_sep = true;
+            out.push(arg);
+            continue;
+        }
+
+        match arg {
+            "--no-default-features" | "--all-features" => {}
+            "--features" | "-F" => {
+                it.next();
+            }
+            arg if arg.starts_with("--features=") || arg.starts_with("-F=") => {}
+            _ => out.push(arg),
+        }
+    }
+
+    insert_cargo_flag(&out.join(" "), "--all-features")
+}
+
+fn remove_missing_features_from_cmd(cmd: &str, missing: &HashSet<&str>) -> Option<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut it = split_args(cmd).into_iter();
+    let mut after_sep = false;
+    let mut changed = false;
+
+    let filter_list = |raw: &str, changed: &mut bool| -> String {
+        let kept: Vec<&str> = raw
+            .split(',')
+            .filter(|part| {
+                let trimmed = part.trim();
+                if missing.contains(trimmed) {
+                    *changed = true;
+                    false
+                } else {
+                    !trimmed.is_empty()
+                }
+            })
+            .collect();
+        kept.join(",")
+    };
+
+    while let Some(arg) = it.next() {
+        if after_sep {
+            out.push(arg.to_owned());
+            continue;
+        }
+
+        if arg == "--" {
+            after_sep = true;
+            out.push(arg.to_owned());
+            continue;
+        }
+
+        match arg {
+            "--features" | "-F" => {
+                if let Some(val) = it.next() {
+                    let filtered = filter_list(val, &mut changed);
+                    if !filtered.is_empty() {
+                        out.push(arg.to_owned());
+                        out.push(filtered);
+                    }
+                }
+            }
+            arg if let Some(val) = arg.strip_prefix("--features=") => {
+                let filtered = filter_list(val, &mut changed);
+                if !filtered.is_empty() {
+                    out.push(format!("--features={filtered}"));
+                }
+            }
+            arg if let Some(val) = arg.strip_prefix("-F=") => {
+                let filtered = filter_list(val, &mut changed);
+                if !filtered.is_empty() {
+                    out.push(format!("-F={filtered}"));
+                }
+            }
+            _ => out.push(arg.to_owned()),
+        }
+    }
+
+    changed.then(|| out.join(" "))
+}
+
+fn extract_matrix_feature_var(cmd: &str) -> Option<&str> {
+    let mut it = split_args(cmd).into_iter();
+
+    while let Some(arg) = it.next() {
+        if arg == "--" {
+            break;
+        }
+
+        let val = match arg {
+            "--features" | "-F" => it.next(),
+            arg => arg
+                .strip_prefix("--features=")
+                .or_else(|| arg.strip_prefix("-F=")),
+        };
+
+        if let Some(val) = val {
+            let trimmed = val.trim_matches(|c| matches!(c, '\'' | '"'));
+            if let Some(inner) = trimmed
+                .strip_prefix("${{")
+                .and_then(|s| s.strip_suffix("}}"))
+                && let Some(var) = inner.trim().strip_prefix("matrix.")
+                && !var.is_empty()
+                && !var.contains('.')
+            {
+                return Some(var);
+            }
+        }
+    }
+
+    None
 }
 
 /// Split a `run:` script into individual commands on newlines and `&&`,
@@ -946,17 +1498,23 @@ fn identify_command(raw: &str, args: &[Option<String>], features: &HashSet<Strin
             _ => CargoKind::None,
         };
 
-        let (lib, release, cargo_features, missing_features, features_list) =
+        let (lib, workspace, release, cargo_features, missing_features, features_list) =
             process_features(it, features);
 
         return RunIdentity::Cargo(Cargo {
             kind,
             lib,
+            workspace,
             release,
             raw: raw.to_owned(),
             features: cargo_features,
             missing_features,
             features_list,
+            job_id: String::new(),
+            steps_id: None,
+            step_id: None,
+            run_id: None,
+            single_literal_run: false,
         });
     }
 
@@ -966,9 +1524,10 @@ fn identify_command(raw: &str, args: &[Option<String>], features: &HashSet<Strin
 fn process_features<'a>(
     mut it: impl Iterator<Item = Option<&'a str>>,
     features: &HashSet<String>,
-) -> (bool, bool, CargoFeatures, Vec<String>, Vec<String>) {
+) -> (bool, bool, bool, CargoFeatures, Vec<String>, Vec<String>) {
     let mut has_lib = false;
     let mut has_other_targets = false;
+    let mut workspace = false;
     let mut release = false;
     let mut cargo_features = CargoFeatures::Default;
     let mut missing_features = Vec::new();
@@ -1002,6 +1561,9 @@ fn process_features<'a>(
         match arg {
             "--lib" => {
                 has_lib = true;
+            }
+            "--workspace" => {
+                workspace = true;
             }
             "--release" | "-r" => {
                 release = true;
@@ -1043,6 +1605,7 @@ fn process_features<'a>(
 
     (
         has_lib && !has_other_targets,
+        workspace,
         release,
         cargo_features,
         missing_features,
@@ -1282,9 +1845,12 @@ mod tests {
         // Disabling individual features suppresses their warnings.
         let disabled = FeatureCheckOptions {
             feature_exists: false,
+            feature_exists_fix: false,
             feature_combos: false,
             feature_combos_level: FeatureLevel::Pedantic,
+            feature_matrix: false,
             non_lib_feature_combos: false,
+            non_lib_feature_combos_fix: false,
             non_lib_all_features: false,
         };
         let mixed = parse_cargos(
@@ -1385,6 +1951,63 @@ mod tests {
                 non_lib_feature_combos: Vec::new(),
                 non_lib_missing_all_features: Vec::new(),
             }
+        );
+    }
+
+    #[test]
+    fn command_rewriting_helpers() {
+        use super::{
+            extract_matrix_feature_var, insert_cargo_flag, remove_missing_features_from_cmd,
+            replace_feature_flags_with_all,
+        };
+
+        assert_eq!(
+            insert_cargo_flag("cargo test --workspace --all-targets", "--all-features"),
+            "cargo test --workspace --all-targets --all-features"
+        );
+        assert_eq!(
+            insert_cargo_flag(
+                "cargo clippy --all-targets -- -D warnings",
+                "--all-features"
+            ),
+            "cargo clippy --all-targets --all-features -- -D warnings"
+        );
+
+        assert_eq!(
+            replace_feature_flags_with_all("cargo test --workspace --no-default-features"),
+            "cargo test --workspace --all-features"
+        );
+        assert_eq!(
+            replace_feature_flags_with_all(
+                "cargo clippy --no-default-features --features std,yaml -- -D warnings"
+            ),
+            "cargo clippy --all-features -- -D warnings"
+        );
+
+        let missing: HashSet<&str> = ["futures-core"].into_iter().collect();
+        assert_eq!(
+            remove_missing_features_from_cmd(
+                "--no-default-features --features alloc,std,futures-core",
+                &missing
+            ),
+            Some("--no-default-features --features alloc,std".into())
+        );
+        assert_eq!(
+            remove_missing_features_from_cmd("cargo build --lib --features futures-core", &missing),
+            Some("cargo build --lib".into())
+        );
+        assert_eq!(
+            remove_missing_features_from_cmd("cargo build --lib --features std", &missing),
+            None
+        );
+
+        assert_eq!(
+            extract_matrix_feature_var("cargo check --lib --features ${{ matrix.feature }}"),
+            Some("feature")
+        );
+        assert_eq!(
+            extract_matrix_feature_var("cargo check --lib --features=std"),
+            None
         );
     }
 }

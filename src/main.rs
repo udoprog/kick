@@ -1136,7 +1136,7 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
         Err(error) => return Err(error),
     };
 
-    let (paths, config) = match &worktree {
+    let (paths, mut config) = match &worktree {
         Some((repo, checkout)) => {
             let paths = Paths {
                 redirect: Some(ctxt::Redirect {
@@ -1256,6 +1256,10 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
         },
         None => None,
     };
+
+    if let Command::Check(check) = &opts.action {
+        config.apply_feature_overrides(&check.action.features)?;
+    }
 
     let cx = ctxt::Ctxt {
         term,
