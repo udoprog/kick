@@ -1546,6 +1546,8 @@ mod tests {
             home,
             provides_repos: false,
             user_d: Vec::new(),
+            repos: Vec::new(),
+            repo_root: false,
         };
 
         let templating = Templating::new().unwrap();

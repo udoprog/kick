@@ -9,6 +9,15 @@
 //! sub-directories too, is loaded after it as a further global layer, sorted
 //! by its path relative to `user.d/`. Later files are more specific.
 //!
+//! Every directory `repos.d/<name>/` next to it which holds a `Kick.toml` is a
+//! further configuration repo, loaded after the files above. Each is loaded
+//! like the top-level configuration: its `Kick.toml` followed by the files
+//! under its own `user.d/`. Repos are loaded by ascending `priority`, an
+//! optional top-level integer in the repo's `Kick.toml` which defaults to `0`,
+//! and by `<name>` among repos of the same priority. Hidden directories and
+//! directories without a `Kick.toml` are skipped. This allows splitting the
+//! global configuration over several version-controlled repositories.
+//!
 //! Paths in them, including the `[repo."<path>"]` keys, may be absolute, start
 //! with `~/`, or be relative in which case they are resolved against the
 //! directory holding the file which sets them, just like relative paths in a
@@ -35,6 +44,37 @@ use crate::tilde::Tilde;
 /// configuration files.
 pub(crate) const USER_D: &str = "user.d";
 
+/// The directory next to the global `Kick.toml` holding further global
+/// configuration repos.
+pub(crate) const REPOS_D: &str = "repos.d";
+
+/// The top-level key in the `Kick.toml` of a configuration repo under
+/// `repos.d/` which orders it among the other repos.
+pub(crate) const PRIORITY: &str = "priority";
+
+/// A configuration repo under `repos.d/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConfigRepo {
+    /// The name of the repo, which is the name of its directory.
+    pub(crate) name: String,
+    /// The priority of the repo, repos with a higher priority are loaded
+    /// later and so are more specific.
+    pub(crate) priority: i64,
+    /// The path of the repo's `Kick.toml`.
+    pub(crate) path: PathBuf,
+    /// The `*.toml` files under the repo's `user.d/`, in load order.
+    pub(crate) user_d: Vec<PathBuf>,
+}
+
+impl ConfigRepo {
+    /// The repo's configuration files in load order.
+    pub(crate) fn files(&self) -> impl Iterator<Item = &Path> {
+        [self.path.as_path()]
+            .into_iter()
+            .chain(self.user_d.iter().map(PathBuf::as_path))
+    }
+}
+
 /// The user-global configuration.
 #[derive(Debug, Clone)]
 pub(crate) struct Global {
@@ -48,28 +88,40 @@ pub(crate) struct Global {
     pub(crate) provides_repos: bool,
     /// The `*.toml` files under `user.d/`, in load order.
     pub(crate) user_d: Vec<PathBuf>,
+    /// The configuration repos under `repos.d/`, in load order.
+    pub(crate) repos: Vec<ConfigRepo>,
+    /// Whether this layer is the `Kick.toml` of a configuration repo under
+    /// `repos.d/`, in which the `priority` key is accepted.
+    pub(crate) repo_root: bool,
 }
 
 impl Global {
     /// The global configuration at `path`, discovering the files under the
-    /// `user.d/` directory next to it.
+    /// `user.d/` directory and the repos under the `repos.d/` directory next
+    /// to it.
     pub(crate) fn new(path: &Path, home: &Path, provides_repos: bool) -> Self {
-        let user_d = user_d_files(&config_dir(path, home).join(USER_D));
+        let dir = config_dir(path, home);
+        let user_d = user_d_files(&dir.join(USER_D));
+        let repos = config_repos(&dir.join(REPOS_D));
 
         Self {
             path: path.to_owned(),
             home: home.to_owned(),
             provides_repos,
             user_d,
+            repos,
+            repo_root: false,
         }
     }
 
     /// Every global configuration file in load order, from least to most
-    /// specific: the global `Kick.toml` followed by the files under `user.d/`.
+    /// specific: the global `Kick.toml`, the files under `user.d/`, and then
+    /// the files of each repo under `repos.d/`.
     pub(crate) fn files(&self) -> impl Iterator<Item = &Path> {
         [self.path.as_path()]
             .into_iter()
             .chain(self.user_d.iter().map(PathBuf::as_path))
+            .chain(self.repos.iter().flat_map(ConfigRepo::files))
     }
 
     /// The layer of the global configuration loaded from the file at `path`,
@@ -80,6 +132,8 @@ impl Global {
             home: self.home.clone(),
             provides_repos: self.provides_repos,
             user_d: Vec::new(),
+            repos: Vec::new(),
+            repo_root: self.repos.iter().any(|r| r.path == path),
         }
     }
 
@@ -89,7 +143,8 @@ impl Global {
     }
 
     /// Test if `path` is, or would be, a global configuration file: the global
-    /// `Kick.toml`, or a `*.toml` file under `user.d/` which is not hidden.
+    /// `Kick.toml`, a `*.toml` file under `user.d/` which is not hidden, or
+    /// one of the files of a repo under `repos.d/`.
     pub(crate) fn loads(&self, path: &Path) -> bool {
         let path = normalize(path);
 
@@ -97,17 +152,30 @@ impl Global {
             return true;
         }
 
-        let user_d = normalize(&self.dir().join(USER_D));
+        let dir = normalize(self.dir());
 
-        let Ok(rest) = path.strip_prefix(&user_d) else {
+        if in_user_d(&dir, &path) {
+            return true;
+        }
+
+        // A file of a configuration repo under `repos.d/` which is either
+        // missing or has not been created yet.
+        let Ok(rest) = path.strip_prefix(dir.join(REPOS_D)) else {
             return false;
         };
 
-        path.extension().is_some_and(|e| e == "toml")
-            && rest.components().all(|c| match c {
-                Component::Normal(name) => !name.to_string_lossy().starts_with('.'),
-                _ => false,
-            })
+        let mut components = rest.components();
+
+        let Some(Component::Normal(name)) = components.next() else {
+            return false;
+        };
+
+        if name.to_string_lossy().starts_with('.') {
+            return false;
+        }
+
+        let repo = dir.join(REPOS_D).join(name);
+        components.as_path() == Path::new(KICK_TOML) || in_user_d(&repo, &path)
     }
 
     /// Test if any global configuration file declares a repo kick can act on.
@@ -155,6 +223,99 @@ impl Global {
     ) -> Result<RelativePathBuf, interpolate::Error> {
         Ok(relative_to(root, &self.resolve(key)?))
     }
+}
+
+/// The name of the configuration file of a configuration repo.
+const KICK_TOML: &str = "Kick.toml";
+
+/// Test if `path` is a `*.toml` file under the `user.d/` directory of `dir`,
+/// which is not hidden.
+fn in_user_d(dir: &Path, path: &Path) -> bool {
+    let Ok(rest) = path.strip_prefix(dir.join(USER_D)) else {
+        return false;
+    };
+
+    path.extension().is_some_and(|e| e == "toml")
+        && rest.components().all(|c| match c {
+            Component::Normal(name) => !name.to_string_lossy().starts_with('.'),
+            _ => false,
+        })
+}
+
+/// Find the configuration repos in the `repos.d` directory `dir`, in load
+/// order: by ascending priority, then by name.
+///
+/// A repo is a directory which is not hidden and which holds a `Kick.toml`.
+/// Symbolic links are followed. A missing directory has no repos, and errors
+/// reading one are logged and otherwise ignored. A priority which cannot be
+/// read counts as `0`, the error is reported when the configuration is
+/// loaded.
+pub(crate) fn config_repos(dir: &Path) -> Vec<ConfigRepo> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            if e.kind() != io::ErrorKind::NotFound {
+                tracing::warn!("Reading {}: {e}", dir.tilde());
+            }
+
+            return Vec::new();
+        }
+    };
+
+    let mut repos = Vec::new();
+
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                tracing::warn!("Reading {}: {e}", dir.tilde());
+                continue;
+            }
+        };
+
+        let name = entry.file_name().to_string_lossy().into_owned();
+
+        if name.starts_with('.') {
+            continue;
+        }
+
+        let repo = entry.path();
+        let path = repo.join(KICK_TOML);
+
+        // NB: Follows symbolic links.
+        if !fs::metadata(&repo).is_ok_and(|m| m.is_dir())
+            || !fs::metadata(&path).is_ok_and(|m| m.is_file())
+        {
+            continue;
+        }
+
+        repos.push(ConfigRepo {
+            priority: read_priority(&path),
+            user_d: user_d_files(&repo.join(USER_D)),
+            name,
+            path,
+        });
+    }
+
+    repos.sort_by(|a, b| (a.priority, &a.name).cmp(&(b.priority, &b.name)));
+    repos
+}
+
+/// Read the `priority` of the configuration repo whose `Kick.toml` is at
+/// `path`, defaulting to `0`.
+fn read_priority(path: &Path) -> i64 {
+    let Ok(string) = fs::read_to_string(path) else {
+        return 0;
+    };
+
+    let Ok(table) = toml::from_str::<toml::Table>(&string) else {
+        return 0;
+    };
+
+    table
+        .get(PRIORITY)
+        .and_then(|p| p.as_integer())
+        .unwrap_or_default()
 }
 
 /// The directory holding the configuration file at `path`, falling back to
@@ -719,7 +880,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        Global, Projects, declared_repos, display, normalize, relative_to, resolve, user_d_files,
+        Global, Projects, config_repos, declared_repos, display, normalize, relative_to, resolve,
+        user_d_files,
     };
 
     #[test]
@@ -1063,5 +1225,92 @@ mod tests {
         assert!(!global.loads(&kick.join("user.d/b.txt")));
         assert!(!global.loads(&kick.join("other.toml")));
         assert!(!global.loads(&kick.join("user.d/../other.toml")));
+    }
+
+    #[test]
+    fn finds_config_repos() {
+        let dir = tempfile::tempdir().unwrap();
+        let repos_d = dir.path().join("repos.d");
+
+        assert!(config_repos(&repos_d).is_empty());
+
+        let write = |path: &str, contents: &str| {
+            let path = repos_d.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        };
+
+        write("b/Kick.toml", "");
+        write("a/Kick.toml", "");
+        write("c/Kick.toml", "priority = -1\n");
+        write("d/Kick.toml", "priority = 2\n");
+        write("d/user.d/x.toml", "");
+        write("e/Kick.toml", "priority = \"high\"\n");
+        write("f/Kick.toml", "not = toml = at all");
+        write("no-config/user.d/x.toml", "");
+        write(".hidden/Kick.toml", "");
+        write("file.toml", "");
+
+        let repos = config_repos(&repos_d);
+
+        assert_eq!(
+            repos
+                .iter()
+                .map(|r| (r.name.as_str(), r.priority))
+                .collect::<Vec<_>>(),
+            [("c", -1), ("a", 0), ("b", 0), ("e", 0), ("f", 0), ("d", 2)]
+        );
+
+        let d = &repos[5];
+        assert_eq!(d.path, repos_d.join("d/Kick.toml"));
+        assert_eq!(d.user_d, [repos_d.join("d/user.d/x.toml")]);
+    }
+
+    #[test]
+    fn loads_config_repo_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let kick = dir.path().join("kick");
+        let config = kick.join("Kick.toml");
+        let repos_d = kick.join("repos.d");
+
+        fs::create_dir_all(kick.join("user.d")).unwrap();
+        fs::write(kick.join("user.d/a.toml"), "").unwrap();
+        fs::create_dir_all(repos_d.join("one/user.d")).unwrap();
+        fs::write(repos_d.join("one/Kick.toml"), "priority = 1\n").unwrap();
+        fs::write(repos_d.join("one/user.d/x.toml"), "").unwrap();
+        fs::create_dir_all(repos_d.join("two")).unwrap();
+        fs::write(repos_d.join("two/Kick.toml"), "").unwrap();
+
+        let global = Global::new(&config, &home, false);
+
+        assert_eq!(
+            global.files().map(Path::to_owned).collect::<Vec<_>>(),
+            [
+                config.clone(),
+                kick.join("user.d/a.toml"),
+                repos_d.join("two/Kick.toml"),
+                repos_d.join("one/Kick.toml"),
+                repos_d.join("one/user.d/x.toml"),
+            ]
+        );
+
+        // Only the `Kick.toml` of a repo accepts a priority, and relative
+        // paths resolve against the directory of the file setting them.
+        let layers = global.layers().collect::<Vec<_>>();
+        assert_eq!(
+            layers.iter().map(|l| l.repo_root).collect::<Vec<_>>(),
+            [false, false, true, true, false]
+        );
+        assert_eq!(layers[3].resolve("x").unwrap(), repos_d.join("one/x"));
+
+        assert!(global.loads(&repos_d.join("one/Kick.toml")));
+        assert!(global.loads(&repos_d.join("one/user.d/x.toml")));
+        assert!(global.loads(&repos_d.join("new/Kick.toml")));
+        assert!(global.loads(&repos_d.join("new/user.d/sub/y.toml")));
+        assert!(!global.loads(&repos_d.join(".hidden/Kick.toml")));
+        assert!(!global.loads(&repos_d.join("one/other.toml")));
+        assert!(!global.loads(&repos_d.join("one/user.d/.git/y.toml")));
+        assert!(!global.loads(&repos_d.join("Kick.toml")));
     }
 }

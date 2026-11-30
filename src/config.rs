@@ -3222,6 +3222,31 @@ fn load_base(
     table: toml::Value,
 ) -> Result<(RepoConfig, BTreeMap<RelativePathBuf, (String, RepoConfig)>), ErrorMarker> {
     cx.with_table(table, |cx, table| {
+        // The priority of a configuration repo under `repos.d/` is read when
+        // it is discovered, it is only validated here.
+        let priority = if cx.global.as_ref().is_some_and(|g| g.repo_root) {
+            cx.in_key(table, global::PRIORITY, |cx, value| match value {
+                toml::Value::Integer(..) => Ok(()),
+                other => {
+                    Err(cx.capture(format_args!("expected integer, got {}", other.type_str())))
+                }
+            })
+            .map(|_| ())
+        } else {
+            if let Some(global) = &cx.global
+                && table.remove(global::PRIORITY).is_some()
+            {
+                tracing::warn!(
+                    "{}: `{}` is only used in the Kick.toml of a repo under {}/, ignoring it",
+                    global.path.tilde(),
+                    global::PRIORITY,
+                    global::REPOS_D,
+                );
+            }
+
+            Ok(())
+        };
+
         let base = cx.repo_table(table);
 
         let repos = cx.in_table(table, "repo", |cx, id, value| {
@@ -3230,6 +3255,7 @@ fn load_base(
             Ok((path?, (id, config?)))
         });
 
+        priority?;
         Ok((base?, repos?))
     })
 }
@@ -4294,6 +4320,8 @@ host = \"moore\"",
             home: dir.path().to_owned(),
             provides_repos: false,
             user_d: Vec::new(),
+            repos: Vec::new(),
+            repo_root: false,
         };
 
         let validate = |settings: &str| {

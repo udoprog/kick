@@ -3075,6 +3075,130 @@ mod tests {
     }
 
     #[test]
+    fn global_config_repos_layer_by_priority() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let outside = dir.path().join("outside");
+        let kick = dir.path().join("config/kick");
+        let repos_d = kick.join("repos.d");
+
+        fs::create_dir_all(home.join("a")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let write = |path: &str, contents: &str| {
+            let path = repos_d.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        };
+
+        // Loaded last despite its name, since it has the highest priority.
+        write(
+            "a-private/Kick.toml",
+            "priority = 10
+license = \"private\"\n",
+        );
+        write(
+            "a-private/user.d/deploy.toml",
+            "[repo.\"~/a\"]\n[repo.\"~/a\".deploy]\nuser = \"private\"\n",
+        );
+        // Ties are broken by name, so `public` is loaded after `other`.
+        write(
+            "public/Kick.toml",
+            "license = \"public\"\n\n[repo.\"~/a\"]\nurl = \"https://example.com/a\"\nbranch = \"public\"\n\n[repo.\"projects/b\"]\nurl = \"https://example.com/b\"\n",
+        );
+        write(
+            "other/Kick.toml",
+            "license = \"other\"\n[repo.\"~/a\"]\nbranch = \"other\"\n",
+        );
+
+        // Only the repos.d repos declare repos.
+        let global = global_config(dir.path(), "license = \"top\"\npriority = 100\n", true);
+
+        assert_eq!(
+            global
+                .repos
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            ["other", "public", "a-private"]
+        );
+
+        let (root, _, global_repos) = super::find_root(&outside, Some(&home), Some(&global));
+        assert_eq!(root, home);
+        assert!(global_repos);
+
+        let templating = Templating::new().unwrap();
+        let defaults = config::defaults();
+
+        let paths = Paths {
+            root: &home,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+
+        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        let config = loaded.config;
+
+        // Relative keys resolve against the directory of the repo declaring
+        // them.
+        let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
+        assert_eq!(keys, ["../config/kick/repos.d/public/projects/b", "a"]);
+
+        let (repos, _) = collect_repos(&config, &home, None).unwrap();
+        let a = repos.iter().find(|r| r.path() == "a").unwrap();
+
+        // Later layers override earlier ones.
+        assert_eq!(config.license(a), "private");
+        assert_eq!(config.deploy(a).user.as_deref(), Some("private"));
+        assert_eq!(
+            config.repos[RelativePath::new("a")].branch.as_deref(),
+            Some("public")
+        );
+    }
+
+    #[test]
+    fn global_config_repo_priority_must_be_an_integer() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let repo = dir.path().join("config/kick/repos.d/bad");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("Kick.toml"), "priority = \"high\"\n").unwrap();
+
+        let global = global_config(dir.path(), "", true);
+        assert_eq!(global.repos[0].priority, 0);
+
+        let templating = Templating::new().unwrap();
+        let defaults = config::defaults();
+
+        let paths = Paths {
+            root: &home,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+
+        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        let errors = loaded
+            .errors
+            .iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("expected integer, got string")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
     fn global_relative_paths_resolve_against_config_dir() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
