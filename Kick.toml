@@ -1,8 +1,7 @@
 documentation = "https://udoprog.github.io/kick/#/manual/"
-lib_badges = ["-crates.io", "-docs.rs"]
-readme_badges = ["-crates.io", "-docs.rs"]
+badges = ["-crates.io", "-docs.rs"]
 
-[[badges]]
+[[badge]]
 id = "manual"
 alt = "manual"
 src = "https://img.shields.io/badge/manual-kick-b7410e?style=for-the-badge&logo=mdbook&logoColor=white"
