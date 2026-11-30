@@ -250,6 +250,18 @@ impl Command {
         Ok(output)
     }
 
+    #[tracing::instrument(skip_all, fields(command = self.display().abbreviated().to_string(), current_dir = ?self.current_dir_repr()))]
+    pub(crate) async fn output_async(&mut self) -> Result<Output> {
+        let mut command = self.command();
+        let display = self.display().abbreviated().to_string();
+        let output = tokio::task::spawn_blocking(move || command.output())
+            .await
+            .context("Command worker panicked")?
+            .with_context(|| anyhow!("Executing `{display}`"))?;
+        tracing::trace!(status = output.status.to_string());
+        Ok(output)
+    }
+
     pub(crate) fn stdin<T>(&mut self, stdin: T) -> &mut Self
     where
         T: Into<Stdio>,

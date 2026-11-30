@@ -110,6 +110,7 @@ mod ctxt;
 mod deb;
 mod edits;
 mod env;
+mod execution;
 mod file;
 mod fs;
 mod git_cache;
@@ -132,6 +133,7 @@ mod system;
 mod systemd;
 mod templates;
 mod tilde;
+mod tui;
 mod urls;
 mod utils;
 mod version_groups;
@@ -240,6 +242,9 @@ enum Command {
     /// dependencies. This only reads local manifests and never contacts a
     /// registry.
     Deps(SharedAction<cli::deps::Opts>),
+    /// Inspect, continue, or garbage-collect serialized execution plans.
+    #[command(alias = "exec")]
+    Execution(ExecutionAction),
     /// Interact with the github API parameterized over repositories.
     #[command(name = "gh")]
     Github(SharedAction<cli::gh::Opts>),
@@ -316,6 +321,7 @@ impl Command {
             Command::Define(c) => &c.shared,
             Command::Deploy(c) => &c.shared,
             Command::Deps(c) => &c.shared,
+            Command::Execution(c) => &c.shared,
             Command::Github(c) => &c.shared,
             Command::GithubAction(c) => &c.shared,
             Command::Gzip(c) => &c.shared,
@@ -349,6 +355,7 @@ impl Command {
             Command::Define(c) => Some(&c.repo),
             Command::Deploy(c) => Some(&c.repo),
             Command::Deps(c) => Some(&c.repo),
+            Command::Execution(..) => None,
             Command::Github(c) => Some(&c.repo),
             Command::GithubAction(c) => Some(&c.repo),
             Command::Gzip(c) => Some(&c.repo),
@@ -379,6 +386,13 @@ impl Command {
             Command::Set(c) => !c.action.is_edit(),
             _ => true,
         }
+    }
+
+    /// Whether this command should evaluate in the global repo context when
+    /// global repos are configured, even when invoked inside a project.
+    #[inline]
+    fn prefers_global_repos(&self) -> bool {
+        matches!(self, Command::Set(c) if c.action.is_show())
     }
 }
 
@@ -433,6 +447,12 @@ struct SharedOptions {
     /// The number of operations to do in parallel if applicable.
     #[arg(long, default_value = PARALLELISM)]
     parallelism: usize,
+    /// Disable the interactive terminal UI.
+    ///
+    /// Can also be disabled by setting the `KICK_NO_TUI` environment variable,
+    /// and is automatically disabled when stdout or stderr is not a terminal.
+    #[arg(long, global = true)]
+    no_tui: bool,
 }
 
 impl SharedOptions {
@@ -716,6 +736,15 @@ struct SetAction {
     shared: SharedOptions,
 }
 
+#[derive(Parser)]
+#[command(version = None)]
+struct ExecutionAction {
+    #[command(flatten)]
+    action: cli::execution::Opts,
+    #[command(flatten)]
+    shared: SharedOptions,
+}
+
 /// Give your projects a good 🦶!
 ///
 /// Kick optionally reads Kick.toml, for how to configure projects. To learn
@@ -734,6 +763,8 @@ struct Opts {
 async fn main() -> Result<ExitCode> {
     let opts = Opts::parse();
 
+    tui::configure(opts.action.shared().no_tui);
+
     let default_directive = opts.action.shared().directive();
     let filter = tracing_subscriber::EnvFilter::builder();
 
@@ -745,6 +776,7 @@ async fn main() -> Result<ExitCode> {
     };
 
     tracing_subscriber::fmt()
+        .with_writer(tui::LogWriter)
         .with_env_filter(filter)
         .try_init()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -816,39 +848,91 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
 
     let current_dir = std::env::current_dir().context("Getting current directory")?;
 
+    let state_base = project_dirs
+        .as_ref()
+        .map(|p| p.state_dir().unwrap_or_else(|| p.data_local_dir()));
+    let execution_fallback = project_dirs
+        .as_ref()
+        .map(|p| p.config_dir())
+        .unwrap_or(current_dir.as_path());
+    let execution_store = execution::ExecutionStore::new(state_base, execution_fallback);
+
+    let mut continuing_execution = if let Command::Execution(exec_opts) = &opts.action {
+        match exec_opts.action.continue_target() {
+            None => {
+                cli::execution::entry_store(
+                    &exec_opts.action,
+                    &execution_store,
+                    state_base,
+                    exec_opts.shared.verbose,
+                )?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            Some(id) => {
+                let exec = execution_store.load_or_latest(id)?;
+                if !exec.has_remaining() {
+                    let (succeeded, _, _) = exec.counts();
+                    println!(
+                        "Execution `{}` is already complete ({succeeded} succeeded)",
+                        exec.id
+                    );
+                    return Ok(ExitCode::SUCCESS);
+                }
+                Some(exec)
+            }
+        }
+    } else {
+        None
+    };
+
     let mut global = match (&home, &global_path) {
         (Some(home), Some(path)) => Some(global::Global::new(path, home, false)),
         _ => None,
     };
 
-    let (root, current_path, global_repos) = match &shared.root {
-        Some(root) => {
-            let root = root.canonicalize()?;
-            let current = std::env::current_dir()?.canonicalize()?;
-
-            let current_path = if let Ok(prefix) = current.strip_prefix(&root) {
-                Some(RelativePathBuf::from_path(prefix)?)
-            } else {
-                None
-            };
-
-            (root.to_owned(), current_path, false)
+    let (root, current_path, global_repos) = if let Some(exec) = &continuing_execution {
+        if exec.global {
+            let root = home.clone().unwrap_or_else(|| exec.root.clone());
+            (root, None, true)
+        } else {
+            (exec.root.clone(), None, false)
         }
-        None => {
-            let found = find_root(&current_dir, home.as_deref(), global.as_ref());
+    } else {
+        match &shared.root {
+            Some(root) => {
+                let root = root.canonicalize()?;
+                let current = std::env::current_dir()?.canonicalize()?;
 
-            match (&home, &global) {
-                (Some(home), Some(global))
-                    if !found.2
-                        && selects_global_repos(&current_dir, &found.0, repo_opts, global) =>
-                {
-                    tracing::trace!(
-                        "Using repos from global configuration {}",
-                        global.path.tilde()
-                    );
-                    (home.clone(), None, true)
+                let current_path = if let Ok(prefix) = current.strip_prefix(&root) {
+                    Some(RelativePathBuf::from_path(prefix)?)
+                } else {
+                    None
+                };
+
+                (root.to_owned(), current_path, false)
+            }
+            None => {
+                let found = find_root(&current_dir, home.as_deref(), global.as_ref());
+
+                match (&home, &global) {
+                    (Some(home), Some(global))
+                        if !found.2
+                            && ((opts.action.prefers_global_repos() && global.declares_repos())
+                                || selects_global_repos(
+                                    &current_dir,
+                                    &found.0,
+                                    repo_opts,
+                                    global,
+                                )) =>
+                    {
+                        tracing::trace!(
+                            "Using repos from global configuration {}",
+                            global.path.tilde()
+                        );
+                        (home.clone(), None, true)
+                    }
+                    _ => found,
                 }
-                _ => found,
             }
         }
     };
@@ -975,13 +1059,19 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
         Err(error) => return Err(error),
     };
 
-    let state_base = project_dirs
-        .as_ref()
-        .map(|p| p.state_dir().unwrap_or_else(|| p.data_local_dir()));
     let persistent_sets_dir = state_dir.join("sets");
     let temporary_sets_dir =
         repo_sets::RepoSets::temporary_dir(state_base, &root, global_repos, &persistent_sets_dir);
     let mut sets = repo_sets::RepoSets::new(persistent_sets_dir, temporary_sets_dir)?;
+
+    if let Some(exec) = &continuing_execution {
+        let remaining: HashSet<RelativePathBuf> = exec.remaining_repos().into_iter().collect();
+        for repo in &repos {
+            if !remaining.contains(repo.path()) {
+                repo.disable();
+            }
+        }
+    }
 
     // When running from a git worktree nested inside of a registered repo, use
     // the worktree as that repo's working directory.
@@ -1047,6 +1137,7 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
             &sets,
             in_repo_path,
             from_group,
+            shared.parallelism,
         );
 
         match result {
@@ -1217,6 +1308,12 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
         Command::Deps(opts) => {
             cli::deps::entry(&mut with_repos, &opts.action).await?;
         }
+        Command::Execution(..) => {
+            let exec = continuing_execution
+                .as_mut()
+                .expect("non-continue execution subcommands return early");
+            cli::execution::continue_execution(&mut with_repos, &execution_store, exec).await?;
+        }
         Command::Install(opts) => {
             let mut action = opts.action.clone();
             action.common.verbose = opts.shared.verbose;
@@ -1224,7 +1321,7 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
         }
         Command::Set(opts) => {
             read_only = true;
-            cli::set::entry(&mut with_repos.cx, &opts.action)?;
+            cli::set::entry(&mut with_repos.cx, &opts.action, opts.shared.parallelism)?;
         }
         Command::Config(..) => {
             unreachable!("config is handled before configuration is loaded")
@@ -1235,7 +1332,7 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
         Command::Run(opts) => {
             let mut action = opts.action.clone();
             action.batch_opts.verbose = opts.shared.verbose;
-            cli::run::entry(&mut with_repos, &action)?;
+            cli::run::entry(&mut with_repos, &action, &execution_store, global_repos).await?;
         }
         Command::Msrv(opts) => {
             let mut action = opts.action.clone();
@@ -1270,13 +1367,14 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
         Command::GithubAction(opts) => {
             let mut action = opts.action.clone();
             action.batch_opts.verbose = opts.shared.verbose;
-            cli::github_action::entry(&mut with_repos, &action)?;
+            cli::github_action::entry(&mut with_repos, &action, &execution_store, global_repos)
+                .await?;
         }
         Command::Github(opts) => {
             cli::gh::entry(&mut with_repos, &opts.action).await?;
         }
         Command::Sync(opts) => {
-            cli::sync::entry(&mut with_repos, &opts.action)?;
+            cli::sync::entry(&mut with_repos, &opts.action, &execution_store, global_repos).await?;
         }
     }
 
@@ -1339,6 +1437,10 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
 
     if from_group && !in_repo_path {
         sets.commit()?;
+    }
+
+    if let Err(error) = execution::gc_all(&execution_store, state_base) {
+        tracing::debug!(?error, "Failed to garbage collect old state");
     }
 
     Ok(outcome)
@@ -1583,6 +1685,7 @@ fn apply_repo_options(
     sets: &repo_sets::RepoSets,
     in_repo_path: bool,
     from_group: bool,
+    parallelism: usize,
 ) -> Result<Vec<Option<Exclusion>>> {
     let has_set = repo_opts.has_set();
 
@@ -1643,7 +1746,7 @@ fn apply_repo_options(
         filters.extend(selected.into_iter().map(PathFilter::Repo));
     }
 
-    let mut git_cache = GitCache::new(repos, paths, system, repo_opts.fetch);
+    let mut git_cache = GitCache::new(repos, paths, system, repo_opts.fetch, parallelism);
 
     let set = if has_set {
         Some(evaluate_sets(
@@ -2349,6 +2452,26 @@ mod tests {
     use crate::worktree::tests::{git, init};
 
     #[test]
+    fn no_tui_and_set_show_global_preference() {
+        use clap::Parser;
+
+        let show = super::Opts::try_parse_from(["kick", "set", "show", "@outdated"]).unwrap();
+        assert!(show.action.prefers_global_repos());
+        assert!(!show.action.shared().no_tui);
+
+        let show_no_tui =
+            super::Opts::try_parse_from(["kick", "set", "show", "--no-tui", "@outdated"]).unwrap();
+        assert!(show_no_tui.action.prefers_global_repos());
+        assert!(show_no_tui.action.shared().no_tui);
+
+        let run_no_tui =
+            super::Opts::try_parse_from(["kick", "run", "--no-tui", "--set", "@outdated", "true"])
+                .unwrap();
+        assert!(!run_no_tui.action.prefers_global_repos());
+        assert!(run_no_tui.action.shared().no_tui);
+    }
+
+    #[test]
     fn evaluate_sets_selects_expressions() {
         use std::collections::BTreeSet;
 
@@ -2376,7 +2499,7 @@ mod tests {
             home: None,
         };
         let system = system::System::default();
-        let mut cache = git_cache::GitCache::new(&repos, paths, &system, false);
+        let mut cache = git_cache::GitCache::new(&repos, paths, &system, false, 1);
 
         sets.create_persistent(
             "core",

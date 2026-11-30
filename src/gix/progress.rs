@@ -46,7 +46,7 @@ pub(crate) struct Fetches {
 impl Fetches {
     /// Construct progress for fetches, rendered to stderr.
     pub(crate) fn new() -> Self {
-        let render = io::stderr().is_terminal().then(|| Render {
+        let render = (crate::tui::is_enabled() && io::stderr().is_terminal()).then(|| Render {
             visible: Mutex::new(Vec::new()),
             messages: tree::root::Options::default().into(),
             handle: Mutex::new(None),

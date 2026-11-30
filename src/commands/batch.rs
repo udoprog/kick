@@ -43,6 +43,9 @@ pub(crate) struct Batch {
     os: Os,
     commands: Vec<Schedule>,
     matrix: Option<Matrix>,
+    /// Whether this batch requires host system build packages to be checked
+    /// (workflows and GitHub actions do; plain `kick run <cmd>` does not).
+    prepare_system: bool,
 }
 
 impl Batch {
@@ -57,6 +60,7 @@ impl Batch {
             os,
             commands,
             matrix,
+            prepare_system: true,
         }
     }
 
@@ -79,6 +83,7 @@ impl Batch {
             os: batch.cx.os.clone(),
             commands: vec![u],
             matrix: None,
+            prepare_system: true,
         })
     }
 
@@ -95,13 +100,43 @@ impl Batch {
                 command, args,
             ))],
             matrix: None,
+            prepare_system: false,
         }
     }
 
-    /// Commit a batch.
-    pub(crate) fn commit<O>(
+    /// Commit a batch, streaming command stdio directly.
+    pub(crate) async fn commit<O>(
         self,
         o: &mut O,
+        c: &SessionConfig<'_, '_>,
+        session: &mut Session,
+    ) -> Result<()>
+    where
+        O: ?Sized + WriteColor,
+    {
+        self.commit_inner(o, None, c, session).await
+    }
+
+    /// Commit a batch, capturing command stdout into `o` and stderr into
+    /// `stderr_out` so multiple repos can run in parallel without interleaving
+    /// output.
+    pub(crate) async fn commit_buffered<O>(
+        self,
+        o: &mut O,
+        stderr_out: &mut Vec<u8>,
+        c: &SessionConfig<'_, '_>,
+        session: &mut Session,
+    ) -> Result<()>
+    where
+        O: ?Sized + WriteColor,
+    {
+        self.commit_inner(o, Some(stderr_out), c, session).await
+    }
+
+    async fn commit_inner<O>(
+        self,
+        o: &mut O,
+        mut stderr_out: Option<&mut Vec<u8>>,
         c: &SessionConfig<'_, '_>,
         session: &mut Session,
     ) -> Result<()>
@@ -124,7 +159,9 @@ impl Batch {
         for (run_on, os) in self.runners(&c.run_on) {
             match run_on {
                 RunOn::Same => {
-                    session.is_same = true;
+                    if self.prepare_system {
+                        session.is_same = true;
+                    }
                 }
                 RunOn::Wsl(dist) => {
                     session.dists.insert(dist);
@@ -458,7 +495,22 @@ impl Batch {
                     }
 
                     set_interactive(&mut run_command, c.interactive);
-                    let status = run_command.status()?;
+
+                    let status = if let Some(stderr_buf) = stderr_out.as_deref_mut() {
+                        let output = run_command.output_async().await?;
+
+                        if !output.stdout.is_empty() {
+                            o.write_all(&output.stdout)?;
+                        }
+
+                        if !output.stderr.is_empty() {
+                            stderr_buf.extend_from_slice(&output.stderr);
+                        }
+
+                        output.status
+                    } else {
+                        run_command.status()?
+                    };
 
                     ensure!(status.success(), status);
 

@@ -1,8 +1,9 @@
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Parser, ValueEnum};
 
 use crate::config::{Distribution, Os};
 use crate::ctxt::Ctxt;
+use crate::execution::BatchSpec;
 use crate::model::Repo;
 use crate::shell::Shell;
 
@@ -66,6 +67,73 @@ pub(crate) struct BatchOptions {
 }
 
 impl BatchOptions {
+    /// Returns whether commands should inherit interactive terminal I/O.
+    #[inline]
+    pub(crate) fn is_interactive(&self) -> bool {
+        self.interactive
+    }
+
+    /// Serialize these options into an [`Execution`]-friendly [`BatchSpec`].
+    pub(crate) fn to_spec(&self) -> BatchSpec {
+        BatchSpec {
+            run_on: self
+                .run_on
+                .iter()
+                .map(|r| match r {
+                    RunOnOption::Same => String::from("same"),
+                    RunOnOption::Wsl => String::from("wsl"),
+                })
+                .collect(),
+            env: self.env.clone(),
+            verbose: self.verbose,
+            exposed: self.exposed,
+            dry_run: self.dry_run,
+            interactive: self.interactive,
+            fix: self.fix,
+            keep: self.keep,
+            shell: self.shell.map(|s| match s {
+                Shell::Bash => String::from("bash"),
+                Shell::Powershell => String::from("powershell"),
+            }),
+            matrix_ignore: self.matrix_ignore.clone(),
+            matrix_filter: self.matrix_filter.clone(),
+        }
+    }
+
+    /// Reconstruct `BatchOptions` from a serialized [`BatchSpec`].
+    pub(crate) fn from_spec(spec: &BatchSpec) -> Result<Self> {
+        let mut run_on = Vec::with_capacity(spec.run_on.len());
+
+        for r in &spec.run_on {
+            match r.as_str() {
+                "same" => run_on.push(RunOnOption::Same),
+                "wsl" => run_on.push(RunOnOption::Wsl),
+                other => bail!("Unknown run-on option `{other}` in execution plan"),
+            }
+        }
+
+        let shell = match spec.shell.as_deref() {
+            Some("bash") => Some(Shell::Bash),
+            Some("powershell") => Some(Shell::Powershell),
+            Some(other) => bail!("Unknown shell `{other}` in execution plan"),
+            None => None,
+        };
+
+        Ok(Self {
+            run_on,
+            env: spec.env.clone(),
+            verbose: spec.verbose,
+            exposed: spec.exposed,
+            dry_run: spec.dry_run,
+            interactive: spec.interactive,
+            fix: spec.fix,
+            keep: spec.keep,
+            shell,
+            matrix_ignore: spec.matrix_ignore.clone(),
+            matrix_filter: spec.matrix_filter.clone(),
+        })
+    }
+
     /// Build a batch configuration from a set of commandline options.
     pub(crate) fn build<'a, 'cx>(
         &self,

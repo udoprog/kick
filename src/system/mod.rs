@@ -13,6 +13,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
+use std::sync::Mutex;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
@@ -67,6 +68,8 @@ pub(crate) struct System {
     pub(crate) sudo: Vec<Generic>,
     pub(crate) dpkg_query: Vec<Generic>,
     pub(crate) apt: Vec<Generic>,
+    installed_debian: Mutex<Option<BTreeSet<String>>>,
+    installed_fedora: Mutex<Option<BTreeSet<String>>>,
 }
 
 impl System {
@@ -250,9 +253,22 @@ impl System {
             wanted.insert(package.as_ref().to_owned());
         }
 
-        dpkg_query_list_installed(dpkg_query.command(), |package| {
-            wanted.remove(package);
-        })?;
+        let mut cache = self
+            .installed_debian
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let installed = match cache.as_ref() {
+            Some(installed) => installed,
+            None => {
+                let mut set = BTreeSet::new();
+                dpkg_query_list_installed(dpkg_query.command(), |package| {
+                    set.insert(package.to_owned());
+                })?;
+                cache.insert(set)
+            }
+        };
+
+        wanted.retain(|package| !installed.contains(package));
 
         if !wanted.is_empty() {
             let packages = wanted.into_iter().collect::<Vec<_>>();
@@ -332,9 +348,19 @@ impl System {
             wanted.insert(package.as_ref().to_owned());
         }
 
-        for package in dnf.list_installed()? {
-            wanted.remove(package.as_str());
-        }
+        let mut cache = self
+            .installed_fedora
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let installed = match cache.as_ref() {
+            Some(installed) => installed,
+            None => {
+                let set: BTreeSet<String> = dnf.list_installed()?.into_iter().collect();
+                cache.insert(set)
+            }
+        };
+
+        wanted.retain(|package| !installed.contains(package));
 
         if !wanted.is_empty() {
             let packages = wanted.into_iter().collect::<Vec<_>>();

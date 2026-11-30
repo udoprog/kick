@@ -31,6 +31,10 @@ impl Opts {
     pub(crate) fn is_edit(&self) -> bool {
         matches!(self.action, Action::Edit { .. })
     }
+
+    pub(crate) fn is_show(&self) -> bool {
+        matches!(self.action, Action::Show { .. })
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -98,7 +102,7 @@ pub(crate) enum Action {
     },
 }
 
-pub(crate) fn entry(cx: &mut Ctxt<'_>, opts: &Opts) -> Result<()> {
+pub(crate) fn entry(cx: &mut Ctxt<'_>, opts: &Opts, parallelism: usize) -> Result<()> {
     match &opts.action {
         Action::Ls => {
             let summaries = cx.sets.list()?;
@@ -161,7 +165,8 @@ pub(crate) fn entry(cx: &mut Ctxt<'_>, opts: &Opts) -> Result<()> {
                 return Ok(());
             }
 
-            let mut git_cache = GitCache::new(cx.repos, cx.paths, cx.system, *fetch);
+            let mut git_cache =
+                GitCache::new(cx.repos, cx.paths, cx.system, *fetch, parallelism);
             let selected = evaluate_sets(&[ops], cx.repos, cx.sets, &mut git_cache, true)?;
 
             for repo in cx.repos {
@@ -243,6 +248,8 @@ mod tests {
         let show = Opts::try_parse_from(["set", "show", "core"]).unwrap();
         assert!(matches!(show.action, Action::Show { ref expr, fetch: false } if expr == "core"));
         assert!(show.repo().is_none());
+        assert!(show.is_show());
+        assert!(!ls.is_show());
 
         let show = Opts::try_parse_from(["set", "show", "--fetch", "@all - core"]).unwrap();
         assert!(

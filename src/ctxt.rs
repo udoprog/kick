@@ -72,6 +72,12 @@ impl Redirect<'_> {
 }
 
 impl Paths<'_> {
+    /// Access the project root path.
+    #[inline]
+    pub(crate) fn root(&self) -> &Path {
+        self.root
+    }
+
     /// Get a repo path that is used as the base to other paths.
     pub(crate) fn to_path(self, path: impl AsRef<RelativePath>) -> PathBuf {
         let path = path.as_ref();

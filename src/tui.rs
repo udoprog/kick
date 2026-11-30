@@ -1,0 +1,676 @@
+//! Interactive terminal UI for live parallel progress and coordinated output.
+//!
+//! When enabled (stderr and stdout are terminals, and neither `--no-tui` nor
+//! `KICK_NO_TUI` is set), active operations render a live colorful progress bar
+//! and active task list on stderr. Any completed command output or tracing log
+//! temporarily clears the live region, writes cleanly, and redraws below it so
+//! output is never interleaved or corrupted.
+
+use std::collections::VecDeque;
+use std::env;
+use std::io::{self, IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use prodash::render::line;
+use termcolor::{Buffer, ColorChoice};
+
+/// Spinner frames for live progress.
+const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// Tick interval for refreshing spinner and elapsed timers.
+const TICK_INTERVAL: Duration = Duration::from_millis(80);
+
+/// Width of the progress bar in cells.
+const BAR_WIDTH: usize = 20;
+
+/// Maximum number of active task lines shown below the header.
+const MAX_ACTIVE_LINES: usize = 8;
+
+/// Whether the interactive TUI is enabled for this process.
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Whether ANSI colors are allowed for TUI rendering.
+static COLORED: AtomicBool = AtomicBool::new(true);
+
+/// Serializes all terminal output so parallel workers never interleave writes.
+static OUTPUT_LOCK: OnceLock<Mutex<Option<Arc<Mutex<State>>>>> = OnceLock::new();
+
+fn output_lock() -> &'static Mutex<Option<Arc<Mutex<State>>>> {
+    OUTPUT_LOCK.get_or_init(|| Mutex::new(None))
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Configure the global TUI state from CLI options, environment variables, and
+/// terminal detection.
+///
+/// The TUI is disabled if any of the following hold:
+/// - `no_tui` (`--no-tui`) is set,
+/// - `KICK_NO_TUI` is set to a truthy value (non-empty and not `0` or `false`),
+/// - either stdout or stderr is not a terminal (e.g., piped to `less` or `grep`),
+/// - `TERM` is `"dumb"`.
+pub(crate) fn configure(no_tui: bool) {
+    let env_disabled = env::var("KICK_NO_TUI")
+        .ok()
+        .is_some_and(|v| is_env_truthy(&v));
+
+    let dumb_term = env::var("TERM")
+        .ok()
+        .is_some_and(|v| v.eq_ignore_ascii_case("dumb"));
+
+    let is_tty = io::stderr().is_terminal() && io::stdout().is_terminal();
+    let enabled = !no_tui && !env_disabled && !dumb_term && is_tty;
+
+    let no_color = env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    let colored = !no_color && !dumb_term;
+
+    ENABLED.store(enabled, Ordering::Relaxed);
+    COLORED.store(colored, Ordering::Relaxed);
+}
+
+/// Returns `true` if `value` is a truthy environment variable value.
+fn is_env_truthy(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
+}
+
+/// Returns whether the interactive TUI is currently enabled.
+#[inline]
+pub(crate) fn is_enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
+/// Returns whether ANSI colors are enabled.
+#[inline]
+pub(crate) fn is_colored() -> bool {
+    COLORED.load(Ordering::Relaxed)
+}
+
+/// Color choice for `termcolor::StandardStream` respecting `NO_COLOR`.
+#[inline]
+pub(crate) fn color_choice() -> ColorChoice {
+    if is_colored() {
+        ColorChoice::Auto
+    } else {
+        ColorChoice::Never
+    }
+}
+
+/// Construct a `termcolor::Buffer` matching stdout's terminal/color capability.
+pub(crate) fn stdout_buffer() -> Buffer {
+    if io::stdout().is_terminal() && is_colored() {
+        Buffer::ansi()
+    } else {
+        Buffer::no_color()
+    }
+}
+
+/// Write buffered stdout and stderr atomically without colliding with any
+/// active TUI progress display.
+pub(crate) fn write_output(stdout_bytes: &[u8], stderr_bytes: &[u8]) {
+    if stdout_bytes.is_empty() && stderr_bytes.is_empty() {
+        return;
+    }
+
+    let guard = lock(output_lock());
+
+    if let Some(active) = guard.as_ref() {
+        let mut state = lock(active);
+        state.erase();
+        write_streams(stdout_bytes, stderr_bytes);
+        state.draw();
+    } else {
+        write_streams(stdout_bytes, stderr_bytes);
+    }
+}
+
+/// Write raw bytes to stderr without colliding with any active TUI progress
+/// display.
+pub(crate) fn write_stderr(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+
+    let guard = lock(output_lock());
+
+    if let Some(active) = guard.as_ref() {
+        let mut state = lock(active);
+        state.erase();
+        let mut err = io::stderr().lock();
+        let _ = err.write_all(bytes);
+        let _ = err.flush();
+        drop(err);
+        state.draw();
+    } else {
+        let mut err = io::stderr().lock();
+        let _ = err.write_all(bytes);
+        let _ = err.flush();
+    }
+}
+
+fn write_streams(stdout_bytes: &[u8], stderr_bytes: &[u8]) {
+    if !stdout_bytes.is_empty() {
+        let mut out = io::stdout().lock();
+        let _ = out.write_all(stdout_bytes);
+        if !stdout_bytes.ends_with(b"\n") {
+            let _ = out.write_all(b"\n");
+        }
+        let _ = out.flush();
+    }
+
+    if !stderr_bytes.is_empty() {
+        let mut err = io::stderr().lock();
+        let _ = err.write_all(stderr_bytes);
+        if !stderr_bytes.ends_with(b"\n") {
+            let _ = err.write_all(b"\n");
+        }
+        let _ = err.flush();
+    }
+}
+
+/// `tracing_subscriber::fmt::MakeWriter` that coordinates log output with any
+/// active TUI progress bar.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LogWriter;
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogWriter {
+    type Writer = LogBuffer;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        LogBuffer(Vec::new())
+    }
+}
+
+pub(crate) struct LogBuffer(Vec<u8>);
+
+impl Write for LogBuffer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for LogBuffer {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            write_stderr(&self.0);
+        }
+    }
+}
+
+struct ActiveTask {
+    id: u64,
+    label: String,
+    started: Instant,
+}
+
+struct State {
+    label: String,
+    total: usize,
+    completed: usize,
+    failed: usize,
+    started: Instant,
+    tick: usize,
+    active: VecDeque<ActiveTask>,
+    drawn_lines: usize,
+    colored: bool,
+    stopped: bool,
+    suspended: bool,
+}
+
+impl State {
+    fn new(label: String, total: usize, colored: bool) -> Self {
+        Self {
+            label,
+            total,
+            completed: 0,
+            failed: 0,
+            started: Instant::now(),
+            tick: 0,
+            active: VecDeque::new(),
+            drawn_lines: 0,
+            colored,
+            stopped: false,
+            suspended: false,
+        }
+    }
+
+    fn erase(&mut self) {
+        if self.drawn_lines == 0 {
+            return;
+        }
+
+        let mut err = io::stderr().lock();
+        let _ = write!(err, "\x1b[{}A\r\x1b[J", self.drawn_lines);
+        let _ = err.flush();
+        self.drawn_lines = 0;
+    }
+
+    fn draw(&mut self) {
+        if self.stopped || self.suspended {
+            return;
+        }
+
+        let (cols, rows) = terminal_dimensions();
+        let max_width = (cols as usize).saturating_sub(1).max(20);
+        let max_tasks = MAX_ACTIVE_LINES.min((rows as usize).saturating_sub(3));
+
+        let lines = self.render_lines(max_width, max_tasks);
+
+        let mut out = String::new();
+
+        if self.drawn_lines > 0 {
+            out.push_str(&format!("\x1b[{}A\r\x1b[J", self.drawn_lines));
+        }
+
+        for line in &lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+
+        let mut err = io::stderr().lock();
+        let _ = err.write_all(out.as_bytes());
+        let _ = err.flush();
+        self.drawn_lines = lines.len();
+    }
+
+    fn render_lines(&self, max_width: usize, max_tasks: usize) -> Vec<String> {
+        let mut lines = Vec::new();
+        let spinner = SPINNER[self.tick % SPINNER.len()];
+        let elapsed = format_duration(self.started.elapsed());
+
+        let filled = if self.total == 0 {
+            BAR_WIDTH
+        } else {
+            (self.completed.min(self.total) * BAR_WIDTH) / self.total
+        };
+        let empty = BAR_WIDTH.saturating_sub(filled);
+
+        let bar_filled = "━".repeat(filled);
+        let bar_empty = "━".repeat(empty);
+
+        let header_plain = if self.failed > 0 {
+            format!(
+                "{spinner} {}  {bar_filled}{bar_empty}  {}/{} ({} failed)  ({elapsed})",
+                self.label, self.completed, self.total, self.failed
+            )
+        } else {
+            format!(
+                "{spinner} {}  {bar_filled}{bar_empty}  {}/{}  ({elapsed})",
+                self.label, self.completed, self.total
+            )
+        };
+
+        if self.colored && header_plain.chars().count() <= max_width {
+            let failed_part = if self.failed > 0 {
+                format!(" \x1b[1;31m({} failed)\x1b[0m", self.failed)
+            } else {
+                String::new()
+            };
+
+            lines.push(format!(
+                "\x1b[1;36m{spinner}\x1b[0m \x1b[1m{}\x1b[0m  \x1b[32m{bar_filled}\x1b[90m{bar_empty}\x1b[0m  \x1b[1;32m{}\x1b[0m/\x1b[1m{}\x1b[0m{failed_part}  \x1b[90m({elapsed})\x1b[0m",
+                self.label, self.completed, self.total
+            ));
+        } else {
+            lines.push(truncate_str(&header_plain, max_width));
+        }
+
+        if max_tasks == 0 || self.active.is_empty() {
+            return lines;
+        }
+
+        let total_active = self.active.len();
+        let overflow = total_active > max_tasks;
+        let show_count = if overflow {
+            max_tasks.saturating_sub(1)
+        } else {
+            total_active
+        };
+
+        for (idx, task) in self.active.iter().take(show_count).enumerate() {
+            let is_last = !overflow && idx + 1 == show_count;
+            let connector = if is_last { "└─" } else { "├─" };
+            let task_elapsed = format_duration(task.started.elapsed());
+            let plain = format!("  {connector} {} ({task_elapsed})", task.label);
+
+            if self.colored && plain.chars().count() <= max_width {
+                lines.push(format!(
+                    "  \x1b[90m{connector}\x1b[0m \x1b[36m{}\x1b[0m \x1b[90m({task_elapsed})\x1b[0m",
+                    task.label
+                ));
+            } else {
+                lines.push(truncate_str(&plain, max_width));
+            }
+        }
+
+        if overflow {
+            let remaining = total_active - show_count;
+            let plain = format!("  └─ ... and {remaining} more");
+
+            if self.colored && plain.chars().count() <= max_width {
+                lines.push(format!(
+                    "  \x1b[90m└─ ... and {remaining} more\x1b[0m"
+                ));
+            } else {
+                lines.push(truncate_str(&plain, max_width));
+            }
+        }
+
+        lines
+    }
+}
+
+fn terminal_dimensions() -> (u16, u16) {
+    line::Options::default()
+        .auto_configure(line::StreamKind::Stderr)
+        .terminal_dimensions
+}
+
+fn format_duration(d: Duration) -> String {
+    let secs = d.as_secs_f32();
+    if secs < 60.0 {
+        format!("{secs:.1}s")
+    } else {
+        let total = d.as_secs();
+        let mins = total / 60;
+        let rem = total % 60;
+        format!("{mins}m{rem:02}s")
+    }
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_owned();
+    }
+
+    if max_chars <= 1 {
+        return "…".to_owned();
+    }
+
+    let mut out: String = s.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+/// Interactive progress display for a batch of parallel or sequential tasks.
+///
+/// Dropping `Progress` cleanly stops the background renderer and clears the
+/// live progress region.
+pub(crate) struct Progress {
+    inner: Option<ProgressInner>,
+}
+
+struct ProgressInner {
+    state: Arc<Mutex<State>>,
+    stop: Arc<AtomicBool>,
+    next_id: AtomicU64,
+    ticker: Option<JoinHandle<()>>,
+}
+
+impl Progress {
+    /// Start a new live progress display if the TUI is enabled and `total > 0`.
+    pub(crate) fn new(label: impl Into<String>, total: usize) -> Self {
+        if !is_enabled() || total == 0 {
+            return Self { inner: None };
+        }
+
+        let state = Arc::new(Mutex::new(State::new(label.into(), total, is_colored())));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        {
+            let mut active = lock(output_lock());
+            if active.is_some() {
+                // Another progress bar is already active; avoid nesting two live regions.
+                return Self { inner: None };
+            }
+            *active = Some(state.clone());
+            lock(&state).draw();
+        }
+
+        let ticker_state = state.clone();
+        let ticker_stop = stop.clone();
+
+        let ticker = thread::spawn(move || {
+            while !ticker_stop.load(Ordering::Relaxed) {
+                thread::sleep(TICK_INTERVAL);
+                if ticker_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                let guard = lock(output_lock());
+                if guard.is_none() {
+                    break;
+                }
+                let mut state = lock(&ticker_state);
+                if state.stopped {
+                    break;
+                }
+                state.tick = state.tick.wrapping_add(1);
+                state.draw();
+            }
+        });
+
+        Self {
+            inner: Some(ProgressInner {
+                state,
+                stop,
+                next_id: AtomicU64::new(1),
+                ticker: Some(ticker),
+            }),
+        }
+    }
+
+    /// Record that a task with `label` has started.
+    pub(crate) fn start_task(&self, label: impl Into<String>) -> TaskGuard {
+        let Some(inner) = &self.inner else {
+            return TaskGuard {
+                state: None,
+                id: 0,
+                finished: true,
+            };
+        };
+
+        let id = inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let task = ActiveTask {
+            id,
+            label: label.into(),
+            started: Instant::now(),
+        };
+
+        {
+            let _guard = lock(output_lock());
+            let mut state = lock(&inner.state);
+            state.active.push_back(task);
+            state.draw();
+        }
+
+        TaskGuard {
+            state: Some(inner.state.clone()),
+            id,
+            finished: false,
+        }
+    }
+
+    /// Temporarily clear the live TUI region, run `f`, and redraw the live TUI
+    /// region below any output produced by `f`.
+    pub(crate) fn suspend<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce() -> R,
+    {
+        let Some(inner) = &self.inner else {
+            return f();
+        };
+
+        {
+            let _guard = lock(output_lock());
+            let mut state = lock(&inner.state);
+            state.erase();
+            state.suspended = true;
+        }
+
+        let result = f();
+        let _ = io::stdout().flush();
+        let _ = io::stderr().flush();
+
+        {
+            let _guard = lock(output_lock());
+            let mut state = lock(&inner.state);
+            state.suspended = false;
+            state.draw();
+        }
+
+        result
+    }
+
+    /// Stop the live progress display and clear its region from stderr.
+    pub(crate) fn finish(mut self) {
+        self.stop();
+    }
+
+    fn stop(&mut self) {
+        let Some(mut inner) = self.inner.take() else {
+            return;
+        };
+
+        inner.stop.store(true, Ordering::Relaxed);
+
+        {
+            let mut active = lock(output_lock());
+            let mut state = lock(&inner.state);
+            state.stopped = true;
+            state.erase();
+            *active = None;
+        }
+
+        if let Some(handle) = inner.ticker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Guard representing an active task in a [`Progress`] display.
+pub(crate) struct TaskGuard {
+    state: Option<Arc<Mutex<State>>>,
+    id: u64,
+    finished: bool,
+}
+
+impl TaskGuard {
+    /// Mark the task as completed successfully.
+    pub(crate) fn finish_ok(mut self) {
+        self.complete(true);
+    }
+
+    /// Mark the task as failed.
+    pub(crate) fn finish_err(mut self) {
+        self.complete(false);
+    }
+
+    fn complete(&mut self, ok: bool) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+
+        let Some(state_arc) = self.state.take() else {
+            return;
+        };
+
+        let _guard = lock(output_lock());
+        let mut state = lock(&state_arc);
+        state.active.retain(|t| t.id != self.id);
+        state.completed += 1;
+        if !ok {
+            state.failed += 1;
+        }
+        state.draw();
+    }
+}
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            if let Some(state_arc) = self.state.take() {
+                let _guard = lock(output_lock());
+                let mut state = lock(&state_arc);
+                state.active.retain(|t| t.id != self.id);
+                state.draw();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{ActiveTask, State, format_duration, is_env_truthy, truncate_str};
+
+    #[test]
+    fn env_truthy_parsing() {
+        assert!(!is_env_truthy(""));
+        assert!(!is_env_truthy("   "));
+        assert!(!is_env_truthy("0"));
+        assert!(!is_env_truthy("false"));
+        assert!(!is_env_truthy("FALSE"));
+        assert!(is_env_truthy("1"));
+        assert!(is_env_truthy("true"));
+        assert!(is_env_truthy("yes"));
+    }
+
+    #[test]
+    fn truncate_handles_unicode_and_bounds() {
+        assert_eq!(truncate_str("hello", 10), "hello");
+        assert_eq!(truncate_str("hello", 5), "hello");
+        assert_eq!(truncate_str("hello world", 5), "hell…");
+        assert_eq!(truncate_str("hello", 1), "…");
+    }
+
+    #[test]
+    fn duration_formatting() {
+        assert_eq!(format_duration(Duration::from_millis(250)), "0.2s");
+        assert_eq!(format_duration(Duration::from_secs(65)), "1m05s");
+    }
+
+    #[test]
+    fn render_lines_shows_header_and_overflow() {
+        let mut state = State::new(String::from("Checking @outdated"), 10, false);
+        state.completed = 4;
+        state.failed = 1;
+
+        for i in 0..5 {
+            state.active.push_back(ActiveTask {
+                id: i,
+                label: format!("repos/r{i}"),
+                started: Instant::now(),
+            });
+        }
+
+        let lines = state.render_lines(100, 3);
+        // 1 header + 2 active + 1 overflow line = 4 lines
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].contains("Checking @outdated"));
+        assert!(lines[0].contains("4/10 (1 failed)"));
+        assert!(lines[1].contains("├─ repos/r0"));
+        assert!(lines[2].contains("├─ repos/r1"));
+        assert!(lines[3].contains("└─ ... and 3 more"));
+    }
+}

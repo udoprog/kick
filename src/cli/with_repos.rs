@@ -2,12 +2,23 @@ use core::fmt;
 
 use crate::ctxt::Ctxt;
 use crate::model::Repo;
+use crate::tui::Progress;
 
 use anyhow::Result;
 use futures_util::stream::StreamExt;
 use tracing::Instrument;
 
-/// Run over repos asynchronously with a final report on successful run.
+fn repo_label(cx: &Ctxt<'_>, repo: &Repo) -> String {
+    let display = cx.display(repo.path()).to_string();
+    if display.is_empty() {
+        String::from(".")
+    } else {
+        display
+    }
+}
+
+/// Run over repos asynchronously in parallel with live TUI progress and a
+/// reporting callback invoked as each repo completes.
 async fn with_repos_async<'repo, T>(
     cx: &mut Ctxt<'repo>,
     what: impl fmt::Display,
@@ -19,8 +30,12 @@ async fn with_repos_async<'repo, T>(
     let mut good = crate::repo_sets::RepoSet::default();
     let mut bad = crate::repo_sets::RepoSet::default();
 
+    let total = cx.repos().count();
+    let parallelism = parallelism.max(1);
+    let progress = Progress::new(what.to_string(), total);
+
     {
-        let (cx, what, f) = (&*cx, &what, &f);
+        let (cx, what, f, progress) = (&*cx, &what, &f, &progress);
 
         let mut futures = futures_util::stream::FuturesUnordered::new();
         let mut count = 0;
@@ -35,22 +50,25 @@ async fn with_repos_async<'repo, T>(
                     break;
                 };
 
+                let label = repo_label(cx, repo);
                 let span = ::tracing::info_span!(
                     "repo",
                     sources = repo.sources().to_string(),
-                    path = cx.display(repo.path()).to_string()
+                    path = label.as_str()
                 );
+
+                let task = progress.start_task(label);
 
                 futures.push(async move {
                     tracing::trace!("Running `{what}`");
                     let result = f(cx, repo).instrument(span.clone()).await;
-                    (result, repo, span)
+                    (result, repo, span, task)
                 });
 
                 count += 1;
             }
 
-            let Some((result, repo, span)) = futures.next().await else {
+            let Some((result, repo, span, task)) = futures.next().await else {
                 break;
             };
 
@@ -59,16 +77,18 @@ async fn with_repos_async<'repo, T>(
             let _span = span.enter();
 
             let result = match result {
-                Ok(report) => report_fn(report),
+                Ok(report) => progress.suspend(|| report_fn(report)),
                 Err(error) => Err(error),
             };
 
             match result {
                 Ok(()) => {
+                    task.finish_ok();
                     repo.set_success();
                     good.insert(repo);
                 }
                 Err(error) => {
+                    task.finish_err();
                     tracing::error!("{error}");
 
                     for cause in error.chain().skip(1) {
@@ -87,8 +107,71 @@ async fn with_repos_async<'repo, T>(
         }
     }
 
+    progress.finish();
+
     cx.sets.save_temporary("good", good, &hint);
     cx.sets.save_temporary("bad", bad, &hint);
+    Ok(())
+}
+
+/// Run over repos sequentially with an async body (used when interactive stdio
+/// or single-repo streaming is needed).
+async fn with_repos_direct_async<'repo, T>(
+    cx: &mut Ctxt<'repo>,
+    what: impl fmt::Display,
+    hint: impl fmt::Display,
+    mut f: impl AsyncFnMut(&Ctxt<'repo>, &'repo Repo) -> Result<T>,
+) -> Result<()> {
+    let mut good = crate::repo_sets::RepoSet::default();
+    let mut bad = crate::repo_sets::RepoSet::default();
+
+    let mut it = cx.repos();
+
+    loop {
+        if cx.is_terminated() {
+            break;
+        }
+
+        let Some(repo) = it.next() else {
+            break;
+        };
+
+        let span = tracing::info_span!(
+            "repo",
+            sources = repo.sources().to_string(),
+            path = cx.display(repo.path()).to_string()
+        );
+
+        let result = {
+            tracing::trace!("Running `{what}`");
+            f(cx, repo).instrument(span.clone()).await
+        };
+
+        let _span = span.enter();
+
+        if let Err(error) = result {
+            tracing::error!("{error}");
+
+            for cause in error.chain().skip(1) {
+                tracing::error!("Caused by: {cause}");
+            }
+
+            repo.set_error();
+            bad.insert(repo);
+        } else {
+            repo.set_success();
+            good.insert(repo);
+        }
+    }
+
+    for repo in it {
+        repo.set_error();
+        bad.insert(repo);
+    }
+
+    cx.sets.save_temporary("good", good, &hint);
+    cx.sets.save_temporary("bad", bad, &hint);
+
     Ok(())
 }
 
@@ -181,6 +264,16 @@ impl<'repo> WithRepos<'repo> {
         f: impl FnMut(&Ctxt<'repo>, &'repo Repo) -> Result<()>,
     ) -> Result<()> {
         with_repos(&mut self.cx, what, hint, f)
+    }
+
+    #[inline]
+    pub(crate) async fn run_direct_async(
+        &mut self,
+        what: impl fmt::Display,
+        hint: impl fmt::Display,
+        f: impl AsyncFnMut(&Ctxt<'repo>, &'repo Repo) -> Result<()>,
+    ) -> Result<()> {
+        with_repos_direct_async(&mut self.cx, what, hint, f).await
     }
 
     #[inline]

@@ -1,0 +1,733 @@
+//! Serialized execution plans and outcome tracking.
+//!
+//! Each multi-repo execution (`kick run`, `kick sync`, `kick github-action`)
+//! is persisted as a gzipped musli archive under the user's state directory
+//! (`<state>/executions/<id>.gz`), mirroring how staged changes are stored.
+//!
+//! When any repo fails or the run is interrupted, its `Failed`/`Pending`
+//! status and captured output remain in the execution record so it can be
+//! inspected with `kick execution show [id]` and resumed with
+//! `kick execution --continue [id]`.
+
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::{DateTime, Local, Utc};
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use musli::storage::Encoding;
+use musli::{Decode, Encode};
+use rand::RngExt;
+use relative_path::{RelativePath, RelativePathBuf};
+
+use crate::tilde::Tilde;
+
+const ENCODING: Encoding = Encoding::new();
+
+/// Magic header for serialized execution files.
+const MAGIC: &[u8] = b"\0kick-exec\x01";
+
+/// Maximum number of stored executions retained by GC.
+pub(crate) const MAX_EXECUTIONS: usize = 20;
+
+/// Maximum age of stored executions and staged change files before GC removes
+/// them (14 days).
+pub(crate) const MAX_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+
+/// Status of an individual repository within an execution plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+pub(crate) enum ItemStatus {
+    Pending,
+    Succeeded,
+    Failed,
+}
+
+impl ItemStatus {
+    /// Returns `true` if this item still needs to be run when continuing.
+    #[inline]
+    pub(crate) fn needs_run(self) -> bool {
+        matches!(self, Self::Pending | Self::Failed)
+    }
+}
+
+/// Recorded execution state and outcome for a single repository.
+#[derive(Debug, Clone, Encode, Decode)]
+pub(crate) struct ExecutionItem {
+    /// Repo path relative to the execution root.
+    pub(crate) repo: RelativePathBuf,
+    /// Human-readable display label for the repo.
+    pub(crate) display: String,
+    /// Current status of the repo in this execution.
+    pub(crate) status: ItemStatus,
+    /// Captured stdout bytes (when buffered).
+    pub(crate) stdout: Vec<u8>,
+    /// Captured stderr bytes (when buffered).
+    pub(crate) stderr: Vec<u8>,
+    /// Error message if the repo failed.
+    pub(crate) error: Option<String>,
+    /// Wall-clock duration in milliseconds for the last attempt.
+    pub(crate) duration_ms: u64,
+}
+
+impl ExecutionItem {
+    pub(crate) fn pending(repo: RelativePathBuf, display: String) -> Self {
+        Self {
+            repo,
+            display,
+            status: ItemStatus::Pending,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            error: None,
+            duration_ms: 0,
+        }
+    }
+}
+
+/// Serializable snapshot of `BatchOptions`.
+#[derive(Debug, Clone, Default, Encode, Decode)]
+pub(crate) struct BatchSpec {
+    pub(crate) run_on: Vec<String>,
+    pub(crate) env: Vec<String>,
+    pub(crate) verbose: u8,
+    pub(crate) exposed: bool,
+    pub(crate) dry_run: bool,
+    pub(crate) interactive: bool,
+    pub(crate) fix: bool,
+    pub(crate) keep: bool,
+    pub(crate) shell: Option<String>,
+    pub(crate) matrix_ignore: Vec<String>,
+    pub(crate) matrix_filter: Vec<String>,
+}
+
+/// Serializable specification for `kick run`.
+#[derive(Debug, Clone, Encode, Decode)]
+pub(crate) struct RunSpec {
+    pub(crate) command: Option<String>,
+    pub(crate) args: Vec<String>,
+    pub(crate) batch: BatchSpec,
+    pub(crate) first_os: bool,
+    pub(crate) each_os: bool,
+    pub(crate) workflow: Option<String>,
+    pub(crate) job: Option<String>,
+    pub(crate) list_jobs: bool,
+    pub(crate) same_os: bool,
+    pub(crate) version_env: Option<String>,
+    pub(crate) version_msi: bool,
+    pub(crate) version: Option<String>,
+}
+
+/// Serializable specification for `kick sync`.
+#[derive(Debug, Clone, Encode, Decode)]
+pub(crate) struct SyncSpec {
+    pub(crate) init_git: bool,
+}
+
+/// Serializable specification for `kick github-action`.
+#[derive(Debug, Clone, Encode, Decode)]
+pub(crate) struct GithubActionSpec {
+    pub(crate) id: String,
+    pub(crate) input: Vec<String>,
+    pub(crate) batch: BatchSpec,
+}
+
+/// What command an execution plan represents so it can be continued later.
+#[derive(Debug, Clone, Encode, Decode)]
+pub(crate) enum ExecutionSpec {
+    Run(RunSpec),
+    Sync(SyncSpec),
+    GithubAction(GithubActionSpec),
+}
+
+/// A persisted execution plan and its outcomes.
+#[derive(Debug, Clone, Encode, Decode)]
+pub(crate) struct Execution {
+    /// Chronologically sortable unique identifier.
+    pub(crate) id: String,
+    /// Creation timestamp (UTC seconds since Unix epoch).
+    pub(crate) created_at: i64,
+    /// Last update timestamp (UTC seconds since Unix epoch).
+    pub(crate) updated_at: i64,
+    /// Short human-readable description (e.g. `Running \`true\``).
+    pub(crate) label: String,
+    /// Canonical root directory the execution was started against.
+    pub(crate) root: PathBuf,
+    /// Whether this execution targeted global repos.
+    pub(crate) global: bool,
+    /// Serializable command specification for `--continue`.
+    pub(crate) spec: ExecutionSpec,
+    /// Per-repository items and their recorded outcomes.
+    pub(crate) items: Vec<ExecutionItem>,
+}
+
+impl Execution {
+    /// Construct a new execution plan with all `items` initially `Pending`.
+    pub(crate) fn new(
+        label: impl Into<String>,
+        root: PathBuf,
+        global: bool,
+        spec: ExecutionSpec,
+        items: Vec<ExecutionItem>,
+    ) -> Self {
+        let now = Utc::now();
+        let id = generate_id(now);
+        let ts = now.timestamp();
+
+        Self {
+            id,
+            created_at: ts,
+            updated_at: ts,
+            label: label.into(),
+            root,
+            global,
+            spec,
+            items,
+        }
+    }
+
+    /// Record the outcome of a repository in this execution.
+    pub(crate) fn record_outcome(
+        &mut self,
+        repo: &RelativePath,
+        status: ItemStatus,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        error: Option<String>,
+        duration_ms: u64,
+    ) {
+        self.updated_at = Utc::now().timestamp();
+
+        if let Some(item) = self.items.iter_mut().find(|i| i.repo == repo) {
+            item.status = status;
+            item.stdout = stdout;
+            item.stderr = stderr;
+            item.error = error;
+            item.duration_ms = duration_ms;
+        }
+    }
+
+    /// Count `(succeeded, failed, pending)` items.
+    pub(crate) fn counts(&self) -> (usize, usize, usize) {
+        let mut succeeded = 0;
+        let mut failed = 0;
+        let mut pending = 0;
+
+        for item in &self.items {
+            match item.status {
+                ItemStatus::Succeeded => succeeded += 1,
+                ItemStatus::Failed => failed += 1,
+                ItemStatus::Pending => pending += 1,
+            }
+        }
+
+        (succeeded, failed, pending)
+    }
+
+    /// Returns `true` if any items failed or are still pending.
+    pub(crate) fn has_remaining(&self) -> bool {
+        self.items.iter().any(|i| i.status.needs_run())
+    }
+
+    /// Paths of repos that still need to run (`Failed` or `Pending`).
+    pub(crate) fn remaining_repos(&self) -> Vec<RelativePathBuf> {
+        self.items
+            .iter()
+            .filter(|i| i.status.needs_run())
+            .map(|i| i.repo.clone())
+            .collect()
+    }
+
+    /// Format the creation timestamp in local time.
+    pub(crate) fn created_local(&self) -> String {
+        DateTime::from_timestamp(self.created_at, 0)
+            .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string())
+            .unwrap_or_else(|| self.created_at.to_string())
+    }
+}
+
+fn generate_id(now: DateTime<Utc>) -> String {
+    let mut rng = rand::rng();
+    let suffix: u16 = rng.random();
+    format!("{}-{suffix:04x}", now.format("%Y%m%d-%H%M%S"))
+}
+
+/// Summary of a stored execution for listing.
+#[derive(Debug, Clone)]
+pub(crate) struct ExecutionSummary {
+    pub(crate) id: String,
+    pub(crate) created_at: i64,
+    pub(crate) label: String,
+    pub(crate) total: usize,
+    pub(crate) succeeded: usize,
+    pub(crate) failed: usize,
+    pub(crate) pending: usize,
+}
+
+impl ExecutionSummary {
+    pub(crate) fn created_local(&self) -> String {
+        DateTime::from_timestamp(self.created_at, 0)
+            .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string())
+            .unwrap_or_else(|| self.created_at.to_string())
+    }
+}
+
+/// Result of running garbage collection.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GcReport {
+    pub(crate) removed_executions: usize,
+    pub(crate) removed_changes: usize,
+}
+
+/// Directory-backed store for serialized execution plans.
+#[derive(Debug, Clone)]
+pub(crate) struct ExecutionStore {
+    dir: PathBuf,
+}
+
+impl ExecutionStore {
+    /// Locate the executions directory under `state_base` (or `fallback_dir`).
+    pub(crate) fn new(state_base: Option<&Path>, fallback_dir: &Path) -> Self {
+        let dir = match state_base {
+            Some(base) => base.join("executions"),
+            None => fallback_dir.join("executions"),
+        };
+
+        Self { dir }
+    }
+
+    /// Path to the serialized file for execution `id`.
+    pub(crate) fn path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.gz"))
+    }
+
+    /// Persist `execution` to disk.
+    pub(crate) fn save(&self, execution: &Execution) -> Result<PathBuf> {
+        fs::create_dir_all(&self.dir).with_context(|| anyhow!("{}", self.dir.tilde()))?;
+        let path = self.path(&execution.id);
+
+        let mut buf = Vec::from(MAGIC);
+        ENCODING.to_writer(&mut buf, execution)?;
+
+        let file = fs::File::create(&path).with_context(|| anyhow!("{}", path.tilde()))?;
+        let mut encoder = GzEncoder::new(file, Compression::default());
+        encoder
+            .write_all(&buf)
+            .with_context(|| anyhow!("{}", path.tilde()))?;
+        encoder
+            .finish()
+            .with_context(|| anyhow!("{}", path.tilde()))?;
+
+        Ok(path)
+    }
+
+    /// Load a specific execution by `id` (or prefix match if unambiguous).
+    pub(crate) fn load(&self, id: &str) -> Result<Execution> {
+        validate_id(id)?;
+
+        let exact = self.path(id);
+        if exact.is_file() {
+            return load_file(&exact);
+        }
+
+        // Allow unambiguous prefix matching for ergonomic CLI usage.
+        let ids = self.list_ids()?;
+        let matches: Vec<&String> = ids.iter().filter(|candidate| candidate.starts_with(id)).collect();
+
+        match matches.as_slice() {
+            [only] => load_file(&self.path(only)),
+            [] => bail!("Execution `{id}` not found"),
+            many => {
+                let list = many
+                    .iter()
+                    .take(5)
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bail!("Execution prefix `{id}` is ambiguous; matches: {list}")
+            }
+        }
+    }
+
+    /// Load the most recent execution, if any exists.
+    pub(crate) fn load_latest(&self) -> Result<Option<Execution>> {
+        let ids = self.list_ids()?;
+        let Some(latest) = ids.first() else {
+            return Ok(None);
+        };
+
+        Ok(Some(load_file(&self.path(latest))?))
+    }
+
+    /// Load either the given `id` or the latest execution when `id` is `None`.
+    pub(crate) fn load_or_latest(&self, id: Option<&str>) -> Result<Execution> {
+        match id {
+            Some(id) => self.load(id),
+            None => self
+                .load_latest()?
+                .context("No executions found (run a command like `kick run` first)"),
+        }
+    }
+
+    /// List all stored execution IDs, newest first.
+    pub(crate) fn list_ids(&self) -> Result<Vec<String>> {
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e).context(self.dir.tilde().to_string()),
+        };
+
+        let mut ids = Vec::new();
+
+        for entry in entries {
+            let entry = entry.with_context(|| anyhow!("{}", self.dir.tilde()))?;
+            let path = entry.path();
+
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
+
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+
+            if let Some(id) = name.strip_suffix(".gz") {
+                ids.push(id.to_owned());
+            }
+        }
+
+        // Chronological IDs sort newest-first in reverse lexicographical order.
+        ids.sort_by(|a, b| b.cmp(a));
+        Ok(ids)
+    }
+
+    /// List summaries of all stored executions, newest first.
+    pub(crate) fn list(&self) -> Result<Vec<ExecutionSummary>> {
+        let ids = self.list_ids()?;
+        let mut out = Vec::with_capacity(ids.len());
+
+        for id in ids {
+            let path = self.path(&id);
+            match load_file(&path) {
+                Ok(exec) => {
+                    let (succeeded, failed, pending) = exec.counts();
+                    out.push(ExecutionSummary {
+                        id: exec.id,
+                        created_at: exec.created_at,
+                        label: exec.label,
+                        total: exec.items.len(),
+                        succeeded,
+                        failed,
+                        pending,
+                    });
+                }
+                Err(error) => {
+                    tracing::debug!(path = %path.tilde(), ?error, "Skipping unreadable execution");
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Garbage collect old executions, retaining at most `max_keep` recent
+    /// executions and pruning any older than `max_age` (while always keeping
+    /// the most recent execution if it still has failed or pending items).
+    pub(crate) fn gc(&self, max_keep: usize, max_age: Duration) -> Result<usize> {
+        let ids = self.list_ids()?;
+        let now = SystemTime::now();
+        let mut removed = 0;
+
+        for (index, id) in ids.iter().enumerate() {
+            let path = self.path(id);
+
+            let too_many = index >= max_keep;
+            let too_old = is_older_than(&path, now, max_age);
+
+            if !too_many && !too_old {
+                continue;
+            }
+
+            // Never drop the most recent execution if it still has work remaining.
+            if index == 0
+                && let Ok(exec) = load_file(&path)
+                && exec.has_remaining()
+            {
+                continue;
+            }
+
+            if fs::remove_file(&path).is_ok() {
+                tracing::trace!(path = %path.tilde(), "Removed old execution");
+                removed += 1;
+            }
+        }
+
+        Ok(removed)
+    }
+}
+
+/// Garbage collect stale staged change files (`.gz`) under `state_base` older
+/// than `max_age`.
+pub(crate) fn gc_old_changes(state_base: Option<&Path>, max_age: Duration) -> Result<usize> {
+    let Some(base) = state_base else {
+        return Ok(0);
+    };
+
+    let now = SystemTime::now();
+    let mut removed = 0;
+
+    let global_changes = base.join("global-changes.gz");
+    if global_changes.is_file()
+        && is_older_than(&global_changes, now, max_age)
+        && fs::remove_file(&global_changes).is_ok()
+    {
+        tracing::trace!(path = %global_changes.tilde(), "Removed old global changes");
+        removed += 1;
+    }
+
+    let projects_dir = base.join("projects");
+    let entries = match fs::read_dir(&projects_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(removed),
+        Err(e) => return Err(e).context(projects_dir.tilde().to_string()),
+    };
+
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+
+        let path = entry.path();
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+
+        if path.extension().and_then(|e| e.to_str()) != Some("gz") {
+            continue;
+        }
+
+        if is_older_than(&path, now, max_age) && fs::remove_file(&path).is_ok() {
+            tracing::trace!(path = %path.tilde(), "Removed old staged changes");
+            removed += 1;
+        }
+    }
+
+    Ok(removed)
+}
+
+/// Run garbage collection for both old executions and old staged changes.
+pub(crate) fn gc_all(store: &ExecutionStore, state_base: Option<&Path>) -> Result<GcReport> {
+    let removed_executions = store.gc(MAX_EXECUTIONS, MAX_AGE)?;
+    let removed_changes = gc_old_changes(state_base, MAX_AGE)?;
+
+    Ok(GcReport {
+        removed_executions,
+        removed_changes,
+    })
+}
+
+fn is_older_than(path: &Path, now: SystemTime, max_age: Duration) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+
+    now.duration_since(modified).is_ok_and(|age| age > max_age)
+}
+
+fn validate_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains("..")
+        || id.contains('\0')
+    {
+        bail!("Invalid execution id `{id}`");
+    }
+
+    Ok(())
+}
+
+fn load_file(path: &Path) -> Result<Execution> {
+    let file = fs::File::open(path).with_context(|| anyhow!("{}", path.tilde()))?;
+    let mut decoder = GzDecoder::new(file);
+    let mut buf = Vec::new();
+    decoder
+        .read_to_end(&mut buf)
+        .with_context(|| anyhow!("{}", path.tilde()))?;
+
+    let Some(rest) = buf.strip_prefix(MAGIC) else {
+        bail!("{}: Invalid execution file header", path.tilde());
+    };
+
+    let execution = ENCODING
+        .from_slice_traced(rest)
+        .with_context(|| anyhow!("{}", path.tilde()))?;
+    Ok(execution)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime};
+
+    use relative_path::RelativePathBuf;
+
+    use super::{
+        BatchSpec, Execution, ExecutionItem, ExecutionSpec, ExecutionStore, ItemStatus, RunSpec,
+        gc_old_changes,
+    };
+
+    fn sample_spec() -> ExecutionSpec {
+        ExecutionSpec::Run(RunSpec {
+            command: Some(String::from("true")),
+            args: Vec::new(),
+            batch: BatchSpec::default(),
+            first_os: false,
+            each_os: false,
+            workflow: None,
+            job: None,
+            list_jobs: false,
+            same_os: false,
+            version_env: None,
+            version_msi: false,
+            version: None,
+        })
+    }
+
+    #[test]
+    fn save_load_record_and_continue_remaining() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ExecutionStore::new(Some(dir.path()), dir.path());
+
+        let mut exec = Execution::new(
+            "Running `true`",
+            PathBuf::from("/tmp/root"),
+            true,
+            sample_spec(),
+            vec![
+                ExecutionItem::pending(RelativePathBuf::from("repos/a"), String::from("repos/a")),
+                ExecutionItem::pending(RelativePathBuf::from("repos/b"), String::from("repos/b")),
+                ExecutionItem::pending(RelativePathBuf::from("repos/c"), String::from("repos/c")),
+            ],
+        );
+
+        exec.record_outcome(
+            RelativePathBuf::from("repos/a").as_relative_path(),
+            ItemStatus::Succeeded,
+            b"ok\n".to_vec(),
+            Vec::new(),
+            None,
+            12,
+        );
+        exec.record_outcome(
+            RelativePathBuf::from("repos/b").as_relative_path(),
+            ItemStatus::Failed,
+            Vec::new(),
+            b"boom\n".to_vec(),
+            Some(String::from("exit status: 1")),
+            34,
+        );
+
+        store.save(&exec).unwrap();
+
+        let loaded = store.load_latest().unwrap().unwrap();
+        assert_eq!(loaded.id, exec.id);
+        assert_eq!(loaded.counts(), (1, 1, 1));
+        assert!(loaded.has_remaining());
+        assert_eq!(
+            loaded.remaining_repos(),
+            vec![
+                RelativePathBuf::from("repos/b"),
+                RelativePathBuf::from("repos/c"),
+            ]
+        );
+
+        // Prefix lookup works.
+        let by_prefix = store.load(&exec.id[..8]).unwrap();
+        assert_eq!(by_prefix.id, exec.id);
+    }
+
+    #[test]
+    fn gc_prunes_excess_and_preserves_latest_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ExecutionStore::new(Some(dir.path()), dir.path());
+
+        for i in 0..5 {
+            let mut exec = Execution::new(
+                format!("Run {i}"),
+                PathBuf::from("/tmp/root"),
+                false,
+                sample_spec(),
+                vec![ExecutionItem::pending(
+                    RelativePathBuf::from("repos/a"),
+                    String::from("repos/a"),
+                )],
+            );
+            exec.id = format!("2026010{i}-000000-000{i}");
+            if i < 4 {
+                exec.record_outcome(
+                    RelativePathBuf::from("repos/a").as_relative_path(),
+                    ItemStatus::Succeeded,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    1,
+                );
+            }
+            store.save(&exec).unwrap();
+        }
+
+        // Keep at most 2: removes 3 oldest, retains newest 2.
+        let removed = store.gc(2, Duration::from_secs(3600)).unwrap();
+        assert_eq!(removed, 3);
+        assert_eq!(store.list_ids().unwrap().len(), 2);
+
+        // Even with max_keep = 0, the newest execution is preserved because it has a pending item.
+        let removed = store.gc(0, Duration::from_secs(3600)).unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(store.list_ids().unwrap(), vec!["20260104-000000-0004"]);
+    }
+
+    #[test]
+    fn gc_old_changes_removes_stale_gz_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        fs::create_dir_all(&projects).unwrap();
+
+        let old_file = projects.join("old.gz");
+        let fresh_file = projects.join("fresh.gz");
+        let other_file = projects.join("keep.txt");
+
+        fs::write(&old_file, b"old").unwrap();
+        fs::write(&fresh_file, b"fresh").unwrap();
+        fs::write(&other_file, b"txt").unwrap();
+
+        // Backdate old_file and other_file by 2 hours.
+        let old_time = SystemTime::now() - Duration::from_secs(7200);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&old_file)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&other_file)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        let removed = gc_old_changes(Some(dir.path()), Duration::from_secs(3600)).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!old_file.exists());
+        assert!(fresh_file.exists());
+        assert!(other_file.exists());
+    }
+}
