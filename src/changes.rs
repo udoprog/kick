@@ -357,10 +357,12 @@ pub(crate) fn report<W>(o: &mut W, cx: &Ctxt<'_>, warning: &Warning) -> Result<(
 where
     W: ?Sized + WriteColor,
 {
+    let id = warning.feature();
+
     match warning {
         Warning::MissingReadme { path } => {
             let path = cx.to_path(path);
-            writeln!(o, "{}: Missing README", path.tilde())?;
+            writeln!(o, "{}: Missing README [{id}]", path.tilde())?;
         }
         Warning::WrongWorkflowName {
             path,
@@ -370,7 +372,7 @@ where
             let path = cx.to_path(path);
             writeln!(
                 o,
-                "{}: Wrong workflow name: {actual} (actual) != {expected} (expected)",
+                "{}: Wrong workflow name: {actual} (actual) != {expected} (expected) [{id}]",
                 path.tilde()
             )?;
         }
@@ -384,7 +386,7 @@ where
             let path = cx.to_path(path);
             writeln!(
                 o,
-                "{}:{line}:{column}: doc comment has toplevel headings",
+                "{}:{line}:{column}: doc comment has toplevel headings [{id}]",
                 path.tilde()
             )?;
             writeln!(o, "{string}")?;
@@ -399,20 +401,20 @@ where
             let path = cx.to_path(path);
             writeln!(
                 o,
-                "{}:{line}:{column}: missing preceeding <br>",
+                "{}:{line}:{column}: missing preceeding <br> [{id}]",
                 path.tilde()
             )?;
             writeln!(o, "{string}")?;
         }
         Warning::MissingFeature { path, feature } => {
             let path = cx.to_path(path);
-            writeln!(o, "{}: missing features `{feature}`", path.tilde())?;
+            writeln!(o, "{}: missing features `{feature}` [{id}]", path.tilde())?;
         }
         Warning::NoFeatures { path } => {
             let path = cx.to_path(path);
             writeln!(
                 o,
-                "{}: trying featured build (--all-features, --no-default-features), but no features present",
+                "{}: trying featured build (--all-features, --no-default-features), but no features present [{id}]",
                 path.tilde()
             )?;
             writeln!(
@@ -422,7 +424,11 @@ where
         }
         Warning::MissingEmptyFeatures { path, command } => {
             let path = cx.to_path(path);
-            writeln!(o, "{}: missing empty features `--lib` build", path.tilde())?;
+            writeln!(
+                o,
+                "{}: missing empty features `--lib` build [{id}]",
+                path.tilde()
+            )?;
             writeln!(
                 o,
                 "  suggest: add `cargo {command} --lib --no-default-features`"
@@ -430,7 +436,11 @@ where
         }
         Warning::MissingAllFeatures { path, command } => {
             let path = cx.to_path(path);
-            writeln!(o, "{}: missing all features `--lib` build", path.tilde())?;
+            writeln!(
+                o,
+                "{}: missing all features `--lib` build [{id}]",
+                path.tilde()
+            )?;
             writeln!(o, "  suggest: add `cargo {command} --lib --all-features`")?;
         }
         Warning::UncoveredFeatures {
@@ -448,7 +458,7 @@ where
             if let [feature] = features.as_slice() {
                 writeln!(
                     o,
-                    "{}: feature not covered by `--lib` builds: {list}",
+                    "{}: feature not covered by `--lib` builds: {list} [{id}]",
                     path.tilde()
                 )?;
                 writeln!(
@@ -458,7 +468,7 @@ where
             } else {
                 writeln!(
                     o,
-                    "{}: features not covered by `--lib` builds: {list}",
+                    "{}: features not covered by `--lib` builds: {list} [{id}]",
                     path.tilde()
                 )?;
                 let matrix = features.join(", ");
@@ -477,7 +487,7 @@ where
             if *is_test {
                 writeln!(
                     o,
-                    "{}: tests run with feature combinations: `{command}`",
+                    "{}: tests run with feature combinations: `{command}` [{id}]",
                     path.tilde()
                 )?;
                 writeln!(
@@ -487,7 +497,7 @@ where
             } else {
                 writeln!(
                     o,
-                    "{}: non-`--lib` build run with feature combinations: `{command}`",
+                    "{}: non-`--lib` build run with feature combinations: `{command}` [{id}]",
                     path.tilde()
                 )?;
                 writeln!(
@@ -505,13 +515,13 @@ where
             if *is_test {
                 writeln!(
                     o,
-                    "{}: tests run without `--all-features`: `{command}`",
+                    "{}: tests run without `--all-features`: `{command}` [{id}]",
                     path.tilde()
                 )?;
             } else {
                 writeln!(
                     o,
-                    "{}: non-`--lib` build run without `--all-features`: `{command}`",
+                    "{}: non-`--lib` build run without `--all-features`: `{command}` [{id}]",
                     path.tilde()
                 )?;
             }
@@ -527,7 +537,7 @@ where
             let path = cx.to_path(path);
             writeln!(
                 o,
-                "{}: {key}: action missing key, expected {expected}",
+                "{}: {key}: action missing key, expected {expected} [{id}]",
                 path.tilde()
             )?;
 
@@ -544,7 +554,11 @@ where
         }
         Warning::ActionExpectedEmptyMapping { path, key } => {
             let path = cx.to_path(path);
-            writeln!(o, "{}: {key}: action expected empty mapping", path.tilde())?;
+            writeln!(
+                o,
+                "{}: {key}: action expected empty mapping [{id}]",
+                path.tilde()
+            )?;
         }
     }
 
@@ -1350,6 +1364,29 @@ pub(crate) enum Warning {
         path: RelativePathBuf,
         key: Box<str>,
     },
+}
+
+impl Warning {
+    pub(crate) fn feature(&self) -> &'static str {
+        use crate::features;
+
+        match self {
+            Warning::MissingReadme { .. }
+            | Warning::ToplevelHeadings { .. }
+            | Warning::MissingPreceedingBr { .. } => features::README,
+            Warning::WrongWorkflowName { .. }
+            | Warning::ActionMissingKey { .. }
+            | Warning::ActionExpectedEmptyMapping { .. } => features::CI,
+            Warning::MissingFeature { .. } | Warning::NoFeatures { .. } => {
+                features::CI_FEATURE_EXISTS
+            }
+            Warning::MissingEmptyFeatures { .. }
+            | Warning::MissingAllFeatures { .. }
+            | Warning::UncoveredFeatures { .. } => features::CI_FEATURE_COMBOS,
+            Warning::NonLibFeatureCombo { .. } => features::CI_NON_LIB_FEATURE_COMBOS,
+            Warning::NonLibMissingAllFeatures { .. } => features::CI_NON_LIB_ALL_FEATURES,
+        }
+    }
 }
 
 #[derive(Clone, Encode, Decode)]
