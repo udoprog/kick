@@ -465,6 +465,55 @@ where
                 )?;
             }
         }
+        Warning::NonLibFeatureCombo {
+            path,
+            command,
+            is_test,
+        } => {
+            let path = cx.to_path(path);
+            if *is_test {
+                writeln!(
+                    o,
+                    "{}: tests run with feature combinations: `{command}`",
+                    path.tilde()
+                )?;
+                writeln!(
+                    o,
+                    "  suggest: use `--all-features` for tests, and test feature combinations with `cargo check --lib`"
+                )?;
+            } else {
+                writeln!(
+                    o,
+                    "{}: non-`--lib` build run with feature combinations: `{command}`",
+                    path.tilde()
+                )?;
+                writeln!(
+                    o,
+                    "  suggest: use `--all-features` for non-`--lib` builds, or add `--lib` if testing feature combinations"
+                )?;
+            }
+        }
+        Warning::NonLibMissingAllFeatures {
+            path,
+            command,
+            is_test,
+        } => {
+            let path = cx.to_path(path);
+            if *is_test {
+                writeln!(
+                    o,
+                    "{}: tests run without `--all-features`: `{command}`",
+                    path.tilde()
+                )?;
+            } else {
+                writeln!(
+                    o,
+                    "{}: non-`--lib` build run without `--all-features`: `{command}`",
+                    path.tilde()
+                )?;
+            }
+            writeln!(o, "  suggest: add `--all-features`")?;
+        }
         Warning::ActionMissingKey {
             path,
             key,
@@ -1276,6 +1325,16 @@ pub(crate) enum Warning {
         path: RelativePathBuf,
         features: Vec<String>,
         command: &'static str,
+    },
+    NonLibFeatureCombo {
+        path: RelativePathBuf,
+        command: String,
+        is_test: bool,
+    },
+    NonLibMissingAllFeatures {
+        path: RelativePathBuf,
+        command: String,
+        is_test: bool,
     },
     ActionMissingKey {
         path: RelativePathBuf,

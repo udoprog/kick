@@ -45,12 +45,15 @@ enum CargoKind {
     Build,
     Check,
     Test,
+    Clippy,
     None,
 }
 
 struct Cargo {
     kind: CargoKind,
     lib: bool,
+    release: bool,
+    raw: String,
     features: CargoFeatures,
     missing_features: Vec<String>,
     features_list: Vec<String>,
@@ -65,8 +68,24 @@ impl Cargo {
         self.is_build_or_check() && self.lib
     }
 
+    fn is_non_lib_target(&self) -> bool {
+        match self.kind {
+            CargoKind::Test => true,
+            CargoKind::Build | CargoKind::Check | CargoKind::Clippy => !self.lib,
+            CargoKind::None => false,
+        }
+    }
+
+    fn is_test(&self) -> bool {
+        self.kind == CargoKind::Test
+    }
+
     fn has_feature_flags(&self) -> bool {
         !matches!(self.features, CargoFeatures::Default) || !self.features_list.is_empty()
+    }
+
+    fn has_feature_combo_flags(&self) -> bool {
+        matches!(self.features, CargoFeatures::NoDefaultFeatures) || !self.features_list.is_empty()
     }
 }
 
@@ -484,7 +503,7 @@ fn collect_job_cargos(
             if let Some(run) = &step.run {
                 for command in split_commands(run) {
                     let args = evaluate_args(Eval::new(&step.tree), &command);
-                    let identity = identify_command(&args, features);
+                    let identity = identify_command(&command, &args, features);
 
                     if let RunIdentity::Cargo(cargo) = identity {
                         for feature in &cargo.missing_features {
@@ -513,10 +532,14 @@ struct FeatureComboReport {
     missing_all: bool,
     uncovered: Vec<String>,
     command: &'static str,
+    non_lib_feature_combos: Vec<(String, bool)>,
+    non_lib_missing_all_features: Vec<(String, bool)>,
 }
 
 /// Inspect all cargo commands across all jobs of a workflow for feature
-/// combination coverage on `--lib` builds.
+/// combination coverage on `--lib` builds, and check that tests and other
+/// non-`--lib` target builds use `--all-features` rather than feature
+/// combinations.
 fn check_feature_combos(features: &HashSet<String>, cargos: &[Cargo]) -> FeatureComboReport {
     let lib_builds: Vec<&Cargo> = cargos.iter().filter(|c| c.is_lib_build()).collect();
     let featured_non_lib: Vec<&Cargo> = cargos
@@ -524,8 +547,45 @@ fn check_feature_combos(features: &HashSet<String>, cargos: &[Cargo]) -> Feature
         .filter(|c| c.is_build_or_check() && !c.lib && c.has_feature_flags())
         .collect();
 
+    let mut report = FeatureComboReport::default();
+
+    if features.is_empty() {
+        if !lib_builds.is_empty() || !featured_non_lib.is_empty() {
+            report.no_features = lib_builds
+                .iter()
+                .chain(featured_non_lib.iter())
+                .any(|c| c.has_feature_flags());
+        }
+        return report;
+    }
+
+    // Warn when tests or other non-`--lib` target builds use feature
+    // combinations or omit `--all-features`.
+    let mut seen_combo = HashSet::new();
+    let mut seen_missing_all = HashSet::new();
+
+    for cargo in cargos {
+        if !cargo.is_non_lib_target() {
+            continue;
+        }
+
+        if cargo.has_feature_combo_flags() {
+            let key = (cargo.raw.clone(), cargo.is_test());
+            if seen_combo.insert(key.clone()) {
+                report.non_lib_feature_combos.push(key);
+            }
+        } else if matches!(cargo.features, CargoFeatures::Default)
+            && !(cargo.kind == CargoKind::Build && cargo.release)
+        {
+            let key = (cargo.raw.clone(), cargo.is_test());
+            if seen_missing_all.insert(key.clone()) {
+                report.non_lib_missing_all_features.push(key);
+            }
+        }
+    }
+
     if lib_builds.is_empty() && featured_non_lib.is_empty() {
-        return FeatureComboReport::default();
+        return report;
     }
 
     let style_source = if !lib_builds.is_empty() {
@@ -534,26 +594,13 @@ fn check_feature_combos(features: &HashSet<String>, cargos: &[Cargo]) -> Feature
         &featured_non_lib
     };
 
-    let command = if style_source.iter().any(|c| c.kind == CargoKind::Build)
+    report.command = if style_source.iter().any(|c| c.kind == CargoKind::Build)
         && !style_source.iter().any(|c| c.kind == CargoKind::Check)
     {
         "build"
     } else {
         "check"
     };
-
-    let mut report = FeatureComboReport {
-        command,
-        ..FeatureComboReport::default()
-    };
-
-    if features.is_empty() {
-        report.no_features = lib_builds
-            .iter()
-            .chain(featured_non_lib.iter())
-            .any(|c| c.has_feature_flags());
-        return report;
-    }
 
     let empty_features = lib_builds.iter().any(|c| {
         matches!(c.features, CargoFeatures::NoDefaultFeatures) && c.features_list.is_empty()
@@ -618,6 +665,22 @@ fn verify_feature_combos(
             path: w.path.clone(),
             features: report.uncovered,
             command: report.command,
+        });
+    }
+
+    for (command, is_test) in report.non_lib_feature_combos {
+        cx.warning(Warning::NonLibFeatureCombo {
+            path: w.path.clone(),
+            command,
+            is_test,
+        });
+    }
+
+    for (command, is_test) in report.non_lib_missing_all_features {
+        cx.warning(Warning::NonLibMissingAllFeatures {
+            path: w.path.clone(),
+            command,
+            is_test,
         });
     }
 }
@@ -777,7 +840,11 @@ fn evaluate_args(eval: &Eval, command: &str) -> Vec<Option<String>> {
     out
 }
 
-fn identify_command(args: &[Option<String>], features: &HashSet<String>) -> RunIdentity {
+fn identify_command(
+    raw: &str,
+    args: &[Option<String>],
+    features: &HashSet<String>,
+) -> RunIdentity {
     let mut it = args.iter().map(Option::as_deref).peekable();
 
     if matches!(it.next(), Some(Some("cargo"))) {
@@ -794,14 +861,18 @@ fn identify_command(args: &[Option<String>], features: &HashSet<String>) -> RunI
             Some(Some("build")) => CargoKind::Build,
             Some(Some("check")) => CargoKind::Check,
             Some(Some("test")) => CargoKind::Test,
+            Some(Some("clippy")) => CargoKind::Clippy,
             _ => CargoKind::None,
         };
 
-        let (lib, cargo_features, missing_features, features_list) = process_features(it, features);
+        let (lib, release, cargo_features, missing_features, features_list) =
+            process_features(it, features);
 
         return RunIdentity::Cargo(Cargo {
             kind,
             lib,
+            release,
+            raw: raw.to_owned(),
             features: cargo_features,
             missing_features,
             features_list,
@@ -814,9 +885,10 @@ fn identify_command(args: &[Option<String>], features: &HashSet<String>) -> RunI
 fn process_features<'a>(
     mut it: impl Iterator<Item = Option<&'a str>>,
     features: &HashSet<String>,
-) -> (bool, CargoFeatures, Vec<String>, Vec<String>) {
+) -> (bool, bool, CargoFeatures, Vec<String>, Vec<String>) {
     let mut has_lib = false;
     let mut has_other_targets = false;
+    let mut release = false;
     let mut cargo_features = CargoFeatures::Default;
     let mut missing_features = Vec::new();
     let mut features_list = Vec::new();
@@ -849,6 +921,9 @@ fn process_features<'a>(
         match arg {
             "--lib" => {
                 has_lib = true;
+            }
+            "--release" | "-r" => {
+                release = true;
             }
             "--all-targets" | "--bins" | "--examples" | "--tests" | "--benches" => {
                 has_other_targets = true;
@@ -887,6 +962,7 @@ fn process_features<'a>(
 
     (
         has_lib && !has_other_targets,
+        release,
         cargo_features,
         missing_features,
         features_list,
@@ -909,7 +985,7 @@ mod tests {
         for run in commands {
             for cmd in split_commands(run) {
                 let args = evaluate_args(Eval::empty(), &cmd);
-                if let RunIdentity::Cargo(cargo) = identify_command(&args, features) {
+                if let RunIdentity::Cargo(cargo) = identify_command(&cmd, &args, features) {
                     out.push(cargo);
                 }
             }
@@ -925,7 +1001,7 @@ mod tests {
     }
 
     fn missing(eval: &Eval, command: &str) -> Vec<String> {
-        match identify_command(&evaluate_args(eval, command), &features()) {
+        match identify_command(command, &evaluate_args(eval, command), &features()) {
             RunIdentity::Cargo(cargo) => cargo.missing_features,
             RunIdentity::None => panic!("not a cargo command: {command}"),
         }
@@ -987,11 +1063,12 @@ mod tests {
         let feats = features();
 
         // Across multiple jobs: empty, all, and each feature covered via `--lib`,
-        // alongside non-lib `cargo test` and `cargo build --workspace`.
+        // alongside non-lib `cargo test --all-features` and `cargo build --workspace --all-features`.
         let cargos = parse_cargos(
             &[
-                "cargo build --workspace",
-                "cargo test --workspace --all-targets",
+                "cargo build --workspace --all-features",
+                "cargo test --workspace --all-targets --all-features",
+                "cargo clippy --workspace --all-features --all-targets -- -D warnings",
                 "cargo check --lib --no-default-features\ncargo check --lib --all-features",
                 "cargo check --lib --no-default-features --features std && cargo check --lib --no-default-features --features yaml",
                 "cargo check --lib --no-default-features --features=serde",
@@ -1006,10 +1083,13 @@ mod tests {
                 missing_all: false,
                 uncovered: Vec::new(),
                 command: "check",
+                non_lib_feature_combos: Vec::new(),
+                non_lib_missing_all_features: Vec::new(),
             }
         );
 
-        // Non-`--lib` builds and `cargo test` do not count toward feature coverage.
+        // Non-`--lib` builds and `cargo test` do not count toward feature coverage,
+        // and running them with feature combinations warns.
         let cargos = parse_cargos(
             &[
                 "cargo build --no-default-features",
@@ -1027,7 +1107,64 @@ mod tests {
                 missing_all: true,
                 uncovered: vec!["serde".into(), "std".into(), "yaml".into()],
                 command: "build",
+                non_lib_feature_combos: vec![
+                    ("cargo build --no-default-features".into(), false),
+                    ("cargo test --lib --no-default-features".into(), true),
+                ],
+                non_lib_missing_all_features: Vec::new(),
             }
+        );
+    }
+
+    #[test]
+    fn warns_on_tests_and_non_lib_builds_without_all_features_or_with_combos() {
+        let feats = features();
+
+        // Tests and non-lib builds without `--all-features`, or with feature combinations.
+        let cargos = parse_cargos(
+            &[
+                "cargo test --workspace --all-targets",
+                "cargo test --no-default-features --features std",
+                "cargo build --workspace",
+                "cargo clippy --workspace --all-targets",
+                "cargo build --all-targets --features yaml",
+                "cargo build --release",
+            ],
+            &feats,
+        );
+
+        let report = check_feature_combos(&feats, &cargos);
+        assert_eq!(
+            report.non_lib_feature_combos,
+            vec![
+                (
+                    "cargo test --no-default-features --features std".into(),
+                    true
+                ),
+                ("cargo build --all-targets --features yaml".into(), false),
+            ]
+        );
+        assert_eq!(
+            report.non_lib_missing_all_features,
+            vec![
+                ("cargo test --workspace --all-targets".into(), true),
+                ("cargo build --workspace".into(), false),
+                ("cargo clippy --workspace --all-targets".into(), false),
+            ]
+        );
+
+        // When the crate has no features, non-lib builds without `--all-features` do not warn.
+        let no_feats = HashSet::new();
+        let cargos = parse_cargos(
+            &[
+                "cargo test --workspace --all-targets",
+                "cargo build --workspace",
+            ],
+            &no_feats,
+        );
+        assert_eq!(
+            check_feature_combos(&no_feats, &cargos),
+            FeatureComboReport::default()
         );
     }
 
@@ -1050,6 +1187,8 @@ mod tests {
                 missing_all: false,
                 uncovered: vec!["serde".into(), "yaml".into()],
                 command: "check",
+                non_lib_feature_combos: Vec::new(),
+                non_lib_missing_all_features: Vec::new(),
             }
         );
 
@@ -1070,6 +1209,8 @@ mod tests {
                 missing_all: false,
                 uncovered: Vec::new(),
                 command: "build",
+                non_lib_feature_combos: Vec::new(),
+                non_lib_missing_all_features: Vec::new(),
             }
         );
 
@@ -1093,8 +1234,9 @@ mod tests {
         ] {
             let mut tree = Tree::new();
             tree.insert(["matrix", "args"], flags);
-            let args = evaluate_args(Eval::new(&tree), "cargo check --lib ${{ matrix.args }}");
-            if let RunIdentity::Cargo(cargo) = identify_command(&args, &feats) {
+            let cmd = "cargo check --lib ${{ matrix.args }}";
+            let args = evaluate_args(Eval::new(&tree), cmd);
+            if let RunIdentity::Cargo(cargo) = identify_command(cmd, &args, &feats) {
                 cargos.push(cargo);
             }
         }
@@ -1107,6 +1249,8 @@ mod tests {
                 missing_all: false,
                 uncovered: Vec::new(),
                 command: "check",
+                non_lib_feature_combos: Vec::new(),
+                non_lib_missing_all_features: Vec::new(),
             }
         );
     }
