@@ -826,13 +826,12 @@ fn report_warnings_groups_by_feature_with_deduplicated_note() {
     let text = String::from_utf8(out.into_inner()).unwrap();
 
     assert_eq!(
-        text.matches("checked by feature `ci-feature-combos`")
-            .count(),
+        text.matches("note: feature `ci-feature-combos`").count(),
         1,
         "{text}"
     );
     assert_eq!(
-        text.matches("checked by feature `ci-non-lib-all-features`")
+        text.matches("note: feature `ci-non-lib-all-features`")
             .count(),
         1,
         "{text}"
@@ -843,11 +842,11 @@ fn report_warnings_groups_by_feature_with_deduplicated_note() {
         "{text}"
     );
     assert!(
-        text.contains("  help: add `cargo check --lib --no-default-features`"),
+        text.contains("  = help: add `cargo check --lib --no-default-features`"),
         "{text}"
     );
     assert!(
-        text.contains("  note: checked by feature `ci-feature-combos` (run `kick features show ci-feature-combos` to configure or disable)"),
+        text.contains("note: feature `ci-feature-combos` — run `kick features show ci-feature-combos` to configure or disable"),
         "{text}"
     );
 }

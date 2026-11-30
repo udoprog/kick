@@ -384,9 +384,6 @@ where
     let mut note_label = ColorSpec::new();
     note_label.set_fg(Some(Color::Cyan)).set_bold(true);
 
-    let mut bold = ColorSpec::new();
-    bold.set_bold(true);
-
     let mut dim = ColorSpec::new();
     dim.set_dimmed(true);
 
@@ -400,16 +397,16 @@ where
         }
 
         o.set_color(&note_label)?;
-        write!(o, "  note")?;
+        write!(o, "note")?;
         o.reset()?;
-        write!(o, ": checked by feature ")?;
-        o.set_color(&bold)?;
+        write!(o, ": feature ")?;
+        o.set_color(&note_label)?;
         write!(o, "`{feature_id}`")?;
         o.reset()?;
         o.set_color(&dim)?;
         writeln!(
             o,
-            " (run `kick features show {feature_id}` to configure or disable)"
+            " — run `kick features show {feature_id}` to configure or disable"
         )?;
         o.reset()?;
     }
@@ -448,15 +445,37 @@ where
     Ok(())
 }
 
+fn write_snippet<W>(o: &mut W, text: &str) -> Result<()>
+where
+    W: ?Sized + WriteColor,
+{
+    let mut gutter = ColorSpec::new();
+    gutter.set_fg(Some(Color::Cyan));
+
+    for line in text.lines() {
+        o.set_color(&gutter)?;
+        write!(o, "   | ")?;
+        o.reset()?;
+        writeln!(o, "{line}")?;
+    }
+
+    Ok(())
+}
+
 fn write_help<W>(o: &mut W, help: std::fmt::Arguments<'_>) -> Result<()>
 where
     W: ?Sized + WriteColor,
 {
+    let mut eq = ColorSpec::new();
+    eq.set_fg(Some(Color::Cyan));
+
     let mut help_label = ColorSpec::new();
     help_label.set_fg(Some(Color::Green)).set_bold(true);
 
+    o.set_color(&eq)?;
+    write!(o, "  = ")?;
     o.set_color(&help_label)?;
-    write!(o, "  help")?;
+    write!(o, "help")?;
     o.reset()?;
     writeln!(o, ": {help}")?;
     Ok(())
@@ -472,7 +491,7 @@ where
             let path = cx.to_path(path);
             write_warning_head(
                 o,
-                format_args!("Missing README"),
+                format_args!("missing README"),
                 format_args!("{}", path.tilde()),
             )?;
         }
@@ -484,7 +503,7 @@ where
             let path = cx.to_path(path);
             write_warning_head(
                 o,
-                format_args!("Wrong workflow name: {actual} (actual) != {expected} (expected)"),
+                format_args!("wrong workflow name: `{actual}` (expected `{expected}`)"),
                 format_args!("{}", path.tilde()),
             )?;
         }
@@ -501,7 +520,7 @@ where
                 format_args!("doc comment has toplevel headings"),
                 format_args!("{}:{line}:{column}", path.tilde()),
             )?;
-            writeln!(o, "{string}")?;
+            write_snippet(o, string)?;
         }
         Warning::MissingPreceedingBr {
             path,
@@ -513,10 +532,10 @@ where
             let path = cx.to_path(path);
             write_warning_head(
                 o,
-                format_args!("missing preceeding <br>"),
+                format_args!("missing preceding `<br>`"),
                 format_args!("{}:{line}:{column}", path.tilde()),
             )?;
-            writeln!(o, "{string}")?;
+            write_snippet(o, string)?;
         }
         Warning::MissingFeature { path, feature } => {
             let path = cx.to_path(path);
@@ -530,9 +549,7 @@ where
             let path = cx.to_path(path);
             write_warning_head(
                 o,
-                format_args!(
-                    "trying featured build (--all-features, --no-default-features), but no features present"
-                ),
+                format_args!("featured build used, but crate defines no features"),
                 format_args!("{}", path.tilde()),
             )?;
             write_help(
@@ -674,12 +691,11 @@ where
 
             match actual {
                 Some(value) => {
-                    writeln!(o, "  actual:")?;
-                    let value = doc.value(*value);
-                    write!(o, "{value}")?;
+                    let value = doc.value(*value).to_string();
+                    write_snippet(o, &format!("actual:\n{value}"))?;
                 }
                 None => {
-                    writeln!(o, "  actual: *missing value*")?;
+                    write_snippet(o, "actual: *missing value*")?;
                 }
             }
         }

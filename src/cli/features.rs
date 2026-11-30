@@ -1,7 +1,10 @@
+use std::io::Write;
+
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
+use termcolor::{Color, ColorSpec, StandardStream, WriteColor};
 
-use crate::features;
+use crate::{features, tui};
 
 #[derive(Debug, Parser)]
 pub(crate) struct Opts {
@@ -22,13 +25,40 @@ enum Action {
 }
 
 pub(crate) fn entry(opts: &Opts) -> Result<()> {
+    let mut o = StandardStream::stdout(tui::color_choice());
+
+    let mut bold = ColorSpec::new();
+    bold.set_bold(true);
+
+    let mut heading = ColorSpec::new();
+    heading.set_fg(Some(Color::Cyan)).set_bold(true);
+
+    let mut green = ColorSpec::new();
+    green.set_fg(Some(Color::Green));
+
+    let mut dim = ColorSpec::new();
+    dim.set_dimmed(true);
+
     match &opts.action {
         Action::Ls => {
             let width = features::ALL.iter().map(|f| f.id.len()).max().unwrap_or(0);
 
             for feature in features::ALL {
-                let state = if feature.default_enabled { "on" } else { "off" };
-                println!("{:<width$}  [{state:<3}]  {}", feature.id, feature.summary);
+                o.set_color(&bold)?;
+                write!(o, "{:<width$}", feature.id)?;
+                o.reset()?;
+
+                write!(o, "  ")?;
+                if feature.default_enabled {
+                    o.set_color(&green)?;
+                    write!(o, "[on ]")?;
+                } else {
+                    o.set_color(&dim)?;
+                    write!(o, "[off]")?;
+                }
+                o.reset()?;
+
+                writeln!(o, "  {}", feature.summary)?;
             }
         }
         Action::Show { id } => {
@@ -36,42 +66,61 @@ pub(crate) fn entry(opts: &Opts) -> Result<()> {
                 bail!("Unknown feature `{id}`, run `kick features ls` to list available features");
             };
 
-            let state = if feature.default_enabled {
-                "enabled by default"
-            } else {
-                "disabled by default"
-            };
+            o.set_color(&bold)?;
+            write!(o, "{}", feature.id)?;
+            o.reset()?;
 
-            println!("{} ({state})", feature.id);
-            println!();
-            println!("{}", feature.summary);
-            println!();
-            println!("{}", feature.docs);
-            println!();
-            println!("Configuration:");
-            println!("  Enable:  features = [\"+{}\"]", feature.id);
-            println!("  Disable: features = [\"-{}\"]", feature.id);
+            write!(o, " ")?;
+            if feature.default_enabled {
+                o.set_color(&green)?;
+                writeln!(o, "(enabled by default)")?;
+            } else {
+                o.set_color(&dim)?;
+                writeln!(o, "(disabled by default)")?;
+            }
+            o.reset()?;
+
+            writeln!(o)?;
+            writeln!(o, "{}", feature.summary)?;
+            writeln!(o)?;
+            writeln!(o, "{}", feature.docs)?;
+            writeln!(o)?;
+
+            o.set_color(&heading)?;
+            writeln!(o, "Configuration:")?;
+            o.reset()?;
+            writeln!(o, "  Enable:  features = [\"+{}\"]", feature.id)?;
+            writeln!(o, "  Disable: features = [\"-{}\"]", feature.id)?;
 
             if !feature.vars.is_empty() {
-                println!();
-                println!("Variables ([feature.{}]):", feature.id);
+                writeln!(o)?;
+                o.set_color(&heading)?;
+                writeln!(o, "Variables ([feature.{}]):", feature.id)?;
+                o.reset()?;
 
                 for var in feature.vars {
+                    write!(o, "  ")?;
+                    o.set_color(&bold)?;
+                    write!(o, "{}", var.name)?;
+                    o.reset()?;
+
+                    o.set_color(&dim)?;
                     if var.values.is_empty() {
-                        println!("  {} (default: `{}`)", var.name, var.default);
+                        writeln!(o, " (default: `{}`)", var.default)?;
                     } else {
-                        println!(
-                            "  {} (default: `{}`, values: {})",
-                            var.name,
+                        writeln!(
+                            o,
+                            " (default: `{}`, values: {})",
                             var.default,
                             var.values
                                 .iter()
                                 .map(|v| format!("`{v}`"))
                                 .collect::<Vec<_>>()
                                 .join(", ")
-                        );
+                        )?;
                     }
-                    println!("    {}", var.description);
+                    o.reset()?;
+                    writeln!(o, "    {}", var.description)?;
                 }
             }
         }
