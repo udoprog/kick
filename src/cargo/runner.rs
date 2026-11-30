@@ -603,13 +603,47 @@ fn strip_ansi(input: &str) -> String {
 
     while let Some(c) = chars.next() {
         if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for next in chars.by_ref() {
-                    if ('@'..='~').contains(&next) {
-                        break;
+            match chars.peek().copied() {
+                // CSI: ESC [ ... final byte in 0x40..=0x7E.
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
                     }
                 }
+                // OSC (e.g. OSC 8 hyperlinks): ESC ] ... (BEL | ST).
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' || next == '\u{9c}' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // DCS / SOS / PM / APC string sequences: ESC (P|X|^|_) ... ST.
+                Some('P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\u{9c}' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // 2-byte escape sequence.
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
             }
         } else if c != '\r' {
             out.push(c);
@@ -819,6 +853,16 @@ mod tests {
         let err = "\x1b[1;31merror\x1b[0m: could not compile `kick`";
         let plain = strip_ansi(err);
         assert_eq!(parse_cargo_status(plain.trim()), None);
+
+        let osc8_st = "\x1b[1;32m    Finished\x1b[0m \x1b]8;;https://doc.rust-lang.org/cargo/reference/profiles.html#default-profiles\x1b\\`release` profile [optimized]\x1b]8;;\x1b\\ target(s) in 15.35s";
+        let plain = strip_ansi(osc8_st);
+        assert_eq!(
+            parse_cargo_status(plain.trim()).as_deref(),
+            Some("finished `release` profile [optimized] target(s) in 15.35s")
+        );
+
+        let osc8_bel = "link: \x1b]8;;https://example.com\x07click\x1b]8;;\x07!";
+        assert_eq!(strip_ansi(osc8_bel), "link: click!");
     }
 
     #[test]
