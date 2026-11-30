@@ -706,6 +706,8 @@ pub(crate) struct WorkflowRun {
     pub(crate) updated_at: DateTime<Utc>,
     #[serde(default)]
     pub(crate) jobs_url: Option<Url>,
+    #[serde(default)]
+    pub(crate) html_url: Option<Url>,
 }
 
 #[derive(Debug, Deserialize)]

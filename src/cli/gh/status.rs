@@ -1,6 +1,5 @@
 use std::cell::OnceCell;
 use std::fmt;
-use std::io::Write;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local, TimeZone};
@@ -8,13 +7,16 @@ use clap::Parser;
 use termcolor::{Color, ColorChoice, ColorSpec, StandardStream, WriteColor};
 
 use crate::cli::WithRepos;
-use crate::ctxt::{Ctxt, DisplayPath};
+use crate::ctxt::Ctxt;
 use crate::model::{Repo, RepoPath};
 use crate::octokit;
 
 #[derive(Debug, Default, Parser)]
 pub(super) struct Opts {
-    /// Include information on individual jobs.
+    /// Show per-workflow details instead of the compact summary.
+    #[arg(short, long)]
+    verbose: bool,
+    /// Include information on individual jobs (implies `--verbose`).
     #[arg(long)]
     jobs: bool,
 }
@@ -26,6 +28,8 @@ pub(super) async fn entry(
 ) -> Result<()> {
     let today = OnceCell::new();
 
+    let verbose = opts.verbose || opts.jobs;
+
     with_repos
         .run_async(
             "Github API (status)",
@@ -33,7 +37,7 @@ pub(super) async fn entry(
             async |cx, repo| do_status(cx, repo, opts, client).await,
             |outcome| {
                 let mut o = StandardStream::stdout(ColorChoice::Auto);
-                outcome.display(&mut o, &today)
+                outcome.display(&mut o, &today, verbose)
             },
         )
         .await?;
@@ -41,12 +45,12 @@ pub(super) async fn entry(
     Ok(())
 }
 
-async fn do_status<'repo>(
+async fn do_status(
     cx: &Ctxt<'_>,
-    repo: &'repo Repo,
+    repo: &Repo,
     opts: &Opts,
     client: &octokit::Client,
-) -> Result<Outcome<'repo>> {
+) -> Result<Outcome> {
     let sha = match cx.system.git.first() {
         Some(git) => {
             let sha = git
@@ -70,8 +74,8 @@ async fn do_status<'repo>(
     }
 
     Ok(Outcome {
-        repo,
-        path: cx.display(repo.path()),
+        url: repo.url().map(|u| u.to_string()),
+        path: cx.display(repo.path()).to_string(),
         sha,
         conclusions,
     })
@@ -178,132 +182,362 @@ struct Run {
     jobs: Vec<octokit::Job>,
 }
 
-struct Outcome<'repo> {
-    repo: &'repo Repo,
-    path: DisplayPath,
+struct Outcome {
+    url: Option<String>,
+    path: String,
     sha: Option<String>,
     conclusions: Vec<Conclusion>,
 }
 
-impl Outcome<'_> {
+impl Outcome {
     #[inline]
-    fn display(self, o: &mut StandardStream, today: &OnceCell<DateTime<Local>>) -> Result<()> {
-        let failure_color = {
-            let mut c = ColorSpec::new();
-            c.set_fg(Some(Color::Red));
-            c.set_bold(true);
-            c
-        };
-
-        let success_color = {
-            let mut c = ColorSpec::new();
-            c.set_fg(Some(Color::Green));
-            c.set_bold(true);
-            c
-        };
-
-        let mut ok = true;
-
-        match self.repo.url() {
-            Some(url) => writeln!(o, "{}: {url}", self.path)?,
-            None => writeln!(o, "{}", self.path)?,
-        }
-
-        for Conclusion { id, run } in self.conclusions {
-            let Some(Run { run, jobs }) = run else {
-                writeln!(o, "  Workflow `{id}` (no runs)")?;
-                continue;
-            };
-
-            let failure = run.conclusion.as_deref() == Some("failure");
-
-            ok &= !failure;
-
-            let octokit::WorkflowRun {
-                head_sha,
-                head_branch,
-                updated_at,
-                status,
-                ..
-            } = run;
-
-            let updated_at = FormatTime::new(
-                *today.get_or_init(Local::now),
-                Some(updated_at.with_timezone(&Local)),
-            );
-
-            let head = if self.sha.as_deref() == Some(head_sha.as_str()) {
-                "*"
-            } else {
-                ""
-            };
-
-            let status = run.conclusion.as_deref().unwrap_or(&status);
-
-            write!(o, "  Workflow `{id}` (")?;
-
-            let color = if failure {
-                &failure_color
-            } else {
-                &success_color
-            };
-
-            o.set_color(color)?;
-            write!(o, "{status}")?;
-            o.reset()?;
-
-            writeln!(o, "):")?;
-            writeln!(
-                o,
-                "    git: {head}{sha} ({head_branch})",
-                sha = short(&head_sha)
-            )?;
-            writeln!(o, "    time: {updated_at}")?;
-
-            for job in jobs {
-                let octokit::Job {
-                    name,
-                    html_url,
-                    status,
-                    conclusion,
-                    started_at,
-                    completed_at,
-                    ..
-                } = job;
-
-                let failure = conclusion.as_deref() == Some("failure");
-                let status = conclusion.as_deref().unwrap_or(&status);
-                let started = FormatTime::new(
-                    *today.get_or_init(Local::now),
-                    started_at.map(|d| d.with_timezone(&Local)),
-                );
-                let completed = FormatTime::new(
-                    *today.get_or_init(Local::now),
-                    completed_at.map(|d| d.with_timezone(&Local)),
-                );
-
-                write!(o, "    Job `{name}` (")?;
-
-                let color = if failure {
-                    &failure_color
-                } else {
-                    &success_color
-                };
-
-                o.set_color(color)?;
-                write!(o, "{status}")?;
-                o.reset()?;
-
-                writeln!(o, "):")?;
-                writeln!(o, "      url: {html_url}")?;
-                writeln!(o, "      time: {started} - {completed}")?;
-            }
-        }
-
-        if !ok {
+    fn display<W>(self, o: &mut W, today: &OnceCell<DateTime<Local>>, verbose: bool) -> Result<()>
+    where
+        W: ?Sized + WriteColor,
+    {
+        if !write_outcome(o, self, today, verbose)? {
             bail!("Status is not OK")
         }
 
         Ok(())
+    }
+}
+
+fn color(color: Color) -> ColorSpec {
+    let mut c = ColorSpec::new();
+    c.set_fg(Some(color));
+    c.set_bold(true);
+    c
+}
+
+/// Write the outcome, returning `false` if any workflow failed.
+fn write_outcome<W>(
+    o: &mut W,
+    outcome: Outcome,
+    today: &OnceCell<DateTime<Local>>,
+    verbose: bool,
+) -> Result<bool>
+where
+    W: ?Sized + WriteColor,
+{
+    let failure_color = color(Color::Red);
+    let success_color = color(Color::Green);
+    let warn_color = color(Color::Yellow);
+
+    let failed = outcome
+        .conclusions
+        .iter()
+        .filter(|c| {
+            c.run
+                .as_ref()
+                .is_some_and(|r| r.run.conclusion.as_deref() == Some("failure"))
+        })
+        .count();
+
+    let ok = failed == 0;
+
+    if !verbose {
+        let running = outcome
+            .conclusions
+            .iter()
+            .filter(|c| {
+                c.run
+                    .as_ref()
+                    .is_some_and(|r| r.run.conclusion.is_none() && r.run.status != "completed")
+            })
+            .count();
+
+        let missing = outcome
+            .conclusions
+            .iter()
+            .filter(|c| c.run.is_none())
+            .count();
+
+        write!(o, "{}: ", outcome.path)?;
+
+        if ok {
+            o.set_color(&success_color)?;
+            write!(o, "ok")?;
+        } else {
+            o.set_color(&failure_color)?;
+            write!(o, "failed")?;
+        }
+
+        o.reset()?;
+
+        let total = outcome.conclusions.len();
+        let mut extra = Vec::new();
+
+        if failed > 0 {
+            extra.push(format!("{failed} failed"));
+        }
+
+        if running > 0 {
+            extra.push(format!("{running} running"));
+        }
+
+        if missing > 0 {
+            extra.push(format!("{missing} without runs"));
+        }
+
+        write!(o, " ({total} workflows")?;
+
+        for e in extra {
+            write!(o, ", {e}")?;
+        }
+
+        writeln!(o, ")")?;
+
+        for Conclusion { id, run } in &outcome.conclusions {
+            let Some(Run { run, jobs }) = run else {
+                continue;
+            };
+
+            if run.conclusion.as_deref() != Some("failure") {
+                continue;
+            }
+
+            let mut any = false;
+
+            for job in jobs {
+                if job.conclusion.as_deref() != Some("failure") {
+                    continue;
+                }
+
+                any = true;
+                write!(o, "  ")?;
+                o.set_color(&failure_color)?;
+                write!(o, "failed")?;
+                o.reset()?;
+                writeln!(o, " {id}: {} {}", job.name, job.html_url)?;
+            }
+
+            if !any {
+                write!(o, "  ")?;
+                o.set_color(&failure_color)?;
+                write!(o, "failed")?;
+                o.reset()?;
+
+                match &run.html_url {
+                    Some(url) => writeln!(o, " {id}: {url}")?,
+                    None => writeln!(o, " {id}")?,
+                }
+            }
+        }
+
+        return Ok(ok);
+    }
+
+    match &outcome.url {
+        Some(url) => writeln!(o, "{}: {url}", outcome.path)?,
+        None => writeln!(o, "{}", outcome.path)?,
+    }
+
+    for Conclusion { id, run } in outcome.conclusions {
+        let Some(Run { run, jobs }) = run else {
+            writeln!(o, "  Workflow `{id}` (no runs)")?;
+            continue;
+        };
+
+        let failure = run.conclusion.as_deref() == Some("failure");
+
+        let octokit::WorkflowRun {
+            head_sha,
+            head_branch,
+            updated_at,
+            status,
+            ..
+        } = run;
+
+        let updated_at = FormatTime::new(
+            *today.get_or_init(Local::now),
+            Some(updated_at.with_timezone(&Local)),
+        );
+
+        let head = if outcome.sha.as_deref() == Some(head_sha.as_str()) {
+            "*"
+        } else {
+            ""
+        };
+
+        let status = run.conclusion.as_deref().unwrap_or(&status);
+
+        write!(o, "  Workflow `{id}` (")?;
+
+        let c = if failure {
+            &failure_color
+        } else if run.conclusion.is_some() {
+            &success_color
+        } else {
+            &warn_color
+        };
+
+        o.set_color(c)?;
+        write!(o, "{status}")?;
+        o.reset()?;
+
+        writeln!(o, "):")?;
+        writeln!(
+            o,
+            "    git: {head}{sha} ({head_branch})",
+            sha = short(&head_sha)
+        )?;
+        writeln!(o, "    time: {updated_at}")?;
+
+        for job in jobs {
+            let octokit::Job {
+                name,
+                html_url,
+                status,
+                conclusion,
+                started_at,
+                completed_at,
+                ..
+            } = job;
+
+            let failure = conclusion.as_deref() == Some("failure");
+            let status = conclusion.as_deref().unwrap_or(&status);
+            let started = FormatTime::new(
+                *today.get_or_init(Local::now),
+                started_at.map(|d| d.with_timezone(&Local)),
+            );
+            let completed = FormatTime::new(
+                *today.get_or_init(Local::now),
+                completed_at.map(|d| d.with_timezone(&Local)),
+            );
+
+            write!(o, "    Job `{name}` (")?;
+
+            o.set_color(if failure {
+                &failure_color
+            } else {
+                &success_color
+            })?;
+            write!(o, "{status}")?;
+            o.reset()?;
+
+            writeln!(o, "):")?;
+            writeln!(o, "      url: {html_url}")?;
+            writeln!(o, "      time: {started} - {completed}")?;
+        }
+    }
+
+    Ok(ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use termcolor::Buffer;
+
+    fn run(conclusion: Option<&str>, status: &str, jobs: Vec<octokit::Job>) -> Option<Run> {
+        let run = serde_json::from_value(serde_json::json!({
+            "status": status,
+            "conclusion": conclusion,
+            "head_branch": "main",
+            "head_sha": "0123456789abcdef",
+            "updated_at": "2024-01-01T00:00:00Z",
+            "html_url": "https://example.com/run/1",
+        }))
+        .unwrap();
+
+        Some(Run { run, jobs })
+    }
+
+    fn job(name: &str, conclusion: &str) -> octokit::Job {
+        serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "name": name,
+            "status": "completed",
+            "conclusion": conclusion,
+            "started_at": null,
+            "completed_at": null,
+            "html_url": "https://example.com/job/1",
+        }))
+        .unwrap()
+    }
+
+    fn outcome(conclusions: Vec<Conclusion>) -> Outcome {
+        Outcome {
+            url: None,
+            path: "repos/foo".to_string(),
+            sha: None,
+            conclusions,
+        }
+    }
+
+    fn render(o: Outcome, verbose: bool) -> (String, bool) {
+        let mut b = Buffer::no_color();
+        let ok = write_outcome(&mut b, o, &OnceCell::new(), verbose).unwrap();
+        (String::from_utf8(b.into_inner()).unwrap(), ok)
+    }
+
+    #[test]
+    fn compact_ok_is_one_line() {
+        let (out, ok) = render(
+            outcome(vec![
+                Conclusion {
+                    id: "ci".into(),
+                    run: run(Some("success"), "completed", Vec::new()),
+                },
+                Conclusion {
+                    id: "other".into(),
+                    run: None,
+                },
+            ]),
+            false,
+        );
+
+        assert!(ok);
+        assert_eq!(out, "repos/foo: ok (2 workflows, 1 without runs)\n");
+    }
+
+    #[test]
+    fn compact_failure_lists_failed_jobs() {
+        let (out, ok) = render(
+            outcome(vec![Conclusion {
+                id: "ci".into(),
+                run: run(
+                    Some("failure"),
+                    "completed",
+                    vec![job("build", "failure"), job("lint", "success")],
+                ),
+            }]),
+            false,
+        );
+
+        assert!(!ok);
+        assert_eq!(
+            out,
+            "repos/foo: failed (1 workflows, 1 failed)\n  failed ci: build https://example.com/job/1\n"
+        );
+    }
+
+    #[test]
+    fn compact_failure_falls_back_to_run_url() {
+        let (out, _) = render(
+            outcome(vec![Conclusion {
+                id: "ci".into(),
+                run: run(Some("failure"), "completed", Vec::new()),
+            }]),
+            false,
+        );
+
+        assert!(out.ends_with("  failed ci: https://example.com/run/1\n"));
+    }
+
+    #[test]
+    fn verbose_lists_workflows() {
+        let (out, ok) = render(
+            outcome(vec![Conclusion {
+                id: "ci".into(),
+                run: run(Some("success"), "completed", Vec::new()),
+            }]),
+            true,
+        );
+
+        assert!(ok);
+        assert!(out.contains("Workflow `ci` (success):"));
+        assert!(out.contains("git: 0123456 (main)"));
     }
 }
