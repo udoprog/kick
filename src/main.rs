@@ -209,7 +209,7 @@ enum Command {
     /// the readme and workflows are rendered with.
     Cat(SharedAction<cli::cat::Opts>),
     /// Review or apply staged changes.
-    Changes(SharedOptions),
+    Changes(ChangesAction),
     /// Checks each repo (default action).
     ///
     /// Problems are reported and fixes are staged, to be written with
@@ -314,7 +314,7 @@ impl Command {
         match self {
             Command::Actions(c) => &c.shared,
             Command::Cat(c) => &c.shared,
-            Command::Changes(shared) => shared,
+            Command::Changes(c) => &c.shared,
             Command::Check(c) => &c.shared,
             Command::Deb(c) => &c.shared,
             Command::Define(c) => &c.shared,
@@ -748,6 +748,15 @@ struct InitAction {
 struct SetAction {
     #[command(flatten)]
     action: cli::set::Opts,
+    #[command(flatten)]
+    shared: SharedOptions,
+}
+
+#[derive(Parser)]
+#[command(version = None)]
+struct ChangesAction {
+    #[command(flatten)]
+    action: cli::changes::Opts,
     #[command(flatten)]
     shared: SharedOptions,
 }
@@ -1303,8 +1312,24 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
 
             return Ok(ExitCode::SUCCESS);
         }
-        Command::Changes(..) => {
+        Command::Changes(opts) => {
             cli::changes::entry(&with_repos.cx, &changes_file)?;
+
+            if opts.action.is_listing() {
+                if opts.shared.save && with_repos.cx.can_save() {
+                    tracing::warn!("Not saving changes since they are only being listed");
+                }
+
+                let mut o = std::io::stdout().lock();
+
+                if opts.action.files {
+                    cli::changes::list_files(&mut o, &with_repos.cx)?;
+                } else if opts.action.repos {
+                    cli::changes::list_repos(&mut o, &with_repos.cx)?;
+                }
+
+                return Ok(ExitCode::SUCCESS);
+            }
         }
         Command::Update(shared) => {
             cli::update::entry(&mut with_repos.cx, shared).await?;

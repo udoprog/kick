@@ -477,7 +477,7 @@ pub(crate) fn read_original(path: &Path) -> io::Result<Original> {
 
 /// The key a path is stored under: absolute and lexically normalized, so
 /// that it is the same however it was spelled and from wherever kick runs.
-fn key(path: &Path) -> PathBuf {
+pub(crate) fn key(path: &Path) -> PathBuf {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
     let mut out = PathBuf::new();
 

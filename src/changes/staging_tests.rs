@@ -748,3 +748,53 @@ fn version_naming_every_crate_at_different_versions_releases_per_crate() {
     let (_, packages) = staged_release(&project, &["proj", "sub"]);
     assert_eq!(packages, ["proj-0.2.0", "sub-0.4.0"]);
 }
+
+#[test]
+fn changes_list_files_and_repos() {
+    let project = Project::new();
+
+    let ((), cx) = project.with_cx(|r| crate::cli::version::entry(r, &version(&["--minor"])));
+    let changes_file = project.changes_file(false);
+    changes_file
+        .save(&cx.changes(), &cx.overlay.expected())
+        .unwrap();
+
+    let ((), cx) = project.with_cx(|r| crate::cli::changes::entry(&r.cx, &changes_file));
+
+    let mut files = Vec::new();
+    crate::cli::changes::list_files(&mut files, &cx).unwrap();
+    let files = String::from_utf8(files).unwrap();
+    let file_lines: Vec<&str> = files.lines().collect();
+    assert!(
+        file_lines.iter().any(|l| l.ends_with("Cargo.toml")),
+        "expected Cargo.toml in {file_lines:?}"
+    );
+    assert!(
+        file_lines.iter().any(|l| l.ends_with("README.md")),
+        "expected README.md in {file_lines:?}"
+    );
+    assert!(
+        file_lines.iter().any(|l| l.ends_with("src/lib.rs")),
+        "expected src/lib.rs in {file_lines:?}"
+    );
+
+    let mut repos = Vec::new();
+    crate::cli::changes::list_repos(&mut repos, &cx).unwrap();
+    let repos = String::from_utf8(repos).unwrap();
+    assert_eq!(repos, format!("{}\n", cx.display("proj")));
+}
+
+#[test]
+fn changes_list_empty_when_no_staged_changes() {
+    let project = Project::new();
+    let changes_file = project.changes_file(false);
+    let ((), cx) = project.with_cx(|r| crate::cli::changes::entry(&r.cx, &changes_file));
+
+    let mut files = Vec::new();
+    crate::cli::changes::list_files(&mut files, &cx).unwrap();
+    assert!(files.is_empty());
+
+    let mut repos = Vec::new();
+    crate::cli::changes::list_repos(&mut repos, &cx).unwrap();
+    assert!(repos.is_empty());
+}
