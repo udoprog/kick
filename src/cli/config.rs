@@ -45,7 +45,8 @@ pub(crate) struct Opts {
 enum Action {
     /// List the projects registered in every global configuration file, or
     /// in those of the repo given with `--id`.
-    List,
+    #[command(alias = "list")]
+    Ls,
     /// Register a project directory in the global configuration.
     ///
     /// Directories inside of the home directory are stored with a `~/`
@@ -68,7 +69,8 @@ enum Action {
         config: Option<PathBuf>,
     },
     /// Remove a project from the global configuration file which declares it.
-    Remove {
+    #[command(alias = "remove")]
+    Rm {
         /// The directory of the project, or the key it is registered under.
         path: String,
         /// The global configuration file to remove the project from, needed if
@@ -81,7 +83,8 @@ enum Action {
     /// The project keeps its settings and its place in the global
     /// configuration file which declares it. The directory itself is not
     /// moved.
-    Move {
+    #[command(alias = "move")]
+    Mv {
         /// The directory of the project, or the key it is registered under.
         old: String,
         /// The new directory of the project.
@@ -248,7 +251,7 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
     };
 
     match &opts.action {
-        Action::List => {
+        Action::Ls => {
             let mut list = Vec::new();
 
             for &path in &files {
@@ -332,7 +335,7 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
                 global::display(cx.home, &file)
             );
         }
-        Action::Remove { path, config } => {
+        Action::Rm { path, config } => {
             let dir = resolve_arg(cx, path);
             let (mut projects, project) = declaring(
                 cx,
@@ -348,7 +351,7 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
             commit(
                 cx,
                 projects.path(),
-                &format!("kick config remove {}", removed.key),
+                &format!("kick config rm {}", removed.key),
             )?;
             println!(
                 "Removed {} from {}",
@@ -356,7 +359,7 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
                 global::display(cx.home, projects.path())
             );
         }
-        Action::Move { old, new, config } => {
+        Action::Mv { old, new, config } => {
             let old_dir = resolve_arg(cx, old);
             let new_dir = resolve_arg(cx, &new.to_string_lossy());
 
@@ -386,7 +389,7 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
             commit(
                 cx,
                 projects.path(),
-                &format!("kick config move {} {key}", project.key),
+                &format!("kick config mv {} {key}", project.key),
             )?;
             println!(
                 "Moved {} to {key} in {}",
@@ -1327,7 +1330,7 @@ mod tests {
     }
 
     fn remove(path: &str) -> Action {
-        Action::Remove {
+        Action::Rm {
             path: path.to_owned(),
             config: None,
         }
@@ -1338,7 +1341,7 @@ mod tests {
     }
 
     fn mv(old: &str, new: &str) -> Action {
-        Action::Move {
+        Action::Mv {
             old: old.to_owned(),
             new: PathBuf::from(new),
             config: None,
@@ -1479,7 +1482,7 @@ mod tests {
 
         assert_eq!(
             output(dir, &["log", "-1", "--format=%s"]),
-            "kick config move ~/a ~/moved/a"
+            "kick config mv ~/a ~/moved/a"
         );
         assert_eq!(
             output(dir, &["show", "--name-only", "--format=", "HEAD"]),
@@ -1872,7 +1875,7 @@ mod tests {
     }
 
     fn repos_remove(name: &str, force: bool) -> Action {
-        Action::Repos(repos::Action::Remove {
+        Action::Repos(repos::Action::Rm {
             name: name.to_owned(),
             force,
         })
@@ -1903,7 +1906,7 @@ mod tests {
         // It is loaded as a repo and listed.
         let global = crate::global::Global::new(&f.config, &f.home, false);
         assert_eq!(global.repos.len(), 1);
-        f.run(Some(&g), Action::Repos(repos::Action::List)).unwrap();
+        f.run(Some(&g), Action::Repos(repos::Action::Ls)).unwrap();
 
         let e = error(f.run(Some(&g), repos_add("work", None)));
         assert!(e.contains("already exists"), "{e}");
@@ -2030,7 +2033,7 @@ mod tests {
         f.run(None, add("~/a")).unwrap();
         assert!(read(&f.dir().join("repos.d/private/Kick.toml")).contains("~/a"));
 
-        let e = error(f.run_id(None, "work", Action::Repos(repos::Action::List)));
+        let e = error(f.run_id(None, "work", Action::Repos(repos::Action::Ls)));
         assert!(e.contains("--id doesn't apply"), "{e}");
     }
 
@@ -2421,5 +2424,48 @@ mod tests {
 
         assert!(!read(&private).contains("~/a"));
         assert!(read(&f.config).contains("[repo.\"~/a\"]"));
+    }
+
+    #[test]
+    fn parse_subcommands_and_aliases() {
+        use clap::Parser;
+
+        let ls = Opts::try_parse_from(["config", "ls"]).unwrap();
+        assert!(matches!(ls.action, Action::Ls));
+        let list = Opts::try_parse_from(["config", "list"]).unwrap();
+        assert!(matches!(list.action, Action::Ls));
+
+        let rm = Opts::try_parse_from(["config", "rm", "~/a"]).unwrap();
+        assert!(matches!(rm.action, Action::Rm { ref path, .. } if path == "~/a"));
+        let remove = Opts::try_parse_from(["config", "remove", "~/a"]).unwrap();
+        assert!(matches!(remove.action, Action::Rm { ref path, .. } if path == "~/a"));
+
+        let mv = Opts::try_parse_from(["config", "mv", "~/a", "~/b"]).unwrap();
+        assert!(
+            matches!(mv.action, Action::Mv { ref old, ref new, .. } if old == "~/a" && new == Path::new("~/b"))
+        );
+        let mv_alias = Opts::try_parse_from(["config", "move", "~/a", "~/b"]).unwrap();
+        assert!(
+            matches!(mv_alias.action, Action::Mv { ref old, ref new, .. } if old == "~/a" && new == Path::new("~/b"))
+        );
+
+        let repos_ls = Opts::try_parse_from(["config", "repos", "ls"]).unwrap();
+        assert!(matches!(repos_ls.action, Action::Repos(repos::Action::Ls)));
+        let repos_list = Opts::try_parse_from(["config", "repos", "list"]).unwrap();
+        assert!(matches!(
+            repos_list.action,
+            Action::Repos(repos::Action::Ls)
+        ));
+
+        let repos_rm = Opts::try_parse_from(["config", "repos", "rm", "work"]).unwrap();
+        assert!(matches!(
+            repos_rm.action,
+            Action::Repos(repos::Action::Rm { ref name, force: false }) if name == "work"
+        ));
+        let repos_remove = Opts::try_parse_from(["config", "repos", "remove", "work"]).unwrap();
+        assert!(matches!(
+            repos_remove.action,
+            Action::Repos(repos::Action::Rm { ref name, force: false }) if name == "work"
+        ));
     }
 }

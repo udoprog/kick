@@ -22,7 +22,8 @@ pub(super) enum Action {
     /// List the top-level configuration and every configuration repo under
     /// `repos.d/`, in load order, with their path, priority, git remote, and
     /// which one is the default.
-    List,
+    #[command(alias = "list")]
+    Ls,
     /// Add a configuration repo under `repos.d/<name>/`.
     ///
     /// With a url the repo is cloned from it. Without one a new directory is
@@ -40,7 +41,8 @@ pub(super) enum Action {
     /// or has commits which are not on any remote is refused unless `--force`
     /// is given. If `repos.toml` names it as the default, that setting is
     /// removed.
-    Remove {
+    #[command(alias = "remove")]
+    Rm {
         /// The name of the repo.
         name: String,
         /// Remove the repo even if it has changes which exist only here.
@@ -66,9 +68,9 @@ pub(super) fn entry(cx: &Cx<'_>, action: &Action) -> Result<()> {
     let global = Global::new(cx.config, cx.home, false);
 
     match action {
-        Action::List => list(cx, &global),
+        Action::Ls => list(cx, &global),
         Action::Add { name, url } => add(cx, &global, name, url.as_deref()),
-        Action::Remove { name, force } => remove(cx, &global, name, *force),
+        Action::Rm { name, force } => remove(cx, &global, name, *force),
         Action::Default { name, clear } => default(cx, &global, name.as_deref(), *clear),
     }
 }
@@ -149,7 +151,7 @@ fn add(cx: &Cx<'_>, global: &Global, name: &str, url: Option<&str>) -> Result<()
 
     if dir.symlink_metadata().is_ok() {
         bail!(
-            "{} already exists, remove it with `kick config repos remove {name}` or pick another name",
+            "{} already exists, remove it with `kick config repos rm {name}` or pick another name",
             dir.tilde()
         );
     }

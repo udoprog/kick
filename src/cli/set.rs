@@ -22,8 +22,8 @@ impl Opts {
             | Action::Remove { repo, .. } => Some(repo),
             Action::Ls
             | Action::Show { .. }
-            | Action::Delete { .. }
-            | Action::Rename { .. }
+            | Action::Rm { .. }
+            | Action::Mv { .. }
             | Action::Edit { .. } => None,
         }
     }
@@ -82,14 +82,14 @@ pub(crate) enum Action {
         repo: RepoOptions,
     },
     /// Delete a persistent or temporary set.
-    #[command(alias = "rm")]
-    Delete {
+    #[command(alias = "delete")]
+    Rm {
         /// Name of the set to delete.
         name: String,
     },
     /// Rename a persistent set.
-    #[command(alias = "mv")]
-    Rename {
+    #[command(alias = "rename")]
+    Mv {
         /// Existing persistent set name.
         old: String,
         /// New persistent set name.
@@ -201,11 +201,11 @@ pub(crate) fn entry(cx: &mut Ctxt<'_>, opts: &Opts, parallelism: usize) -> Resul
                 path.tilde()
             );
         }
-        Action::Delete { name } => {
+        Action::Rm { name } => {
             let kind = cx.sets.delete(name)?;
             println!("Deleted {kind} set `{name}`");
         }
-        Action::Rename { old, new } => {
+        Action::Mv { old, new } => {
             let path = cx.sets.rename_persistent(old, new)?;
             println!(
                 "Renamed persistent set `{old}` to `{new}` ({})",
@@ -276,15 +276,24 @@ mod tests {
         assert!(remove.repo().is_some());
 
         let del = Opts::try_parse_from(["set", "rm", "bad"]).unwrap();
-        assert!(matches!(del.action, Action::Delete { ref name } if name == "bad"));
+        assert!(matches!(del.action, Action::Rm { ref name } if name == "bad"));
         assert!(del.repo().is_none());
+
+        let del_alias = Opts::try_parse_from(["set", "delete", "bad"]).unwrap();
+        assert!(matches!(del_alias.action, Action::Rm { ref name } if name == "bad"));
 
         let mv = Opts::try_parse_from(["set", "mv", "old", "new"]).unwrap();
         assert!(matches!(
             mv.action,
-            Action::Rename { ref old, ref new } if old == "old" && new == "new"
+            Action::Mv { ref old, ref new } if old == "old" && new == "new"
         ));
         assert!(mv.repo().is_none());
+
+        let mv_alias = Opts::try_parse_from(["set", "rename", "old", "new"]).unwrap();
+        assert!(matches!(
+            mv_alias.action,
+            Action::Mv { ref old, ref new } if old == "old" && new == "new"
+        ));
 
         let edit = Opts::try_parse_from(["set", "edit", "core"]).unwrap();
         assert!(edit.is_edit());

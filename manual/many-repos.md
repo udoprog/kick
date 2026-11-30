@@ -66,12 +66,12 @@ url = "https://github.com/example/alpha"
 The rest of the family manages the list:
 
 ```sh
-kick config list
+kick config ls
 kick config add ~/src/beta --url https://github.com/example/beta
-kick config move ~/src/beta ~/work/beta            # after moving the checkout yourself
+kick config mv ~/src/beta ~/work/beta              # after moving the checkout yourself
 kick config transfer public private ~/src/beta     # move its config to another config repo
 kick config edit ~/src/beta                        # edit its settings in $VISUAL or $EDITOR
-kick config remove ~/src/beta
+kick config rm ~/src/beta
 ```
 
 If you split your global configuration over several repositories under
@@ -81,11 +81,11 @@ command acts on, and `--id .` picks the top-level configuration (the global
 
 ```sh
 kick config --id work add ~/src/gamma --url https://github.com/example/gamma
-kick config --id work list
+kick config --id work ls
 ```
 
-Without `--id`, `list` shows the projects of every location, naming the repo
-each comes from, and `remove`, `move` and `edit` find the file declaring the
+Without `--id`, `ls` shows the projects of every location, naming the repo
+each comes from, and `rm`, `mv` and `edit` find the file declaring the
 project wherever it is, asking for `--id` if more than one does. `add` writes
 to the default location, which is, in order:
 
@@ -101,17 +101,17 @@ Otherwise `add` asks you to pick one with `--id`.
 `kick config repos` manages the repos themselves:
 
 ```sh
-kick config repos list                  # every location, its path, priority, remote and the default
+kick config repos ls                    # every location, its path, priority, remote and the default
 kick config repos add work              # a new repos.d/work/ with an empty Kick.toml, made a git repository
 kick config repos add shared https://github.com/example/kick-shared   # or clone one
 kick config repos default work          # write `default = "work"` to config.toml
 kick config repos default               # show the default and how it was picked
 kick config repos default --clear       # remove it from config.toml again
 kick config root ~/repo                 # set `root = "~/repo"` in config.toml for relative repo keys
-kick config repos remove work
+kick config repos rm work
 ```
 
-`add` refuses a name which already exists. `remove` deletes the repo's
+`add` refuses a name which already exists. `rm` deletes the repo's
 directory, so it refuses a repo which isn't a git checkout of its own, has
 uncommitted changes, or has commits which are on no remote, unless you pass
 `--force`; if `config.toml` named it as the default, that setting goes too.
@@ -193,7 +193,7 @@ when a project belongs there:
 kick config repos default public
 kick config add ~/src/alpha                 # into repos.d/public
 kick config --id private add ~/work/secret  # into repos.d/private
-kick config repos list
+kick config repos ls
 ```
 
 Give the private repo a remote of its own (`git remote add origin <url>` in

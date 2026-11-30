@@ -69,8 +69,8 @@ kick set remove core -p repos/beta         # remove repos from a set
 kick set show core                         # print the repos in a set
 kick set show '@all - core'                # print the repos a set expression selects
 kick set create retry --set bad            # keep a temporary set for later
-kick set rename core primary
-kick set delete retry
+kick set mv core primary
+kick set rm retry
 ```
 
 Persistent and temporary sets share one namespace, and a persistent set wins

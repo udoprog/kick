@@ -105,14 +105,14 @@ of the global configuration and under the project's own configuration (a
 section for the root applies to the whole project, like its root `Kick.toml`).
 Its `url` is not used, the project decides where its repos are. The other
 global `[repo]` sections are ignored inside of a project, which `kick inspect`
-reports. Use `kick config add`, `kick config list`, `kick config
-remove` and `kick config move` (which changes the directory a project is
+reports. Use `kick config add`, `kick config ls`, `kick config
+rm` and `kick config mv` (which changes the directory a project is
 registered at) to manage them; `kick config add --config <path>` registers a project
 in a file under `user.d/` instead of the global `Kick.toml`, and `kick config
 --id <name>` scopes any of them to the configuration repo `repos.d/<name>/` (or
 `--id .` to the top-level configuration; see [Managing many
 repositories](../many-repos.md) for the default one). `kick config repos
-list|add|remove|default` manages the configuration repos themselves and the
+ls|add|rm|default` manages the configuration repos themselves and the
 `default` in `config.toml`, and `kick config migrate [<name>]` moves a
 top-level configuration checkout into `repos.d/<name>/` (see [Migrating a
 single checkout](../many-repos.md#migrating-a-single-checkout)). If the global
