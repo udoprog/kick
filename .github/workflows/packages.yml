@@ -1,0 +1,227 @@
+name: Packages
+
+on:
+  pull_request: {}
+  push:
+    branches:
+      - main
+  workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deb:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@stable
+    - name: Build kick
+      run: cargo build --release --bin kick
+    - name: Build and bundle sample project (.deb)
+      shell: bash
+      run: |
+        set -euo pipefail
+        KICK="$PWD/target/release/kick"
+        SAMPLE="$RUNNER_TEMP/sample-app"
+        mkdir -p "$SAMPLE/src"
+        cat > "$SAMPLE/Cargo.toml" <<'EOF'
+        [package]
+        name = "sample-app"
+        version = "0.1.0"
+        edition = "2024"
+        description = "Sample app for deb packaging test"
+        license = "MIT OR Apache-2.0"
+        EOF
+        cat > "$SAMPLE/src/main.rs" <<'EOF'
+        fn main() {
+            println!("sample-app ok");
+        }
+        EOF
+        cat > "$SAMPLE/Kick.toml" <<'EOF'
+        [package]
+        binaries = true
+
+        [[package.files]]
+        source = "sample.txt"
+        dest = "usr/share/sample-app"
+        EOF
+        printf 'hello from sample-app\n' > "$SAMPLE/sample.txt"
+        cd "$SAMPLE"
+        git init
+        cargo build --release
+        "$KICK" deb --version 0.1.0 --output dist
+        ls -la dist
+    - name: Install and verify .deb on Ubuntu
+      shell: bash
+      run: |
+        set -euo pipefail
+        DEB=$(ls "$RUNNER_TEMP/sample-app/dist"/*.deb)
+        dpkg-deb -I "$DEB"
+        dpkg-deb -c "$DEB"
+        sudo apt-get install -y "$DEB"
+        out=$(/usr/bin/sample-app)
+        echo "output: $out"
+        test "$out" = "sample-app ok"
+        grep -qx 'hello from sample-app' /usr/share/sample-app/sample.txt
+        sudo dpkg -r sample-app
+        test ! -e /usr/bin/sample-app
+
+  rpm-build:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@stable
+    - name: Build kick
+      run: cargo build --release --bin kick
+    - name: Build and bundle sample project (.rpm)
+      shell: bash
+      run: |
+        set -euo pipefail
+        KICK="$PWD/target/release/kick"
+        SAMPLE="$RUNNER_TEMP/sample-app"
+        mkdir -p "$SAMPLE/src"
+        cat > "$SAMPLE/Cargo.toml" <<'EOF'
+        [package]
+        name = "sample-app"
+        version = "0.1.0"
+        edition = "2024"
+        description = "Sample app for rpm packaging test"
+        license = "MIT OR Apache-2.0"
+        EOF
+        cat > "$SAMPLE/src/main.rs" <<'EOF'
+        fn main() {
+            println!("sample-app ok");
+        }
+        EOF
+        cat > "$SAMPLE/Kick.toml" <<'EOF'
+        [package]
+        binaries = true
+
+        [[package.files]]
+        source = "sample.txt"
+        dest = "usr/share/sample-app"
+        EOF
+        printf 'hello from sample-app\n' > "$SAMPLE/sample.txt"
+        cd "$SAMPLE"
+        git init
+        cargo build --release
+        "$KICK" rpm --version 0.1.0 --output dist
+        ls -la dist
+    - uses: actions/upload-artifact@v7
+      with:
+        name: sample-rpm
+        path: ${{ runner.temp }}/sample-app/dist/*.rpm
+
+  rpm-install:
+    needs: rpm-build
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:latest
+    steps:
+    - uses: actions/download-artifact@v8
+      with:
+        name: sample-rpm
+        path: dist
+    - name: Install and verify .rpm on Fedora
+      shell: bash
+      run: |
+        set -euo pipefail
+        RPM=$(ls dist/*.rpm)
+        rpm -Kv --nosignature "$RPM"
+        rpm -qip "$RPM"
+        rpm -qlp "$RPM"
+        rpm -qRp "$RPM"
+        dnf install -y --nogpgcheck "$RPM"
+        out=$(/usr/bin/sample-app)
+        echo "output: $out"
+        test "$out" = "sample-app ok"
+        grep -qx 'hello from sample-app' /usr/share/sample-app/sample.txt
+        dnf remove -y sample-app
+        test ! -e /usr/bin/sample-app
+
+  msi:
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@stable
+    - name: Build kick
+      run: cargo build --release --bin kick
+    - name: Build and bundle sample project (.msi)
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Stop"
+        $kick = Join-Path $PWD "target\release\kick.exe"
+        $sample = Join-Path $env:RUNNER_TEMP "sample-app"
+        New-Item -ItemType Directory -Force -Path (Join-Path $sample "src") | Out-Null
+
+        @"
+        [package]
+        name = "sample-app"
+        version = "0.1.0"
+        edition = "2024"
+        description = "Sample app for msi packaging test"
+        license = "MIT OR Apache-2.0"
+        "@ | Set-Content -Path (Join-Path $sample "Cargo.toml") -Encoding UTF8
+
+        @"
+        fn main() {
+            println!("sample-app ok");
+        }
+        "@ | Set-Content -Path (Join-Path $sample "src\main.rs") -Encoding UTF8
+
+        @"
+        [package]
+        binaries = true
+
+        [[package.files]]
+        source = "sample.txt"
+        dest = "share/sample-app"
+        "@ | Set-Content -Path (Join-Path $sample "Kick.toml") -Encoding UTF8
+
+        "hello from sample-app" | Set-Content -Path (Join-Path $sample "sample.txt") -Encoding UTF8
+
+        Push-Location $sample
+        git init
+        cargo build --release
+        & $kick msi --version 0.1.0 --output dist
+        Get-ChildItem dist
+        Pop-Location
+    - name: Install and verify .msi on Windows
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Stop"
+        $msi = (Get-ChildItem (Join-Path $env:RUNNER_TEMP "sample-app\dist\*.msi") | Select-Object -First 1).FullName
+        $installLog = Join-Path $env:RUNNER_TEMP "msi-install.log"
+        $uninstallLog = Join-Path $env:RUNNER_TEMP "msi-uninstall.log"
+
+        $proc = Start-Process msiexec.exe -ArgumentList @("/i", "`"$msi`"", "/qn", "/l*v", "`"$installLog`"") -Wait -PassThru
+        if ($proc.ExitCode -ne 0) {
+          Get-Content $installLog -Tail 100
+          throw "msiexec install failed with exit code $($proc.ExitCode)"
+        }
+
+        $exe = "C:\Program Files\sample-app\bin\sample-app.exe"
+        if (-not (Test-Path $exe)) {
+          throw "Expected installed binary at $exe"
+        }
+        $out = & $exe
+        Write-Host "output: $out"
+        if ($out -ne "sample-app ok") {
+          throw "Unexpected output: $out"
+        }
+
+        $data = "C:\Program Files\sample-app\share\sample-app\sample.txt"
+        if (-not (Test-Path $data)) {
+          throw "Expected installed file at $data"
+        }
+
+        $proc = Start-Process msiexec.exe -ArgumentList @("/x", "`"$msi`"", "/qn", "/l*v", "`"$uninstallLog`"") -Wait -PassThru
+        if ($proc.ExitCode -ne 0) {
+          Get-Content $uninstallLog -Tail 100
+          throw "msiexec uninstall failed with exit code $($proc.ExitCode)"
+        }
+        if (Test-Path $exe) {
+          throw "Binary was not removed on uninstall: $exe"
+        }
