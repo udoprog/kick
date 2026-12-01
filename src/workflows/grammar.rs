@@ -164,7 +164,7 @@ fn group(p: &mut Parser, until: Syntax) -> Result<Outcome, ExprError> {
 }
 
 /// Parse the root.
-pub(crate) fn root(p: &mut Parser<'_>) -> Result<(), ExprError> {
+pub(super) fn root(p: &mut Parser<'_>) -> Result<(), ExprError> {
     while !p.is_eof()? {
         let c = p.tree.checkpoint()?;
 

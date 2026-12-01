@@ -1,6 +1,6 @@
 pub(crate) mod cargo;
 pub(crate) mod ci;
-pub(crate) mod readme;
+mod readme;
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
@@ -412,7 +412,7 @@ mod tests {
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
 
         let git_command = Git::new("git".into());
-        let (repos, _) = crate::collect_repos(&loaded.config, &root, Some(&git_command)).unwrap();
+        let (repos, _) = crate::cli::collect_repos(&loaded.config, &root, Some(&git_command)).unwrap();
         assert_eq!(repos.len(), 1);
         assert!(repos[0].url().is_none());
 

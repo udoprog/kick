@@ -159,7 +159,7 @@ impl Project {
         let config = Box::leak(Box::new(loaded.config));
 
         let repos: &[Repo] = Box::leak(
-            crate::collect_repos(config, root, None)
+            crate::cli::collect_repos(config, root, None)
                 .unwrap()
                 .0
                 .into_boxed_slice(),

@@ -1101,7 +1101,7 @@ impl RepoConfig {
 
 /// A workflow configuration.
 #[derive(Default, Debug, Clone)]
-pub struct PartialWorkflowConfig {
+pub(crate) struct PartialWorkflowConfig {
     /// Workflow template.
     pub(crate) template: Option<Template>,
     /// The expected name of the workflow.
@@ -1125,7 +1125,7 @@ impl PartialWorkflowConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum WorkflowFeature {
+pub(crate) enum WorkflowFeature {
     ScheduleRandomWeekly,
 }
 
@@ -1142,7 +1142,7 @@ impl FromStr for WorkflowFeature {
 
 /// A workflow configuration.
 #[derive(Default, Debug, Clone)]
-pub struct WorkflowConfig {
+pub(crate) struct WorkflowConfig {
     /// The expected name of the workflow.
     pub(crate) name: Option<String>,
     /// Features enabled in workflow configuration.

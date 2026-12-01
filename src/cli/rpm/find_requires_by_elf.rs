@@ -13,7 +13,7 @@ use elf::file::Class;
 use crate::process::Command;
 use crate::tilde::Tilde;
 
-pub(crate) fn find(exe: impl AsRef<Path>) -> Result<Vec<String>> {
+pub(super) fn find(exe: impl AsRef<Path>) -> Result<Vec<String>> {
     let exe = exe.as_ref();
     let header = elf_header(exe)?;
 

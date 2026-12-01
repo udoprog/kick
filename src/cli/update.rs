@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use crate::SharedOptions;
+use super::SharedOptions;
 use crate::ctxt::Ctxt;
 use crate::octokit::Asset;
 use crate::tilde::Tilde;

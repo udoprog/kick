@@ -6,7 +6,7 @@ use crate::ctxt::Ctxt;
 use crate::git_cache::GitCache;
 use crate::repo_sets::{SetKind, validate_name};
 use crate::tilde::Tilde;
-use crate::{RepoOptions, Set, SetOp, SetOperations, evaluate_sets};
+use super::{RepoOptions, Set, SetOp, SetOperations, evaluate_sets};
 
 #[derive(Debug, Parser)]
 pub(crate) struct Opts {

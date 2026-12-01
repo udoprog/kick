@@ -34,7 +34,7 @@ pub(crate) struct Test {
 
 /// Urls to test.
 #[derive(Default)]
-pub struct Urls {
+pub(crate) struct Urls {
     /// Test cases.
     tests: Vec<Test>,
     /// Urls to test, mapped to their corresponding test case.

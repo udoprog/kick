@@ -21,12 +21,12 @@ type BinaryFn =
 #[error("{kind}")]
 #[non_exhaustive]
 pub(crate) struct EvalError {
-    pub(crate) span: Span<u32>,
-    pub(crate) kind: EvalErrorKind,
+    pub(super) span: Span<u32>,
+    pub(super) kind: EvalErrorKind,
 }
 
 impl EvalError {
-    pub(crate) fn new<K>(span: Span<u32>, kind: K) -> Self
+    pub(super) fn new<K>(span: Span<u32>, kind: K) -> Self
     where
         EvalErrorKind: From<K>,
     {
@@ -36,7 +36,7 @@ impl EvalError {
         }
     }
 
-    pub(crate) fn custom(span: Span<u32>, custom: impl fmt::Display) -> Self {
+    pub(super) fn custom(span: Span<u32>, custom: impl fmt::Display) -> Self {
         let custom = custom.to_string();
 
         Self {
@@ -47,7 +47,7 @@ impl EvalError {
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
-pub(crate) enum EvalErrorKind {
+pub(super) enum EvalErrorKind {
     #[error("Expected {0:?}")]
     Missing(Syntax),
 
@@ -81,7 +81,7 @@ use EvalErrorKind::*;
 /// The outcome of evaluating an expression.
 #[derive(Debug)]
 #[cfg_attr(test, derive(PartialEq))]
-pub(crate) enum Expr<'m> {
+pub(super) enum Expr<'m> {
     /// An array of values.
     Array(Box<[Expr<'m>]>),
     /// A string expression.
@@ -112,7 +112,7 @@ impl From<f64> for Expr<'_> {
 
 impl Expr<'_> {
     /// Test if the number is equivalent to `NaN`.
-    pub(crate) fn as_f64(&self) -> f64 {
+    pub(super) fn as_f64(&self) -> f64 {
         match *self {
             Self::Array(..) => f64::NAN,
             // NB: non-empty strings treated as numbers are not numbers.
@@ -136,7 +136,7 @@ impl Expr<'_> {
     }
 
     /// Coerce an expression into a boolean value.
-    pub(crate) fn as_bool(&self) -> bool {
+    pub(super) fn as_bool(&self) -> bool {
         match *self {
             Self::Array(..) => false,
             Self::String(ref string) => !string.is_empty(),
@@ -153,7 +153,7 @@ impl Expr<'_> {
     }
 
     /// Get the expression as a string.
-    pub(crate) fn as_str(&self) -> Option<&RStr> {
+    pub(super) fn as_str(&self) -> Option<&RStr> {
         match *self {
             Self::String(ref string) => Some(string),
             _ => None,
@@ -429,7 +429,7 @@ fn unescape(string: &str) -> Option<Cow<'_, str>> {
 }
 
 /// Eval a tree emitting all available expressions parsed from it.
-pub(crate) fn eval<'a, 'b: 'a>(
+pub(super) fn eval<'a, 'b: 'a>(
     tree: &'a Tree<Syntax, FlavorDefault>,
     source: &'b str,
     eval: &'b Eval,

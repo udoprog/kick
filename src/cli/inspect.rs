@@ -21,7 +21,8 @@ use crate::global::{ConfigRepo, Global, REPOS_D, USER_D};
 use crate::model::{Repo, RepoSource};
 use crate::systemd::{self, Directives, UnitKind};
 use crate::tilde::Tilde;
-use crate::{Exclusion, GITHUB_TOKEN, KICK_TOML, RepoOptions};
+use super::{Exclusion, RepoOptions};
+use crate::{GITHUB_TOKEN, KICK_TOML};
 
 #[derive(Default, Debug, Parser)]
 pub(crate) struct Opts {
@@ -1586,7 +1587,7 @@ mod tests {
     use crate::global::Global;
     use crate::model::{Repo, RepoSource};
     use crate::templates::Templating;
-    use crate::{Exclusion, PathFilter, RepoOptions, filter_repos};
+    use super::super::{Exclusion, PathFilter, RepoOptions, filter_repos};
 
     fn paths(root: &Path) -> Paths<'_> {
         Paths {

@@ -16,7 +16,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use relative_path::{Component, RelativePath};
 use termcolor::WriteColor;
 
-use crate::Distribution;
+use crate::config::Distribution;
 use crate::cli::ReportedError;
 use crate::config::Os;
 use crate::process::{Command, OsArg};

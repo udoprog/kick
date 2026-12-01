@@ -51,7 +51,7 @@ pub(crate) fn detect<'a>(
     current: &RelativePath,
     repos: impl IntoIterator<Item = &'a RelativePath>,
 ) -> Option<Nested> {
-    let checkout = crate::unregistered_git_checkout(root, current)?;
+    let checkout = crate::cli::unregistered_git_checkout(root, current)?;
 
     let mut enclosing = None::<&RelativePath>;
 
@@ -97,7 +97,7 @@ pub(crate) fn detect<'a>(
 /// worktree, or `None` for anything else, such as a nested clone or a broken
 /// worktree.
 pub(crate) fn detect_root(root: &Path, current: &RelativePath) -> Option<RelativePathBuf> {
-    let checkout = crate::unregistered_git_checkout(root, current)?;
+    let checkout = crate::cli::unregistered_git_checkout(root, current)?;
 
     let CommonDir::Found(common) = common_dir(&checkout.to_path(root)) else {
         return None;

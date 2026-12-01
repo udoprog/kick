@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::Parser;
 use relative_path::RelativePathBuf;
 
-use crate::Repo;
+use crate::model::Repo;
 use crate::cli::WithRepos;
 use crate::ctxt::Ctxt;
 use crate::execution::{

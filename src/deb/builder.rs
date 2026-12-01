@@ -10,7 +10,7 @@ use crate::packaging::Mode;
 use super::Architecture;
 
 /// Builder of a debian archive.
-pub struct Builder {
+pub(crate) struct Builder {
     control: ControlBuilder,
     data: DataBuilder,
 }
@@ -95,7 +95,7 @@ impl Builder {
     }
 }
 
-pub(crate) struct ControlBuilder {
+struct ControlBuilder {
     name: String,
     architecture: Architecture,
     version: Option<String>,
@@ -104,7 +104,7 @@ pub(crate) struct ControlBuilder {
 }
 
 impl ControlBuilder {
-    pub(crate) fn new<N>(name: N, architecture: Architecture) -> Self
+    fn new<N>(name: N, architecture: Architecture) -> Self
     where
         N: fmt::Display,
     {
@@ -217,12 +217,12 @@ impl ControlBuilder {
     }
 }
 
-pub(crate) struct DataBuilder {
+struct DataBuilder {
     files: Vec<FileBuilder>,
 }
 
 impl DataBuilder {
-    pub(crate) fn new() -> Self {
+    fn new() -> Self {
         Self { files: Vec::new() }
     }
 
@@ -259,7 +259,7 @@ pub(crate) struct FileBuilder {
 }
 
 impl FileBuilder {
-    pub(crate) fn new<P>(path: P) -> Self
+    fn new<P>(path: P) -> Self
     where
         P: AsRef<RelativePath>,
     {
@@ -297,14 +297,14 @@ impl FileBuilder {
 }
 
 /// The builder of a dependency.
-pub struct DependsBuilder {
+pub(crate) struct DependsBuilder {
     name: String,
     version: Option<String>,
 }
 
 impl DependsBuilder {
     /// Create a new dependency builder.
-    pub(crate) fn new<N>(name: N) -> Self
+    fn new<N>(name: N) -> Self
     where
         N: fmt::Display,
     {

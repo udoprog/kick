@@ -10,14 +10,14 @@ use std::path::Path;
 use relative_path::{RelativePath, RelativePathBuf};
 
 /// A compiled glob expression.
-pub struct Glob<'a> {
+pub(crate) struct Glob<'a> {
     root: &'a Path,
     components: Vec<Component<'a>>,
 }
 
 impl<'a> Glob<'a> {
     /// Construct a new glob pattern.
-    pub fn new<R, P>(root: &'a R, pattern: &'a P) -> Self
+    pub(crate) fn new<R, P>(root: &'a R, pattern: &'a P) -> Self
     where
         R: ?Sized + AsRef<Path>,
         P: ?Sized + AsRef<RelativePath>,

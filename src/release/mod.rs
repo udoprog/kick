@@ -12,7 +12,7 @@ use chrono::{Datelike, Utc};
 use clap::Parser;
 use serde::Serialize;
 
-use crate::Repo;
+use crate::model::Repo;
 use crate::ctxt::Ctxt;
 use crate::env::Env;
 

@@ -2,7 +2,7 @@ use core::cell::RefCell;
 use core::fmt::{self, Write};
 
 #[derive(Default, Clone)]
-pub struct Keys {
+pub(crate) struct Keys {
     parts: RefCell<Vec<Part>>,
 }
 

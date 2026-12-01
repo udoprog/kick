@@ -2,7 +2,7 @@
 mod tests;
 
 mod fns;
-pub(crate) use self::fns::lookup_function;
+use self::fns::lookup_function;
 
 mod eval;
 mod grammar;
@@ -37,7 +37,7 @@ type CustomFunction = for<'m> fn(&Span<u32>, &[Expr<'m>]) -> Result<Expr<'m>, ev
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(non_camel_case_types)]
-pub(crate) enum Syntax {
+enum Syntax {
     Number,
     Bool,
     Null,
@@ -123,7 +123,7 @@ impl std::error::Error for ExprError {
     }
 }
 
-pub struct WorkflowManifests<'a, 'cx> {
+pub(crate) struct WorkflowManifests<'a, 'cx> {
     cx: &'a Ctxt<'cx>,
     path: RelativePathBuf,
     ids: BTreeSet<String>,
@@ -331,7 +331,7 @@ pub(crate) fn load_steps(
 }
 
 /// Iterate over all matrices.
-pub(crate) fn build_matrices(
+fn build_matrices(
     value: &yaml::Mapping<'_>,
     ignore: &HashSet<String>,
     filter: &[(String, String)],
@@ -817,7 +817,7 @@ impl Eval {
     }
 
     /// Get a function by name.
-    pub(crate) fn function(&self, name: &str) -> Option<CustomFunction> {
+    fn function(&self, name: &str) -> Option<CustomFunction> {
         lookup_function(name)
     }
 
@@ -914,7 +914,7 @@ impl Eval {
         }
     }
 
-    pub(crate) fn expr<'expr>(&'expr self, source: &'expr str) -> Result<Expr<'expr>, ExprError> {
+    fn expr<'expr>(&'expr self, source: &'expr str) -> Result<Expr<'expr>, ExprError> {
         let mut p = parsing::Parser::new(source);
         grammar::root(&mut p)?;
         let tree = p.tree.build()?;

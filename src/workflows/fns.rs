@@ -8,7 +8,7 @@ use crate::rstr::RString;
 use super::{CustomFunction, EvalError, Expr};
 
 /// Default lookup function.
-pub(crate) fn lookup_function(name: &str) -> Option<CustomFunction> {
+pub(super) fn lookup_function(name: &str) -> Option<CustomFunction> {
     match name {
         "fromJSON" => Some(from_json),
         "startsWith" => Some(starts_with),

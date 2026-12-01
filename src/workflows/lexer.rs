@@ -7,18 +7,18 @@ use Syntax::*;
 const NUL: char = '\0';
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Token {
-    pub(crate) len: usize,
-    pub(crate) syntax: Syntax,
+pub(super) struct Token {
+    pub(super) len: usize,
+    pub(super) syntax: Syntax,
 }
 
-pub(crate) struct Lexer<'a> {
+pub(super) struct Lexer<'a> {
     source: &'a str,
     cursor: usize,
 }
 
 impl<'a> Lexer<'a> {
-    pub(crate) fn new(source: &'a str) -> Self {
+    pub(super) fn new(source: &'a str) -> Self {
         Self { source, cursor: 0 }
     }
 
@@ -111,7 +111,7 @@ impl<'a> Lexer<'a> {
     }
 
     /// Get the next token.
-    pub(crate) fn next(&mut self) -> Token {
+    pub(super) fn next(&mut self) -> Token {
         let [a, b, c] = self.peek();
         let start = self.cursor;
 

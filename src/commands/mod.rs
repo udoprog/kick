@@ -4,17 +4,17 @@ mod action_config;
 pub(crate) use self::action_config::ActionConfig;
 
 mod action_runners;
-use self::action_runners::ActionRunner;
-pub(crate) use self::action_runners::ActionRunners;
+use self::action_runners::{ActionRunner, ActionRunners};
 
 mod actions;
-pub(crate) use self::actions::{Actions, StringObjectId};
+use self::actions::Actions;
+pub(crate) use self::actions::StringObjectId;
 
 mod batch;
 pub(crate) use self::batch::Batch;
 
 mod session_config;
-pub(crate) use self::session_config::SessionConfig;
+use self::session_config::SessionConfig;
 
 mod batch_options;
 pub(crate) use self::batch_options::BatchOptions;

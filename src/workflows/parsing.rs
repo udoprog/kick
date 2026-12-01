@@ -6,15 +6,15 @@ use super::Syntax;
 use super::lexer::{Lexer, Token};
 
 /// Parser and lexer baked into one.
-pub(crate) struct Parser<'a> {
+pub(super) struct Parser<'a> {
     lexer: Lexer<'a>,
-    pub(crate) tree: Builder<Syntax>,
+    pub(super) tree: Builder<Syntax>,
     // One token of lookahead.
     buf: Option<Token>,
 }
 
 impl<'a> Parser<'a> {
-    pub(crate) fn new(source: &'a str) -> Self {
+    pub(super) fn new(source: &'a str) -> Self {
         Self {
             lexer: Lexer::new(source),
             tree: Builder::new(),
@@ -23,7 +23,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Peek the next token.
-    pub fn peek(&mut self) -> Result<Token, Error> {
+    pub(super) fn peek(&mut self) -> Result<Token, Error> {
         // Fill up buffer.
         self.fill()?;
 
@@ -38,12 +38,12 @@ impl<'a> Parser<'a> {
     }
 
     /// Test if the parser is currently at EOF.
-    pub(crate) fn is_eof(&mut self) -> Result<bool, Error> {
+    pub(super) fn is_eof(&mut self) -> Result<bool, Error> {
         Ok(self.peek()?.syntax == Eof)
     }
 
     /// Try to eat the given sequence of syntax as the given node `what`.
-    pub(crate) fn eat(&mut self, what: Syntax) -> Result<bool, Error> {
+    pub(super) fn eat(&mut self, what: Syntax) -> Result<bool, Error> {
         if self.peek()?.syntax != what {
             return Ok(false);
         }
@@ -54,14 +54,14 @@ impl<'a> Parser<'a> {
     }
 
     /// Consume a token.
-    pub(crate) fn token(&mut self) -> Result<(), Error> {
+    pub(super) fn token(&mut self) -> Result<(), Error> {
         let tok = self.step()?;
         self.tree.token(tok.syntax, tok.len)?;
         Ok(())
     }
 
     /// Bump the current input as the given syntax.
-    pub(crate) fn bump(&mut self, what: Syntax) -> Result<(), Error> {
+    pub(super) fn bump(&mut self, what: Syntax) -> Result<(), Error> {
         let tok = self.step()?;
         self.tree.open(what)?;
         self.tree.token(tok.syntax, tok.len)?;
@@ -70,7 +70,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Advance until one of `any` matches.
-    pub(crate) fn advance_until<C>(&mut self, mut c: C) -> Result<(), Error>
+    pub(super) fn advance_until<C>(&mut self, mut c: C) -> Result<(), Error>
     where
         C: FnMut(Syntax) -> bool,
     {
@@ -91,7 +91,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Consume the head token.
-    pub(crate) fn step(&mut self) -> Result<Token, Error> {
+    pub(super) fn step(&mut self) -> Result<Token, Error> {
         let tok = self.peek()?;
         self.buf.take();
         Ok(tok)
