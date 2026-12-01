@@ -393,7 +393,7 @@ mod tests {
         builder
             .insert_file(RelativePath::new("etc/hello.conf"))
             .contents(b"enabled=true\n".to_vec())
-            .mode(0o100644);
+            .mode(0o100640);
 
         builder.insert_depends("libc6").version(">= 2.34");
         builder.insert_depends("ca-certificates");
@@ -441,7 +441,7 @@ mod tests {
         assert_eq!(data_entries["usr/bin/hello"].0, 0o100755);
         assert_eq!(data_entries["usr/bin/hello"].1, 1_700_000_000);
         assert_eq!(data_entries["usr/bin/hello"].2, b"#!/bin/sh\necho hi\n");
-        assert_eq!(data_entries["etc/hello.conf"].0, 0o100644);
+        assert_eq!(data_entries["etc/hello.conf"].0, 0o100640);
         assert_eq!(data_entries["etc/hello.conf"].2, b"enabled=true\n");
 
         if std::process::Command::new("dpkg-deb")
@@ -459,7 +459,6 @@ mod tests {
                 .arg(&deb_path)
                 .output()
                 .unwrap();
-            let _ = std::fs::remove_dir_all(&dir);
             assert!(
                 info.status.success(),
                 "dpkg-deb -I failed: {}",
@@ -472,6 +471,74 @@ mod tests {
                 info_out.contains("Architecture: amd64"),
                 "info_out={info_out}"
             );
+
+            let contents = std::process::Command::new("dpkg-deb")
+                .args(["-c"])
+                .arg(&deb_path)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                contents.status.success(),
+                "dpkg-deb -c failed: {}",
+                String::from_utf8_lossy(&contents.stderr)
+            );
+            let contents_out = String::from_utf8_lossy(&contents.stdout);
+            assert!(
+                contents_out
+                    .lines()
+                    .any(|l| l.starts_with("-rwxr-xr-x") && l.ends_with("usr/bin/hello")),
+                "expected 0755 executable in dpkg-deb -c:\n{contents_out}"
+            );
+            assert!(
+                contents_out
+                    .lines()
+                    .any(|l| l.starts_with("-rw-r-----") && l.ends_with("etc/hello.conf")),
+                "expected 0640 config in dpkg-deb -c:\n{contents_out}"
+            );
         }
+    }
+
+    #[test]
+    fn from_path_reads_contents_and_single_depend_formatting() {
+        let dir = std::env::temp_dir().join(format!("kick-deb-from-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("run.sh");
+        std::fs::write(&src, b"#!/bin/sh\necho ok\n").unwrap();
+
+        let mut builder = Builder::new("single-dep", Architecture::Amd64);
+        builder.version("0.2.0");
+        builder
+            .insert_file(RelativePath::new("usr/bin/run.sh"))
+            .from_path(&src)
+            .unwrap()
+            .mode(0o100755);
+        builder.insert_depends("bash").version(">= 5.0");
+
+        let mut out = Vec::new();
+        builder.write_to(&mut out).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut ar_archive = ar::Archive::new(Cursor::new(&out));
+        let mut control_tar = Vec::new();
+        let mut data_tar = Vec::new();
+        while let Some(entry) = ar_archive.next_entry() {
+            let mut entry = entry.unwrap();
+            let id = String::from_utf8(entry.header().identifier().to_vec()).unwrap();
+            if id == "control.tar.xz" {
+                entry.read_to_end(&mut control_tar).unwrap();
+            } else if id == "data.tar.xz" {
+                entry.read_to_end(&mut data_tar).unwrap();
+            }
+        }
+
+        let control_entries = read_tar_xz(&control_tar);
+        let control = String::from_utf8(control_entries["control"].2.clone()).unwrap();
+        assert!(control.contains("Depends: bash (>= 5.0)\n"), "{control}");
+
+        let data_entries = read_tar_xz(&data_tar);
+        assert_eq!(data_entries["usr/bin/run.sh"].0, 0o100755);
+        assert!(data_entries["usr/bin/run.sh"].1 > 0);
+        assert_eq!(data_entries["usr/bin/run.sh"].2, b"#!/bin/sh\necho ok\n");
     }
 }

@@ -46,8 +46,25 @@ jobs:
         [[package.files]]
         source = "sample.txt"
         dest = "usr/share/sample-app"
+        mode = "0644"
+
+        [[package.files]]
+        source = "helper.sh"
+        dest = "usr/share/sample-app"
+        mode = "0755"
+
+        [[package.files]]
+        source = "sample.conf"
+        dest = "etc/sample-app"
+        mode = "0640"
+
+        [package.deb.depends]
+        bash = ">= 4.0.0"
         EOF
         printf 'hello from sample-app\n' > "$SAMPLE/sample.txt"
+        printf '#!/bin/sh\necho helper ok\n' > "$SAMPLE/helper.sh"
+        printf 'enabled = true\n' > "$SAMPLE/sample.conf"
+        chmod 0644 "$SAMPLE/helper.sh" "$SAMPLE/sample.conf" "$SAMPLE/sample.txt"
         cd "$SAMPLE"
         git init
         cargo build --release
@@ -60,13 +77,28 @@ jobs:
         DEB=$(ls "$RUNNER_TEMP/sample-app/dist"/*.deb)
         dpkg-deb -I "$DEB"
         dpkg-deb -c "$DEB"
+        dpkg-deb -f "$DEB" Depends | grep -q 'bash (>= 4.0.0)'
+
         sudo apt-get install -y "$DEB"
-        out=$(/usr/bin/sample-app)
-        echo "output: $out"
-        test "$out" = "sample-app ok"
+
+        test -x /usr/bin/sample-app
+        test "$(stat -c '%a' /usr/bin/sample-app)" = "755"
+        test "$(/usr/bin/sample-app)" = "sample-app ok"
+
+        test "$(stat -c '%a' /usr/share/sample-app/sample.txt)" = "644"
         grep -qx 'hello from sample-app' /usr/share/sample-app/sample.txt
+
+        test -x /usr/share/sample-app/helper.sh
+        test "$(stat -c '%a' /usr/share/sample-app/helper.sh)" = "755"
+        test "$(/usr/share/sample-app/helper.sh)" = "helper ok"
+
+        test "$(stat -c '%a' /etc/sample-app/sample.conf)" = "640"
+        grep -qx 'enabled = true' /etc/sample-app/sample.conf
+
         sudo dpkg -r sample-app
         test ! -e /usr/bin/sample-app
+        test ! -e /usr/share/sample-app/helper.sh
+        test ! -e /etc/sample-app/sample.conf
 
   rpm-build:
     runs-on: ubuntu-latest
@@ -102,8 +134,25 @@ jobs:
         [[package.files]]
         source = "sample.txt"
         dest = "usr/share/sample-app"
+        mode = "0644"
+
+        [[package.files]]
+        source = "helper.sh"
+        dest = "usr/share/sample-app"
+        mode = "0755"
+
+        [[package.files]]
+        source = "sample.conf"
+        dest = "etc/sample-app"
+        mode = "0640"
+
+        [package.rpm.requires]
+        bash = ">= 4.0.0"
         EOF
         printf 'hello from sample-app\n' > "$SAMPLE/sample.txt"
+        printf '#!/bin/sh\necho helper ok\n' > "$SAMPLE/helper.sh"
+        printf 'enabled = true\n' > "$SAMPLE/sample.conf"
+        chmod 0644 "$SAMPLE/helper.sh" "$SAMPLE/sample.conf" "$SAMPLE/sample.txt"
         cd "$SAMPLE"
         git init
         cargo build --release
@@ -131,15 +180,31 @@ jobs:
         RPM=$(ls dist/*.rpm)
         rpm -Kv --nosignature "$RPM"
         rpm -qip "$RPM"
-        rpm -qlp "$RPM"
+        rpm -qp --qf '[%{FILEMODES:perms} %{FILENAMES}\n]' "$RPM"
         rpm -qRp "$RPM"
+        rpm -qRp "$RPM" | grep -qx 'bash >= 4.0.0'
+        rpm -qRp "$RPM" | grep -q 'libc\.so\.6'
+
         dnf install -y --nogpgcheck "$RPM"
-        out=$(/usr/bin/sample-app)
-        echo "output: $out"
-        test "$out" = "sample-app ok"
+
+        test -x /usr/bin/sample-app
+        test "$(stat -c '%a' /usr/bin/sample-app)" = "755"
+        test "$(/usr/bin/sample-app)" = "sample-app ok"
+
+        test "$(stat -c '%a' /usr/share/sample-app/sample.txt)" = "644"
         grep -qx 'hello from sample-app' /usr/share/sample-app/sample.txt
+
+        test -x /usr/share/sample-app/helper.sh
+        test "$(stat -c '%a' /usr/share/sample-app/helper.sh)" = "755"
+        test "$(/usr/share/sample-app/helper.sh)" = "helper ok"
+
+        test "$(stat -c '%a' /etc/sample-app/sample.conf)" = "640"
+        grep -qx 'enabled = true' /etc/sample-app/sample.conf
+
         dnf remove -y sample-app
         test ! -e /usr/bin/sample-app
+        test ! -e /usr/share/sample-app/helper.sh
+        test ! -e /etc/sample-app/sample.conf
 
   msi:
     runs-on: windows-latest
@@ -178,9 +243,14 @@ jobs:
         [[package.files]]
         source = "sample.txt"
         dest = "share/sample-app"
+
+        [[package.files]]
+        source = "sample.conf"
+        dest = "etc/sample-app"
         "@ | Set-Content -Path (Join-Path $sample "Kick.toml") -Encoding UTF8
 
         "hello from sample-app" | Set-Content -Path (Join-Path $sample "sample.txt") -Encoding UTF8
+        "enabled = true" | Set-Content -Path (Join-Path $sample "sample.conf") -Encoding UTF8
 
         Push-Location $sample
         git init
@@ -216,12 +286,23 @@ jobs:
         if (-not (Test-Path $data)) {
           throw "Expected installed file at $data"
         }
+        if ((Get-Content $data -Raw).Trim() -ne "hello from sample-app") {
+          throw "Unexpected contents in $data"
+        }
+
+        $conf = "C:\Program Files\sample-app\etc\sample-app\sample.conf"
+        if (-not (Test-Path $conf)) {
+          throw "Expected installed file at $conf"
+        }
+        if ((Get-Content $conf -Raw).Trim() -ne "enabled = true") {
+          throw "Unexpected contents in $conf"
+        }
 
         $proc = Start-Process msiexec.exe -ArgumentList @("/x", "`"$msi`"", "/qn", "/l*v", "`"$uninstallLog`"") -Wait -PassThru
         if ($proc.ExitCode -ne 0) {
           Get-Content $uninstallLog -Tail 100
           throw "msiexec uninstall failed with exit code $($proc.ExitCode)"
         }
-        if (Test-Path $exe) {
-          throw "Binary was not removed on uninstall: $exe"
+        if ((Test-Path $exe) -or (Test-Path $data) -or (Test-Path $conf)) {
+          throw "Installed files were not removed on uninstall"
         }

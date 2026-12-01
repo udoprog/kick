@@ -917,19 +917,36 @@ mod tests {
         let src = dir.path().join("app.exe");
         fs::write(&src, b"MZ-test").unwrap();
 
-        let mut builder = Builder::new("app", Architecture::X86);
-        builder.version("0.1.0");
+        let mut builder = Builder::new("app", Architecture::Arm64);
         builder
-            .insert_file(RelativePath::new("app.exe"))
+            .version("0.1.0")
+            .manufacturer("Test Org")
+            .upgrade_code("{11111111-2222-3333-4444-555555555555}");
+        builder
+            .insert_file(RelativePath::new("bin/app.exe"))
             .from_path(&src)
             .unwrap();
+        builder
+            .insert_file(RelativePath::new("share/app/nested/readme.txt"))
+            .contents(b"nested file\n".to_vec());
 
         let mut out = Vec::new();
         builder.write_to(&mut out).unwrap();
         let (_, streams) = parse_cfb(&out);
         let cab_key = streamname::encode("files.cab", false);
         let cab_files = parse_cab(&streams[&cab_key]);
+        assert_eq!(cab_files.len(), 2);
         assert_eq!(cab_files["FILE_1"], b"MZ-test");
+        assert_eq!(cab_files["FILE_2"], b"nested file\n");
+
+        let strings = parse_string_pool(
+            &streams[&streamname::encode("_StringPool", true)],
+            &streams[&streamname::encode("_StringData", true)],
+        );
+        assert!(strings.contains(&"{11111111-2222-3333-4444-555555555555}".to_owned()));
+        assert!(strings.contains(&"Test Org".to_owned()));
+        assert!(strings.contains(&"ProgramFiles64Folder".to_owned()));
+        assert!(strings.contains(&"nested".to_owned()));
 
         let bad = Builder::new("", Architecture::X64);
         assert!(matches!(

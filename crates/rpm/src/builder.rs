@@ -1068,14 +1068,14 @@ mod tests {
             );
 
             let ql = Command::new("rpm")
-                .args(["-qlp"])
+                .args(["-qp", "--qf", "[%{FILEMODES:perms} %{FILENAMES}\n]"])
                 .arg(tmp.path())
                 .output()
                 .unwrap();
             assert!(ql.status.success());
             assert_eq!(
                 String::from_utf8_lossy(&ql.stdout),
-                "/etc/hello/config.toml\n/usr/bin/hello\n"
+                "-rw-r--r-- /etc/hello/config.toml\n-rwxr-xr-x /usr/bin/hello\n"
             );
 
             let qr = Command::new("rpm")
@@ -1101,26 +1101,47 @@ mod tests {
     }
 
     #[test]
-    fn from_path_reads_from_disk() {
+    fn from_path_inherits_unix_permissions_and_supports_release() {
         let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("sample.txt");
-        fs::write(&src, b"disk content").unwrap();
+        let exe_src = dir.path().join("tool");
+        let cfg_src = dir.path().join("sample.conf");
+        fs::write(&exe_src, b"#!/bin/sh\necho ok\n").unwrap();
+        fs::write(&cfg_src, b"disk content").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&exe_src, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&cfg_src, fs::Permissions::from_mode(0o640)).unwrap();
+        }
 
         let mut builder = Builder::new("disk-pkg", "noarch");
         builder
             .version("0.1.0")
+            .release("2")
             .license("MIT")
             .description("from disk")
             .compression(Compression::None);
         builder
-            .insert_file(RelativePath::new("usr/share/sample.txt"))
-            .from_path(&src)
-            .unwrap()
-            .mode(0o100644);
+            .insert_file(RelativePath::new("usr/bin/tool"))
+            .from_path(&exe_src)
+            .unwrap();
+        builder
+            .insert_file(RelativePath::new("etc/sample.conf"))
+            .from_path(&cfg_src)
+            .unwrap();
 
         let mut bytes = Vec::new();
         builder.write_to(&mut bytes).unwrap();
         assert_eq!(&bytes[0..4], &RPM_MAGIC);
+
+        let (sig, rest) = ParsedHeader::parse(&bytes[96..]);
+        let pad = (8 - (sig.store.len() % 8)) % 8;
+        let (hdr, _payload) = ParsedHeader::parse(&rest[pad..]);
+        assert_eq!(hdr.string(RPMTAG_RELEASE), "2");
+
+        #[cfg(unix)]
+        assert_eq!(hdr.u16_array(RPMTAG_FILEMODES), vec![0o100640, 0o100755]);
     }
 
     #[test]
