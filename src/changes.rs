@@ -1142,6 +1142,8 @@ pub(crate) fn edited_workflow(
     edits: &Edits,
 ) -> Result<yaml::Document> {
     let mut doc = doc.clone();
+    let root_id = doc.as_ref().id();
+    let mut spaced_root_keys: Vec<&str> = Vec::new();
 
     for change in edits.changes() {
         match change {
@@ -1163,6 +1165,7 @@ pub(crate) fn edited_workflow(
                 value,
                 ..
             } => {
+                let is_root = *at == root_id;
                 let mut mapping = doc.value_mut(*at);
 
                 if let Some(mut mapping) = mapping.as_mapping_mut() {
@@ -1181,6 +1184,9 @@ pub(crate) fn edited_workflow(
                             .id(),
                     };
                     value.replace(&mut doc, at);
+                    if is_root {
+                        spaced_root_keys.push(key.as_str());
+                    }
                 }
             }
             edits::Change::Set { at, value, .. } => {
@@ -1214,7 +1220,50 @@ pub(crate) fn edited_workflow(
         }
     }
 
+    if !spaced_root_keys.is_empty() {
+        let mut text = doc.to_string();
+        let mut changed = false;
+
+        for key in spaced_root_keys {
+            if ensure_blank_line_before_top_level_key(&mut text, key) {
+                changed = true;
+            }
+        }
+
+        if changed {
+            doc = yaml::from_slice(text)
+                .with_context(|| anyhow!("{}: Reparsing edited YAML file", path.tilde()))?;
+        }
+    }
+
     Ok(doc)
+}
+
+/// Ensure a top-level YAML mapping key (`key:`) has an empty line before it
+/// unless it is at the start of the document or already preceded by a blank
+/// line.
+fn ensure_blank_line_before_top_level_key(text: &mut String, key: &str) -> bool {
+    let needle = format!("{key}:");
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+
+    let mut offset = 0;
+    let mut prev_line: Option<&str> = None;
+
+    for line in text.split_inclusive('\n') {
+        if line.starts_with(&needle) {
+            if let Some(prev) = prev_line
+                && !prev.trim().is_empty()
+            {
+                text.insert_str(offset, eol);
+                return true;
+            }
+            return false;
+        }
+        prev_line = Some(line);
+        offset += line.len();
+    }
+
+    false
 }
 
 /// Report a single change, and apply it if it is an action.

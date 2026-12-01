@@ -2405,7 +2405,7 @@ mod tests {
         let updated = edited_workflow(Path::new("ci.yml"), &doc, &edits).unwrap();
         assert_eq!(
             updated.to_string(),
-            "name: CI\non:\n  push: {}\nenv:\n  RUSTFLAGS: -D warnings\n  RUSTDOCFLAGS: -D warnings\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo test\n"
+            "name: CI\non:\n  push: {}\n\nenv:\n  RUSTFLAGS: -D warnings\n  RUSTDOCFLAGS: -D warnings\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo test\n"
         );
         let reparsed = nondestructive::yaml::from_slice(updated.to_string()).unwrap();
         let keys: Vec<_> = reparsed
@@ -2500,14 +2500,27 @@ mod tests {
         assert!(check_env_deny_warnings(doc.as_ref().as_mapping().unwrap(), &mut edits).is_some());
         assert!(edits.is_empty());
 
-        // 5. Missing `jobs:` falls back to appending `env:` at the end.
+        // 5. Missing `jobs:` falls back to appending `env:` at the end with a leading blank line.
         let doc = nondestructive::yaml::from_slice("name: CI\non:\n  push: {}\n").unwrap();
         let mut edits = edits::Edits::default();
         assert!(check_env_deny_warnings(doc.as_ref().as_mapping().unwrap(), &mut edits).is_none());
         let updated = edited_workflow(Path::new("ci.yml"), &doc, &edits).unwrap();
         assert_eq!(
             updated.to_string(),
-            "name: CI\non:\n  push: {}\nenv:\n  RUSTFLAGS: -D warnings\n  RUSTDOCFLAGS: -D warnings\n"
+            "name: CI\non:\n  push: {}\n\nenv:\n  RUSTFLAGS: -D warnings\n  RUSTDOCFLAGS: -D warnings\n"
+        );
+
+        // 6. Spaced workflow with blank lines between top-level sections keeps blank lines around `env:`.
+        let doc = nondestructive::yaml::from_slice(
+            "name: CI\n\non:\n  push: {}\n\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo test\n",
+        )
+        .unwrap();
+        let mut edits = edits::Edits::default();
+        assert!(check_env_deny_warnings(doc.as_ref().as_mapping().unwrap(), &mut edits).is_none());
+        let updated = edited_workflow(Path::new("ci.yml"), &doc, &edits).unwrap();
+        assert_eq!(
+            updated.to_string(),
+            "name: CI\n\non:\n  push: {}\n\nenv:\n  RUSTFLAGS: -D warnings\n  RUSTDOCFLAGS: -D warnings\n\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo test\n"
         );
     }
 
