@@ -294,7 +294,7 @@ impl Command {
     }
 
     /// Test if stdin has been configured, otherwise it is inherited.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn has_stdin(&self) -> bool {
         self.stdin.is_some()
     }
