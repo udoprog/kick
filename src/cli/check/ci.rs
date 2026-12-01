@@ -965,11 +965,18 @@ fn check_feature_combos(
         return report;
     }
 
+    let msrv_has_feature_combos = cargos
+        .iter()
+        .any(|c| c.msrv && c.is_build_or_check() && c.has_feature_combo_flags());
+
     let has_ci_cargo = match opts.feature_combos_level {
-        LintLevel::Standard => !lib_builds.is_empty() || !featured_non_lib.is_empty(),
+        LintLevel::Standard => {
+            !lib_builds.is_empty() || !featured_non_lib.is_empty() || msrv_has_feature_combos
+        }
         LintLevel::Pedantic => {
             !lib_builds.is_empty()
                 || !featured_non_lib.is_empty()
+                || msrv_has_feature_combos
                 || cargos.iter().any(|c| {
                     !c.msrv && c.is_non_lib_target() && !(c.kind == CargoKind::Build && c.release)
                 })
@@ -1232,55 +1239,14 @@ fn verify_feature_combos(
 
     if opts.feature_combos {
         let mut edits = ci.edits.for_lint(lints::CI_FEATURE_COMBOS);
-        for cargo in cargos {
-            if !cargo.msrv || !cargo.is_build_or_check() || !cargo.single_literal_run {
-                continue;
-            }
-
-            let needs_lib = !cargo.lib;
-            let needs_all = !features.is_empty()
-                && (!matches!(cargo.features, CargoFeatures::AllFeatures)
-                    || !cargo.features_list.is_empty());
-
-            if !(needs_lib || needs_all) {
-                continue;
-            }
-
-            if let Some(run_id) = cargo.run_id {
-                if edited_ids.insert(run_id) {
-                    let mut rewritten = rewritten_runs
-                        .get(&run_id)
-                        .cloned()
-                        .unwrap_or_else(|| cargo.raw.clone());
-
-                    if needs_lib {
-                        rewritten = insert_cargo_flag(&rewritten, "--lib");
-                    }
-
-                    if needs_all {
-                        if cargo.has_feature_combo_flags() {
-                            rewritten = replace_feature_flags_with_all(&rewritten);
-                        } else {
-                            rewritten = insert_cargo_flag(&rewritten, "--all-features");
-                        }
-                    }
-
-                    let expected = if !features.is_empty() {
-                        "--lib --all-features"
-                    } else {
-                        "--lib"
-                    };
-
-                    edits.set(
-                        run_id,
-                        format_args!("use `{expected}` in MSRV build `{}`", cargo.raw),
-                        rewritten.as_str(),
-                    );
-                    rewritten_runs.insert(run_id, rewritten);
-                }
-                fixed_msrv.insert(cargo.raw.clone());
-            }
-        }
+        stage_msrv_edits(
+            features,
+            cargos,
+            &mut edits,
+            edited_ids,
+            rewritten_runs,
+            &mut fixed_msrv,
+        );
     }
 
     for command in report.msrv_bad_builds {
@@ -1444,6 +1410,103 @@ fn verify_feature_combos(
             command,
             is_test,
         });
+    }
+}
+
+fn normalized_cargo_tokens(cmd: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = cmd.split_whitespace().map(str::to_owned).collect();
+    tokens.sort();
+    tokens
+}
+
+fn stage_msrv_edits(
+    features: &HashSet<String>,
+    cargos: &[Cargo],
+    edits: &mut edits::LintEdits<'_>,
+    edited_ids: &mut HashSet<yaml::Id>,
+    rewritten_runs: &mut HashMap<yaml::Id, String>,
+    fixed_msrv: &mut HashSet<String>,
+) {
+    // Seed with MSRV builds that already satisfy `--lib` / `--lib --all-features`
+    // so rewriting another step in the same job never creates duplicate commands.
+    let mut msrv_present: HashSet<(String, Vec<String>)> = HashSet::new();
+    for cargo in cargos {
+        if !cargo.msrv || !cargo.is_build_or_check() {
+            continue;
+        }
+
+        let ok = cargo.lib
+            && (features.is_empty()
+                || (matches!(cargo.features, CargoFeatures::AllFeatures)
+                    && cargo.features_list.is_empty()));
+        if ok {
+            msrv_present.insert((cargo.job_id.clone(), normalized_cargo_tokens(&cargo.raw)));
+        }
+    }
+
+    for cargo in cargos {
+        if !cargo.msrv || !cargo.is_build_or_check() || !cargo.single_literal_run {
+            continue;
+        }
+
+        let needs_lib = !cargo.lib;
+        let needs_all = !features.is_empty()
+            && (!matches!(cargo.features, CargoFeatures::AllFeatures)
+                || !cargo.features_list.is_empty());
+
+        if !(needs_lib || needs_all) {
+            continue;
+        }
+
+        let mut rewritten = cargo
+            .run_id
+            .and_then(|id| rewritten_runs.get(&id).cloned())
+            .unwrap_or_else(|| cargo.raw.clone());
+
+        if needs_lib {
+            rewritten = insert_cargo_flag(&rewritten, "--lib");
+        }
+
+        if needs_all {
+            if cargo.has_feature_combo_flags() {
+                rewritten = replace_feature_flags_with_all(&rewritten);
+            } else {
+                rewritten = insert_cargo_flag(&rewritten, "--all-features");
+            }
+        }
+
+        let key = (cargo.job_id.clone(), normalized_cargo_tokens(&rewritten));
+        if !msrv_present.insert(key) {
+            if let (Some(steps_id), Some(step_id)) = (cargo.steps_id, cargo.step_id) {
+                if edited_ids.insert(step_id) {
+                    edits.remove_item(
+                        steps_id,
+                        step_id,
+                        format_args!("remove redundant MSRV build `{}`", cargo.raw),
+                    );
+                }
+                fixed_msrv.insert(cargo.raw.clone());
+            }
+            continue;
+        }
+
+        if let Some(run_id) = cargo.run_id {
+            if edited_ids.insert(run_id) {
+                let expected = if !features.is_empty() {
+                    "--lib --all-features"
+                } else {
+                    "--lib"
+                };
+
+                edits.set(
+                    run_id,
+                    format_args!("use `{expected}` in MSRV build `{}`", cargo.raw),
+                    rewritten.as_str(),
+                );
+                rewritten_runs.insert(run_id, rewritten);
+            }
+            fixed_msrv.insert(cargo.raw.clone());
+        }
     }
 }
 
@@ -2152,19 +2215,19 @@ fn process_features<'a>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::path::Path;
 
     use crate::changes::edited_workflow;
     use crate::edits;
-    use crate::lints::LintLevel;
+    use crate::lints::{self, LintLevel};
     use crate::workflows::{Eval, Tree};
 
     use super::{
         Cargo, FeatureCheckOptions, FeatureComboReport, RunIdentity, check_env_deny_warnings,
         check_feature_combos, evaluate_args, flags_deny_warnings, has_manual_deny_warnings,
         identify_command, insert_cargo_flag, remove_manual_deny_warnings, split_args,
-        split_commands,
+        split_commands, stage_msrv_edits,
     };
 
     fn parse_cargos(commands: &[&str], features: &HashSet<String>) -> Vec<Cargo> {
@@ -2852,16 +2915,11 @@ mod tests {
             FeatureComboReport::default()
         );
 
-        // An MSRV job missing `--all-features` or `--lib` is flagged in
-        // `msrv_bad_builds`, and still does not trigger feature-combo checks.
-        let mut msrv_bad = parse_cargos(
-            &[
-                "cargo build --lib",
-                "cargo build --all-features",
-                "cargo check --lib --no-default-features",
-            ],
-            &feats,
-        );
+        // An MSRV job missing `--all-features` or `--lib` (without feature-combo
+        // flags) is flagged in `msrv_bad_builds` and still does not trigger
+        // feature-combo checks.
+        let mut msrv_bad =
+            parse_cargos(&["cargo build --lib", "cargo build --all-features"], &feats);
         for c in &mut msrv_bad {
             c.msrv = true;
         }
@@ -2873,10 +2931,34 @@ mod tests {
         assert!(report.non_lib_missing_all_features.is_empty());
         assert_eq!(
             report.msrv_bad_builds,
+            vec!["cargo build --lib", "cargo build --all-features"]
+        );
+
+        // When an MSRV job runs feature-combination builds and there is no
+        // regular non-MSRV `--lib` build, flag both the bad MSRV builds and the
+        // missing regular feature-combo coverage.
+        let mut msrv_combos = parse_cargos(
+            &[
+                "cargo build --lib",
+                "cargo build --lib --no-default-features",
+                "cargo build --lib --all-features",
+                "cargo build --lib --no-default-features --features std",
+            ],
+            &feats,
+        );
+        for c in &mut msrv_combos {
+            c.msrv = true;
+        }
+        let report = check_feature_combos(&feats, &msrv_combos, &FeatureCheckOptions::default());
+        assert!(report.missing_empty);
+        assert!(report.missing_all);
+        assert_eq!(report.uncovered, vec!["serde", "std", "yaml"]);
+        assert_eq!(
+            report.msrv_bad_builds,
             vec![
                 "cargo build --lib",
-                "cargo build --all-features",
-                "cargo check --lib --no-default-features",
+                "cargo build --lib --no-default-features",
+                "cargo build --lib --no-default-features --features std",
             ]
         );
 
@@ -2990,6 +3072,123 @@ mod tests {
                 command: "check",
                 ..FeatureComboReport::default()
             }
+        );
+    }
+
+    #[test]
+    fn msrv_edits_deduplicate_instead_of_repeating_all_features() {
+        let feats: HashSet<String> = ["futures_rs", "parking_lot"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        let parse_msrv_job = |yaml_src: &str| {
+            let doc = nondestructive::yaml::from_slice(yaml_src).unwrap();
+            let steps = doc
+                .as_ref()
+                .as_mapping()
+                .unwrap()
+                .get("jobs")
+                .unwrap()
+                .as_mapping()
+                .unwrap()
+                .get("msrv")
+                .unwrap()
+                .as_mapping()
+                .unwrap()
+                .get("steps")
+                .unwrap()
+                .as_sequence()
+                .unwrap();
+            let steps_id = steps.id();
+            let mut cargos = Vec::new();
+            for step in steps.iter() {
+                let mapping = step.as_mapping().unwrap();
+                let Some(run_val) = mapping.get("run") else {
+                    continue;
+                };
+                let raw = run_val.as_str().unwrap();
+                let args = evaluate_args(Eval::empty(), raw);
+                if let RunIdentity::Cargo(mut cargo) = identify_command(raw, &args, &feats) {
+                    cargo.job_id = "msrv".into();
+                    cargo.steps_id = Some(steps_id);
+                    cargo.step_id = Some(step.id());
+                    cargo.run_id = Some(run_val.id());
+                    cargo.msrv = true;
+                    cargo.single_command_run = true;
+                    cargo.single_literal_run = true;
+                    cargos.push(cargo);
+                }
+            }
+            (doc, cargos)
+        };
+
+        // 1. Existing `--lib --all-features` step is kept; redundant MSRV builds
+        // are removed rather than rewritten into duplicates.
+        let (doc, cargos) = parse_msrv_job(
+            "jobs:\n  msrv:\n    runs-on: ubuntu-latest\n    steps:\n    - uses: actions/checkout@v7\n    - uses: dtolnay/rust-toolchain@1.95\n    - run: cargo build --workspace --lib\n    - run: cargo build --workspace --lib --no-default-features\n    - run: cargo build --workspace --lib --all-features\n    - run: cargo build --workspace --lib --no-default-features --features futures_rs\n    - run: cargo build --workspace --lib --no-default-features --features parking_lot\n",
+        );
+        let mut edits = edits::Edits::default();
+        let mut edited_ids = HashSet::new();
+        let mut rewritten_runs = HashMap::new();
+        let mut fixed_msrv = HashSet::new();
+        stage_msrv_edits(
+            &feats,
+            &cargos,
+            &mut edits.for_lint(lints::CI_FEATURE_COMBOS),
+            &mut edited_ids,
+            &mut rewritten_runs,
+            &mut fixed_msrv,
+        );
+        let updated = edited_workflow(Path::new("ci.yml"), &doc, &edits).unwrap();
+        assert_eq!(
+            updated.to_string(),
+            "jobs:\n  msrv:\n    runs-on: ubuntu-latest\n    steps:\n    - uses: actions/checkout@v7\n    - uses: dtolnay/rust-toolchain@1.95\n    - run: cargo build --workspace --lib --all-features\n"
+        );
+
+        // 2. When no `--lib --all-features` step exists yet, rewrite the first
+        // one and remove the remaining redundant steps.
+        let (doc, cargos) = parse_msrv_job(
+            "jobs:\n  msrv:\n    runs-on: ubuntu-latest\n    steps:\n    - run: cargo build --workspace --lib\n    - run: cargo build --workspace --lib --no-default-features\n    - run: cargo build --workspace --lib --no-default-features --features futures_rs\n",
+        );
+        let mut edits = edits::Edits::default();
+        let mut edited_ids = HashSet::new();
+        let mut rewritten_runs = HashMap::new();
+        let mut fixed_msrv = HashSet::new();
+        stage_msrv_edits(
+            &feats,
+            &cargos,
+            &mut edits.for_lint(lints::CI_FEATURE_COMBOS),
+            &mut edited_ids,
+            &mut rewritten_runs,
+            &mut fixed_msrv,
+        );
+        let updated = edited_workflow(Path::new("ci.yml"), &doc, &edits).unwrap();
+        assert_eq!(
+            updated.to_string(),
+            "jobs:\n  msrv:\n    runs-on: ubuntu-latest\n    steps:\n    - run: cargo build --workspace --lib --all-features\n"
+        );
+
+        // 3. Distinct package builds are each rewritten without removing one another.
+        let (doc, cargos) = parse_msrv_job(
+            "jobs:\n  msrv:\n    runs-on: ubuntu-latest\n    steps:\n    - run: cargo build -p foo\n    - run: cargo build -p bar\n",
+        );
+        let mut edits = edits::Edits::default();
+        let mut edited_ids = HashSet::new();
+        let mut rewritten_runs = HashMap::new();
+        let mut fixed_msrv = HashSet::new();
+        stage_msrv_edits(
+            &feats,
+            &cargos,
+            &mut edits.for_lint(lints::CI_FEATURE_COMBOS),
+            &mut edited_ids,
+            &mut rewritten_runs,
+            &mut fixed_msrv,
+        );
+        let updated = edited_workflow(Path::new("ci.yml"), &doc, &edits).unwrap();
+        assert_eq!(
+            updated.to_string(),
+            "jobs:\n  msrv:\n    runs-on: ubuntu-latest\n    steps:\n    - run: cargo build -p foo --lib --all-features\n    - run: cargo build -p bar --lib --all-features\n"
         );
     }
 }
