@@ -26,7 +26,7 @@ test "$(stat -c '%a' /usr/share/sample-app/helper.sh)" = "755"
 test "$(/usr/share/sample-app/helper.sh)" = "helper ok"
 
 test "$(stat -c '%a' /etc/sample-app/sample.conf)" = "640"
-grep -qx 'enabled = true' /etc/sample-app/sample.conf
+sudo grep -qx 'enabled = true' /etc/sample-app/sample.conf
 
 sudo dpkg -r sample-app
 test ! -e /usr/bin/sample-app
