@@ -59,6 +59,7 @@ struct Cargo {
     workspace: bool,
     release: bool,
     msrv: bool,
+    in_matrix: bool,
     manual_deny_warnings: bool,
     raw: String,
     features: CargoFeatures,
@@ -713,6 +714,7 @@ fn collect_job_cargos(
 ) {
     let empty_features = HashSet::new();
     let feature_set = features.unwrap_or(&empty_features);
+    let has_matrix = job.has_matrix();
 
     for (matrix, steps) in &job.matrices {
         let is_msrv = is_msrv_entry(job, matrix, steps);
@@ -733,11 +735,13 @@ fn collect_job_cargos(
                         cargo.step_id = Some(mapping.id);
                         cargo.run_id = mapping.run;
                         cargo.msrv = is_msrv;
+                        cargo.in_matrix = has_matrix;
                         cargo.single_command_run = single_command_run;
                         cargo.single_literal_run = single_literal_run;
 
                         if !cargo.msrv && cargo.is_lib_build() {
-                            if layout.lib_job_steps.is_none()
+                            if !has_matrix
+                                && layout.lib_job_steps.is_none()
                                 && let Some(steps_id) = job.steps_id
                             {
                                 let verb = if cargo.kind == CargoKind::Build {
@@ -1075,6 +1079,7 @@ fn verify_feature_combos(
             .iter()
             .find(|c| {
                 !c.msrv
+                    && !c.in_matrix
                     && c.is_build_or_check()
                     && !c.lib
                     && c.has_feature_combo_flags()
@@ -2104,6 +2109,7 @@ fn identify_command(raw: &str, args: &[Option<String>], features: &HashSet<Strin
             workspace,
             release,
             msrv: false,
+            in_matrix: false,
             manual_deny_warnings,
             raw: raw.to_owned(),
             features: cargo_features,

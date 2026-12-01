@@ -611,6 +611,15 @@ pub(crate) struct Job {
     pub(crate) matrices: Vec<(Matrix, Steps)>,
 }
 
+impl Job {
+    /// Returns `true` if this job defines a `strategy.matrix`.
+    pub(crate) fn has_matrix(&self) -> bool {
+        !self.matrix_sequences.is_empty()
+            || self.matrices.len() > 1
+            || self.matrices.iter().any(|(m, _)| !m.matrix.is_empty())
+    }
+}
+
 pub(crate) struct Steps {
     pub(crate) runs_on: RString,
     pub(crate) name: Option<RString>,

@@ -269,3 +269,26 @@ fn workflow_file_names_test() {
 
     assert_eq!(files, expected);
 }
+
+#[test]
+fn job_has_matrix_detection() {
+    let parse = |src: &str| {
+        let doc = nondestructive::yaml::from_slice(src).unwrap();
+        let mapping = doc.as_ref().as_mapping().unwrap();
+        build_job("build", mapping, &HashSet::new(), &[], Eval::empty()).unwrap()
+    };
+
+    let plain =
+        parse("runs-on: ubuntu-latest\nsteps:\n  - run: cargo check --lib --all-features\n");
+    assert!(!plain.has_matrix());
+
+    let matrix_seq = parse(
+        "runs-on: ubuntu-latest\nstrategy:\n  matrix:\n    feature: [a, b]\nsteps:\n  - run: cargo check --lib --no-default-features --features ${{ matrix.feature }}\n",
+    );
+    assert!(matrix_seq.has_matrix());
+
+    let matrix_include = parse(
+        "runs-on: ubuntu-latest\nstrategy:\n  matrix:\n    include:\n      - target: x86_64-unknown-linux-gnu\nsteps:\n  - run: cargo check --lib --target ${{ matrix.target }}\n",
+    );
+    assert!(matrix_include.has_matrix());
+}
