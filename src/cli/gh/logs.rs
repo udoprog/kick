@@ -1,6 +1,6 @@
 use std::io::Write;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use clap::Parser;
 use termcolor::{ColorChoice, StandardStream};
 
@@ -89,20 +89,17 @@ async fn do_logs(
     let mut workflows = Vec::new();
 
     if let Some(repo_path) = repo.repo() {
-        let mut files = crate::workflows::workflow_files(cx, repo)?;
-
-        for id in cx.config.workflows(repo)?.into_keys() {
+        for (id, file) in super::workflow_files(cx, repo)? {
             if !opts.includes_workflow(&id) {
                 continue;
             }
 
-            let file = files.remove(&id).unwrap_or_else(|| format!("{id}.yml"));
-
-            let workflow = workflow_logs(&id, &file, opts, repo_path, client)
+            if let Some(workflow) = workflow_logs(&id, &file, opts, repo_path, client)
                 .await
-                .with_context(|| format!("Workflow `{id}`"))?;
-
-            workflows.push(workflow);
+                .with_context(|| format!("Workflow `{id}`"))?
+            {
+                workflows.push(workflow);
+            }
         }
     }
 
@@ -119,12 +116,12 @@ async fn workflow_logs(
     opts: &Opts,
     path: RepoPath<'_>,
     client: &octokit::Client,
-) -> Result<WorkflowLogs> {
+) -> Result<Option<WorkflowLogs>> {
     let Some(mut res) = client
         .workflow_runs(path.owner, path.name, file, true, Some(1))
         .await?
     else {
-        bail!("No workflow runs found");
+        return Ok(None);
     };
 
     let first = client
@@ -135,7 +132,7 @@ async fn workflow_logs(
         .next();
 
     let Some(run) = first else {
-        bail!("No runs found");
+        return Ok(None);
     };
 
     let status = run.conclusion.clone().unwrap_or_else(|| run.status.clone());
@@ -171,11 +168,11 @@ async fn workflow_logs(
         logs.push(JobLog { job, log });
     }
 
-    Ok(WorkflowLogs {
+    Ok(Some(WorkflowLogs {
         id: id.to_owned(),
         status,
         logs,
-    })
+    }))
 }
 
 /// Test if the name of a job matches the given filter.
