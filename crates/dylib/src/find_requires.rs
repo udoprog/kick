@@ -25,6 +25,9 @@ pub fn detect() -> bool {
         }
     }
 
+    #[cfg(not(unix))]
+    let _ = m;
+
     true
 }
 

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io::{Cursor, Write};
 use std::time::SystemTime;
@@ -9,6 +10,9 @@ use super::Architecture;
 
 /// Default mode for regular files (`-rw-r--r--`).
 const DEFAULT_FILE_MODE: u32 = 0o100644;
+
+/// Default mode for directories (`drwxr-xr-x`).
+const DEFAULT_DIR_MODE: u32 = 0o755;
 
 /// Builder of a debian archive.
 pub struct Builder {
@@ -230,6 +234,37 @@ impl DataBuilder {
         let compression = liblzma::write::XzEncoder::new(Vec::new(), 9);
         let mut builder = tar::Builder::new(compression);
 
+        let mut dirs = BTreeSet::new();
+
+        for file in &self.files {
+            let mut parent = file.path.parent();
+
+            while let Some(dir) = parent {
+                if dir.as_str().is_empty() {
+                    break;
+                }
+
+                dirs.insert(dir.to_owned());
+                parent = dir.parent();
+            }
+        }
+
+        for dir in &dirs {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header
+                .set_path(dir.as_str())
+                .with_context(|| anyhow!("Setting directory path {dir}"))?;
+
+            header.set_size(0);
+            header.set_mode(DEFAULT_DIR_MODE);
+            header.set_mtime(0);
+            header.set_uid(0);
+            header.set_gid(0);
+            header.set_cksum();
+            builder.append(&header, Cursor::new(&[]))?;
+        }
+
         for file in &self.files {
             let mut header = tar::Header::new_gnu();
             header
@@ -437,7 +472,10 @@ mod tests {
         assert!(md5sums.contains("etc/hello.conf\n"));
 
         let data_entries = read_tar_xz(&members[2].1);
-        assert_eq!(data_entries.len(), 2);
+        assert_eq!(data_entries.len(), 5);
+        assert_eq!(data_entries["etc"].0, 0o755);
+        assert_eq!(data_entries["usr"].0, 0o755);
+        assert_eq!(data_entries["usr/bin"].0, 0o755);
         assert_eq!(data_entries["usr/bin/hello"].0, 0o100755);
         assert_eq!(data_entries["usr/bin/hello"].1, 1_700_000_000);
         assert_eq!(data_entries["usr/bin/hello"].2, b"#!/bin/sh\necho hi\n");
@@ -484,6 +522,18 @@ mod tests {
                 String::from_utf8_lossy(&contents.stderr)
             );
             let contents_out = String::from_utf8_lossy(&contents.stdout);
+            assert!(
+                contents_out
+                    .lines()
+                    .any(|l| l.starts_with("drwxr-xr-x") && l.ends_with(" usr/bin")),
+                "expected 0755 directory usr/bin in dpkg-deb -c:\n{contents_out}"
+            );
+            assert!(
+                contents_out
+                    .lines()
+                    .any(|l| l.starts_with("drwxr-xr-x") && l.ends_with(" etc")),
+                "expected 0755 directory etc in dpkg-deb -c:\n{contents_out}"
+            );
             assert!(
                 contents_out
                     .lines()

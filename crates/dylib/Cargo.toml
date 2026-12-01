@@ -7,4 +7,6 @@ publish = false
 anyhow = "1.0.70"
 bstr = "1.4.0"
 elf = "0.8.0"
+
+[target.'cfg(unix)'.dependencies]
 tracing = "0.1.37"
