@@ -850,3 +850,122 @@ fn report_warnings_groups_by_feature_with_deduplicated_note() {
         "{text}"
     );
 }
+
+#[test]
+fn apply_changes_emits_per_repo_not_grouped_by_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let repo_a = home.join("repo-a");
+    let repo_b = home.join("repo-b");
+
+    for (name, repo_dir) in [("repo-a", &repo_a), ("repo-b", &repo_b)] {
+        fs::create_dir_all(repo_dir.join("src")).unwrap();
+        fs::write(repo_dir.join("Kick.toml"), "disabled = [\"ci\"]\n").unwrap();
+        fs::write(
+            repo_dir.join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        )
+        .unwrap();
+        fs::write(repo_dir.join("src/lib.rs"), format!("//! {name} crate.\n")).unwrap();
+        fs::write(repo_dir.join("README.md"), "stale readme\n").unwrap();
+    }
+
+    let config_path = dir.path().join("config/kick/Kick.toml");
+    fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    fs::write(
+        &config_path,
+        "[repo.\"~/repo-a\"]\nurl = \"https://github.com/example/repo-a\"\n\
+         [repo.\"~/repo-b\"]\nurl = \"https://github.com/example/repo-b\"\n",
+    )
+    .unwrap();
+
+    let project = Project {
+        dir,
+        home: home.clone(),
+        global: Global::new(&config_path, &home, true),
+    };
+
+    let ((), cx) = project.with_cx(|r| {
+        let rel_a_readme = RelativePath::new("repo-a/README.md").to_owned();
+        let rel_b_readme = RelativePath::new("repo-b/README.md").to_owned();
+        let rel_a_ci = RelativePath::new("repo-a/.github/workflows/ci.yml").to_owned();
+        let rel_b_ci = RelativePath::new("repo-b/.github/workflows/ci.yml").to_owned();
+
+        // Interleave warnings, change descriptions, and file writes across both repos.
+        r.cx.warning(crate::changes::Warning::MissingAllFeatures {
+            path: rel_a_ci,
+            command: "check",
+        });
+        r.cx.warning(crate::changes::Warning::MissingAllFeatures {
+            path: rel_b_ci,
+            command: "check",
+        });
+
+        r.cx.change(crate::changes::Change::CargoTomlIssues {
+            path: RelativePath::new("repo-a/Cargo.toml").to_owned(),
+            cargo: None,
+            issues: vec![crate::changes::CargoIssue::MissingPackageLicense],
+        })?;
+        r.cx.change(crate::changes::Change::CargoTomlIssues {
+            path: RelativePath::new("repo-b/Cargo.toml").to_owned(),
+            cargo: None,
+            issues: vec![crate::changes::CargoIssue::MissingPackageLicense],
+        })?;
+
+        r.cx.change(crate::changes::Change::UpdateReadme {
+            path: rel_a_readme,
+            readme: Arc::new(crate::file::File::from_string(String::from("# repo-a\n"))),
+        })?;
+        r.cx.change(crate::changes::Change::UpdateReadme {
+            path: rel_b_readme,
+            readme: Arc::new(crate::file::File::from_string(String::from("# repo-b\n"))),
+        })?;
+
+        Ok(())
+    });
+
+    let (output, failed) = apply(&cx, false, false);
+    assert_eq!(failed, 0);
+
+    let a_warn = output
+        .find("repo-a/.github/workflows/ci.yml")
+        .expect("repo-a warning missing");
+    let a_issue = output
+        .find("repo-a/Cargo.toml:")
+        .expect("repo-a Cargo.toml issue missing");
+    let a_diff = output
+        .find("repo-a/README.md")
+        .expect("repo-a README diff missing");
+
+    let b_warn = output
+        .find("repo-b/.github/workflows/ci.yml")
+        .expect("repo-b warning missing");
+    let b_issue = output
+        .find("repo-b/Cargo.toml:")
+        .expect("repo-b Cargo.toml issue missing");
+    let b_diff = output
+        .find("repo-b/README.md")
+        .expect("repo-b README diff missing");
+
+    // All repo-a emissions appear before any repo-b emissions.
+    assert!(
+        a_warn < a_issue,
+        "expected repo-a warning before issue:\n{output}"
+    );
+    assert!(
+        a_issue < a_diff,
+        "expected repo-a issue before diff:\n{output}"
+    );
+    assert!(
+        a_diff < b_warn,
+        "expected all repo-a output before repo-b warning:\n{output}"
+    );
+    assert!(
+        b_warn < b_issue,
+        "expected repo-b warning before issue:\n{output}"
+    );
+    assert!(
+        b_issue < b_diff,
+        "expected repo-b issue before diff:\n{output}"
+    );
+}

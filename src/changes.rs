@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use musli::storage::Encoding;
 use musli::{Decode, Encode};
 use nondestructive::yaml;
-use relative_path::RelativePathBuf;
+use relative_path::{RelativePath, RelativePathBuf};
 use semver::Version;
 use similar::{ChangeTag, TextDiff};
 use termcolor::{Color, ColorSpec, WriteColor};
@@ -352,17 +352,79 @@ pub(crate) fn save_changes_v2(
     Ok(())
 }
 
-/// Report all warnings collected in `cx`, grouped by feature so each feature's
-/// note is emitted once.
+/// Matches normalized filesystem paths to their owning repository index in
+/// `cx.repos()`, using longest-prefix matching.
+struct RepoMatcher {
+    dirs: Vec<(usize, PathBuf)>,
+}
+
+impl RepoMatcher {
+    fn new(cx: &Ctxt<'_>) -> Self {
+        let dirs = cx
+            .repos()
+            .enumerate()
+            .map(|(idx, repo)| (idx, overlay::key(&cx.to_path(repo.path()))))
+            .collect();
+
+        Self { dirs }
+    }
+
+    fn len(&self) -> usize {
+        self.dirs.len()
+    }
+
+    fn buckets(&self) -> Vec<Option<usize>> {
+        let mut buckets: Vec<Option<usize>> = (0..self.len()).map(Some).collect();
+        buckets.push(None);
+        buckets
+    }
+
+    fn match_path(&self, path: &Path) -> Option<usize> {
+        self.dirs
+            .iter()
+            .filter(|(_, dir)| path.starts_with(dir))
+            .max_by_key(|(_, dir)| dir.components().count())
+            .map(|(idx, _)| *idx)
+    }
+
+    fn match_rel(&self, cx: &Ctxt<'_>, path: &RelativePath) -> Option<usize> {
+        self.match_path(&overlay::key(&cx.to_path(path)))
+    }
+}
+
+/// Report all warnings collected in `cx`, grouped per repo and by feature so
+/// each feature's note is emitted once per repo.
+#[cfg(test)]
 pub(crate) fn report_warnings<W>(o: &mut W, cx: &Ctxt<'_>) -> Result<()>
 where
     W: ?Sized + WriteColor,
 {
+    let matcher = RepoMatcher::new(cx);
     let warnings = cx.warnings();
-    report_warning_slice(o, cx, &warnings)
+    let mut emitted = false;
+
+    for repo_idx in matcher.buckets() {
+        let repo_warnings: Vec<&Warning> = warnings
+            .iter()
+            .filter(|w| matcher.match_rel(cx, w.path()) == repo_idx)
+            .collect();
+
+        if repo_warnings.is_empty() {
+            continue;
+        }
+
+        if emitted {
+            writeln!(o)?;
+        }
+
+        report_warning_slice(o, cx, &repo_warnings)?;
+        emitted = true;
+    }
+
+    Ok(())
 }
 
-fn report_warning_slice<W>(o: &mut W, cx: &Ctxt<'_>, warnings: &[Warning]) -> Result<()>
+fn report_warning_slice<W>(o: &mut W, cx: &Ctxt<'_>, warnings: &[&Warning]) -> Result<()>
 where
     W: ?Sized + WriteColor,
 {
@@ -372,7 +434,7 @@ where
 
     let mut groups: Vec<(&'static str, Vec<&Warning>)> = Vec::new();
 
-    for warning in warnings {
+    for &warning in warnings {
         let id = warning.feature();
         if let Some((_, list)) = groups.iter_mut().find(|(g, _)| *g == id) {
             list.push(warning);
@@ -816,22 +878,55 @@ where
     W: ?Sized + WriteColor,
 {
     let col = Colors::new();
+    let matcher = RepoMatcher::new(cx);
+    let buckets = matcher.buckets();
+    let warnings = cx.warnings();
     let mut changes = cx.changes_mut();
-    let mut failed = 0;
-
-    for change in changes.iter() {
-        if !change.written && !change.change.is_action() {
-            apply(o, cx, &change.change, save)?;
-        }
-    }
-
     let writes = cx.overlay.pending();
+    let mut failed = 0;
+    let mut emitted_repo = false;
 
-    for write in &writes {
-        if !write.is_unchanged() {
+    for repo_idx in &buckets {
+        let repo_warnings: Vec<&Warning> = warnings
+            .iter()
+            .filter(|w| matcher.match_rel(cx, w.path()) == *repo_idx)
+            .collect();
+
+        let repo_changes: Vec<&Change> = changes
+            .iter()
+            .filter(|c| !c.written && !c.change.is_action())
+            .filter(|c| matcher.match_path(&c.change.repo_path(cx)) == *repo_idx)
+            .map(|c| &c.change)
+            .collect();
+
+        let repo_writes: Vec<&PendingWrite> = writes
+            .iter()
+            .filter(|w| !w.is_unchanged())
+            .filter(|w| matcher.match_path(&w.path) == *repo_idx)
+            .collect();
+
+        if repo_warnings.is_empty() && repo_changes.is_empty() && repo_writes.is_empty() {
+            continue;
+        }
+
+        if emitted_repo && !repo_warnings.is_empty() {
+            writeln!(o)?;
+        }
+
+        report_warning_slice(o, cx, &repo_warnings)?;
+
+        for change in repo_changes {
+            apply(o, cx, change, save)?;
+        }
+
+        for write in repo_writes {
             write_diff(o, &col, write)?;
         }
+
+        emitted_repo = true;
     }
+
+    drop(warnings);
 
     let mut files_saved = true;
 
@@ -861,14 +956,20 @@ where
             );
         }
 
-        for path in &commit.written {
-            if let Some(w) = writes.iter().find(|w| w.path == *path)
-                && !w.is_unchanged()
-            {
-                writeln!(o, "{}: Saved", w.display.tilde())?;
-            }
+        for repo_idx in &buckets {
+            for path in &commit.written {
+                if matcher.match_path(path) != *repo_idx {
+                    continue;
+                }
 
-            cx.overlay.saved(path);
+                if let Some(w) = writes.iter().find(|w| w.path == *path)
+                    && !w.is_unchanged()
+                {
+                    writeln!(o, "{}: Saved", w.display.tilde())?;
+                }
+
+                cx.overlay.saved(path);
+            }
         }
 
         let unsaved = cx
@@ -1564,6 +1665,25 @@ pub(crate) enum Warning {
 }
 
 impl Warning {
+    pub(crate) fn path(&self) -> &RelativePath {
+        match self {
+            Warning::MissingReadme { path }
+            | Warning::WrongWorkflowName { path, .. }
+            | Warning::ToplevelHeadings { path, .. }
+            | Warning::MissingPreceedingBr { path, .. }
+            | Warning::MissingFeature { path, .. }
+            | Warning::NoFeatures { path }
+            | Warning::MissingEmptyFeatures { path, .. }
+            | Warning::MissingAllFeatures { path, .. }
+            | Warning::UncoveredFeatures { path, .. }
+            | Warning::NonLibFeatureCombo { path, .. }
+            | Warning::NonLibMissingAllFeatures { path, .. }
+            | Warning::ManualDenyWarnings { path, .. }
+            | Warning::ActionMissingKey { path, .. }
+            | Warning::ActionExpectedEmptyMapping { path, .. } => path,
+        }
+    }
+
     pub(crate) fn feature(&self) -> &'static str {
         use crate::features;
 
@@ -1766,6 +1886,26 @@ impl Change {
     /// rather than one which writes files.
     pub(crate) fn is_action(&self) -> bool {
         matches!(self, Change::ReleaseCommit { .. } | Change::Publish { .. })
+    }
+
+    /// Normalized filesystem path used to associate this change with its repo.
+    fn repo_path(&self, cx: &Ctxt<'_>) -> PathBuf {
+        match self {
+            Change::MissingWorkflow { path, .. }
+            | Change::BadWorkflow { path, .. }
+            | Change::UpdateLib { path, .. }
+            | Change::UpdateReadme { path, .. }
+            | Change::CargoTomlIssues { path, .. }
+            | Change::ReleaseCommit { path, .. }
+            | Change::Upgrade { path, .. }
+            | Change::UpdateLock { path, .. } => overlay::key(&cx.to_path(path)),
+            Change::SetRustVersion { repo, .. } | Change::RemoveRustVersion { repo, .. } => {
+                overlay::key(&cx.to_path(repo.path()))
+            }
+            Change::SavePackage { manifest } => overlay::key(&cx.to_path(manifest.path())),
+            Change::Replace { replaced } => overlay::key(replaced.path()),
+            Change::Publish { manifest_dir, .. } => overlay::key(&cx.to_path(manifest_dir)),
+        }
     }
 }
 
