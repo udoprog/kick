@@ -1131,6 +1131,33 @@ pub(crate) fn edited_workflow(
                     value.replace(&mut doc, at);
                 }
             }
+            edits::Change::InsertBefore {
+                at,
+                before,
+                key,
+                value,
+                ..
+            } => {
+                let mut mapping = doc.value_mut(*at);
+
+                if let Some(mut mapping) = mapping.as_mapping_mut() {
+                    let index = mapping
+                        .as_ref()
+                        .iter()
+                        .position(|(k, _)| k == before.as_bytes());
+                    let at = match index {
+                        Some(index) => mapping
+                            .insert_at(index, key.clone(), yaml::Separator::Auto)
+                            .as_ref()
+                            .id(),
+                        None => mapping
+                            .insert(key.clone(), yaml::Separator::Auto)
+                            .as_ref()
+                            .id(),
+                    };
+                    value.replace(&mut doc, at);
+                }
+            }
             edits::Change::Set { at, value, .. } => {
                 value.replace(&mut doc, *at);
             }
@@ -1188,6 +1215,7 @@ where
 
             for change in edits.changes() {
                 let (edits::Change::Insert { reason, .. }
+                | edits::Change::InsertBefore { reason, .. }
                 | edits::Change::Set { reason, .. }
                 | edits::Change::RemoveKey { reason, .. }
                 | edits::Change::Push { reason, .. }

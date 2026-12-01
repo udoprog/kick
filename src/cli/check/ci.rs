@@ -1353,8 +1353,9 @@ fn check_env_deny_warnings(table: yaml::Mapping<'_>, edits: &mut edits::Edits) -
     };
 
     let Some(env_val) = table.get("env") else {
-        edits.insert(
+        edits.insert_before(
             table.id(),
+            String::from("jobs"),
             "add top-level `env` with `RUSTFLAGS` and `RUSTDOCFLAGS` set to `-D warnings`",
             String::from("env"),
             default_env(),
@@ -2397,7 +2398,19 @@ mod tests {
         assert!(!edits.is_empty());
 
         let updated = edited_workflow(Path::new("ci.yml"), &doc, &edits).unwrap();
+        assert_eq!(
+            updated.to_string(),
+            "name: CI\non:\n  push: {}\nenv:\n  RUSTFLAGS: -D warnings\n  RUSTDOCFLAGS: -D warnings\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo test\n"
+        );
         let reparsed = nondestructive::yaml::from_slice(updated.to_string()).unwrap();
+        let keys: Vec<_> = reparsed
+            .as_ref()
+            .as_mapping()
+            .unwrap()
+            .iter()
+            .map(|(k, _)| k.to_string())
+            .collect();
+        assert_eq!(keys, ["name", "on", "env", "jobs"]);
         let env = reparsed
             .as_ref()
             .as_mapping()

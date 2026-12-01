@@ -28,6 +28,25 @@ impl Edits {
         });
     }
 
+    /// Insert the given key into a mapping identified by `at`, before `before`
+    /// if that key is present in the mapping.
+    pub(crate) fn insert_before(
+        &mut self,
+        at: yaml::Id,
+        before: String,
+        reason: impl fmt::Display,
+        key: String,
+        value: Value,
+    ) {
+        self.changes.push(Change::InsertBefore {
+            reason: reason.to_string(),
+            before,
+            key,
+            value,
+            at,
+        });
+    }
+
     /// Set the given value at a value identified by `at`.
     pub(crate) fn set(&mut self, at: yaml::Id, reason: impl fmt::Display, value: impl Into<Value>) {
         self.changes.push(Change::Set {
@@ -180,6 +199,14 @@ pub(crate) enum Change {
     /// Insert an entry into a map.
     Insert {
         at: yaml::Id,
+        reason: String,
+        key: String,
+        value: Value,
+    },
+    /// Insert an entry into a map before an existing key if present.
+    InsertBefore {
+        at: yaml::Id,
+        before: String,
         reason: String,
         key: String,
         value: Value,
