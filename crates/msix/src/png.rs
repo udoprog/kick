@@ -20,12 +20,16 @@ pub(crate) fn crc32(data: &[u8]) -> u32 {
 
 /// Generate a valid solid-color RGBA PNG of `(width, height)` pixels.
 pub(crate) fn solid_rgba(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
-    let mut raw = Vec::with_capacity((height as usize) * (1 + (width as usize) * 4));
+    let row_len = 1 + (width as usize) * 4;
+    let mut row = Vec::with_capacity(row_len);
+    row.push(0); // filter type = None
+    for _ in 0..width {
+        row.extend_from_slice(&rgba);
+    }
+
+    let mut raw = Vec::with_capacity((height as usize) * row_len);
     for _ in 0..height {
-        raw.push(0); // filter type = None
-        for _ in 0..width {
-            raw.extend_from_slice(&rgba);
-        }
+        raw.extend_from_slice(&row);
     }
 
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
