@@ -3,11 +3,12 @@
 use crate::stringpool::{StringPool, StringRef};
 
 // Column type bitfield flags in `_Columns.Type`:
+const COL_VALID_BIT: i32 = 0x0100;
 const COL_LOCALIZABLE_BIT: i32 = 0x0200;
+const COL_SHORT_BIT: i32 = 0x0400;
 const COL_STRING_BIT: i32 = 0x0800;
 const COL_NULLABLE_BIT: i32 = 0x1000;
 const COL_PRIMARY_KEY_BIT: i32 = 0x2000;
-const COL_VALID_BIT: i32 = 0x0100;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ColumnType {
@@ -19,9 +20,9 @@ pub(crate) enum ColumnType {
 impl ColumnType {
     fn base_bits(self) -> i32 {
         match self {
-            Self::Int16 => 0x0002,
+            Self::Int16 => COL_SHORT_BIT | 0x0002,
             Self::Int32 => 0x0004,
-            Self::Str(max_len) => COL_STRING_BIT | (max_len as i32),
+            Self::Str(max_len) => COL_STRING_BIT | COL_SHORT_BIT | (max_len as i32),
         }
     }
 
@@ -230,5 +231,22 @@ impl Table {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Column;
+
+    #[test]
+    fn column_type_bits_match_windows_installer_schema() {
+        assert_eq!(Column::pk_str("Property", 72).type_bits(), 0x2d48);
+        assert_eq!(Column::str("Value", 0).localizable().type_bits(), 0x0f00);
+        assert_eq!(Column::str("FileName", 255).localizable().type_bits(), 0x0fff);
+        assert_eq!(Column::opt_str("Version", 72).type_bits(), 0x1d48);
+        assert_eq!(Column::i16("Sequence").type_bits(), 0x0502);
+        assert_eq!(Column::opt_i16("Attributes").type_bits(), 0x1502);
+        assert_eq!(Column::pk_i16("DiskId").type_bits(), 0x2502);
+        assert_eq!(Column::i32("FileSize").type_bits(), 0x0104);
     }
 }
