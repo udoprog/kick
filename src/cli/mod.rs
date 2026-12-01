@@ -17,6 +17,7 @@ mod inspect;
 mod install;
 mod login;
 mod msi;
+mod msix;
 mod msrv;
 mod output;
 pub(crate) mod publish;
@@ -142,6 +143,8 @@ enum Command {
     Login(SharedAction<self::login::Opts>),
     /// Build an .msi package (builtin).
     Msi(SharedAction<self::msi::Opts>),
+    /// Build an .msix package (builtin).
+    Msix(SharedAction<self::msix::Opts>),
     /// Find the minimum supported rust version.
     Msrv(SharedAction<self::msrv::Opts>),
     /// Publish packages in reverse order of dependencies.
@@ -199,6 +202,7 @@ impl Command {
             Command::Install(c) => &c.shared,
             Command::Login(c) => &c.shared,
             Command::Msi(c) => &c.shared,
+            Command::Msix(c) => &c.shared,
             Command::Msrv(c) => &c.shared,
             Command::Config(c) => &c.shared,
             Command::Publish(c) => &c.shared,
@@ -234,6 +238,7 @@ impl Command {
             Command::Install(c) => Some(&c.repo),
             Command::Login(..) => None,
             Command::Msi(c) => Some(&c.repo),
+            Command::Msix(c) => Some(&c.repo),
             Command::Msrv(c) => Some(&c.repo),
             Command::Config(..) => None,
             Command::Features(..) => None,
@@ -1298,6 +1303,9 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
         }
         Command::Msi(opts) => {
             self::msi::entry(&mut with_repos, &opts.action)?;
+        }
+        Command::Msix(opts) => {
+            self::msix::entry(&mut with_repos, &opts.action)?;
         }
         Command::Rpm(opts) => {
             self::rpm::entry(&mut with_repos, &opts.action)?;
