@@ -20,85 +20,9 @@ jobs:
     - name: Build kick
       run: cargo build --release --bin kick
     - name: Build and bundle sample project (.deb)
-      shell: bash
-      run: |
-        set -euo pipefail
-        KICK="$PWD/target/release/kick"
-        SAMPLE="$RUNNER_TEMP/sample-app"
-        mkdir -p "$SAMPLE/src"
-        cat > "$SAMPLE/Cargo.toml" <<'EOF'
-        [package]
-        name = "sample-app"
-        version = "0.1.0"
-        edition = "2024"
-        description = "Sample app for deb packaging test"
-        license = "MIT OR Apache-2.0"
-        EOF
-        cat > "$SAMPLE/src/main.rs" <<'EOF'
-        fn main() {
-            println!("sample-app ok");
-        }
-        EOF
-        cat > "$SAMPLE/Kick.toml" <<'EOF'
-        [package]
-        binaries = true
-
-        [[package.files]]
-        source = "sample.txt"
-        dest = "usr/share/sample-app"
-        mode = "0644"
-
-        [[package.files]]
-        source = "helper.sh"
-        dest = "usr/share/sample-app"
-        mode = "0755"
-
-        [[package.files]]
-        source = "sample.conf"
-        dest = "etc/sample-app"
-        mode = "0640"
-
-        [package.deb.depends]
-        bash = ">= 4.0.0"
-        EOF
-        printf 'hello from sample-app\n' > "$SAMPLE/sample.txt"
-        printf '#!/bin/sh\necho helper ok\n' > "$SAMPLE/helper.sh"
-        printf 'enabled = true\n' > "$SAMPLE/sample.conf"
-        chmod 0644 "$SAMPLE/helper.sh" "$SAMPLE/sample.conf" "$SAMPLE/sample.txt"
-        cd "$SAMPLE"
-        git init
-        cargo build --release
-        "$KICK" deb --version 0.1.0 --output dist
-        ls -la dist
+      run: ./scripts/packages/build-sample.sh target/release/kick deb "$RUNNER_TEMP/dist"
     - name: Install and verify .deb on Ubuntu
-      shell: bash
-      run: |
-        set -euo pipefail
-        DEB=$(ls "$RUNNER_TEMP/sample-app/dist"/*.deb)
-        dpkg-deb -I "$DEB"
-        dpkg-deb -c "$DEB"
-        dpkg-deb -f "$DEB" Depends | grep -q 'bash (>= 4.0.0)'
-
-        sudo apt-get install -y "$DEB"
-
-        test -x /usr/bin/sample-app
-        test "$(stat -c '%a' /usr/bin/sample-app)" = "755"
-        test "$(/usr/bin/sample-app)" = "sample-app ok"
-
-        test "$(stat -c '%a' /usr/share/sample-app/sample.txt)" = "644"
-        grep -qx 'hello from sample-app' /usr/share/sample-app/sample.txt
-
-        test -x /usr/share/sample-app/helper.sh
-        test "$(stat -c '%a' /usr/share/sample-app/helper.sh)" = "755"
-        test "$(/usr/share/sample-app/helper.sh)" = "helper ok"
-
-        test "$(stat -c '%a' /etc/sample-app/sample.conf)" = "640"
-        grep -qx 'enabled = true' /etc/sample-app/sample.conf
-
-        sudo dpkg -r sample-app
-        test ! -e /usr/bin/sample-app
-        test ! -e /usr/share/sample-app/helper.sh
-        test ! -e /etc/sample-app/sample.conf
+      run: ./scripts/packages/verify-deb.sh "$RUNNER_TEMP/dist"/*.deb
 
   rpm-build:
     runs-on: ubuntu-latest
@@ -108,60 +32,11 @@ jobs:
     - name: Build kick
       run: cargo build --release --bin kick
     - name: Build and bundle sample project (.rpm)
-      shell: bash
-      run: |
-        set -euo pipefail
-        KICK="$PWD/target/release/kick"
-        SAMPLE="$RUNNER_TEMP/sample-app"
-        mkdir -p "$SAMPLE/src"
-        cat > "$SAMPLE/Cargo.toml" <<'EOF'
-        [package]
-        name = "sample-app"
-        version = "0.1.0"
-        edition = "2024"
-        description = "Sample app for rpm packaging test"
-        license = "MIT OR Apache-2.0"
-        EOF
-        cat > "$SAMPLE/src/main.rs" <<'EOF'
-        fn main() {
-            println!("sample-app ok");
-        }
-        EOF
-        cat > "$SAMPLE/Kick.toml" <<'EOF'
-        [package]
-        binaries = true
-
-        [[package.files]]
-        source = "sample.txt"
-        dest = "usr/share/sample-app"
-        mode = "0644"
-
-        [[package.files]]
-        source = "helper.sh"
-        dest = "usr/share/sample-app"
-        mode = "0755"
-
-        [[package.files]]
-        source = "sample.conf"
-        dest = "etc/sample-app"
-        mode = "0640"
-
-        [package.rpm.requires]
-        bash = ">= 4.0.0"
-        EOF
-        printf 'hello from sample-app\n' > "$SAMPLE/sample.txt"
-        printf '#!/bin/sh\necho helper ok\n' > "$SAMPLE/helper.sh"
-        printf 'enabled = true\n' > "$SAMPLE/sample.conf"
-        chmod 0644 "$SAMPLE/helper.sh" "$SAMPLE/sample.conf" "$SAMPLE/sample.txt"
-        cd "$SAMPLE"
-        git init
-        cargo build --release
-        "$KICK" rpm --version 0.1.0 --output dist
-        ls -la dist
+      run: ./scripts/packages/build-sample.sh target/release/kick rpm "$RUNNER_TEMP/dist"
     - uses: actions/upload-artifact@v7
       with:
         name: sample-rpm
-        path: ${{ runner.temp }}/sample-app/dist/*.rpm
+        path: ${{ runner.temp }}/dist/*.rpm
 
   rpm-install:
     needs: rpm-build
@@ -169,42 +44,13 @@ jobs:
     container:
       image: fedora:latest
     steps:
+    - uses: actions/checkout@v7
     - uses: actions/download-artifact@v8
       with:
         name: sample-rpm
         path: dist
     - name: Install and verify .rpm on Fedora
-      shell: bash
-      run: |
-        set -euo pipefail
-        RPM=$(ls dist/*.rpm)
-        rpm -Kv --nosignature "$RPM"
-        rpm -qip "$RPM"
-        rpm -qp --qf '[%{FILEMODES:perms} %{FILENAMES}\n]' "$RPM"
-        rpm -qRp "$RPM"
-        rpm -qRp "$RPM" | grep -qx 'bash >= 4.0.0'
-        rpm -qRp "$RPM" | grep -q 'libc\.so\.6'
-
-        dnf install -y --nogpgcheck "$RPM"
-
-        test -x /usr/bin/sample-app
-        test "$(stat -c '%a' /usr/bin/sample-app)" = "755"
-        test "$(/usr/bin/sample-app)" = "sample-app ok"
-
-        test "$(stat -c '%a' /usr/share/sample-app/sample.txt)" = "644"
-        grep -qx 'hello from sample-app' /usr/share/sample-app/sample.txt
-
-        test -x /usr/share/sample-app/helper.sh
-        test "$(stat -c '%a' /usr/share/sample-app/helper.sh)" = "755"
-        test "$(/usr/share/sample-app/helper.sh)" = "helper ok"
-
-        test "$(stat -c '%a' /etc/sample-app/sample.conf)" = "640"
-        grep -qx 'enabled = true' /etc/sample-app/sample.conf
-
-        dnf remove -y sample-app
-        test ! -e /usr/bin/sample-app
-        test ! -e /usr/share/sample-app/helper.sh
-        test ! -e /etc/sample-app/sample.conf
+      run: ./scripts/packages/verify-rpm.sh dist/*.rpm
 
   msi:
     runs-on: windows-latest
@@ -215,94 +61,9 @@ jobs:
       run: cargo build --release --bin kick
     - name: Build and bundle sample project (.msi)
       shell: pwsh
-      run: |
-        $ErrorActionPreference = "Stop"
-        $kick = Join-Path $PWD "target\release\kick.exe"
-        $sample = Join-Path $env:RUNNER_TEMP "sample-app"
-        New-Item -ItemType Directory -Force -Path (Join-Path $sample "src") | Out-Null
-
-        @"
-        [package]
-        name = "sample-app"
-        version = "0.1.0"
-        edition = "2024"
-        description = "Sample app for msi packaging test"
-        license = "MIT OR Apache-2.0"
-        "@ | Set-Content -Path (Join-Path $sample "Cargo.toml") -Encoding UTF8
-
-        @"
-        fn main() {
-            println!("sample-app ok");
-        }
-        "@ | Set-Content -Path (Join-Path $sample "src\main.rs") -Encoding UTF8
-
-        @"
-        [package]
-        binaries = true
-
-        [[package.files]]
-        source = "sample.txt"
-        dest = "share/sample-app"
-
-        [[package.files]]
-        source = "sample.conf"
-        dest = "etc/sample-app"
-        "@ | Set-Content -Path (Join-Path $sample "Kick.toml") -Encoding UTF8
-
-        "hello from sample-app" | Set-Content -Path (Join-Path $sample "sample.txt") -Encoding UTF8
-        "enabled = true" | Set-Content -Path (Join-Path $sample "sample.conf") -Encoding UTF8
-
-        Push-Location $sample
-        git init
-        cargo build --release
-        & $kick msi --version 0.1.0 --output dist
-        Get-ChildItem dist
-        Pop-Location
+      run: .\scripts\packages\build-sample.ps1 -Kick target\release\kick.exe -OutDir "$env:RUNNER_TEMP\dist"
     - name: Install and verify .msi on Windows
       shell: pwsh
       run: |
-        $ErrorActionPreference = "Stop"
-        $msi = (Get-ChildItem (Join-Path $env:RUNNER_TEMP "sample-app\dist\*.msi") | Select-Object -First 1).FullName
-        $installLog = Join-Path $env:RUNNER_TEMP "msi-install.log"
-        $uninstallLog = Join-Path $env:RUNNER_TEMP "msi-uninstall.log"
-
-        $proc = Start-Process msiexec.exe -ArgumentList @("/i", "`"$msi`"", "/qn", "/l*v", "`"$installLog`"") -Wait -PassThru
-        if ($proc.ExitCode -ne 0) {
-          Get-Content $installLog -Tail 100
-          throw "msiexec install failed with exit code $($proc.ExitCode)"
-        }
-
-        $exe = "C:\Program Files\sample-app\bin\sample-app.exe"
-        if (-not (Test-Path $exe)) {
-          throw "Expected installed binary at $exe"
-        }
-        $out = & $exe
-        Write-Host "output: $out"
-        if ($out -ne "sample-app ok") {
-          throw "Unexpected output: $out"
-        }
-
-        $data = "C:\Program Files\sample-app\share\sample-app\sample.txt"
-        if (-not (Test-Path $data)) {
-          throw "Expected installed file at $data"
-        }
-        if ((Get-Content $data -Raw).Trim() -ne "hello from sample-app") {
-          throw "Unexpected contents in $data"
-        }
-
-        $conf = "C:\Program Files\sample-app\etc\sample-app\sample.conf"
-        if (-not (Test-Path $conf)) {
-          throw "Expected installed file at $conf"
-        }
-        if ((Get-Content $conf -Raw).Trim() -ne "enabled = true") {
-          throw "Unexpected contents in $conf"
-        }
-
-        $proc = Start-Process msiexec.exe -ArgumentList @("/x", "`"$msi`"", "/qn", "/l*v", "`"$uninstallLog`"") -Wait -PassThru
-        if ($proc.ExitCode -ne 0) {
-          Get-Content $uninstallLog -Tail 100
-          throw "msiexec uninstall failed with exit code $($proc.ExitCode)"
-        }
-        if ((Test-Path $exe) -or (Test-Path $data) -or (Test-Path $conf)) {
-          throw "Installed files were not removed on uninstall"
-        }
+        $msi = (Get-ChildItem "$env:RUNNER_TEMP\dist\*.msi" | Select-Object -First 1).FullName
+        .\scripts\packages\verify-msi.ps1 -Msi $msi
