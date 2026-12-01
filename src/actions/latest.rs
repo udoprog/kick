@@ -14,7 +14,7 @@
 //! refreshed when it is missing or older than [`MAX_AGE`]. A failed lookup
 //! keeps whatever was cached before.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -60,7 +60,8 @@ pub(crate) struct Tally {
 }
 
 impl Tally {
-    /// Tally the actions used by the workflows of `repos`.
+    /// Tally the actions used by the workflows of `repos`, skipping any actions
+    /// excluded under `[lint.ci-action-versions]` for each repo.
     pub(crate) fn from_repos<'a>(
         cx: &Ctxt<'_>,
         repos: impl IntoIterator<Item = &'a Repo>,
@@ -68,10 +69,15 @@ impl Tally {
         let mut tally = Self::default();
 
         for repo in repos {
+            let excluded: HashSet<String> = cx
+                .config
+                .lint_string_list(repo, crate::lints::CI_ACTION_VERSIONS, "exclude")
+                .into_iter()
+                .collect();
             let workflows = WorkflowManifests::new(cx, repo)?;
 
             for workflow in workflows.workflows() {
-                tally.add_workflow(&workflow?.doc);
+                tally.add_workflow_excluding(&workflow?.doc, &excluded);
             }
         }
 
@@ -79,7 +85,14 @@ impl Tally {
     }
 
     /// Add the actions used by the steps and jobs of a workflow.
+    #[cfg(test)]
     fn add_workflow(&mut self, doc: &yaml::Document) {
+        self.add_workflow_excluding(doc, &HashSet::new());
+    }
+
+    /// Add the actions used by the steps and jobs of a workflow, skipping any
+    /// action present in `excluded`.
+    fn add_workflow_excluding(&mut self, doc: &yaml::Document, excluded: &HashSet<String>) {
         let Some(jobs) = doc
             .as_ref()
             .as_mapping()
@@ -95,7 +108,7 @@ impl Tally {
 
             // A reusable workflow.
             if let Some(uses) = job.get("uses").and_then(|v| v.as_str()) {
-                self.add(uses);
+                self.add(uses, excluded);
             }
 
             let Some(steps) = job.get("steps").and_then(|v| v.as_sequence()) else {
@@ -104,14 +117,19 @@ impl Tally {
 
             for step in steps {
                 if let Some(uses) = step.as_mapping().and_then(|m| m.get("uses")?.as_str()) {
-                    self.add(uses);
+                    self.add(uses, excluded);
                 }
             }
         }
     }
 
-    fn add(&mut self, uses: &str) {
+    fn add(&mut self, uses: &str, excluded: &HashSet<String>) {
         if let Some((name, version)) = parse_uses(uses) {
+            let base = uses.trim().split_once('@').map(|(b, _)| b).unwrap_or(name);
+            if excluded.contains(base) || excluded.contains(name) {
+                return;
+            }
+
             self.actions
                 .entry(name.to_owned())
                 .or_default()

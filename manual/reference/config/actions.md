@@ -30,6 +30,15 @@ fails the check.
 repo, looking them up through the cache like `kick check` does. With `--refresh`
 every action is looked up again however recently it was cached.
 
+To exclude actions whose ref is not an action version (such as
+`dtolnay/rust-toolchain`, where the ref selects a Rust toolchain version), set
+`exclude` under `[lint.ci-action-versions]`:
+
+```toml
+[lint.ci-action-versions]
+exclude = ["dtolnay/rust-toolchain"]
+```
+
 ### `[actions.latest]` (deprecated)
 
 > **Deprecated:** the latest versions of actions now come from the cache

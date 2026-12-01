@@ -102,7 +102,10 @@ pub(crate) fn leaves_work(cx: &Ctxt<'_>, problems: usize) -> bool {
 fn latest_actions(cx: &Ctxt<'_>) -> Option<LatestVersions> {
     let repos = cx
         .repos()
-        .filter(|repo| cx.config.is_enabled(repo, crate::lints::CI))
+        .filter(|repo| {
+            cx.config.is_enabled(repo, crate::lints::CI)
+                && cx.config.is_enabled(repo, crate::lints::CI_ACTION_VERSIONS)
+        })
         .collect::<Vec<_>>();
 
     if repos.is_empty() {

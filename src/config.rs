@@ -5066,5 +5066,17 @@ level = \"standard\"
         );
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(req, Some(vec!["alloc".to_owned()]));
+
+        let mut excluded = None;
+        let errors = load_badges_config(
+            "[lint.ci-action-versions]\nexclude = [\"dtolnay/rust-toolchain\"]\n",
+            &defaults,
+            |c| {
+                let root = crate::model::RepoRef::for_test("", None);
+                excluded = Some(c.lint_string_list(&root, "ci-action-versions", "exclude"));
+            },
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(excluded, Some(vec!["dtolnay/rust-toolchain".to_owned()]));
     }
 }

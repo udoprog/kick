@@ -149,12 +149,21 @@ pub(crate) fn build(
 ) -> Result<()> {
     let mut actions = Actions::default();
 
-    for latest in cx.config.action_latest(repo) {
-        actions.latest(&latest.name, &latest.version);
-    }
+    if cx.config.is_enabled(repo, lints::CI_ACTION_VERSIONS) {
+        for latest in cx.config.action_latest(repo) {
+            actions.latest(&latest.name, &latest.version);
+        }
 
-    if let Some(latest) = latest {
-        actions.cached(latest);
+        if let Some(latest) = latest {
+            actions.cached(latest);
+        }
+
+        for excluded in cx
+            .config
+            .lint_string_list(repo, lints::CI_ACTION_VERSIONS, "exclude")
+        {
+            actions.exclude(&excluded);
+        }
     }
 
     for deny in cx.config.action_deny(repo) {
@@ -374,7 +383,9 @@ fn check_action(
     };
 
     if let Some((reason, uses)) = ci.actions.outdated(&name) {
-        ci.edits.for_lint(lints::CI).set(at, reason, uses);
+        ci.edits
+            .for_lint(lints::CI_ACTION_VERSIONS)
+            .set(at, reason, uses);
     }
 
     if ci.actions.is_denied(base) {

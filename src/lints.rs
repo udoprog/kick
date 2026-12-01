@@ -27,6 +27,7 @@ pub(crate) struct Lint {
 }
 
 pub(crate) const CI: &str = "ci";
+pub(crate) const CI_ACTION_VERSIONS: &str = "ci-action-versions";
 pub(crate) const README: &str = "readme";
 pub(crate) const CI_FEATURE_EXISTS: &str = "ci-feature-exists";
 pub(crate) const CI_FEATURE_EXISTS_FIX: &str = "ci-feature-exists-fix";
@@ -54,6 +55,14 @@ impl LintLevel {
         }
     }
 }
+
+const CI_ACTION_VERSIONS_VARS: &[LintVar] = &[LintVar {
+    name: "exclude",
+    kind: LintVarKind::StringList,
+    default: "[]",
+    values: &[],
+    description: "Actions (as `owner/repo` or `owner/repo/path`) excluded from latest action version checks (e.g. `[\"dtolnay/rust-toolchain\"]`).",
+}];
 
 const CI_FEATURE_COMBOS_VARS: &[LintVar] = &[
     LintVar {
@@ -83,6 +92,20 @@ MSRV matrix/toolchain alignment, `on:` triggers, and cargo feature checks.
 
 Disabling `ci` skips all workflow checks, including all `ci-*` lints.",
         vars: &[],
+    },
+    Lint {
+        id: CI_ACTION_VERSIONS,
+        default_enabled: true,
+        summary: "Upgrade GitHub Actions in workflows to their latest versions.",
+        docs: "\
+Checks `uses:` entries in `.github/workflows/` against the latest cached
+action versions (and any configured `[actions.latest]` overrides) and stages
+workflow edits to upgrade outdated actions, keeping their ref style (major
+`vN` or semver `vX.Y.Z`).
+
+Use `exclude` under `[lint.ci-action-versions]` to exclude actions whose ref
+is not an action version (such as `dtolnay/rust-toolchain`).",
+        vars: CI_ACTION_VERSIONS_VARS,
     },
     Lint {
         id: CI_FEATURE_EXISTS,

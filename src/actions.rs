@@ -1,6 +1,6 @@
 pub(crate) mod latest;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 
@@ -26,6 +26,7 @@ pub(crate) trait ActionsCheck {
 pub(crate) struct Actions<'a> {
     latest: HashMap<String, String>,
     cached: Option<&'a LatestVersions>,
+    exclude: HashSet<String>,
     deny: HashMap<String, Option<Box<str>>>,
     checks: HashMap<String, &'a dyn ActionsCheck>,
 }
@@ -42,6 +43,16 @@ impl<'a> Actions<'a> {
         self.cached = Some(versions);
     }
 
+    /// Exclude an action (`owner/repo` or `owner/repo/path`) from version checks.
+    pub(crate) fn exclude(&mut self, name: &str) {
+        self.exclude.insert(name.into());
+    }
+
+    /// Test if an action is excluded from version checks.
+    fn is_excluded(&self, base: &str, repo: Option<&str>) -> bool {
+        self.exclude.contains(base) || repo.is_some_and(|r| self.exclude.contains(r))
+    }
+
     /// The version `uses` (`owner/repo[/path]@ref`) should be changed to, if
     /// any, with a description of why.
     ///
@@ -51,6 +62,11 @@ impl<'a> Actions<'a> {
     /// [`Latest::upgrade`]).
     pub(crate) fn outdated(&self, uses: &str) -> Option<(String, String)> {
         let (base, version) = uses.split_once('@')?;
+        let parsed = parse_uses(uses);
+
+        if self.is_excluded(base, parsed.map(|(name, _)| name)) {
+            return None;
+        }
 
         if let Some(expected) = self.get_latest(base) {
             if expected == version {
@@ -63,7 +79,7 @@ impl<'a> Actions<'a> {
             ));
         }
 
-        let (name, _) = parse_uses(uses)?;
+        let (name, _) = parsed?;
         let latest: &Latest = &self.cached?.entries.get(name)?.latest;
         let upgrade = latest.upgrade(version)?;
 
@@ -248,5 +264,26 @@ mod tests {
 
         let (reason, _) = actions.outdated("actions/checkout@v3").unwrap();
         assert_eq!(reason, "Outdated action: got `v3` but expected `v4`");
+    }
+
+    #[test]
+    fn excluded_actions_are_not_upgraded() {
+        let versions = versions(&[
+            ("dtolnay/rust-toolchain", None, Some("1.95.0")),
+            ("github/codeql-action", Some("v4"), Some("v4.3.0")),
+            ("actions/checkout", Some("v5"), Some("v5.0.1")),
+        ]);
+
+        let mut actions = Actions::default();
+        actions.cached(&versions);
+        actions.exclude("dtolnay/rust-toolchain");
+        actions.exclude("github/codeql-action");
+
+        assert_eq!(outdated(&actions, "dtolnay/rust-toolchain@1.80.0"), None);
+        assert_eq!(outdated(&actions, "github/codeql-action/init@v3"), None);
+        assert_eq!(
+            outdated(&actions, "actions/checkout@v4").as_deref(),
+            Some("actions/checkout@v5")
+        );
     }
 }
