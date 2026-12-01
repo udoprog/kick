@@ -905,4 +905,211 @@ mod tests {
         assert!(out.status.success());
         assert_eq!(seen, ["   Compiling demo v0.1.0\n", "warning: test\n"]);
     }
+
+    fn write_temp_crate(dir: &Path, main_rs: &str, build_rs: Option<&str>) {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"fail-demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/main.rs"), main_rs).unwrap();
+
+        if let Some(build_rs) = build_rs {
+            std::fs::write(dir.join("build.rs"), build_rs).unwrap();
+        }
+    }
+
+    #[test]
+    fn failing_cargo_build_captures_error_diagnostics_and_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        write_temp_crate(
+            dir.path(),
+            "fn main() {\n    let x: i32 = \"not an integer\";\n    println!(\"{x}\");\n}\n",
+            None,
+        );
+
+        let mut cmd = Command::new("cargo");
+        cmd.current_dir(dir.path());
+        cmd.env("CARGO_BUILD_JOBS", "4");
+        cmd.args(["build"]);
+
+        let mut stderr_lines = Vec::new();
+        let mut on_line = |line: &str| {
+            stderr_lines.push(line.to_owned());
+        };
+
+        let out = run_with(
+            &mut cmd,
+            RunOptions {
+                quiet: true,
+                on_stderr_line: Some(&mut on_line),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(!out.status.success(), "expected failing cargo build");
+
+        let error_msgs: Vec<&CompilerMessage> = out
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::CompilerMessage(cm) if cm.message.level.as_deref() == Some("error") => {
+                    Some(cm)
+                }
+                _ => None,
+            })
+            .collect();
+
+        assert!(
+            !error_msgs.is_empty(),
+            "expected at least one error compiler-message, got: {:?}",
+            out.messages
+        );
+
+        let rendered_all: String = error_msgs
+            .iter()
+            .filter_map(|cm| cm.message.rendered.as_deref())
+            .collect();
+        let plain_rendered = strip_ansi(&rendered_all);
+        assert!(
+            plain_rendered.contains("E0308") && plain_rendered.contains("mismatched types"),
+            "expected rendered E0308 diagnostic, got:\n{plain_rendered}"
+        );
+
+        assert!(
+            out.messages
+                .iter()
+                .any(|m| matches!(m, Message::BuildFinished(BuildFinished { success: false }))),
+            "expected BuildFinished {{ success: false }}, got: {:?}",
+            out.messages
+        );
+
+        let stderr_joined = strip_ansi(&stderr_lines.join(""));
+        assert!(
+            stderr_joined.contains("could not compile `fail-demo`"),
+            "expected cargo failure summary on stderr, got:\n{stderr_joined}"
+        );
+        assert!(
+            !stderr_joined.contains("\"reason\":"),
+            "raw cargo JSON should not leak onto stderr:\n{stderr_joined}"
+        );
+    }
+
+    #[test]
+    fn failing_cargo_build_supports_plain_and_ansi_json_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        write_temp_crate(
+            dir.path(),
+            "fn main() {\n    let x: i32 = \"bad\";\n    let _ = x;\n}\n",
+            None,
+        );
+
+        // Plain JSON format (no ANSI escapes in rendered diagnostics).
+        let mut plain_cmd = Command::new("cargo");
+        plain_cmd.current_dir(dir.path());
+        plain_cmd.env("CARGO_BUILD_JOBS", "4");
+        plain_cmd.args(["build", "--message-format=json"]);
+
+        let plain_out = run_with(
+            &mut plain_cmd,
+            RunOptions {
+                quiet: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!plain_out.status.success());
+
+        let plain_rendered: String = plain_out
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::CompilerMessage(cm) => cm.message.rendered.as_deref(),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            plain_rendered.contains("mismatched types"),
+            "missing plain diagnostic:\n{plain_rendered}"
+        );
+        assert!(
+            !plain_rendered.contains("\x1b["),
+            "plain json format should not emit ANSI escapes:\n{plain_rendered}"
+        );
+
+        // Colored JSON format (ANSI escapes preserved in rendered diagnostics).
+        let mut ansi_cmd = Command::new("cargo");
+        ansi_cmd.current_dir(dir.path());
+        ansi_cmd.env("CARGO_BUILD_JOBS", "4");
+        ansi_cmd.args(["build", "--message-format=json-diagnostic-rendered-ansi"]);
+
+        let ansi_out = run_with(
+            &mut ansi_cmd,
+            RunOptions {
+                quiet: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!ansi_out.status.success());
+
+        let ansi_rendered: String = ansi_out
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::CompilerMessage(cm) => cm.message.rendered.as_deref(),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            ansi_rendered.contains("\x1b["),
+            "ansi json format should preserve ANSI escapes:\n{ansi_rendered}"
+        );
+        assert!(
+            strip_ansi(&ansi_rendered).contains("mismatched types"),
+            "missing ansi diagnostic text:\n{ansi_rendered}"
+        );
+    }
+
+    #[test]
+    fn failing_build_script_surfaces_stderr_and_non_zero_status() {
+        let dir = tempfile::tempdir().unwrap();
+        write_temp_crate(
+            dir.path(),
+            "fn main() {}\n",
+            Some(
+                "fn main() {\n    eprintln!(\"boom from build script\");\n    std::process::exit(1);\n}\n",
+            ),
+        );
+
+        let mut cmd = Command::new("cargo");
+        cmd.current_dir(dir.path());
+        cmd.env("CARGO_BUILD_JOBS", "4");
+        cmd.args(["build"]);
+
+        let mut stderr_lines = Vec::new();
+        let mut on_line = |line: &str| {
+            stderr_lines.push(line.to_owned());
+        };
+
+        let out = run_with(
+            &mut cmd,
+            RunOptions {
+                quiet: true,
+                on_stderr_line: Some(&mut on_line),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(!out.status.success(), "expected failing build script");
+
+        let stderr_joined = strip_ansi(&stderr_lines.join(""));
+        assert!(
+            stderr_joined.contains("boom from build script"),
+            "expected build script stderr to be captured, got:\n{stderr_joined}"
+        );
+    }
 }
