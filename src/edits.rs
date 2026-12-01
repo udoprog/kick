@@ -97,6 +97,7 @@ impl Edits {
     }
 
     /// Insert the given key into a mapping identified by `at`.
+    #[cfg(test)]
     pub(crate) fn insert(
         &mut self,
         at: yaml::Id,
@@ -124,20 +125,6 @@ impl Edits {
         });
     }
 
-    /// Insert the given key into a mapping identified by `at`, before `before`
-    /// if that key is present in the mapping.
-    #[allow(dead_code)]
-    pub(crate) fn insert_before(
-        &mut self,
-        at: yaml::Id,
-        before: String,
-        reason: impl fmt::Display,
-        key: String,
-        value: Value,
-    ) {
-        self.insert_before_with_lint(at, before, reason, key, value, None);
-    }
-
     fn insert_before_with_lint(
         &mut self,
         at: yaml::Id,
@@ -158,6 +145,7 @@ impl Edits {
     }
 
     /// Set the given value at a value identified by `at`.
+    #[cfg(test)]
     pub(crate) fn set(&mut self, at: yaml::Id, reason: impl fmt::Display, value: impl Into<Value>) {
         self.set_with_lint(at, reason, value, None);
     }
@@ -178,6 +166,7 @@ impl Edits {
     }
 
     /// Remove the specified key in mapping `mapping`.
+    #[cfg(test)]
     pub(crate) fn remove_key(&mut self, mapping: yaml::Id, reason: impl fmt::Display, key: String) {
         self.remove_key_with_lint(mapping, reason, key, None);
     }
@@ -198,6 +187,7 @@ impl Edits {
     }
 
     /// Push the given value onto a sequence identified by `at`.
+    #[cfg(test)]
     pub(crate) fn push(
         &mut self,
         at: yaml::Id,
@@ -223,6 +213,7 @@ impl Edits {
     }
 
     /// Remove the item identified by `item` from `sequence`.
+    #[cfg(test)]
     pub(crate) fn remove_item(
         &mut self,
         sequence: yaml::Id,

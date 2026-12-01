@@ -637,17 +637,36 @@ where
                 ),
             )?;
         }
-        Warning::MissingEmptyFeatures { path, command } => {
+        Warning::MissingEmptyFeatures {
+            path,
+            command,
+            required_features,
+        } => {
             let path = cx.to_path(path);
-            write_warning_head(
-                o,
-                format_args!("missing empty features `--lib` build"),
-                format_args!("{}", path.tilde()),
-            )?;
-            write_help(
-                o,
-                format_args!("add `cargo {command} --lib --no-default-features`"),
-            )?;
+            if required_features.is_empty() {
+                write_warning_head(
+                    o,
+                    format_args!("missing empty features `--lib` build"),
+                    format_args!("{}", path.tilde()),
+                )?;
+                write_help(
+                    o,
+                    format_args!("add `cargo {command} --lib --no-default-features`"),
+                )?;
+            } else {
+                let req = required_features.join(",");
+                write_warning_head(
+                    o,
+                    format_args!("missing minimal features `--lib` build (required: `{req}`)"),
+                    format_args!("{}", path.tilde()),
+                )?;
+                write_help(
+                    o,
+                    format_args!(
+                        "add `cargo {command} --lib --no-default-features --features {req}`"
+                    ),
+                )?;
+            }
         }
         Warning::MissingAllFeatures { path, command } => {
             let path = cx.to_path(path);
@@ -664,6 +683,7 @@ where
         Warning::UncoveredFeatures {
             path,
             features,
+            required_features,
             command,
         } => {
             let path = cx.to_path(path);
@@ -672,6 +692,11 @@ where
                 .map(|f| format!("`{f}`"))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let req_prefix = if required_features.is_empty() {
+                String::new()
+            } else {
+                format!("{},", required_features.join(","))
+            };
 
             if let [feature] = features.as_slice() {
                 write_warning_head(
@@ -682,7 +707,7 @@ where
                 write_help(
                     o,
                     format_args!(
-                        "add `cargo {command} --lib --no-default-features --features {feature}`"
+                        "add `cargo {command} --lib --no-default-features --features {req_prefix}{feature}`"
                     ),
                 )?;
             } else {
@@ -695,7 +720,7 @@ where
                 write_help(
                     o,
                     format_args!(
-                        "add `cargo {command} --lib --no-default-features --features ${{{{ matrix.feature }}}}` with `feature: [{matrix}]`"
+                        "add `cargo {command} --lib --no-default-features --features {req_prefix}${{{{ matrix.feature }}}}` with `feature: [{matrix}]`"
                     ),
                 )?;
             }
@@ -1751,6 +1776,7 @@ pub(crate) enum Warning {
     MissingEmptyFeatures {
         path: RelativePathBuf,
         command: &'static str,
+        required_features: Vec<String>,
     },
     MissingAllFeatures {
         path: RelativePathBuf,
@@ -1759,6 +1785,7 @@ pub(crate) enum Warning {
     UncoveredFeatures {
         path: RelativePathBuf,
         features: Vec<String>,
+        required_features: Vec<String>,
         command: &'static str,
     },
     MsrvBuildFlags {

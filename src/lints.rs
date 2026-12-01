@@ -1,7 +1,15 @@
+/// Expected TOML value kind for a [`LintVar`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LintVarKind {
+    String,
+    StringList,
+}
+
 /// A configurable variable under `[lint.<id>]`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LintVar {
     pub(crate) name: &'static str,
+    pub(crate) kind: LintVarKind,
     pub(crate) default: &'static str,
     pub(crate) values: &'static [&'static str],
     pub(crate) description: &'static str,
@@ -47,12 +55,22 @@ impl LintLevel {
     }
 }
 
-const CI_FEATURE_COMBOS_VARS: &[LintVar] = &[LintVar {
-    name: "level",
-    default: "standard",
-    values: &["standard", "pedantic"],
-    description: "Controls strictness: `standard` checks workflows that already run `--lib` or featured builds; `pedantic` also warns when a workflow has no `--lib` feature builds at all.",
-}];
+const CI_FEATURE_COMBOS_VARS: &[LintVar] = &[
+    LintVar {
+        name: "level",
+        kind: LintVarKind::String,
+        default: "standard",
+        values: &["standard", "pedantic"],
+        description: "Controls strictness: `standard` checks workflows that already run `--lib` or featured builds; `pedantic` also warns when a workflow has no `--lib` feature builds at all.",
+    },
+    LintVar {
+        name: "required_features",
+        kind: LintVarKind::StringList,
+        default: "[]",
+        values: &[],
+        description: "Features always required for the crate to compile (e.g. `[\"alloc\"]`). When set, bare `--no-default-features` is not checked; the minimal `--lib` build and per-feature builds include these features.",
+    },
+];
 
 pub(crate) const ALL: &[Lint] = &[
     Lint {

@@ -1604,6 +1604,18 @@ impl Config<'_> {
         self.lint_var(repo, id, key)?.as_str()
     }
 
+    /// Get a string list variable configured under `[lint.<id>]` for the given repo.
+    pub(crate) fn lint_string_list(&self, repo: &RepoRef, id: &str, key: &str) -> Vec<String> {
+        self.lint_var(repo, id, key)
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Get version replacements.
     pub(crate) fn version<'a>(&'a self, repo: &RepoRef) -> Vec<&'a Replacement> {
         self.repos(repo).flat_map(|r| &r.version).collect()
@@ -2552,9 +2564,9 @@ impl<'a> Cx<'a> {
                         continue;
                     };
 
-                    if !var.values.is_empty() {
-                        match val.as_str() {
-                            Some(s) if var.values.contains(&s) => {}
+                    match var.kind {
+                        crate::lints::LintVarKind::String => match val.as_str() {
+                            Some(s) if var.values.is_empty() || var.values.contains(&s) => {}
                             Some(s) => {
                                 let allowed = var
                                     .values
@@ -2574,7 +2586,27 @@ impl<'a> Cx<'a> {
                                 ));
                                 failed = true;
                             }
-                        }
+                        },
+                        crate::lints::LintVarKind::StringList => match val.as_array() {
+                            Some(arr) => {
+                                for item in arr {
+                                    if !item.is_str() {
+                                        cx.capture(format_args!(
+                                            "expected array of strings for `lint.{id}.{key}`, got element of type {}",
+                                            item.type_str()
+                                        ));
+                                        failed = true;
+                                    }
+                                }
+                            }
+                            None => {
+                                cx.capture(format_args!(
+                                    "expected array of strings for `lint.{id}.{key}`, got {}",
+                                    val.type_str()
+                                ));
+                                failed = true;
+                            }
+                        },
                     }
                 }
 
@@ -5000,5 +5032,39 @@ level = \"standard\"
         );
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].contains("invalid value `ultra`"), "{errors:?}");
+
+        let errors = load_badges_config(
+            "[lint.ci-feature-combos]\nrequired_features = \"alloc\"\n",
+            &defaults,
+            |_| {},
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("expected array of strings"),
+            "{errors:?}"
+        );
+
+        let errors = load_badges_config(
+            "[lint.ci-feature-combos]\nrequired_features = [123]\n",
+            &defaults,
+            |_| {},
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("expected array of strings"),
+            "{errors:?}"
+        );
+
+        let mut req = None;
+        let errors = load_badges_config(
+            "[lint.ci-feature-combos]\nrequired_features = [\"alloc\"]\n",
+            &defaults,
+            |c| {
+                let root = crate::model::RepoRef::for_test("", None);
+                req = Some(c.lint_string_list(&root, "ci-feature-combos", "required_features"));
+            },
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(req, Some(vec!["alloc".to_owned()]));
     }
 }

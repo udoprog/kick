@@ -136,6 +136,7 @@ lints = ["-ci-non-lib-all-features"]
 
 [lint.ci-feature-combos]
 level = "pedantic"
+required_features = ["alloc"]
 ```
 
 <br>

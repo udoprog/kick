@@ -579,12 +579,13 @@ fn validate_on(
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct FeatureCheckOptions {
     feature_exists: bool,
     feature_exists_fix: bool,
     feature_combos: bool,
     feature_combos_level: LintLevel,
+    required_features: Vec<String>,
     feature_matrix: bool,
     non_lib_feature_combos: bool,
     non_lib_feature_combos_fix: bool,
@@ -600,6 +601,7 @@ impl Default for FeatureCheckOptions {
             feature_exists_fix: false,
             feature_combos: true,
             feature_combos_level: LintLevel::Standard,
+            required_features: Vec::new(),
             feature_matrix: false,
             non_lib_feature_combos: true,
             non_lib_feature_combos_fix: false,
@@ -612,6 +614,12 @@ impl Default for FeatureCheckOptions {
 
 impl FeatureCheckOptions {
     fn from_config(cx: &Ctxt<'_>, repo: &Repo) -> Self {
+        let mut required_features =
+            cx.config
+                .lint_string_list(repo, lints::CI_FEATURE_COMBOS, "required_features");
+        required_features.sort();
+        required_features.dedup();
+
         Self {
             feature_exists: cx.config.is_enabled(repo, lints::CI_FEATURE_EXISTS),
             feature_exists_fix: cx.config.is_enabled(repo, lints::CI_FEATURE_EXISTS_FIX),
@@ -621,6 +629,7 @@ impl FeatureCheckOptions {
                 .lint_str(repo, lints::CI_FEATURE_COMBOS, "level")
                 .and_then(LintLevel::parse)
                 .unwrap_or_default(),
+            required_features,
             feature_matrix: cx.config.is_enabled(repo, lints::CI_FEATURE_MATRIX),
             non_lib_feature_combos: cx.config.is_enabled(repo, lints::CI_NON_LIB_FEATURE_COMBOS),
             non_lib_feature_combos_fix: cx
@@ -985,24 +994,39 @@ fn check_feature_combos(
         "check"
     };
 
-    let empty_features = lib_builds.iter().any(|c| {
-        matches!(c.features, CargoFeatures::NoDefaultFeatures) && c.features_list.is_empty()
-    });
+    let req_set: HashSet<&str> = opts.required_features.iter().map(String::as_str).collect();
+    let optional_features: Vec<&String> = features
+        .iter()
+        .filter(|f| !req_set.contains(f.as_str()))
+        .collect();
+
+    let minimal_features = if !req_set.is_empty() && optional_features.is_empty() {
+        true
+    } else {
+        lib_builds.iter().any(|c| {
+            matches!(c.features, CargoFeatures::NoDefaultFeatures)
+                && c.features_list
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<HashSet<_>>()
+                    == req_set
+        })
+    };
     let all_features = lib_builds
         .iter()
         .any(|c| matches!(c.features, CargoFeatures::AllFeatures));
 
-    report.missing_empty = !empty_features;
+    report.missing_empty = !minimal_features;
     report.missing_all = !all_features;
 
-    if features.len() > 1 {
+    if optional_features.len() > 1 {
         let covered: HashSet<&str> = lib_builds
             .iter()
             .flat_map(|c| c.features_list.iter().map(String::as_str))
             .collect();
 
-        let mut uncovered: Vec<String> = features
-            .iter()
+        let mut uncovered: Vec<String> = optional_features
+            .into_iter()
             .filter(|f| !covered.contains(f.as_str()))
             .cloned()
             .collect();
@@ -1059,10 +1083,21 @@ fn verify_feature_combos(
             })
     });
 
+    let req_joined = opts.required_features.join(",");
+    let req_prefix = if req_joined.is_empty() {
+        String::new()
+    } else {
+        format!("{req_joined},")
+    };
+
     if report.missing_empty {
         if let Some((steps_id, uses_workspace, verb)) = lib_job_steps {
             let ws = if uses_workspace { "--workspace " } else { "" };
-            let cmd = format!("cargo {verb} {ws}--lib --no-default-features");
+            let cmd = if req_joined.is_empty() {
+                format!("cargo {verb} {ws}--lib --no-default-features")
+            } else {
+                format!("cargo {verb} {ws}--lib --no-default-features --features {req_joined}")
+            };
             let reason = format!("add `{cmd}`");
             ci.edits.for_lint(lints::CI_FEATURE_COMBOS).push(
                 steps_id,
@@ -1073,6 +1108,7 @@ fn verify_feature_combos(
             cx.warning(Warning::MissingEmptyFeatures {
                 path: w.path.clone(),
                 command: report.command,
+                required_features: opts.required_features.clone(),
             });
         }
     }
@@ -1099,10 +1135,11 @@ fn verify_feature_combos(
         if let Some(seq_id) = layout.feature_matrix_seq {
             let mut edits = ci.edits.for_lint(lints::CI_FEATURE_COMBOS);
             for feat in &report.uncovered {
+                let entry = format!("{req_prefix}{feat}");
                 edits.push(
                     seq_id,
                     format_args!("add uncovered feature `{feat}` to matrix"),
-                    feat.as_str(),
+                    entry,
                 );
             }
         } else if report.uncovered.len() <= 2
@@ -1111,7 +1148,9 @@ fn verify_feature_combos(
             let ws = if uses_workspace { "--workspace " } else { "" };
             let mut edits = ci.edits.for_lint(lints::CI_FEATURE_COMBOS);
             for feat in &report.uncovered {
-                let cmd = format!("cargo {verb} {ws}--lib --no-default-features --features {feat}");
+                let cmd = format!(
+                    "cargo {verb} {ws}--lib --no-default-features --features {req_prefix}{feat}"
+                );
                 let reason = format!("add `{cmd}`");
                 edits.push(
                     steps_id,
@@ -1131,7 +1170,7 @@ fn verify_feature_combos(
                 lib_job_steps.is_some_and(|(_, ws, _)| ws) || cargos.iter().any(|c| c.workspace);
             let ws = if uses_workspace { "--workspace " } else { "" };
             let run_cmd = format!(
-                "cargo check {ws}--lib --no-default-features --features ${{{{ matrix.feature }}}}"
+                "cargo check {ws}--lib --no-default-features --features {req_prefix}${{{{ matrix.feature }}}}"
             );
             let job_val = edits::Value::Mapping(vec![
                 (
@@ -1183,6 +1222,7 @@ fn verify_feature_combos(
             cx.warning(Warning::UncoveredFeatures {
                 path: w.path.clone(),
                 features: report.uncovered,
+                required_features: opts.required_features.clone(),
                 command: report.command,
             });
         }
@@ -2353,6 +2393,7 @@ mod tests {
             feature_exists_fix: false,
             feature_combos: false,
             feature_combos_level: LintLevel::Pedantic,
+            required_features: Vec::new(),
             feature_matrix: false,
             non_lib_feature_combos: false,
             non_lib_feature_combos_fix: false,
@@ -2875,5 +2916,80 @@ mod tests {
         let report = check_feature_combos(&feats, &mixed, &FeatureCheckOptions::default());
         assert!(report.missing_all);
         assert!(report.msrv_bad_builds.is_empty());
+    }
+
+    #[test]
+    fn required_features_adjusts_minimal_and_uncovered_checks() {
+        let feats: HashSet<String> = ["alloc", "std", "serde"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        let opts = FeatureCheckOptions {
+            required_features: vec!["alloc".into()],
+            ..FeatureCheckOptions::default()
+        };
+
+        // Satisfied when minimal build uses `--no-default-features --features alloc`
+        // and optional features `std` and `serde` are covered alongside `alloc`.
+        let cargos = parse_cargos(
+            &[
+                "cargo check --lib --no-default-features --features alloc",
+                "cargo check --lib --no-default-features --features alloc,std",
+                "cargo check --lib --no-default-features --features alloc,serde",
+                "cargo check --lib --all-features",
+            ],
+            &feats,
+        );
+        assert_eq!(
+            check_feature_combos(&feats, &cargos, &opts),
+            FeatureComboReport {
+                command: "check",
+                ..FeatureComboReport::default()
+            }
+        );
+
+        // Bare `--no-default-features` does NOT satisfy required_features = ["alloc"],
+        // and `alloc` itself is not listed as an uncovered optional feature.
+        let cargos = parse_cargos(
+            &[
+                "cargo check --lib --no-default-features",
+                "cargo check --lib --all-features",
+            ],
+            &feats,
+        );
+        let report = check_feature_combos(&feats, &cargos, &opts);
+        assert!(report.missing_empty);
+        assert!(!report.missing_all);
+        assert_eq!(report.uncovered, vec!["serde", "std"]);
+
+        // Crate with one required feature and one optional feature only needs
+        // minimal (`alloc`) + `--all-features`.
+        let two_feats: HashSet<String> = ["alloc", "std"].into_iter().map(String::from).collect();
+        let cargos = parse_cargos(
+            &[
+                "cargo check --lib --no-default-features --features alloc",
+                "cargo check --lib --all-features",
+            ],
+            &two_feats,
+        );
+        assert_eq!(
+            check_feature_combos(&two_feats, &cargos, &opts),
+            FeatureComboReport {
+                command: "check",
+                ..FeatureComboReport::default()
+            }
+        );
+
+        // Crate where all features are required only needs `--all-features`.
+        let one_feat: HashSet<String> = ["alloc"].into_iter().map(String::from).collect();
+        let cargos = parse_cargos(&["cargo check --lib --all-features"], &one_feat);
+        assert_eq!(
+            check_feature_combos(&one_feat, &cargos, &opts),
+            FeatureComboReport {
+                command: "check",
+                ..FeatureComboReport::default()
+            }
+        );
     }
 }

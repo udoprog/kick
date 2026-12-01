@@ -808,6 +808,7 @@ fn report_warnings_groups_by_feature_with_deduplicated_note() {
         r.cx.warning(crate::changes::Warning::MissingEmptyFeatures {
             path: path.clone(),
             command: "check",
+            required_features: Vec::new(),
         });
         r.cx.warning(crate::changes::Warning::NonLibMissingAllFeatures {
             path: path.clone(),
