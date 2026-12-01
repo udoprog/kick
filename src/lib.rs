@@ -1,0 +1,4553 @@
+//! [<img alt="github" src="https://img.shields.io/badge/github-udoprog/kick-8da0cb?style=for-the-badge&logo=github" height="20">](https://github.com/udoprog/kick)
+//! [<img alt="manual" src="https://img.shields.io/badge/manual-kick-b7410e?style=for-the-badge&logo=mdbook&logoColor=white" height="20">](https://udoprog.github.io/kick/#/manual/)
+//!
+//! Give your projects a good 🦶!
+//!
+//! kick is an omnibus project management tool. It keeps every one of your
+//! repositories in shape, with a valid configuration, up-to-date dependencies and
+//! a consistent style, and takes the chores around them off your hands, from
+//! running CI on your own machine to cutting a release.
+//!
+//! * **No configuration needed.** Run it in any git repository. A `Kick.toml`
+//!   only changes the defaults, and one in your home configuration applies to all
+//!   of your projects.
+//! * **Nothing happens behind your back.** Every change kick proposes is shown as
+//!   a diff and staged for you to review, and only written with `--save`.
+//! * **The README follows the docs.** It is generated from the crate
+//!   documentation, with rustdoc links rendered as docs.rs links, so the two never
+//!   disagree.
+//! * **One command, every repo.** Check, upgrade or run any command over all of
+//!   your repositories, or a selection by path, name or set, and retry just the
+//!   ones that failed.
+//! * **CI on your machine.** Run the jobs of your GitHub workflows locally, matrix
+//!   included, and keep the actions they use up to date.
+//! * **Ship it.** Bump versions, make release commits and tags, publish
+//!   workspaces in dependency order, build zip, tar.gz, rpm, deb and msi packages,
+//!   and install or deploy over ssh as a systemd service.
+//!
+//! **[Read the manual 📖][manual]**, which teaches kick one task at a time.
+//!
+//! <br>
+//!
+//! ## Getting started
+//!
+//! Install a prebuilt binary on Linux or macOS (see [Installing kick][installing]
+//! for other ways):
+//!
+//! ```sh
+//! curl -fsSL https://udoprog.github.io/kick/install.sh | sh
+//! ```
+//!
+//! Then run it in any git repository:
+//!
+//! ```text
+//! > kick check
+//! ./README.md: Missing README
+//! ./Cargo.toml:
+//!   package.description: missing
+//!   ...
+//! ./Cargo.toml:
+//! 1    [package]
+//! 2    name = "hello"
+//! 3    version = "0.1.0"
+//!     ...
+//!     +readme = "README.md"
+//!     +repository = "https://github.com/example/hello"
+//! ./README.md: New file
+//!     +# hello
+//!     +Say hello to the world.
+//!     ...
+//! INFO kick: Writing to /home/me/.local/state/kick/projects/%2Fhome%2Fme%2Fhello.gz, use `kick changes` to review it later
+//! ```
+//!
+//! Nothing has been changed yet. Review what kick proposed with `kick changes`,
+//! and apply it with `kick changes --save`, or run `kick check --save` to apply it
+//! straight away. What kick reports but can't fix, like a missing description, is
+//! up to you. [Your first check][first-check] walks through it.
+//!
+//! <br>
+//!
+//! ## Key concepts
+//!
+//! * **`Kick.toml`**: kick's configuration. The outermost `Kick.toml` above the
+//!   current directory is the root of the project, which can declare any number of
+//!   repositories, and `~/.config/kick/Kick.toml` holds your own defaults and
+//!   projects. `kick inspect` shows what was loaded. See [Configuring a
+//!   project][configuration] and the [`Kick.toml` reference][reference].
+//! * **Staged changes**: proposed changes are kept outside of the project until
+//!   you save them, and only saved if the files haven't changed since. See [Fixing
+//!   what check finds][fixing].
+//! * **Repos and sets**: every command runs over the selected repos, picked with
+//!   `-p`, `-n` and `--all`, or with sets such as `bad` (where the last run
+//!   failed) and `@dirty`, combined into expressions like `@all - @dirty`. See
+//!   [Managing many repositories][many-repos] and [Repo sets][sets].
+//! * **Wobbly versions**: packaging and release commands take a version like
+//!   `1.2.3`, `nightly` or `%date`, or an expression such as
+//!   `${{github.event.inputs.version}} || %date` picking the first which isn't
+//!   empty. See the [wobbly version specification][wobbly-versions].
+//!
+//! [configuration]: https://udoprog.github.io/kick/#/manual/configuration
+//! [first-check]: https://udoprog.github.io/kick/#/manual/first-check
+//! [fixing]: https://udoprog.github.io/kick/#/manual/fixing
+//! [installing]: https://udoprog.github.io/kick/#/manual/installing
+//! [manual]: https://udoprog.github.io/kick/#/manual/
+//! [many-repos]: https://udoprog.github.io/kick/#/manual/many-repos
+//! [reference]: https://udoprog.github.io/kick/#/manual/reference/config
+//! [sets]: https://udoprog.github.io/kick/#/manual/sets
+//! [wobbly-versions]: https://udoprog.github.io/kick/#/manual/reference/wobbly-versions
+
+#![allow(clippy::too_many_arguments)]
+#![allow(clippy::type_complexity)]
+
+mod action;
+mod actions;
+mod cargo;
+mod changes;
+mod cli;
+mod commands;
+mod config;
+mod ctxt;
+mod deb;
+mod edits;
+mod env;
+mod execution;
+mod features;
+mod file;
+mod fs;
+mod git_cache;
+mod gix;
+mod glob;
+mod global;
+mod interpolate;
+mod keys;
+mod model;
+mod octokit;
+mod overlay;
+mod packaging;
+mod process;
+mod release;
+mod repo_sets;
+mod restore;
+mod rstr;
+mod shell;
+mod system;
+mod systemd;
+mod templates;
+mod tilde;
+mod tui;
+mod urls;
+mod utils;
+mod version_groups;
+mod wix;
+mod workflows;
+mod workspace;
+mod worktree;
+
+use std::collections::{BTreeSet, HashSet};
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
+use std::process::ExitCode;
+use std::str::{Chars, FromStr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use anyhow::{Context, Result, anyhow, bail};
+use clap::{Args, Parser, Subcommand};
+
+use config::{Config, Distribution, Os};
+use directories::{BaseDirs, ProjectDirs};
+use env::SecretString;
+use model::State;
+use relative_path::{RelativePath, RelativePathBuf};
+use repo_sets::RepoSet;
+use termcolor::{ColorChoice, StandardStream};
+
+use crate::cli::WithRepos;
+use crate::ctxt::Paths;
+use crate::env::Env;
+use crate::git_cache::GitCache;
+use crate::glob::Fragment;
+use crate::model::Repo;
+use crate::model::{RepoSource, load_from_git};
+use crate::tilde::Tilde;
+
+/// The version of kick in use.
+///
+/// This can be overridden at build time through `KICK_BUILD_VERSION`. Note that
+/// this is deliberately not `KICK_VERSION`, since that is the runtime version
+/// specification and is commonly set globally in CI.
+const VERSION: &str = const {
+    match option_env!("KICK_BUILD_VERSION") {
+        Some(version) => version,
+        None => env!("CARGO_PKG_VERSION"),
+    }
+};
+
+const OWNER: &str = "udoprog";
+const REPO: &str = "kick";
+
+/// Name of project configuration files.
+const KICK_TOML: &str = "Kick.toml";
+
+/// Name of the github token file.
+const GITHUB_TOKEN: &str = ".github-token";
+
+/// Default parallelism to use.
+const PARALLELISM: usize = 8;
+
+/// User agent to use for http requests.
+static USER_AGENT: reqwest::header::HeaderValue =
+    reqwest::header::HeaderValue::from_static("kick/0.0");
+
+#[derive(Subcommand)]
+enum Command {
+    /// Inspect the GitHub actions used by workflows.
+    Actions(SharedAction<cli::actions::Opts>),
+    /// Print the effective name, configuration and variables of each repo.
+    ///
+    /// The configuration is every layer of `Kick.toml` which applies to the
+    /// repo merged as written, and the variables are those templates such as
+    /// the readme and workflows are rendered with.
+    Cat(SharedAction<cli::cat::Opts>),
+    /// Review or apply staged changes.
+    Changes(ChangesAction),
+    /// Checks each repo (default action).
+    ///
+    /// Problems are reported and fixes are staged, to be written with
+    /// `--save`.
+    ///
+    /// Exits with status 3 if any change is staged but not saved, or if any
+    /// problem is reported which kick can't fix, so that `kick check` can gate
+    /// CI. Exits with status 1 on errors.
+    Check(SharedAction<cli::check::Opts>),
+    /// Manage the global configuration and the projects registered in it.
+    ///
+    /// The global configuration is a `Kick.toml` in kick's user configuration
+    /// directory (see `kick info`). When kick runs outside of a project it
+    /// acts on the projects registered in it. If that directory is a git
+    /// checkout, changes made through this command are committed, and `kick
+    /// config sync` synchronizes it with its upstream.
+    #[command(alias = "project")]
+    Config(ConfigAction),
+    /// Build an .deb package (builtin).
+    Deb(SharedAction<cli::deb::Opts>),
+    /// Collect and define release variables.
+    Define(SharedAction<cli::define::Opts>),
+    /// Deploy a project over ssh.
+    Deploy(SharedAction<cli::deploy::Opts>),
+    /// Find the repos which depend on a crate.
+    ///
+    /// Reports every declaration of the crate in the Cargo.toml files of each
+    /// repo's workspace, including renamed, target-specific and workspace
+    /// dependencies. This only reads local manifests and never contacts a
+    /// registry.
+    Deps(SharedAction<cli::deps::Opts>),
+    /// Inspect, continue, or garbage-collect serialized execution plans.
+    #[command(alias = "exec")]
+    Execution(ExecutionAction),
+    /// List and inspect configurable check features.
+    Features(FeaturesAction),
+    /// Interact with the github API parameterized over repositories.
+    #[command(name = "gh")]
+    Github(SharedAction<cli::gh::Opts>),
+    /// Run a github action.
+    GithubAction(SharedAction<cli::github_action::Opts>),
+    /// Build a .tar.gz package.
+    Gzip(SharedAction<cli::compress::Opts>),
+    /// List paths used by kick.
+    Info(SharedOptions),
+    /// Set up kick's user configuration directory by cloning a git repository
+    /// holding kick configuration into it.
+    ///
+    /// The directory (see `kick info`) must be missing or empty, unless
+    /// `--force` is given, which moves it aside first. Afterwards `kick config
+    /// sync` keeps the clone up to date with its upstream.
+    Init(InitAction),
+    /// Show the configuration kick loaded and the repos it would act on.
+    ///
+    /// This takes the same repo selection options as other commands, such as
+    /// `--all`, `-p` and `--set`, and reports every configuration file which
+    /// was looked for in load order, load errors, every repo and whether the
+    /// selection includes it, and the effective configuration of selected
+    /// repos.
+    Inspect(SharedAction<cli::inspect::Opts>),
+    /// Build a project as described by its `[build]` section and install it on
+    /// this machine.
+    Install(SharedAction<cli::install::Opts>),
+    /// Configure github authentication.
+    ///
+    /// This can be configured by setting the `GITHUB_TOKEN` environment
+    /// variable, passing `--github-token` with the token to any command,
+    /// writing the token to your .github-token configuration file using this
+    /// command.
+    Login(SharedAction<cli::login::Opts>),
+    /// Build an .msi package (using wix).
+    Msi(SharedAction<cli::msi::Opts>),
+    /// Find the minimum supported rust version.
+    Msrv(SharedAction<cli::msrv::Opts>),
+    /// Publish packages in reverse order of dependencies.
+    Publish(SharedAction<cli::publish::Opts>),
+    /// Build an .rpm package (builtin).
+    Rpm(SharedAction<cli::rpm::Opts>),
+    /// Run a custom command.
+    Run(SharedAction<cli::run::Opts>),
+    /// Manage persistent and temporary repository sets.
+    Set(SetAction),
+    /// Synchronize repositories.
+    Sync(SharedAction<cli::sync::Opts>),
+    /// Replace the running kick with the latest release.
+    Update(SharedOptions),
+    /// Perform a repository aware cargo upgrade. In particular this prevents
+    /// packages which have been denylisted from being upgraded.
+    ///
+    /// The changes are staged and only written with `--save`.
+    Upgrade(SharedAction<cli::upgrade::Opts>),
+    /// Print the effective variables of each repo.
+    ///
+    /// Prints every templating variable which applies to the repo, including
+    /// merged `[variables]` layers and derived package, rust version and
+    /// pseudo-random variables.
+    Variables(SharedAction<cli::variables::Opts>),
+    /// Modify package versions.
+    Version(SharedAction<cli::version::Opts>),
+    /// Build a .zip package.
+    Zip(SharedAction<cli::compress::Opts>),
+}
+
+impl Command {
+    fn requires_token(&self) -> bool {
+        matches!(self, Command::Github(..))
+    }
+
+    fn shared(&self) -> &SharedOptions {
+        match self {
+            Command::Actions(c) => &c.shared,
+            Command::Cat(c) => &c.shared,
+            Command::Changes(c) => &c.shared,
+            Command::Check(c) => &c.shared,
+            Command::Deb(c) => &c.shared,
+            Command::Define(c) => &c.shared,
+            Command::Deploy(c) => &c.shared,
+            Command::Deps(c) => &c.shared,
+            Command::Execution(c) => &c.shared,
+            Command::Features(c) => &c.shared,
+            Command::Github(c) => &c.shared,
+            Command::GithubAction(c) => &c.shared,
+            Command::Gzip(c) => &c.shared,
+            Command::Info(shared) => shared,
+            Command::Init(c) => &c.shared,
+            Command::Inspect(c) => &c.shared,
+            Command::Install(c) => &c.shared,
+            Command::Login(c) => &c.shared,
+            Command::Msi(c) => &c.shared,
+            Command::Msrv(c) => &c.shared,
+            Command::Config(c) => &c.shared,
+            Command::Publish(c) => &c.shared,
+            Command::Rpm(c) => &c.shared,
+            Command::Run(c) => &c.shared,
+            Command::Set(c) => &c.shared,
+            Command::Sync(c) => &c.shared,
+            Command::Update(shared) => shared,
+            Command::Upgrade(c) => &c.shared,
+            Command::Variables(c) => &c.shared,
+            Command::Version(c) => &c.shared,
+            Command::Zip(c) => &c.shared,
+        }
+    }
+
+    fn repo(&self) -> Option<&RepoOptions> {
+        match self {
+            Command::Actions(c) => Some(&c.repo),
+            Command::Cat(c) => Some(&c.repo),
+            Command::Changes(..) => None,
+            Command::Check(action) => Some(&action.repo),
+            Command::Deb(c) => Some(&c.repo),
+            Command::Define(c) => Some(&c.repo),
+            Command::Deploy(c) => Some(&c.repo),
+            Command::Deps(c) => Some(&c.repo),
+            Command::Execution(..) => None,
+            Command::Github(c) => Some(&c.repo),
+            Command::GithubAction(c) => Some(&c.repo),
+            Command::Gzip(c) => Some(&c.repo),
+            Command::Info(..) => None,
+            Command::Init(..) => None,
+            Command::Inspect(c) => Some(&c.repo),
+            Command::Install(c) => Some(&c.repo),
+            Command::Login(..) => None,
+            Command::Msi(c) => Some(&c.repo),
+            Command::Msrv(c) => Some(&c.repo),
+            Command::Config(..) => None,
+            Command::Features(..) => None,
+            Command::Publish(c) => Some(&c.repo),
+            Command::Rpm(c) => Some(&c.repo),
+            Command::Run(c) => Some(&c.repo),
+            Command::Set(c) => c.action.repo(),
+            Command::Sync(c) => Some(&c.repo),
+            Command::Update(..) => None,
+            Command::Upgrade(c) => Some(&c.repo),
+            Command::Variables(c) => Some(&c.repo),
+            Command::Version(c) => Some(&c.repo),
+            Command::Zip(c) => Some(&c.repo),
+        }
+    }
+
+    #[inline]
+    fn needs_ctrlc_handler(&self) -> bool {
+        match self {
+            Command::Login(..)
+            | Command::Config(..)
+            | Command::Features(..)
+            | Command::Init(..) => false,
+            Command::Set(c) => !c.action.is_edit(),
+            _ => true,
+        }
+    }
+
+    /// Whether this command should evaluate in the global repo context when
+    /// global repos are configured, even when invoked inside a project.
+    #[inline]
+    fn prefers_global_repos(&self) -> bool {
+        matches!(self, Command::Set(c) if c.action.is_show())
+    }
+}
+
+impl Default for Command {
+    fn default() -> Self {
+        Self::Check(SharedAction {
+            shared: SharedOptions::default(),
+            repo: RepoOptions::default(),
+            action: cli::check::Opts::default(),
+        })
+    }
+}
+
+#[derive(Default, Debug, Parser)]
+struct SharedOptions {
+    /// Specify custom root folder for project hierarchy.
+    #[arg(long)]
+    root: Option<PathBuf>,
+    /// Save any proposed or loaded changes.
+    ///
+    /// Nothing is saved if any file changed since its changes were staged or
+    /// fails to save, unless `--partial` is specified.
+    #[arg(long)]
+    save: bool,
+    /// With `--save`, save every change which can be saved and keep the rest
+    /// staged, rather than saving nothing if any change can't be saved.
+    #[arg(long)]
+    partial: bool,
+    /// Enable trace level logging.
+    #[arg(long)]
+    trace: bool,
+    /// Enable debug level logging.
+    #[arg(long)]
+    debug: bool,
+    /// Print verbose information, repeated for more.
+    ///
+    /// Prints each configuration file which is loaded to stderr, in load
+    /// order, marking missing ones and the `[repo."<path>"]` sections which
+    /// apply. `run`, `github-action`, `msrv`, `deploy` and `install` print
+    /// more as documented for them.
+    #[arg(long, short = 'V', action = clap::ArgAction::Count)]
+    verbose: u8,
+    /// Provide an access token to use to access the Github API.
+    ///
+    /// This can also be set through the GITHUB_TOKEN environment variable, or
+    /// by setting a token with the login command.
+    #[arg(long)]
+    github_token: Option<SecretString>,
+    /// List all found system tools.
+    #[arg(long)]
+    list_tools: bool,
+    /// The number of operations to do in parallel.
+    ///
+    /// Defaults to 8. Can also be configured via the `KICK_PARALLELISM`
+    /// environment variable.
+    #[arg(long, short = 'j', global = true)]
+    parallelism: Option<usize>,
+    /// Disable the interactive terminal UI.
+    ///
+    /// Can also be disabled by setting the `KICK_NO_TUI` environment variable,
+    /// and is automatically disabled when stdout or stderr is not a terminal.
+    #[arg(long, global = true)]
+    no_tui: bool,
+}
+
+impl SharedOptions {
+    fn parallelism(&self) -> usize {
+        if let Some(n) = self.parallelism {
+            return n.max(1);
+        }
+
+        if let Ok(raw) = std::env::var("KICK_PARALLELISM")
+            && let Ok(n) = raw.trim().parse::<usize>()
+        {
+            return n.max(1);
+        }
+
+        PARALLELISM
+    }
+
+    fn directive(&self) -> &'static str {
+        if self.trace {
+            return "kick=trace";
+        }
+
+        if self.debug {
+            return "kick=debug";
+        }
+
+        "kick=info"
+    }
+}
+
+#[derive(Default, Debug, Parser)]
+pub(crate) struct RepoOptions {
+    /// Force processing of all repos, even if the current directory is inside
+    /// of one of them.
+    ///
+    /// Inside of a project, this runs over the repos declared in the global
+    /// configuration instead if it declares any.
+    #[arg(long)]
+    all: bool,
+    /// Only run over the specified repos.
+    ///
+    /// A path to an existing directory (relative to the current directory,
+    /// absolute, or starting with `~/`) selects the repo containing it.
+    /// Anything else is matched against the repo paths relative to the root,
+    /// and may use `*` wildcards.
+    ///
+    /// Inside of a project, a directory outside of it which belongs to a repo
+    /// declared in the global configuration selects among the global repos
+    /// instead.
+    #[arg(long = "path", short = 'p', value_name = "PATH")]
+    repos: Vec<String>,
+    /// Only run over the repos with the specified names.
+    ///
+    /// A repo's name is its `alias` if configured, else its `name`, else the
+    /// last component of its directory. A name which matches no repo, or more
+    /// than one, is an error. Combines with `-p`, selecting the repos matched
+    /// by either.
+    ///
+    /// Inside of a project, a name which matches no repo in it but one declared
+    /// in the global configuration selects among the global repos instead.
+    #[arg(long = "repo-name", short = 'n', value_name = "NAME")]
+    names: Vec<String>,
+    /// If we should fetch the latest updates from remotes before filtering.
+    #[arg(long)]
+    fetch: bool,
+    /// Only run over repos which have declared that the same operating system
+    /// is supported.
+    #[arg(long)]
+    supported_os: bool,
+    /// Load sets of repositories to operate on. These can take the operators +
+    /// to add, - to remove, ^ to get the difference, and & to intersect.
+    ///
+    /// This allows for flexible expressions like @all - ignore or good - @dirty
+    ///
+    /// Sets prefixed with @ are special sets. @all refers to all repos. @dirty
+    /// refers to dirty repos as detected by vcs. @outdated refers to repos that
+    /// are out-of-date with remote. @cached that have cached changes.
+    /// @unreleased refers to repos that point to a revision which does not have
+    /// a remote tag.
+    ///
+    /// Specifying `--set` implies `--all`.
+    #[arg(long)]
+    set: Vec<SetOperations>,
+    /// Save remaining or failed repos to the specified set.
+    ///
+    /// In case an operation is cancelled, or for repos where the operation
+    /// fails, this will cause the remaining repos to be saved to the set of the
+    /// specified names.
+    #[arg(long)]
+    set_remaining: Vec<String>,
+}
+
+impl RepoOptions {
+    fn has_set(&self) -> bool {
+        !self.set.iter().all(|s| s.is_empty())
+    }
+
+    fn is_all(&self) -> bool {
+        self.all || self.has_set()
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Set {
+    All,
+    Dirty,
+    Outdated,
+    Cached,
+    Unreleased,
+    Named(String),
+}
+
+#[derive(Default, Debug, Clone)]
+struct SetOperations {
+    sets: Vec<(SetOp, Set)>,
+}
+
+impl FromStr for SetOperations {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        struct Parser<I>(I);
+
+        impl Parser<Chars<'_>> {
+            fn peek(&self) -> char {
+                self.0.clone().next().unwrap_or('\0')
+            }
+
+            fn skip(&mut self, n: usize) {
+                for _ in 0..n {
+                    _ = self.0.next();
+                }
+            }
+
+            fn next(&mut self) -> char {
+                self.0.next().unwrap_or('\0')
+            }
+
+            fn skip_whitespace(&mut self) {
+                while self.peek().is_whitespace() {
+                    self.skip(1);
+                }
+            }
+
+            fn remaining(&self) -> &str {
+                self.0.as_str()
+            }
+        }
+
+        let mut sets = Vec::new();
+
+        let mut p = Parser(s.chars());
+
+        // Buffer to collect identifiers.
+        let mut id = String::new();
+        // Only allow first set to not have an operator.
+        let mut first = true;
+
+        loop {
+            p.skip_whitespace();
+
+            let (n, op) = match p.peek() {
+                '+' | '|' => (1, SetOp::Add),
+                '-' => (1, SetOp::Sub),
+                '^' => (1, SetOp::Difference),
+                '&' => (1, SetOp::Intersection),
+                _ if first => (0, SetOp::Add),
+                '\0' => break,
+                c => {
+                    return Err(anyhow!(
+                        "expected a set operation like +, -, or ^ but found '{c}'",
+                    ));
+                }
+            };
+
+            first = false;
+
+            p.skip(n);
+            p.skip_whitespace();
+
+            while matches!(p.peek(), '@' | 'a'..='z' | 'A'..='Z' | '0'..='9' | '_') {
+                id.push(p.next());
+            }
+
+            if id.is_empty() {
+                return Err(anyhow!(
+                    "expected a non-empty set name containing a-z, A-Z, 0-9, or _ but found {:?}",
+                    p.remaining()
+                ));
+            }
+
+            let set = if let Some(special) = id.strip_prefix('@') {
+                match special {
+                    "all" => Set::All,
+                    "dirty" => Set::Dirty,
+                    "outdated" => Set::Outdated,
+                    "cached" => Set::Cached,
+                    "unreleased" => Set::Unreleased,
+                    other => {
+                        return Err(anyhow!(
+                            "unknown special set name '@{}', expected '@all' or '@dirty'",
+                            other
+                        ));
+                    }
+                }
+            } else {
+                Set::Named(id.to_string())
+            };
+
+            sets.push((op, set));
+            id.clear();
+        }
+
+        Ok(SetOperations { sets })
+    }
+}
+
+impl SetOperations {
+    fn is_empty(&self) -> bool {
+        self.sets.is_empty()
+    }
+}
+
+impl fmt::Display for SetOperations {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, (op, set)) in self.sets.iter().enumerate() {
+            match (index, op) {
+                (0, SetOp::Add) => {}
+                (_, SetOp::Add) => f.write_str(" + ")?,
+                (_, SetOp::Sub) => f.write_str(" - ")?,
+                (_, SetOp::Difference) => f.write_str(" ^ ")?,
+                (_, SetOp::Intersection) => f.write_str(" & ")?,
+            }
+
+            match set {
+                Set::All => f.write_str("@all")?,
+                Set::Dirty => f.write_str("@dirty")?,
+                Set::Outdated => f.write_str("@outdated")?,
+                Set::Cached => f.write_str("@cached")?,
+                Set::Unreleased => f.write_str("@unreleased")?,
+                Set::Named(name) => f.write_str(name)?,
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SetOp {
+    Add,
+    Sub,
+    Difference,
+    Intersection,
+}
+
+#[derive(Parser)]
+#[command(version = None)]
+struct SharedAction<A>
+where
+    A: Args,
+{
+    #[command(flatten)]
+    action: A,
+    #[command(flatten)]
+    repo: RepoOptions,
+    #[command(flatten)]
+    shared: SharedOptions,
+}
+
+#[derive(Parser)]
+#[command(version = None)]
+struct ConfigAction {
+    #[command(flatten)]
+    action: cli::config::Opts,
+    #[command(flatten)]
+    shared: SharedOptions,
+}
+
+#[derive(Parser)]
+#[command(version = None)]
+struct FeaturesAction {
+    #[command(flatten)]
+    action: cli::features::Opts,
+    #[command(flatten)]
+    shared: SharedOptions,
+}
+
+#[derive(Parser)]
+#[command(version = None)]
+struct InitAction {
+    #[command(flatten)]
+    action: cli::init::Opts,
+    #[command(flatten)]
+    shared: SharedOptions,
+}
+
+#[derive(Parser)]
+#[command(version = None)]
+struct SetAction {
+    #[command(flatten)]
+    action: cli::set::Opts,
+    #[command(flatten)]
+    shared: SharedOptions,
+}
+
+#[derive(Parser)]
+#[command(version = None)]
+struct ChangesAction {
+    #[command(flatten)]
+    action: cli::changes::Opts,
+    #[command(flatten)]
+    shared: SharedOptions,
+}
+
+#[derive(Parser)]
+#[command(version = None)]
+struct ExecutionAction {
+    #[command(flatten)]
+    action: cli::execution::Opts,
+    #[command(flatten)]
+    shared: SharedOptions,
+}
+
+/// Give your projects a good 🦶!
+///
+/// Kick optionally reads Kick.toml, for how to configure projects. To learn
+/// how to use kick, see the manual:
+///
+/// https://udoprog.github.io/kick/#/manual/
+#[derive(Default, Parser)]
+#[command(author, version = VERSION, max_term_width = 80)]
+struct Opts {
+    /// Action to perform. Defaults to `check`.
+    #[command(subcommand)]
+    action: Command,
+}
+
+#[tokio::main]
+pub async fn main() -> Result<ExitCode> {
+    let opts = Opts::parse();
+
+    tui::configure(opts.action.shared().no_tui);
+
+    let default_directive = opts.action.shared().directive();
+    let filter = tracing_subscriber::EnvFilter::builder();
+
+    let filter = if let Ok(var) = std::env::var("RUST_LOG") {
+        let var = format!("{var},{default_directive}");
+        filter.parse_lossy(var)
+    } else {
+        filter.parse(default_directive)?
+    };
+
+    tracing_subscriber::fmt()
+        .with_writer(tui::LogWriter)
+        .with_env_filter(filter)
+        .try_init()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    entry(opts).await
+}
+
+async fn entry(opts: Opts) -> Result<ExitCode> {
+    let term = Arc::new(AtomicBool::new(false));
+
+    let shared = opts.action.shared();
+
+    if opts.action.needs_ctrlc_handler() {
+        ctrlc::try_set_handler({
+            let term = term.clone();
+
+            move || {
+                term.store(true, Ordering::SeqCst);
+            }
+        })?;
+    }
+
+    let repo_opts = opts.action.repo();
+
+    let project_dirs = ProjectDirs::from("se", "tedro", "kick");
+    let home = BaseDirs::new().map(|d| d.home_dir().to_owned());
+
+    if let Some(home) = &home {
+        tilde::set_home(home);
+    }
+    let global_path = project_dirs
+        .as_ref()
+        .map(|p| p.config_dir().join(KICK_TOML));
+
+    if let Command::Init(init) = &opts.action {
+        let Some(project_dirs) = &project_dirs else {
+            bail!("Could not determine the user configuration directory");
+        };
+
+        let system = system::detect()?;
+
+        let cx = cli::init::Cx {
+            dir: project_dirs.config_dir(),
+            git: system.git.first(),
+        };
+
+        cli::init::entry(&cx, &init.action)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if let Command::Features(features) = &opts.action {
+        cli::features::entry(&features.action)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if let Command::Config(config) = &opts.action {
+        let (Some(home), Some(global_path)) = (&home, &global_path) else {
+            bail!("Could not determine the home and user configuration directories");
+        };
+
+        let current_dir = std::env::current_dir().context("Getting current directory")?;
+        let system = system::detect()?;
+
+        let cx = cli::config::Cx {
+            config: global_path,
+            home,
+            current_dir: &current_dir,
+            git: system.git.first(),
+        };
+
+        cli::config::entry(&cx, &config.action)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let current_dir = std::env::current_dir().context("Getting current directory")?;
+
+    let state_base = project_dirs
+        .as_ref()
+        .map(|p| p.state_dir().unwrap_or_else(|| p.data_local_dir()));
+    let execution_fallback = project_dirs
+        .as_ref()
+        .map(|p| p.config_dir())
+        .unwrap_or(current_dir.as_path());
+    let execution_store = execution::ExecutionStore::new(state_base, execution_fallback);
+
+    let mut continuing_execution = if let Command::Execution(exec_opts) = &opts.action {
+        match exec_opts.action.continue_target() {
+            None => {
+                cli::execution::entry_store(
+                    &exec_opts.action,
+                    &execution_store,
+                    state_base,
+                    exec_opts.shared.verbose,
+                )?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            Some(id) => {
+                let exec = execution_store.load_or_latest(id)?;
+                if !exec.has_remaining() {
+                    let (succeeded, _, _) = exec.counts();
+                    println!(
+                        "Execution `{}` is already complete ({succeeded} succeeded)",
+                        exec.id
+                    );
+                    return Ok(ExitCode::SUCCESS);
+                }
+                Some(exec)
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut global = match (&home, &global_path) {
+        (Some(home), Some(path)) => Some(global::Global::new(path, home, false)),
+        _ => None,
+    };
+
+    let (root, current_path, global_repos) = if let Some(exec) = &continuing_execution {
+        if exec.global {
+            let root = home.clone().unwrap_or_else(|| exec.root.clone());
+            (root, None, true)
+        } else {
+            (exec.root.clone(), None, false)
+        }
+    } else {
+        match &shared.root {
+            Some(root) => {
+                let root = root.canonicalize()?;
+                let current = std::env::current_dir()?.canonicalize()?;
+
+                let current_path = if let Ok(prefix) = current.strip_prefix(&root) {
+                    Some(RelativePathBuf::from_path(prefix)?)
+                } else {
+                    None
+                };
+
+                (root.to_owned(), current_path, false)
+            }
+            None => {
+                let found = find_root(&current_dir, home.as_deref(), global.as_ref());
+
+                match (&home, &global) {
+                    (Some(home), Some(global))
+                        if !found.2
+                            && ((opts.action.prefers_global_repos()
+                                && global.declares_repos())
+                                || selects_global_repos(
+                                    &current_dir,
+                                    &found.0,
+                                    repo_opts,
+                                    global,
+                                )) =>
+                    {
+                        tracing::trace!(
+                            "Using repos from global configuration {}",
+                            global.path.tilde()
+                        );
+                        (home.clone(), None, true)
+                    }
+                    _ => found,
+                }
+            }
+        }
+    };
+
+    if let Some(global) = &mut global {
+        global.provides_repos = global_repos;
+    }
+
+    // NB: State written by kick is stored in the root of the project, or in
+    // the user configuration directory when acting on global repos.
+    let state_dir = match project_dirs.as_ref() {
+        Some(dirs) if global_repos => dirs.config_dir().to_owned(),
+        _ => root.clone(),
+    };
+
+    let paths = Paths {
+        root: &root,
+        current: current_path.as_deref(),
+        config: project_dirs.as_ref().map(|p| p.config_dir()),
+        cache: project_dirs.as_ref().map(|p| p.cache_dir()),
+        redirect: None,
+        home: home.as_deref(),
+    };
+
+    tracing::trace!(?paths, "Using paths");
+
+    let mut env = Env::new();
+    tracing::trace!(?env, "Using environment");
+
+    if let Some(github_token) = &shared.github_token {
+        env.github_tokens
+            .push(env::GithubToken::cli(github_token.clone()));
+    }
+
+    for p in paths
+        .config
+        .into_iter()
+        .map(|p| p.join(GITHUB_TOKEN))
+        .chain((!global_repos).then(|| root.join(GITHUB_TOKEN)))
+    {
+        if let Some(secret) = crate::env::read_secret_string(&p)? {
+            env.github_tokens.push(env::GithubToken::path(&p, secret));
+        }
+
+        let issues = self::fs::test_secure(&p);
+
+        for issue in issues {
+            if let Err(e) = issue.fix(&p).with_context(|| p.tilde().to_string()) {
+                tracing::error!("{}: {issue}: {e}", p.tilde());
+            }
+        }
+    }
+
+    env.update_from_env();
+
+    if env.github_tokens.is_empty() {
+        if opts.action.requires_token() {
+            tracing::error!("No github token found");
+        } else {
+            tracing::warn!(
+                "No github token found, heavy rate limiting will apply if accessing the Github"
+            )
+        }
+
+        tracing::info!("See `kick login --help` for more information on how to set this up");
+    }
+
+    let templating = templates::Templating::new()?;
+    let defaults = config::defaults();
+
+    // NB: `inspect` reports configuration errors instead of failing on them.
+    let inspecting = matches!(opts.action, Command::Inspect(..));
+    let mut report = cli::inspect::Collected::default();
+
+    let config = load_config(
+        paths,
+        global.as_ref(),
+        &templating,
+        &defaults,
+        inspecting,
+        shared.verbose > 0,
+        &mut report,
+    )?;
+
+    let os = match std::env::consts::OS {
+        "linux" => Os::Linux,
+        "windows" => Os::Windows,
+        "macos" => Os::Mac,
+        other => Os::Other(other.into()),
+    };
+
+    let dist = match &os {
+        Os::Linux => Distribution::linux_distribution().unwrap_or_default(),
+        _ => Distribution::Other,
+    };
+
+    let system = system::detect()?;
+
+    if shared.list_tools {
+        println!("Os: {os}, Dist: {dist}");
+
+        let shell = os.shell();
+
+        for (name, path, extra) in system.tools() {
+            let path = path.to_string_lossy();
+            let path = shell.escape(path.as_ref());
+
+            if let Some(extra) = extra {
+                println!("{name} ({extra}): {path}");
+            } else {
+                println!("{name}: {path}");
+            }
+        }
+    } else {
+        tracing::debug!("Os: {os}, Dist: {dist}");
+    }
+
+    let (repos, from_group) = match collect_repos(&config, &root, system.git.first()) {
+        Ok(collected) => collected,
+        Err(error) if inspecting => {
+            report.selection_error = Some(format!("{error:#}"));
+            (Vec::new(), false)
+        }
+        Err(error) => return Err(error),
+    };
+
+    let persistent_sets_dir = state_dir.join("sets");
+    let temporary_sets_dir =
+        repo_sets::RepoSets::temporary_dir(state_base, &root, global_repos, &persistent_sets_dir);
+    let mut sets = repo_sets::RepoSets::new(persistent_sets_dir, temporary_sets_dir)?;
+
+    if let Some(exec) = &continuing_execution {
+        let remaining: HashSet<RelativePathBuf> = exec.remaining_repos().into_iter().collect();
+        for repo in &repos {
+            if !remaining.contains(repo.path()) {
+                repo.disable();
+            }
+        }
+    }
+
+    // When running from a git worktree nested inside of a registered repo, use
+    // the worktree as that repo's working directory.
+    // `kick changes` takes no repo options, but must write into the same
+    // worktree that `kick check` staged its changes for.
+    let staged_only = matches!(opts.action, Command::Changes(..));
+
+    let worktree = match nested_worktree(paths, repo_opts, staged_only, &repos, from_group) {
+        Ok(worktree) => worktree,
+        Err(error) if inspecting => {
+            report.selection_error = Some(error.to_string());
+            None
+        }
+        Err(error) => return Err(error),
+    };
+
+    let (paths, mut config) = match &worktree {
+        Some((repo, checkout)) => {
+            let paths = Paths {
+                redirect: Some(ctxt::Redirect {
+                    repo,
+                    worktree: checkout,
+                }),
+                ..paths
+            };
+
+            if shared.verbose > 0 {
+                eprintln!("config: reloading for worktree {checkout}");
+            }
+
+            // Reload the configuration so that repo configuration and
+            // templates are read from the worktree.
+            let config = load_config(
+                paths,
+                global.as_ref(),
+                &templating,
+                &defaults,
+                inspecting,
+                shared.verbose > 0,
+                &mut report,
+            )?;
+            (paths, config)
+        }
+        None => (paths, config),
+    };
+
+    // This is `true` if the current directory is currently inside one of the
+    // repos.
+    let in_repo_path = paths
+        .current
+        .is_some_and(|p| repos.iter().any(|m| p.starts_with(m.path())));
+
+    if let Some(opts) = repo_opts {
+        let result = apply_repo_options(
+            opts,
+            paths,
+            &current_dir,
+            home.as_deref(),
+            &config,
+            &os,
+            &system,
+            &repos,
+            &sets,
+            in_repo_path,
+            from_group,
+            shared.parallelism(),
+        );
+
+        match result {
+            Ok(exclusions) => {
+                report.exclusions = exclusions;
+            }
+            Err(error) if inspecting && report.selection_error.is_none() => {
+                report.selection_error = Some(error.to_string());
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    if let Command::Inspect(inspect) = &opts.action {
+        let cx = cli::inspect::Inspect {
+            paths,
+            worktree: worktree
+                .as_ref()
+                .map(|(r, c)| (r.as_relative_path(), c.as_relative_path())),
+            config: &config,
+            global: global.as_ref(),
+            repos: &repos,
+            from_group,
+            in_repo_path,
+            repo_opts: &inspect.repo,
+            os: &os,
+            collected: report,
+        };
+
+        return cli::inspect::entry(&cx, &inspect.action);
+    }
+
+    if let Some((repo, checkout)) = &worktree
+        && repos
+            .iter()
+            .any(|r| r.path().normalize() == repo.normalize() && !r.is_disabled())
+    {
+        let dir = checkout.to_path(&root);
+        let dir = dir.canonicalize().unwrap_or(dir);
+        let repo = if repo.as_str().is_empty() {
+            RelativePath::new(".")
+        } else {
+            repo.as_relative_path()
+        };
+        tracing::info!("using worktree {} for repo {repo}", dir.tilde());
+    }
+
+    let worktree_dir = worktree
+        .as_ref()
+        .map(|(_, checkout)| checkout.to_path(&root));
+    let changes_file = changes::ChangesFile::new(
+        state_base,
+        changes::Target::new(&root, worktree_dir.as_deref()),
+        global_repos,
+        &state_dir,
+    );
+
+    let git_credentials = match system.git.first() {
+        Some(git) => match git.get_credentials("github.com", "https") {
+            Ok(credentials) => {
+                tracing::trace!("Using git credentials for github.com");
+                Some(credentials)
+            }
+            Err(e) => {
+                tracing::trace!("Failed to get git credentials: {e}");
+                None
+            }
+        },
+        None => None,
+    };
+
+    if let Command::Check(check) = &opts.action {
+        config.apply_feature_overrides(&check.action.features)?;
+    }
+
+    let cx = ctxt::Ctxt {
+        term,
+        system: &system,
+        git_credentials: &git_credentials,
+        os,
+        dist,
+        paths,
+        config: &config,
+        repos: &repos,
+        rustc_version: ctxt::rustc_version(),
+        warnings: std::sync::Mutex::new(Vec::new()),
+        changes: std::sync::Mutex::new(Vec::new()),
+        sets: &mut sets,
+        env: &env,
+        overlay: overlay::Overlay::new(),
+    };
+
+    let mut with_repos = WithRepos::new(cx, shared.parallelism());
+    // Commands which only show changes neither save them nor touch an
+    // existing changes.gz.
+    let mut read_only = false;
+    // Problems found by `kick check` which are left to fix by hand, `None`
+    // for other commands.
+    let mut check_problems = None;
+
+    match &opts.action {
+        Command::Actions(opts) => {
+            read_only = true;
+            cli::actions::entry(&mut with_repos, &opts.action)?;
+        }
+        Command::Cat(opts) => {
+            read_only = true;
+            cli::cat::entry(&mut with_repos, &opts.action)?;
+        }
+        Command::Variables(opts) => {
+            read_only = true;
+            cli::variables::entry(&mut with_repos, &opts.action)?;
+        }
+        Command::Check(opts) => {
+            check_problems = Some(cli::check::entry(&mut with_repos, &opts.action).await?);
+        }
+        Command::Inspect(..) => {
+            unreachable!("inspect is handled before repos are processed")
+        }
+        Command::Info(..) => {
+            println!("Os: {}", with_repos.cx.os);
+            println!("Dist: {}", with_repos.cx.dist);
+            println!("Root: {}", with_repos.cx.paths.root.tilde());
+
+            if let Some(current) = with_repos.cx.paths.current {
+                println!("Current: {current}");
+            }
+
+            if let Some(config) = with_repos.cx.paths.config {
+                println!("Config: {}", config.tilde());
+            }
+
+            if let Some(cache) = with_repos.cx.paths.cache {
+                println!("Cache: {}", cache.tilde());
+            }
+
+            if let Some(global) = &global {
+                let state = if global.path.is_file() {
+                    "present"
+                } else {
+                    "absent"
+                };
+
+                println!("Global config: {} ({state})", global.path.tilde());
+
+                for path in &global.user_d {
+                    println!("Global config: {}", path.tilde());
+                }
+
+                for repo in &global.repos {
+                    for path in repo.files() {
+                        println!("Global config: {} ({repo})", path.tilde());
+                    }
+                }
+
+                if global.provides_repos {
+                    println!("Using repos from the global config");
+                }
+            }
+
+            return Ok(ExitCode::SUCCESS);
+        }
+        Command::Changes(opts) => {
+            cli::changes::entry(&with_repos.cx, &changes_file)?;
+
+            if opts.action.is_listing() {
+                if opts.shared.save && with_repos.cx.can_save() {
+                    tracing::warn!("Not saving changes since they are only being listed");
+                }
+
+                let mut o = std::io::stdout().lock();
+
+                if opts.action.files {
+                    cli::changes::list_files(&mut o, &with_repos.cx)?;
+                } else if opts.action.repos {
+                    cli::changes::list_repos(&mut o, &with_repos.cx)?;
+                }
+
+                return Ok(ExitCode::SUCCESS);
+            }
+        }
+        Command::Update(shared) => {
+            cli::update::entry(&mut with_repos.cx, shared).await?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Command::Login(opts) => {
+            cli::login::entry(&mut with_repos.cx, &opts.action)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Command::Define(opts) => {
+            cli::define::entry(&mut with_repos, &opts.action)?;
+        }
+        Command::Deploy(opts) => {
+            let mut action = opts.action.clone();
+            action.common.verbose = opts.shared.verbose;
+            cli::deploy::entry(&mut with_repos, &action)?;
+        }
+        Command::Deps(opts) => {
+            cli::deps::entry(&mut with_repos, &opts.action).await?;
+        }
+        Command::Execution(..) => {
+            let exec = continuing_execution
+                .as_mut()
+                .expect("non-continue execution subcommands return early");
+            cli::execution::continue_execution(&mut with_repos, &execution_store, exec).await?;
+        }
+        Command::Install(opts) => {
+            let mut action = opts.action.clone();
+            action.common.verbose = opts.shared.verbose;
+            cli::install::entry(&mut with_repos, &action)?;
+        }
+        Command::Set(opts) => {
+            read_only = true;
+            cli::set::entry(&mut with_repos.cx, &opts.action, opts.shared.parallelism())?;
+        }
+        Command::Config(..) => {
+            unreachable!("config is handled before configuration is loaded")
+        }
+        Command::Features(..) => {
+            bail!("features is handled before configuration is loaded")
+        }
+        Command::Init(..) => {
+            bail!("init is handled before configuration is loaded")
+        }
+        Command::Run(opts) => {
+            let mut action = opts.action.clone();
+            action.batch_opts.verbose = opts.shared.verbose;
+            cli::run::entry(&mut with_repos, &action, &execution_store, global_repos).await?;
+        }
+        Command::Msrv(opts) => {
+            let mut action = opts.action.clone();
+            action.verbose = opts.shared.verbose > 0;
+            cli::msrv::entry(&mut with_repos, &action)?;
+        }
+        Command::Version(opts) => {
+            read_only = opts.action.is_read_only();
+            cli::version::entry(&mut with_repos, &opts.action)?;
+        }
+        Command::Publish(opts) => {
+            cli::publish::entry(&mut with_repos, &opts.action)?;
+        }
+        Command::Upgrade(opts) => {
+            cli::upgrade::entry(&mut with_repos, &opts.action)?;
+        }
+        Command::Msi(opts) => {
+            cli::msi::entry(&mut with_repos, &opts.action)?;
+        }
+        Command::Rpm(opts) => {
+            cli::rpm::entry(&mut with_repos, &opts.action)?;
+        }
+        Command::Deb(opts) => {
+            cli::deb::entry(&mut with_repos, &opts.action)?;
+        }
+        Command::Zip(opts) => {
+            cli::compress::entry(&mut with_repos, cli::compress::Kind::Zip, &opts.action)?;
+        }
+        Command::Gzip(opts) => {
+            cli::compress::entry(&mut with_repos, cli::compress::Kind::Gzip, &opts.action)?;
+        }
+        Command::GithubAction(opts) => {
+            let mut action = opts.action.clone();
+            action.batch_opts.verbose = opts.shared.verbose;
+            cli::github_action::entry(&mut with_repos, &action, &execution_store, global_repos)
+                .await?;
+        }
+        Command::Github(opts) => {
+            cli::gh::entry(&mut with_repos, &opts.action).await?;
+        }
+        Command::Sync(opts) => {
+            cli::sync::entry(
+                &mut with_repos,
+                &opts.action,
+                &execution_store,
+                global_repos,
+            )
+            .await?;
+        }
+    }
+
+    let cx = with_repos.into_cx();
+
+    let mut o = StandardStream::stdout(ColorChoice::Auto);
+
+    if shared.save && read_only && cx.can_save() {
+        tracing::warn!("Not saving changes since they are only being shown");
+    }
+
+    let save = shared.save && !read_only;
+    let failed = changes::apply_changes(&mut o, &cx, save, shared.partial)?;
+
+    if read_only {
+        // Shown changes are not recorded.
+    } else if cx.can_save() {
+        tracing::info!(
+            "Writing to {}, use `kick changes` to review it later",
+            changes_file.path.tilde()
+        );
+        changes_file.save(&cx.changes(), &cx.overlay.expected())?;
+    } else {
+        changes_file.clear()?;
+    }
+
+    let mut outcome = cx.outcome();
+
+    if failed > 0 {
+        tracing::error!("Failed to apply {failed} change(s)");
+        outcome = ExitCode::FAILURE;
+    }
+
+    // NB: `kick check` fails with a distinct exit code when it leaves anything
+    // to fix, errors take precedence.
+    if let Some(problems) = check_problems
+        && outcome == ExitCode::SUCCESS
+        && cli::check::leaves_work(&cx, problems)
+    {
+        outcome = ExitCode::from(cli::check::FINDINGS);
+    }
+
+    if let Some(opts) = repo_opts {
+        let mut remaining = RepoSet::default();
+
+        for repo in cx.repos() {
+            if !matches!(repo.state(), State::Error | State::Pending) {
+                remaining.insert(repo);
+            }
+        }
+
+        for name in opts.set_remaining.iter() {
+            sets.save_temporary(name, remaining.clone(), "Remaining repo set");
+        }
+    }
+
+    if from_group && !in_repo_path {
+        sets.commit()?;
+    }
+
+    if let Err(error) = execution::gc_all(&execution_store, state_base) {
+        tracing::debug!(?error, "Failed to garbage collect old state");
+    }
+
+    Ok(outcome)
+}
+
+/// Load configuration, failing on errors unless `inspecting`, in which case
+/// the files which were looked for and the errors are recorded in `report`.
+fn load_config<'a>(
+    paths: Paths<'a>,
+    global: Option<&'a global::Global>,
+    templating: &templates::Templating,
+    defaults: &'a toml::Table,
+    inspecting: bool,
+    verbose: bool,
+    report: &mut cli::inspect::Collected,
+) -> Result<Config<'a>> {
+    let loaded = config::load_all_with(paths, templating, defaults, global);
+
+    if verbose {
+        eprint!("{}", config::describe_sources(&loaded.sources));
+    }
+
+    if !inspecting {
+        return config::finish_load(loaded).context("Loading kick configuration");
+    }
+
+    report.sources = loaded.sources;
+    report.errors = loaded.errors;
+    Ok(loaded.config)
+}
+
+/// Detect if the current directory is inside a git checkout nested in a
+/// registered repo.
+///
+/// Returns the `(repo, worktree)` pair to redirect if it is a worktree of that
+/// same repo, and errors if it is some other checkout and no repos were
+/// selected explicitly. `--all` (or `--set`, which implies it) disables the
+/// detection.
+///
+/// With `staged_only`, for commands which take no repo options and only act on
+/// staged changes, a worktree is detected as if no repos were selected, but
+/// any other nested checkout is left alone.
+///
+/// Without registered repos, the repo is the git checkout at the root itself
+/// (a standalone repo with its `Kick.toml` at the checkout root). Then only a
+/// worktree of it is redirected, with the root as the repo (an empty path),
+/// and any other nested checkout is left alone as before.
+fn nested_worktree(
+    paths: Paths<'_>,
+    repo_opts: Option<&RepoOptions>,
+    staged_only: bool,
+    repos: &[Repo],
+    from_group: bool,
+) -> Result<Option<(RelativePathBuf, RelativePathBuf)>> {
+    let Some(current) = paths.current else {
+        return Ok(None);
+    };
+
+    let explicit = match repo_opts {
+        Some(opts) if opts.is_all() => return Ok(None),
+        Some(opts) => !opts.repos.is_empty() || !opts.names.is_empty() || opts.has_set(),
+        // Other nested checkouts are not an error, since there is nothing to
+        // select.
+        None if staged_only => true,
+        None => return Ok(None),
+    };
+
+    if !from_group {
+        if !repos
+            .iter()
+            .any(|r| r.path().normalize().as_str().is_empty())
+        {
+            return Ok(None);
+        }
+
+        let checkout = worktree::detect_root(paths.root, current);
+        return Ok(checkout.map(|checkout| (RelativePathBuf::new(), checkout)));
+    }
+
+    match worktree::detect(paths.root, current, repos.iter().map(|r| r.path())) {
+        Some(worktree::Nested::Worktree { repo, checkout }) => Ok(Some((repo, checkout))),
+        Some(worktree::Nested::Other { repo, checkout }) if !explicit => {
+            let root = canonical_root(paths.root);
+
+            bail!(
+                "{}",
+                worktree::nested_checkout_message(
+                    &root,
+                    &canonical(paths.root, &checkout),
+                    &repo,
+                    &canonical(paths.root, &repo)
+                )
+            )
+        }
+        Some(worktree::Nested::Broken {
+            repo,
+            checkout,
+            gitdir,
+        }) if !explicit => {
+            let root = canonical_root(paths.root);
+
+            bail!(
+                "{}",
+                worktree::broken_worktree_message(
+                    &root,
+                    &canonical(paths.root, &checkout),
+                    &gitdir,
+                    &repo,
+                    &canonical(paths.root, &repo)
+                )
+            )
+        }
+        _ => Ok(None),
+    }
+}
+
+fn canonical_root(root: &Path) -> PathBuf {
+    root.canonicalize().unwrap_or_else(|_| root.to_owned())
+}
+
+fn canonical(root: &Path, path: &RelativePath) -> PathBuf {
+    let dir = path.to_path(root);
+    dir.canonicalize().unwrap_or(dir)
+}
+
+enum LoadedPaths<'a, 'path> {
+    Owned(&'a Vec<RelativePathBuf>),
+    Borrowed(&'a [&'path RelativePath]),
+}
+
+impl LoadedPaths<'_, '_> {
+    fn for_each(&self, mut f: impl FnMut(&RelativePath)) {
+        match self {
+            Self::Owned(v) => {
+                for p in *v {
+                    f(p);
+                }
+            }
+            Self::Borrowed(v) => {
+                for p in *v {
+                    f(p);
+                }
+            }
+        }
+    }
+}
+
+/// Evaluate set expressions into the set of repo paths they select.
+///
+/// If `strict` is set, referring to a named set which does not exist is an
+/// error instead of being treated as empty.
+fn evaluate_sets(
+    ops: &[SetOperations],
+    repos: &[Repo],
+    sets: &repo_sets::RepoSets,
+    git_cache: &mut GitCache<'_, '_>,
+    strict: bool,
+) -> Result<HashSet<RelativePathBuf>> {
+    let mut owned_work = Vec::new();
+    let mut work = Vec::new();
+    let mut set = HashSet::<RelativePathBuf>::new();
+
+    for (op, s) in ops.iter().flat_map(|s| s.sets.iter()) {
+        let work = match s {
+            Set::All => {
+                work.clear();
+
+                for repo in repos {
+                    work.push(repo.path());
+                }
+
+                LoadedPaths::Borrowed(&work)
+            }
+            Set::Dirty => LoadedPaths::Borrowed(git_cache.dirty_set()?),
+            Set::Cached => LoadedPaths::Borrowed(git_cache.cached_set()?),
+            Set::Outdated => LoadedPaths::Borrowed(git_cache.outdated_set()?),
+            Set::Unreleased => LoadedPaths::Borrowed(git_cache.unreleased_set()?),
+            Set::Named(id) => {
+                owned_work.clear();
+
+                match sets.load(id)? {
+                    Some(s) => owned_work.extend(s.into_iter()),
+                    None if strict => bail!("Set `{id}` not found"),
+                    None => {}
+                }
+
+                LoadedPaths::Owned(&owned_work)
+            }
+        };
+
+        let op: fn(&mut HashSet<_>, &RelativePath) = match op {
+            SetOp::Add => |set, id| {
+                if !set.contains(id) {
+                    set.insert(id.to_owned());
+                }
+            },
+            SetOp::Sub => |set, id| {
+                set.remove(id);
+            },
+            SetOp::Difference => {
+                let mut other = HashSet::new();
+
+                work.for_each(|id| {
+                    other.insert(id.to_owned());
+                });
+
+                set = set
+                    .symmetric_difference(&other)
+                    .cloned()
+                    .collect::<HashSet<_>>();
+                continue;
+            }
+            SetOp::Intersection => {
+                let mut added = HashSet::new();
+
+                work.for_each(|id| {
+                    added.insert(id.to_owned());
+                });
+
+                set.retain(|id| added.contains(id));
+                continue;
+            }
+        };
+
+        work.for_each(|id| {
+            op(&mut set, id);
+        });
+    }
+
+    Ok(set)
+}
+
+fn apply_repo_options(
+    repo_opts: &RepoOptions,
+    paths: Paths<'_>,
+    current_dir: &Path,
+    home: Option<&Path>,
+    config: &Config<'_>,
+    os: &Os,
+    system: &system::System,
+    repos: &[Repo],
+    sets: &repo_sets::RepoSets,
+    in_repo_path: bool,
+    from_group: bool,
+    parallelism: usize,
+) -> Result<Vec<Option<Exclusion>>> {
+    let has_set = repo_opts.has_set();
+
+    // Refuse to guess when there is no explicit selection and we're running
+    // from inside of a git checkout which is not one of the configured repos
+    // (e.g. an unregistered worktree). Otherwise every configured repo would
+    // silently be selected.
+    if from_group
+        && !repo_opts.is_all()
+        && repo_opts.repos.is_empty()
+        && repo_opts.names.is_empty()
+        && !in_repo_path
+        && let Some(current) = paths.current
+        && let Some(checkout) = unregistered_git_checkout(paths.root, current)
+    {
+        let dir = checkout.to_path(paths.root);
+        let dir = dir.canonicalize().unwrap_or(dir);
+        let root = paths.root.canonicalize();
+        let root = root.as_deref().unwrap_or(paths.root);
+
+        let url = system
+            .git
+            .first()
+            .and_then(|git| git.get_url(&dir, "origin").ok());
+
+        bail!(
+            "{}",
+            unregistered_checkout_message(root, &dir, checkout, url.as_ref().map(|u| u.as_str()))
+        );
+    }
+
+    let mut filters = repo_opts
+        .repos
+        .iter()
+        .map(|raw| PathFilter::new(raw, current_dir, home, paths.root, repos))
+        .collect::<Vec<_>>();
+
+    // A `-p` filter which is neither a directory inside of a repo nor matches
+    // any repo path, like `.` at the root, would silently select nothing.
+    // Refuse to run in that case.
+    if let Some(message) = unmatched_path_filters_message(
+        paths.root,
+        &repo_opts.repos,
+        &filters,
+        repos.iter().map(|repo| repo.path()),
+    ) {
+        bail!("{message}");
+    }
+
+    if !repo_opts.names.is_empty() {
+        let named = repos
+            .iter()
+            .filter_map(|repo| Some((config.selection_name(paths.root, repo.path())?, repo.path())))
+            .collect::<Vec<_>>();
+
+        let selected =
+            select_by_name(&repo_opts.names, &named).map_err(|message| anyhow!("{message}"))?;
+        filters.extend(selected.into_iter().map(PathFilter::Repo));
+    }
+
+    let mut git_cache = GitCache::new(repos, paths, system, repo_opts.fetch, parallelism);
+
+    let set = if has_set {
+        Some(evaluate_sets(
+            &repo_opts.set,
+            repos,
+            sets,
+            &mut git_cache,
+            false,
+        )?)
+    } else {
+        None
+    };
+
+    let in_current_path = if !repo_opts.is_all() && in_repo_path {
+        paths.current
+    } else {
+        None
+    };
+
+    filter_repos(
+        config,
+        in_current_path,
+        repo_opts,
+        repos,
+        &filters,
+        set.as_ref(),
+        os,
+    )
+}
+
+/// Number of example repo paths to show when `-p` filters match nothing.
+const PATH_FILTER_EXAMPLES: usize = 2;
+
+/// Build an error message if any of the `-p`/`--path` `filters` (with their
+/// original spelling in `raw`) matches none of the configured `repos`.
+///
+/// Returns `None` if every filter matches at least one repo.
+fn unmatched_path_filters_message<'a>(
+    root: &Path,
+    raw: &[String],
+    filters: &[PathFilter<'_>],
+    repos: impl IntoIterator<Item = &'a RelativePath>,
+) -> Option<String> {
+    let repos = repos.into_iter().collect::<Vec<_>>();
+
+    let unmatched = raw
+        .iter()
+        .zip(filters)
+        .filter(|(_, filter)| !repos.iter().any(|repo| filter.is_match(repo)))
+        .map(|(raw, _)| format!("`{raw}`"))
+        .collect::<Vec<_>>();
+
+    if unmatched.is_empty() {
+        return None;
+    }
+
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+
+    let (noun, verb) = if unmatched.len() == 1 {
+        ("filter", "does")
+    } else {
+        ("filters", "do")
+    };
+
+    let examples = repos
+        .iter()
+        .take(PATH_FILTER_EXAMPLES)
+        .map(|repo| format!("`{}`", repo.as_str()))
+        .collect::<Vec<_>>();
+
+    let examples = if examples.is_empty() {
+        String::from(" (no repos are configured)")
+    } else {
+        format!(", such as {}", examples.join(" or "))
+    };
+
+    Some(format!(
+        "The `-p`/`--path` {noun} {unmatched} {verb} not match any repo configured in `{kick_toml}`.\n\
+         \n\
+         `-p` takes a directory inside of a repo, or a repo path relative to `{root}`{examples} which supports `*` wildcards.\n\
+         Use `--all` to run over every repo, or `--set` to select repos by set.",
+        unmatched = unmatched.join(", "),
+        kick_toml = root.join(KICK_TOML).tilde(),
+        root = root.tilde(),
+    ))
+}
+
+/// Placeholder used in the suggested `Kick.toml` snippet when the checkout has
+/// no readable `origin` remote.
+const URL_PLACEHOLDER: &str = "<url of the repo>";
+
+/// Build the error explaining that `dir` looks like a project not tracked by
+/// the `Kick.toml` in `root`, with a snippet registering it.
+fn unregistered_checkout_message(
+    root: &Path,
+    dir: &Path,
+    checkout: &RelativePath,
+    url: Option<&str>,
+) -> String {
+    let kick_toml = root.join(KICK_TOML);
+    let url = url.unwrap_or(URL_PLACEHOLDER);
+
+    format!(
+        "The current directory looks like a project (git checkout `{dir}`) which is not tracked by kick's {KICK_TOML} at `{root}`.\n\
+         \n\
+         Passing `--all` runs the command over every repo in that {KICK_TOML} hierarchy (or in the global configuration, if it declares any) instead of just this project.\n\
+         Use `-p`/`--path` or `--set` to select repos explicitly.\n\
+         \n\
+         To make this error go away, register the project in `{kick_toml}`:\n\
+         \n\
+         [repo.\"{checkout}\"]\n\
+         url = \"{url}\"",
+        dir = dir.tilde(),
+        root = root.tilde(),
+        kick_toml = kick_toml.tilde(),
+        checkout = checkout.as_str(),
+    )
+}
+
+/// Find the nearest git checkout (a directory containing a `.git` directory or
+/// file) at or above `current`, but strictly below `root`.
+fn unregistered_git_checkout<'a>(
+    root: &Path,
+    current: &'a RelativePath,
+) -> Option<&'a RelativePath> {
+    let mut path = Some(current);
+
+    while let Some(p) = path {
+        if p.as_str().is_empty() {
+            break;
+        }
+
+        if p.to_path(root).join(".git").exists() {
+            return Some(p);
+        }
+
+        path = p.parent();
+    }
+
+    None
+}
+
+/// Why the repo selection excludes a repo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Exclusion {
+    /// The repo is not in the sets selected with `--set`.
+    NotInSet,
+    /// The current directory is inside of another repo.
+    OutsideCurrent(RelativePathBuf),
+    /// The repo matches none of the `-p`/`--path` filters or `-n`/`--repo-name` names.
+    NoPathMatch,
+    /// The repo does not support the current operating system, and
+    /// `--supported-os` was passed.
+    UnsupportedOs(Vec<String>),
+    /// The repo was disabled before filtering.
+    Disabled,
+}
+
+impl fmt::Display for Exclusion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Exclusion::NotInSet => write!(f, "not in the sets selected with `--set`"),
+            Exclusion::OutsideCurrent(current) => write!(
+                f,
+                "the current directory `{current}` is in another repo, pass `--all` to include it"
+            ),
+            Exclusion::NoPathMatch => {
+                write!(f, "not selected by any `-p`/`--path` or `-n`/`--repo-name`")
+            }
+            Exclusion::UnsupportedOs(os) => write!(
+                f,
+                "`--supported-os` was passed and it only supports {}",
+                os.join(", ")
+            ),
+            Exclusion::Disabled => write!(f, "disabled"),
+        }
+    }
+}
+
+/// Perform more advanced filtering over modules.
+///
+/// Returns why each repo was excluded, in the same order as `repos`, or
+/// `None` for repos which are selected.
+fn filter_repos(
+    config: &Config,
+    in_current_path: Option<&RelativePath>,
+    repo_opts: &RepoOptions,
+    repos: &[model::Repo],
+    filters: &[PathFilter<'_>],
+    set: Option<&HashSet<RelativePathBuf>>,
+    expected: &Os,
+) -> Result<Vec<Option<Exclusion>>> {
+    // Test if repo should be skipped.
+    let should_disable = |repo: &Repo| -> Option<Exclusion> {
+        if let Some(set) = set
+            && !set.contains(repo.path())
+        {
+            return Some(Exclusion::NotInSet);
+        }
+
+        if filters.is_empty() {
+            if set.is_none()
+                && let Some(path) = in_current_path
+                && !path.starts_with(repo.path())
+            {
+                return Some(Exclusion::OutsideCurrent(path.to_owned()));
+            }
+
+            return None;
+        }
+
+        if filters.iter().any(|filter| filter.is_match(repo.path())) {
+            None
+        } else {
+            Some(Exclusion::NoPathMatch)
+        }
+    };
+
+    let mut exclusions = Vec::with_capacity(repos.len());
+
+    for repo in repos {
+        let mut exclusion = if repo.is_disabled() {
+            Some(Exclusion::Disabled)
+        } else {
+            should_disable(repo)
+        };
+
+        if exclusion.is_none() && repo_opts.supported_os {
+            let os = config.os(repo);
+
+            if !os.is_empty() && !os.contains(expected) {
+                tracing::trace!("Operating systems {os:?} does not contain {expected:?}");
+                exclusion = Some(Exclusion::UnsupportedOs(
+                    os.iter().map(|os| os.to_string()).collect(),
+                ));
+            }
+        }
+
+        if exclusion.is_some() {
+            repo.disable();
+        }
+
+        exclusions.push(exclusion);
+    }
+
+    Ok(exclusions)
+}
+
+/// Find root path to use.
+fn find_from_current_dir(current_dir: &Path) -> Option<(PathBuf, RelativePathBuf)> {
+    fn clone_or_current(path: &Path) -> PathBuf {
+        if path.components().next().is_none() {
+            PathBuf::from_iter([Component::CurDir])
+        } else {
+            path.to_owned()
+        }
+    }
+
+    let mut parent = current_dir.to_owned();
+
+    let mut path = PathBuf::new();
+    let mut relative = Vec::<String>::new();
+
+    let mut last_kick_toml = None;
+    let mut first_git = None;
+
+    loop {
+        if first_git.is_none() {
+            let git = parent.join(".git");
+
+            if git.exists() {
+                tracing::trace!("Found .git in {}", git.tilde());
+                first_git = Some((clone_or_current(&path), relative.iter().rev().collect()));
+            }
+        }
+
+        let kick_toml = parent.join(KICK_TOML);
+
+        if kick_toml.is_file() {
+            tracing::trace!("Found {KICK_TOML} in {}", kick_toml.tilde());
+            last_kick_toml = Some((clone_or_current(&path), relative.iter().rev().collect()));
+        }
+
+        let Some(Component::Normal(normal)) = parent.components().next_back() else {
+            break;
+        };
+
+        relative.push(normal.to_string_lossy().into_owned());
+
+        path.push(Component::ParentDir);
+        parent.pop();
+    }
+
+    if let Some((path, relative)) = last_kick_toml {
+        return Some((path, relative));
+    }
+
+    first_git
+}
+
+/// Display a repo path, using `.` for the root itself.
+fn display_repo_path(path: &RelativePath) -> String {
+    let path = path.normalize();
+
+    if path.as_str().is_empty() {
+        String::from(".")
+    } else {
+        path.to_string()
+    }
+}
+
+/// Number of known repo names to show when a `-n` name matches nothing.
+const NAME_EXAMPLES: usize = 5;
+
+/// Resolve `-n`/`--repo-name` arguments to the paths of the repos they name, given
+/// the selection name of each repo in `named`.
+///
+/// Every name must match exactly one repo. Otherwise the error lists the
+/// names which match nothing and the candidate paths of those which match
+/// more than one repo.
+fn select_by_name<S>(
+    names: &[String],
+    named: &[(S, &RelativePath)],
+) -> Result<Vec<RelativePathBuf>, String>
+where
+    S: AsRef<str>,
+{
+    let mut selected = Vec::new();
+    let mut unknown = Vec::new();
+    let mut ambiguous = Vec::new();
+
+    for name in names {
+        let mut candidates = named
+            .iter()
+            .filter(|(n, _)| n.as_ref() == name)
+            .map(|(_, path)| path.normalize())
+            .collect::<Vec<_>>();
+
+        candidates.sort();
+        candidates.dedup();
+
+        match candidates.len() {
+            0 => unknown.push(format!("`{name}`")),
+            1 => selected.extend(candidates),
+            _ => {
+                let candidates = candidates
+                    .iter()
+                    .map(|path| format!("`{}`", display_repo_path(path)))
+                    .collect::<Vec<_>>();
+
+                ambiguous.push(format!("`{name}` matches {}", candidates.join(", ")));
+            }
+        }
+    }
+
+    if unknown.is_empty() && ambiguous.is_empty() {
+        return Ok(selected);
+    }
+
+    let mut out = String::new();
+
+    if !unknown.is_empty() {
+        let (noun, verb) = if unknown.len() == 1 {
+            ("name", "does")
+        } else {
+            ("names", "do")
+        };
+
+        let mut known = named.iter().map(|(n, _)| n.as_ref()).collect::<Vec<_>>();
+        known.sort();
+        known.dedup();
+
+        let examples = if known.is_empty() {
+            String::from("No repos are configured.")
+        } else {
+            let mut examples = known
+                .iter()
+                .take(NAME_EXAMPLES)
+                .map(|n| format!("`{n}`"))
+                .collect::<Vec<_>>();
+
+            if known.len() > NAME_EXAMPLES {
+                examples.push(format!("and {} more", known.len() - NAME_EXAMPLES));
+            }
+
+            format!("Known names are {}.", examples.join(", "))
+        };
+
+        out.push_str(&format!(
+            "The `-n`/`--repo-name` {noun} {} {verb} not match any repo. {examples}\n",
+            unknown.join(", ")
+        ));
+    }
+
+    if !ambiguous.is_empty() {
+        let (noun, verb) = if ambiguous.len() == 1 {
+            ("name", "matches")
+        } else {
+            ("names", "match")
+        };
+
+        out.push_str(&format!(
+            "The `-n`/`--repo-name` {noun} {verb} more than one repo: {}.\n",
+            ambiguous.join("; ")
+        ));
+        out.push_str("Select one of them with `-p`/`--path`, or give it a distinct `alias` in its configuration.\n");
+    }
+
+    out.push_str(
+        "\nA repo's name is its `alias` if configured, else its `name`, else the last component of its directory.",
+    );
+
+    Err(out)
+}
+
+/// A `-p`/`--path` filter.
+pub(crate) enum PathFilter<'a> {
+    /// The argument names a directory inside of the repo at this path.
+    Repo(RelativePathBuf),
+    /// The argument is matched against repo paths relative to the root.
+    Glob(Fragment<'a>),
+}
+
+impl<'a> PathFilter<'a> {
+    /// Interpret a `-p`/`--path` argument.
+    ///
+    /// If it names an existing directory, relative to `current_dir`, absolute
+    /// or starting with `~/`, it selects the repo containing that directory.
+    /// Otherwise it is matched against the repo paths relative to `root`,
+    /// which itself may be relative to `current_dir`.
+    fn new(
+        raw: &'a str,
+        current_dir: &Path,
+        home: Option<&Path>,
+        root: &Path,
+        repos: &[Repo],
+    ) -> Self {
+        if let Some(dir) = resolve_dir(raw, current_dir, home)
+            && let Some(repo) = repo_containing(&dir, &current_dir.join(root), repos)
+        {
+            return Self::Repo(repo.normalize());
+        }
+
+        Self::Glob(Fragment::parse(raw))
+    }
+
+    /// Test if the filter matches the repo at `path`.
+    pub(crate) fn is_match(&self, path: &RelativePath) -> bool {
+        match self {
+            Self::Repo(repo) => *repo == path.normalize(),
+            Self::Glob(fragment) => fragment.is_match(path.as_str()),
+        }
+    }
+}
+
+/// Resolve a `-p`/`--path` argument to the canonical path of the directory it
+/// names, if it names an existing directory.
+fn resolve_dir(raw: &str, current_dir: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    if raw.is_empty() {
+        return None;
+    }
+
+    let path = match home {
+        Some(home) => global::resolve(home, current_dir, raw),
+        None => current_dir.join(raw),
+    };
+
+    let path = path.canonicalize().ok()?;
+    path.is_dir().then_some(path)
+}
+
+/// Find the innermost of `repos` whose directory contains the canonical `dir`.
+fn repo_containing<'r>(dir: &Path, root: &Path, repos: &'r [Repo]) -> Option<&'r RelativePath> {
+    repos
+        .iter()
+        .filter_map(|repo| {
+            let repo_dir = repo.path().to_path(root).canonicalize().ok()?;
+            dir.starts_with(&repo_dir)
+                .then(|| (repo_dir.components().count(), repo.path()))
+        })
+        .max_by_key(|(depth, _)| *depth)
+        .map(|(_, path)| path)
+}
+
+/// Test if a command run from inside of the project at `root` should act on
+/// the repos declared in the `global` configuration instead.
+///
+/// This is the case if the global configuration declares repos and either
+/// `--all` or `--set` is passed, or a `-p`/`--path` argument names a directory
+/// outside of the project which is inside of one of the global repos.
+fn selects_global_repos(
+    current_dir: &Path,
+    root: &Path,
+    repo_opts: Option<&RepoOptions>,
+    global: &global::Global,
+) -> bool {
+    let Some(opts) = repo_opts else {
+        return false;
+    };
+
+    if !global.declares_repos() {
+        return false;
+    }
+
+    if opts.is_all() {
+        return true;
+    }
+
+    let Ok(root) = current_dir.join(root).canonicalize() else {
+        return false;
+    };
+
+    let global = global::Global {
+        provides_repos: true,
+        ..global.clone()
+    };
+
+    let repo_dirs = global
+        .repo_dirs()
+        .into_iter()
+        .filter_map(|dir| dir.canonicalize().ok())
+        .collect::<Vec<_>>();
+
+    let by_path = opts.repos.iter().any(|raw| {
+        resolve_dir(raw, current_dir, Some(&global.home)).is_some_and(|dir| {
+            !dir.starts_with(&root) && repo_dirs.iter().any(|repo| dir.starts_with(repo))
+        })
+    });
+
+    by_path || names_select_global_repos(&opts.names, &root, &global)
+}
+
+/// Test if a `-n`/`--repo-name` argument matches no repo in the project at `root`
+/// but does match one of the repos declared in the `global` configuration.
+fn names_select_global_repos(names: &[String], root: &Path, global: &global::Global) -> bool {
+    if names.is_empty() {
+        return false;
+    }
+
+    let Ok(templating) = templates::Templating::new() else {
+        return false;
+    };
+
+    let defaults = config::defaults();
+
+    let project = global::Global {
+        provides_repos: false,
+        ..global.clone()
+    };
+
+    let in_project = repo_names(root, &project, &templating, &defaults);
+
+    let unmatched = names
+        .iter()
+        .filter(|name| !in_project.iter().any(|n| n == *name))
+        .collect::<Vec<_>>();
+
+    if unmatched.is_empty() {
+        return false;
+    }
+
+    let in_global = repo_names(&global.home, global, &templating, &defaults);
+    unmatched
+        .iter()
+        .any(|name| in_global.iter().any(|n| n == *name))
+}
+
+/// The selection names of the repos kick would act on at `root`.
+///
+/// Errors loading the configuration are ignored here, they are reported when
+/// the configuration is loaded for real.
+fn repo_names(
+    root: &Path,
+    global: &global::Global,
+    templating: &templates::Templating,
+    defaults: &toml::Table,
+) -> Vec<String> {
+    let paths = Paths {
+        root,
+        current: None,
+        config: None,
+        cache: None,
+        redirect: None,
+        home: None,
+    };
+
+    let loaded = config::load_all_with(paths, templating, defaults, Some(global));
+
+    let Ok((repos, _)) = collect_repos(&loaded.config, root, None) else {
+        return Vec::new();
+    };
+
+    let mut paths = repos
+        .iter()
+        .map(|repo| repo.path().to_owned())
+        .collect::<Vec<_>>();
+
+    // Without configured repos the root itself is the repo.
+    if paths.is_empty() && !global.provides_repos {
+        paths.push(RelativePathBuf::new());
+    }
+
+    paths
+        .iter()
+        .filter_map(|path| Some(loaded.config.selection_name(root, path)?.into_owned()))
+        .collect()
+}
+
+/// Find the root to use from the current directory, returning the root, the
+/// current directory relative to it, and whether the repos come from the
+/// `global` configuration.
+///
+/// Inside a project (a `Kick.toml` or a git checkout is found upward) that is
+/// the project. Outside of one, if the global configuration declares repos,
+/// the root is the home directory and the global repos are used. Otherwise
+/// the current directory is the root.
+fn find_root(
+    current_dir: &Path,
+    home: Option<&Path>,
+    global: Option<&global::Global>,
+) -> (PathBuf, Option<RelativePathBuf>, bool) {
+    if let Some((root, current_path)) = find_from_current_dir(current_dir) {
+        return (root, Some(current_path), false);
+    }
+
+    if let (Some(home), Some(global)) = (home, global)
+        && global.declares_repos()
+    {
+        tracing::trace!(
+            "Using repos from global configuration {}",
+            global.path.tilde()
+        );
+        return (home.to_owned(), None, true);
+    }
+
+    (current_dir.to_owned(), Some(RelativePathBuf::new()), false)
+}
+
+/// Collect the repos kick acts on.
+///
+/// Repos are only ever those declared in configuration with
+/// `[repo."<path>"]`. Without any, the project root itself is the repo. The
+/// returned flag is `true` if the repos came from configuration.
+fn collect_repos(
+    config: &Config<'_>,
+    root: &Path,
+    git: Option<&system::Git>,
+) -> Result<(Vec<Repo>, bool)> {
+    let mut repos = Vec::new();
+
+    for (path, config) in config.repos.iter() {
+        let Some(url) = config.urls.iter().next() else {
+            continue;
+        };
+
+        let source = config
+            .sources
+            .iter()
+            .find(|s| matches!(s, RepoSource::Global(..)))
+            .cloned()
+            .unwrap_or_else(|| RepoSource::Config(path.clone()));
+
+        repos.push(Repo::new([source], path.to_owned(), url.clone()));
+    }
+
+    tracing::trace!(
+        modules = repos
+            .iter()
+            .map(|m| m.path().to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
+        "loaded modules"
+    );
+
+    if !repos.is_empty() {
+        return Ok((repos, true));
+    }
+
+    if let Some((path, url)) = load_from_git(root, git)? {
+        repos.push(Repo::new(BTreeSet::from([RepoSource::Git]), path, url));
+    }
+
+    Ok((repos, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use relative_path::RelativePath;
+
+    use super::{
+        PathFilter, RepoOptions, collect_repos, nested_worktree, selects_global_repos,
+        unmatched_path_filters_message, unregistered_checkout_message, unregistered_git_checkout,
+    };
+    use crate::config;
+    use crate::ctxt::{Paths, Redirect};
+    use crate::glob::{Fragment, Glob};
+    use crate::model::{Repo, RepoSource};
+    use crate::system::Git;
+    use crate::templates::Templating;
+    use crate::worktree::tests::{git, init};
+
+    #[test]
+    fn no_tui_and_set_show_global_preference() {
+        use clap::Parser;
+
+        let show = super::Opts::try_parse_from(["kick", "set", "show", "@outdated"]).unwrap();
+        assert!(show.action.prefers_global_repos());
+        assert!(!show.action.shared().no_tui);
+
+        let show_no_tui =
+            super::Opts::try_parse_from(["kick", "set", "show", "--no-tui", "@outdated"]).unwrap();
+        assert!(show_no_tui.action.prefers_global_repos());
+        assert!(show_no_tui.action.shared().no_tui);
+
+        let run_no_tui =
+            super::Opts::try_parse_from(["kick", "run", "--no-tui", "--set", "@outdated", "true"])
+                .unwrap();
+        assert!(!run_no_tui.action.prefers_global_repos());
+        assert!(run_no_tui.action.shared().no_tui);
+    }
+
+    #[test]
+    fn evaluate_sets_selects_expressions() {
+        use std::collections::BTreeSet;
+
+        use relative_path::RelativePathBuf;
+
+        use crate::{SetOperations, evaluate_sets, git_cache, repo_sets, system};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut sets =
+            repo_sets::RepoSets::new(dir.path().join("persistent"), dir.path().join("temporary"))
+                .unwrap();
+
+        let url = url::Url::parse("https://example.com/repo").unwrap();
+        let repos = ["repos/a", "repos/b", "repos/c"]
+            .iter()
+            .map(|p| Repo::new(BTreeSet::from([RepoSource::Git]), (*p).into(), url.clone()))
+            .collect::<Vec<_>>();
+
+        let paths = Paths {
+            root: dir.path(),
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+        let system = system::System::default();
+        let mut cache = git_cache::GitCache::new(&repos, paths, &system, false, 1);
+
+        sets.create_persistent(
+            "core",
+            &[
+                RelativePathBuf::from("repos/a"),
+                RelativePathBuf::from("repos/b"),
+            ],
+            false,
+        )
+        .unwrap();
+
+        let mut eval = |expr: &str, strict: bool| {
+            let ops = [expr.parse::<SetOperations>().unwrap()];
+            evaluate_sets(&ops, &repos, &sets, &mut cache, strict).map(|set| {
+                let mut v = set.into_iter().map(|p| p.to_string()).collect::<Vec<_>>();
+                v.sort();
+                v
+            })
+        };
+
+        assert_eq!(eval("core", true).unwrap(), ["repos/a", "repos/b"]);
+        assert_eq!(eval("@all - core", true).unwrap(), ["repos/c"]);
+        assert_eq!(eval("@all & core", true).unwrap(), ["repos/a", "repos/b"]);
+        assert_eq!(eval("core ^ @all", true).unwrap(), ["repos/c"]);
+        assert!(eval("missing", true).is_err());
+        assert!(eval("@all - missing", true).is_err());
+        assert!(eval("missing", false).unwrap().is_empty());
+    }
+
+    /// Load the configuration the way `entry` does when running from
+    /// `current`, returning the worktree redirect, if any, and the deploy
+    /// user of each repo.
+    fn load_from(root: &Path, current: &str) -> (Option<String>, Vec<(String, Option<String>)>) {
+        let templating = Templating::new().unwrap();
+        let defaults = config::defaults();
+
+        // Paths relative to `current` are resolved from the working
+        // directory, so only use it to detect the worktree and resolve
+        // everything else from the root.
+        let paths = Paths {
+            root,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+
+        let config = config::load(paths, &templating, &defaults).unwrap();
+        let url = url::Url::parse("https://example.com/repo").unwrap();
+
+        let mut repos = config
+            .repos
+            .keys()
+            .map(|path| {
+                Repo::new(
+                    [RepoSource::Config(path.clone())],
+                    path.clone(),
+                    url.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        let from_group = !repos.is_empty();
+
+        if !from_group {
+            repos.push(Repo::new([RepoSource::Git], ".".into(), url));
+        }
+
+        let opts = RepoOptions::default();
+        let detect = Paths {
+            current: Some(RelativePath::new(current)),
+            ..paths
+        };
+
+        let worktree = nested_worktree(detect, Some(&opts), false, &repos, from_group).unwrap();
+
+        let (redirect, config) = match &worktree {
+            Some((repo, checkout)) => {
+                let paths = Paths {
+                    redirect: Some(Redirect {
+                        repo,
+                        worktree: checkout,
+                    }),
+                    ..paths
+                };
+
+                let config = config::load(paths, &templating, &defaults).unwrap();
+                (Some(format!("{repo} -> {checkout}")), config)
+            }
+            None => (None, config),
+        };
+
+        let users = repos
+            .iter()
+            .map(|repo| (repo.path().to_string(), config.deploy(repo).user))
+            .collect();
+
+        (redirect, users)
+    }
+
+    fn users(users: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
+        users
+            .iter()
+            .map(|(repo, user)| ((*repo).to_owned(), Some((*user).to_owned())))
+            .collect()
+    }
+
+    /// A git submodule is not a repo: without any `[repo]` sections the
+    /// project root is the only repo, and deploy file sources resolve against
+    /// it.
+    #[test]
+    fn gitmodules_are_not_repos() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        init(root);
+        git(
+            root,
+            &["remote", "add", "origin", "https://example.com/project"],
+        );
+        init(&root.join("3rdparty/heroicons"));
+        fs::write(
+            root.join(".gitmodules"),
+            "[submodule \"3rdparty/heroicons\"]\n\
+             \tpath = 3rdparty/heroicons\n\
+             \turl = https://github.com/tailwindlabs/heroicons\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("systemd/remote")).unwrap();
+        fs::write(root.join("systemd/remote/sysusers.conf"), "u app - -\n").unwrap();
+        fs::write(
+            root.join("Kick.toml"),
+            "[[deploy.profiles.remote.files]]\n\
+             source = \"systemd/remote/sysusers.conf\"\n\
+             dest = \"/usr/lib/sysusers.d/\"\n",
+        )
+        .unwrap();
+
+        let templating = Templating::new().unwrap();
+        let defaults = config::defaults();
+
+        let paths = Paths {
+            root,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+
+        let config = config::load(paths, &templating, &defaults).unwrap();
+        let git = Git::new("git".into());
+        let (repos, from_group) = collect_repos(&config, root, Some(&git)).unwrap();
+
+        assert!(!from_group);
+
+        let found = repos
+            .iter()
+            .map(|repo| (repo.path().as_str(), repo.url().unwrap().as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(found, [(".", "https://example.com/project")]);
+
+        let repo = &repos[0];
+        let deploy = config.deploy(repo).with_profile("remote").unwrap();
+        let repo_root = repo.path().to_path(root);
+
+        let mut matched = Vec::new();
+
+        for file in &deploy.files {
+            for source in Glob::new(&repo_root, &file.source).matcher() {
+                let path = repo_root.join(source.unwrap().as_str());
+                assert!(path.is_file(), "{}", path.display());
+                matched.push(path);
+            }
+        }
+
+        assert_eq!(matched, [root.join("systemd/remote/sysusers.conf")]);
+    }
+
+    #[test]
+    fn standalone_repo_worktree_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        init(root);
+        fs::write(root.join("Kick.toml"), "[deploy]\nuser = \"main\"\n").unwrap();
+        git(root, &["add", "Kick.toml"]);
+        git(root, &["commit", "-q", "-m", "kick"]);
+        git(root, &["worktree", "add", "-q", ".claude/worktrees/wt"]);
+        fs::create_dir_all(root.join(".claude/worktrees/wt/src")).unwrap();
+        fs::write(
+            root.join(".claude/worktrees/wt/Kick.toml"),
+            "[deploy]\nuser = \"worktree\"\n",
+        )
+        .unwrap();
+        // A nested clone which is not a worktree.
+        init(&root.join("vendor/clone"));
+
+        let worktree = Some(String::from(" -> .claude/worktrees/wt"));
+
+        assert_eq!(
+            load_from(root, ".claude/worktrees/wt"),
+            (worktree.clone(), users(&[(".", "worktree")]))
+        );
+        assert_eq!(
+            load_from(root, ".claude/worktrees/wt/src"),
+            (worktree, users(&[(".", "worktree")]))
+        );
+        assert_eq!(load_from(root, ""), (None, users(&[(".", "main")])));
+        assert_eq!(
+            load_from(root, "vendor/clone"),
+            (None, users(&[(".", "main")]))
+        );
+
+        // Running from the worktree as root, as with `--root .`.
+        let worktree = root.join(".claude/worktrees/wt");
+        assert_eq!(
+            load_from(&worktree, ""),
+            (None, users(&[(".", "worktree")]))
+        );
+    }
+
+    #[test]
+    fn registered_repo_worktree_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let track = root.join("repos/track");
+
+        fs::write(
+            root.join("Kick.toml"),
+            "[repo.\"repos/track\"]\nurl = \"https://example.com/track\"\n\
+             [repo.\"repos/other\"]\nurl = \"https://example.com/other\"\n",
+        )
+        .unwrap();
+
+        init(&track);
+        init(&root.join("repos/other"));
+        fs::write(track.join("Kick.toml"), "[deploy]\nuser = \"main\"\n").unwrap();
+        fs::write(
+            root.join("repos/other/Kick.toml"),
+            "[deploy]\nuser = \"other\"\n",
+        )
+        .unwrap();
+        git(&track, &["add", "Kick.toml"]);
+        git(&track, &["commit", "-q", "-m", "kick"]);
+        git(&track, &["worktree", "add", "-q", ".claude/worktrees/wt"]);
+        fs::write(
+            track.join(".claude/worktrees/wt/Kick.toml"),
+            "[deploy]\nuser = \"worktree\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            load_from(root, "repos/track/.claude/worktrees/wt"),
+            (
+                Some(String::from(
+                    "repos/track -> repos/track/.claude/worktrees/wt"
+                )),
+                users(&[("repos/other", "other"), ("repos/track", "worktree")])
+            )
+        );
+        assert_eq!(
+            load_from(root, "repos/track"),
+            (
+                None,
+                users(&[("repos/other", "other"), ("repos/track", "main")])
+            )
+        );
+    }
+
+    fn path_filters_message(filters: &[&str], repos: &[&str]) -> Option<String> {
+        let raw = filters.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+        let fragments = raw
+            .iter()
+            .map(|f| PathFilter::Glob(Fragment::parse(f)))
+            .collect::<Vec<_>>();
+
+        unmatched_path_filters_message(
+            Path::new("/nonexistent-kick-root"),
+            &raw,
+            &fragments,
+            repos.iter().map(|r| RelativePath::new(*r)),
+        )
+    }
+
+    #[test]
+    fn path_filters_all_matching() {
+        let repos = ["repos/foo", "repos/bar", "other/baz"];
+        assert_eq!(path_filters_message(&[], &repos), None);
+        assert_eq!(path_filters_message(&["repos/foo"], &repos), None);
+        assert_eq!(path_filters_message(&["repos/*", "*baz"], &repos), None);
+    }
+
+    #[test]
+    fn path_filters_single_unmatched() {
+        let repos = ["repos/foo", "repos/bar", "other/baz"];
+
+        assert_eq!(
+            path_filters_message(&["."], &repos).as_deref(),
+            Some(
+                "The `-p`/`--path` filter `.` does not match any repo configured in `/nonexistent-kick-root/Kick.toml`.\n\
+                 \n\
+                 `-p` takes a directory inside of a repo, or a repo path relative to `/nonexistent-kick-root`, such as `repos/foo` or `repos/bar` which supports `*` wildcards.\n\
+                 Use `--all` to run over every repo, or `--set` to select repos by set."
+            )
+        );
+    }
+
+    #[test]
+    fn path_filters_partially_unmatched() {
+        let repos = ["repos/foo"];
+
+        let message = path_filters_message(&["repos/foo", ".", "nope*"], &repos)
+            .expect("unmatched filters should fail");
+
+        assert!(
+            message.starts_with(
+                "The `-p`/`--path` filters `.`, `nope*` do not match any repo configured in"
+            ),
+            "{message}"
+        );
+        assert!(message.contains("such as `repos/foo` which"), "{message}");
+    }
+
+    #[test]
+    fn path_filters_without_repos() {
+        let message = path_filters_message(&["foo"], &[]).expect("no repos should fail");
+        assert!(message.contains("(no repos are configured)"), "{message}");
+    }
+
+    #[test]
+    fn unregistered_checkout_message_with_url() {
+        let message = unregistered_checkout_message(
+            Path::new("/src"),
+            Path::new("/src/repos/foo"),
+            RelativePath::new("repos/foo"),
+            Some("https://github.com/udoprog/foo"),
+        );
+
+        assert_eq!(
+            message,
+            "The current directory looks like a project (git checkout `/src/repos/foo`) which is not tracked by kick's Kick.toml at `/src`.\n\
+             \n\
+             Passing `--all` runs the command over every repo in that Kick.toml hierarchy (or in the global configuration, if it declares any) instead of just this project.\n\
+             Use `-p`/`--path` or `--set` to select repos explicitly.\n\
+             \n\
+             To make this error go away, register the project in `/src/Kick.toml`:\n\
+             \n\
+             [repo.\"repos/foo\"]\n\
+             url = \"https://github.com/udoprog/foo\""
+        );
+    }
+
+    #[test]
+    fn unregistered_checkout_message_without_url() {
+        let message = unregistered_checkout_message(
+            Path::new("/src"),
+            Path::new("/src/foo"),
+            RelativePath::new("foo"),
+            None,
+        );
+
+        assert!(
+            message.ends_with("[repo.\"foo\"]\nurl = \"<url of the repo>\""),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn detects_unregistered_git_checkouts() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+
+        // A worktree has a `.git` file, a regular clone a `.git` directory.
+        fs::create_dir_all(root.join("worktree/src/nested"))?;
+        fs::write(root.join("worktree/.git"), "gitdir: /elsewhere\n")?;
+        fs::create_dir_all(root.join("clone/.git"))?;
+        fs::create_dir_all(root.join("plain/sub"))?;
+        // A `.git` in root itself must not count.
+        fs::create_dir_all(root.join(".git"))?;
+
+        let check = |p: &str| {
+            unregistered_git_checkout(root, RelativePath::new(p)).map(|p| p.as_str().to_owned())
+        };
+
+        assert_eq!(check("worktree").as_deref(), Some("worktree"));
+        assert_eq!(check("worktree/src/nested").as_deref(), Some("worktree"));
+        assert_eq!(check("clone").as_deref(), Some("clone"));
+        assert_eq!(check("plain/sub"), None);
+        assert_eq!(check("plain"), None);
+        assert_eq!(check(""), None);
+        Ok(())
+    }
+
+    /// Write the global configuration and return a [`Global`] for it.
+    fn global_config(dir: &Path, contents: &str, provides_repos: bool) -> crate::global::Global {
+        let path = dir.join("config/kick/Kick.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, contents).unwrap();
+
+        crate::global::Global::new(&path, &dir.join("home"), provides_repos)
+    }
+
+    #[test]
+    fn outside_project_uses_global_repos() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let outside = dir.path().join("outside");
+        let project = dir.path().join("project");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(project.join("sub")).unwrap();
+        fs::write(project.join("Kick.toml"), "").unwrap();
+
+        let global = global_config(
+            dir.path(),
+            "[repo.\"~/a\"]\nurl = \"https://example.com/a\"\n",
+            true,
+        );
+
+        let (root, current, global_repos) = super::find_root(&outside, Some(&home), Some(&global));
+        assert_eq!(root, home);
+        assert_eq!(current, None);
+        assert!(global_repos);
+
+        // Inside a project the global repos are not used.
+        let (_, current, global_repos) =
+            super::find_root(&project.join("sub"), Some(&home), Some(&global));
+        assert_eq!(current.as_deref().map(|c| c.as_str()), Some("sub"));
+        assert!(!global_repos);
+
+        // Without global repos, the current directory is the root as before.
+        let empty = global_config(dir.path(), "license = \"MIT\"\n", true);
+        let (root, current, global_repos) = super::find_root(&outside, Some(&home), Some(&empty));
+        assert_eq!(root, outside);
+        assert_eq!(current.as_deref().map(|c| c.as_str()), Some(""));
+        assert!(!global_repos);
+
+        // A repo without a url is not a repo.
+        let no_url = global_config(dir.path(), "[repo.\"~/a\"]\nbranch = \"main\"\n", true);
+        let (_, _, global_repos) = super::find_root(&outside, Some(&home), Some(&no_url));
+        assert!(!global_repos);
+    }
+
+    #[test]
+    fn global_repos_resolve_against_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let elsewhere = dir.path().join("elsewhere/c");
+
+        fs::create_dir_all(home.join("a")).unwrap();
+        fs::create_dir_all(home.join("templates")).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(home.join("a/Kick.toml"), "license = \"own\"\n").unwrap();
+        fs::write(home.join("templates/lib.md"), "lib template\n").unwrap();
+
+        let global = global_config(
+            dir.path(),
+            &format!(
+                "license = \"global\"\n\
+                 lib = \"~/templates/lib.md\"\n\
+                 \n\
+                 [deploy]\n\
+                 user = \"global\"\n\
+                 \n\
+                 [repo.\"~/a\"]\n\
+                 url = \"https://example.com/a\"\n\
+                 \n\
+                 [repo.\"~/b\"]\n\
+                 url = \"https://example.com/b\"\n\
+                 \n\
+                 [repo.\"{}\"]\n\
+                 url = \"https://example.com/c\"\n",
+                elsewhere.display()
+            ),
+            true,
+        );
+
+        let templating = Templating::new().unwrap();
+        let defaults = config::defaults();
+
+        let paths = Paths {
+            root: &home,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+
+        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        let config = loaded.config;
+
+        let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
+        assert_eq!(keys, ["../elsewhere/c", "a", "b"]);
+
+        let (repos, from_group) = collect_repos(&config, &home, None).unwrap();
+        assert!(from_group);
+        assert_eq!(repos.len(), 3);
+
+        let a = repos.iter().find(|r| r.path() == "a").unwrap();
+        let b = repos.iter().find(|r| r.path() == "b").unwrap();
+
+        assert!(
+            a.source_list()
+                .any(|s| *s == RepoSource::Global(String::from("~/a")))
+        );
+
+        // The repo's own configuration takes precedence over the global one.
+        assert_eq!(config.license(a), "own");
+        assert_eq!(config.license(b), "global");
+        assert_eq!(config.deploy(a).user.as_deref(), Some("global"));
+        assert!(config.lib(b).is_some());
+
+        // The global configuration is reported as a source.
+        let global_source = loaded.sources.iter().find(|s| s.global).unwrap();
+        assert!(
+            global_source
+                .repos
+                .iter()
+                .any(|r| r.path == "a" && !r.ignored)
+        );
+    }
+
+    #[test]
+    fn global_config_repos_layer_by_priority() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let outside = dir.path().join("outside");
+        let kick = dir.path().join("config/kick");
+        let repos_d = kick.join("repos.d");
+
+        fs::create_dir_all(home.join("a")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let write = |path: &str, contents: &str| {
+            let path = repos_d.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        };
+
+        // Loaded last despite its name, since it has the highest priority.
+        write(
+            "a-private/Kick.toml",
+            "priority = 10
+license = \"private\"\n",
+        );
+        write(
+            "a-private/user.d/deploy.toml",
+            "[repo.\"~/a\"]\n[repo.\"~/a\".deploy]\nuser = \"private\"\n",
+        );
+        // Ties are broken by name, so `public` is loaded after `other`.
+        write(
+            "public/Kick.toml",
+            "license = \"public\"\n\n[repo.\"~/a\"]\nurl = \"https://example.com/a\"\nbranch = \"public\"\n\n[repo.\"projects/b\"]\nurl = \"https://example.com/b\"\n",
+        );
+        write(
+            "other/Kick.toml",
+            "license = \"other\"\n[repo.\"~/a\"]\nbranch = \"other\"\n",
+        );
+
+        // Configure sync root so relative `[repo."projects/b"]` resolves under it.
+        fs::create_dir_all(&kick).unwrap();
+        fs::write(
+            kick.join("config.toml"),
+            "version = \"1.0\"\nroot = \"~/repo\"\n",
+        )
+        .unwrap();
+
+        // Only the repos.d repos declare repos.
+        let global = global_config(dir.path(), "license = \"top\"\npriority = 100\n", true);
+
+        assert_eq!(
+            global
+                .repos
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            ["other", "public", "a-private"]
+        );
+
+        let (root, _, global_repos) = super::find_root(&outside, Some(&home), Some(&global));
+        assert_eq!(root, home);
+        assert!(global_repos);
+
+        let templating = Templating::new().unwrap();
+        let defaults = config::defaults();
+
+        let paths = Paths {
+            root: &home,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+
+        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        let config = loaded.config;
+
+        // Relative keys resolve against the configured `root` in `config.toml`.
+        let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
+        assert_eq!(keys, ["a", "repo/projects/b"]);
+
+        let (repos, _) = collect_repos(&config, &home, None).unwrap();
+        let a = repos.iter().find(|r| r.path() == "a").unwrap();
+
+        // Later layers override earlier ones.
+        assert_eq!(config.license(a), "private");
+        assert_eq!(config.deploy(a).user.as_deref(), Some("private"));
+        assert_eq!(
+            config.repos[RelativePath::new("a")].branch.as_deref(),
+            Some("public")
+        );
+
+        // `projects/b` is only listed in `public`, so `a-private` does not
+        // apply to it.
+        let b = repos
+            .iter()
+            .find(|r| r.path() == "repo/projects/b")
+            .unwrap();
+        assert_eq!(config.license(b), "public");
+    }
+
+    #[test]
+    fn global_config_repo_applies_only_to_listed_repos() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let kick = dir.path().join("config/kick");
+        let repos_d = kick.join("repos.d");
+
+        let pub_dir = home.join("pub");
+        let priv_dir = home.join("priv");
+        let unlisted_dir = home.join("unlisted");
+        fs::create_dir_all(&pub_dir).unwrap();
+        fs::create_dir_all(&priv_dir).unwrap();
+        fs::create_dir_all(&unlisted_dir).unwrap();
+
+        let write = |path: &str, contents: &str| {
+            let path = repos_d.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        };
+
+        write(
+            "public/Kick.toml",
+            concat!(
+                "license = \"public\"\n",
+                "badges = [\"+crates-io\", \"+docs-rs\"]\n",
+                "\n",
+                "[repo.\"~/pub\"]\n",
+                "url = \"https://example.com/pub\"\n",
+            ),
+        );
+        write(
+            "private/Kick.toml",
+            concat!(
+                "license = \"private\"\n",
+                "badges = [\"+github\"]\n",
+                "\n",
+                "[repo.\"~/priv\"]\n",
+                "url = \"https://example.com/priv\"\n",
+            ),
+        );
+
+        let templating = Templating::new().unwrap();
+        let defaults = config::defaults();
+
+        let top_kick = concat!(
+            "license = \"top\"\n",
+            "\n",
+            "[[badge]]\n",
+            "id = \"crates-io\"\n",
+            "enabled = false\n",
+            "alt = \"crates\"\n",
+            "src = \"https://example.com/crates\"\n",
+            "href = \"https://example.com/crates\"\n",
+            "\n",
+            "[[badge]]\n",
+            "id = \"docs-rs\"\n",
+            "enabled = false\n",
+            "alt = \"docs\"\n",
+            "src = \"https://example.com/docs\"\n",
+            "href = \"https://example.com/docs\"\n",
+            "\n",
+            "[[badge]]\n",
+            "id = \"github\"\n",
+            "enabled = false\n",
+            "alt = \"github\"\n",
+            "src = \"https://example.com/github\"\n",
+            "href = \"https://example.com/github\"\n",
+        );
+
+        let badge_ids = |config: &config::Config<'_>, repo: &Repo| -> Vec<String> {
+            config
+                .lib_badges(repo.path())
+                .filter_map(|b| b.id.clone())
+                .collect()
+        };
+
+        // 1. Running globally (outside of any project): each repo only gets
+        //    the settings of the config repo(s) listing it.
+        let global = global_config(dir.path(), top_kick, true);
+        let paths = Paths {
+            root: &home,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        let config = loaded.config;
+
+        let (repos, _) = collect_repos(&config, &home, None).unwrap();
+        let pub_repo = repos.iter().find(|r| r.path() == "pub").unwrap();
+        let priv_repo = repos.iter().find(|r| r.path() == "priv").unwrap();
+
+        assert_eq!(config.license(pub_repo), "public");
+        assert_eq!(badge_ids(&config, pub_repo), ["crates-io", "docs-rs"]);
+
+        assert_eq!(config.license(priv_repo), "private");
+        assert_eq!(badge_ids(&config, priv_repo), ["github"]);
+
+        // 2. Running inside `~/priv`: only `private` applies, not `public`.
+        let global_in_project = global_config(dir.path(), top_kick, false);
+        let priv_paths = Paths {
+            root: &priv_dir,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+        let loaded =
+            config::load_all_with(priv_paths, &templating, &defaults, Some(&global_in_project));
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert_eq!(loaded.config.base.license.as_deref(), Some("private"));
+        let priv_badges: Vec<_> = loaded
+            .config
+            .lib_badges(RelativePath::new(""))
+            .filter_map(|b| b.id.as_deref())
+            .collect();
+        assert_eq!(priv_badges, ["github"]);
+
+        // 3. Running inside an unlisted repo: only top-level `Kick.toml` applies.
+        let unlisted_paths = Paths {
+            root: &unlisted_dir,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+        let loaded = config::load_all_with(
+            unlisted_paths,
+            &templating,
+            &defaults,
+            Some(&global_in_project),
+        );
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert_eq!(loaded.config.base.license.as_deref(), Some("top"));
+        let unlisted_badges: Vec<_> = loaded
+            .config
+            .lib_badges(RelativePath::new(""))
+            .filter_map(|b| b.id.as_deref())
+            .collect();
+        assert!(unlisted_badges.is_empty());
+    }
+
+    #[test]
+    fn global_config_repo_priority_must_be_an_integer() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let repo = dir.path().join("config/kick/repos.d/bad");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("Kick.toml"), "priority = \"high\"\n").unwrap();
+
+        let global = global_config(dir.path(), "", true);
+        assert_eq!(global.repos[0].priority, 0);
+
+        let templating = Templating::new().unwrap();
+        let defaults = config::defaults();
+
+        let paths = Paths {
+            root: &home,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+
+        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        let errors = loaded
+            .errors
+            .iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("expected integer, got string")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn global_relative_paths_resolve_against_config_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let config_dir = dir.path().join("config/kick");
+
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(config_dir.join("data")).unwrap();
+        fs::create_dir_all(config_dir.join("repos/a")).unwrap();
+        fs::write(config_dir.join("data/lib.md"), "lib template\n").unwrap();
+
+        // A template with the same relative path under the home directory
+        // must not be the one used.
+        fs::create_dir_all(home.join("data")).unwrap();
+        fs::write(home.join("data/lib.md"), "wrong template\n").unwrap();
+
+        let global = global_config(
+            dir.path(),
+            "lib = \"data/lib.md\"\n\
+             \n\
+             [repo.\"repos/a\"]\n\
+             url = \"https://example.com/a\"\n",
+            true,
+        );
+
+        assert_eq!(global.dir(), config_dir);
+        assert_eq!(
+            global.resolve("data/lib.md").unwrap(),
+            config_dir.join("data/lib.md")
+        );
+
+        let templating = Templating::new().unwrap();
+        let defaults = config::defaults();
+
+        let paths = Paths {
+            root: &home,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+
+        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        // Without `root` in `config.toml`, relative repo keys are an error.
+        assert_eq!(loaded.errors.len(), 1, "{:?}", loaded.errors);
+        assert!(
+            loaded.errors[0]
+                .to_string()
+                .contains("requires `root` to be configured"),
+            "{:?}",
+            loaded.errors
+        );
+
+        // With `root` configured, relative repo keys resolve against `root`,
+        // while relative template paths still resolve against the config dir.
+        fs::write(
+            config_dir.join("config.toml"),
+            "version = \"1.0\"\nroot = \"~/sync-root\"\n",
+        )
+        .unwrap();
+        let global = global_config(
+            dir.path(),
+            "lib = \"data/lib.md\"\n\
+             \n\
+             [repo.\"repos/a\"]\n\
+             url = \"https://example.com/a\"\n",
+            true,
+        );
+        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        let config = loaded.config;
+
+        let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
+        assert_eq!(keys, ["sync-root/repos/a"]);
+
+        let source = loaded.sources.iter().find(|s| s.global).unwrap();
+        assert!(source.repos.iter().any(|r| r.path == "sync-root/repos/a"));
+
+        let (repos, _) = collect_repos(&config, &home, None).unwrap();
+        let a = &repos[0];
+        assert_eq!(a.path(), "sync-root/repos/a");
+
+        // The template is still read from the directory of the global `Kick.toml`.
+        let lib = config.lib(a).expect("lib template");
+        let rendered = lib.render(&serde_json::json!({})).unwrap();
+        assert_eq!(rendered, "lib template\n");
+    }
+
+    #[test]
+    fn user_d_files_are_global_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let config_dir = dir.path().join("config/kick");
+        let private = config_dir.join("user.d/private");
+
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(private.join("data")).unwrap();
+        fs::create_dir_all(private.join("repos/army")).unwrap();
+        fs::create_dir_all(config_dir.join("user.d/.git")).unwrap();
+        fs::write(private.join("data/lib.md"), "private lib\n").unwrap();
+        fs::write(
+            private.join("army.toml"),
+            "lib = \"data/lib.md\"\n\
+             [repo.\"repos/army\"]\n\
+             url = \"https://example.com/army\"\n\
+             [repo.\"~/a\"]\n\
+             license = \"private\"\n",
+        )
+        .unwrap();
+        fs::write(
+            config_dir.join("user.d/.git/config.toml"),
+            "license = \"hidden\"\n",
+        )
+        .unwrap();
+
+        fs::write(
+            config_dir.join("config.toml"),
+            "version = \"1.0\"\nroot = \"~/work\"\n",
+        )
+        .unwrap();
+
+        let global = global_config(
+            dir.path(),
+            "license = \"global\"\n\
+             [repo.\"~/a\"]\n\
+             url = \"https://example.com/a\"\n\
+             branch = \"main\"\n\
+             license = \"public\"\n",
+            true,
+        );
+
+        assert_eq!(global.user_d, [private.join("army.toml")]);
+
+        let templating = Templating::new().unwrap();
+        let defaults = config::defaults();
+
+        let paths = Paths {
+            root: &home,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+
+        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        let config = loaded.config;
+
+        let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
+        assert_eq!(keys, ["a", "work/repos/army"]);
+
+        let (repos, _) = collect_repos(&config, &home, None).unwrap();
+        let army = repos.iter().find(|r| r.path() != "a").unwrap();
+        let a = repos.iter().find(|r| r.path() == "a").unwrap();
+
+        // A repo declared in two files merges, the later file winning.
+        assert_eq!(config.license(a), "private");
+        assert_eq!(config.branch(a), Some("main"));
+        assert_eq!(config.license(army), "global");
+
+        // Relative paths resolve against the directory of the file setting
+        // them.
+        let lib = config.lib(army).expect("lib template");
+        let rendered = lib.render(&serde_json::json!({})).unwrap();
+        assert_eq!(rendered, "private lib\n");
+
+        let sources = loaded
+            .sources
+            .iter()
+            .filter(|s| s.global)
+            .map(|s| s.path.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(sources, [global.path.clone(), private.join("army.toml")]);
+
+        // Repos declared only under `user.d/` are found outside of a project.
+        let only = global_config(dir.path(), "license = \"global\"\n", true);
+        assert!(only.declares_repos());
+        let (root, _, global_repos) =
+            super::find_root(&dir.path().join("config"), Some(&home), Some(&only));
+        assert!(global_repos);
+        assert_eq!(root, home);
+    }
+
+    #[test]
+    fn user_d_layers_in_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("Kick.toml"),
+            "[repo.\"x\"]\nurl = \"https://example.com/x\"\n",
+        )
+        .unwrap();
+
+        let user_d = dir.path().join("config/kick/user.d");
+        fs::create_dir_all(user_d.join("b")).unwrap();
+        fs::write(user_d.join("a.toml"), "license = \"a\"\n").unwrap();
+        fs::write(user_d.join("b/c.toml"), "license = \"c\"\n").unwrap();
+        fs::write(user_d.join("ignored.txt"), "license = \"txt\"\n").unwrap();
+
+        let global = global_config(dir.path(), "license = \"global\"\n", false);
+        assert_eq!(
+            global.user_d,
+            [user_d.join("a.toml"), user_d.join("b/c.toml")]
+        );
+
+        let templating = Templating::new().unwrap();
+        let defaults = config::defaults();
+
+        let paths = Paths {
+            root: &root,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+
+        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+
+        let (repos, _) = collect_repos(&loaded.config, &root, None).unwrap();
+        assert_eq!(loaded.config.license(&repos[0]), "c");
+    }
+
+    #[test]
+    fn global_config_is_least_specific_in_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir_all(dir.path().join("home")).unwrap();
+        fs::create_dir_all(root.join("x")).unwrap();
+
+        fs::write(
+            root.join("Kick.toml"),
+            "[deploy]\nuser = \"project\"\n\n[repo.\"x\"]\nurl = \"https://example.com/x\"\n",
+        )
+        .unwrap();
+
+        let global = global_config(
+            dir.path(),
+            "license = \"global\"\nbranch = \"trunk\"\n\n[deploy]\nuser = \"global\"\n\n[repo.\"~/a\"]\nurl = \"https://example.com/a\"\n",
+            false,
+        );
+
+        let templating = Templating::new().unwrap();
+        let defaults = config::defaults();
+
+        let paths = Paths {
+            root: &root,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+
+        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+
+        // The global configuration is loaded last.
+        let last = loaded.sources.last().unwrap();
+        assert!(last.global);
+        assert!(last.repos.iter().all(|r| r.ignored));
+
+        let config = loaded.config;
+        let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
+        assert_eq!(keys, ["x"], "global repos are not merged into a project");
+
+        let (repos, _) = collect_repos(&config, &root, None).unwrap();
+        let x = &repos[0];
+
+        assert_eq!(config.deploy(x).user.as_deref(), Some("project"));
+        assert_eq!(config.license(x), "global");
+        assert_eq!(config.branch(x), Some("trunk"));
+    }
+
+    #[test]
+    fn global_repo_section_applies_to_project_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("home/repo/rune");
+        fs::create_dir_all(&root).unwrap();
+
+        let user_d = dir.path().join("config/kick/user.d");
+        fs::create_dir_all(&user_d).unwrap();
+        fs::write(
+            user_d.join("a.toml"),
+            "[repo.\"~/repo/rune\"]\nlicense = \"user.d\"\n",
+        )
+        .unwrap();
+
+        let global = global_config(
+            dir.path(),
+            "branch = \"trunk\"\nlicense = \"global\"\n\n\
+             [repo.\"~/repo/rune\"]\nbranch = \"rune\"\nlicense = \"rune\"\n\n\
+             [repo.\"~/repo/other\"]\nbranch = \"other\"\n",
+            false,
+        );
+
+        let templating = Templating::new().unwrap();
+        let defaults = config::defaults();
+
+        let paths = Paths {
+            root: &root,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+
+        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+
+        let sections = loaded
+            .sources
+            .iter()
+            .filter(|s| s.global)
+            .flat_map(|s| &s.repos)
+            .map(|r| (r.key.as_str(), r.path.as_str(), r.ignored))
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            sections,
+            [
+                ("~/repo/rune", "", false),
+                ("~/repo/other", "~/repo/other", true),
+                ("~/repo/rune", "", false),
+            ]
+        );
+
+        let config = loaded.config;
+        assert!(config.repos.is_empty());
+
+        let rune = &Repo::new([RepoSource::Git], Default::default(), None);
+
+        // Later global files are merged over earlier ones.
+        assert_eq!(config.branch(rune), Some("rune"));
+        assert_eq!(config.license(rune), "user.d");
+    }
+
+    #[test]
+    fn global_repo_section_applies_under_project_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir_all(dir.path().join("home")).unwrap();
+        fs::create_dir_all(root.join("x")).unwrap();
+
+        fs::write(
+            root.join("Kick.toml"),
+            "license = \"project\"\n\n[repo.\"x\"]\nurl = \"https://example.com/x\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("x/Kick.toml"), "branch = \"own\"\n").unwrap();
+
+        let global = global_config(
+            dir.path(),
+            &format!(
+                "branch = \"trunk\"\n\n\
+                 [repo.\"{root}\"]\nbranch = \"root\"\nlicense = \"root\"\n\n\
+                 [repo.\"{root}/x\"]\nurl = \"https://example.com/global\"\nbranch = \"x\"\nlicense = \"x\"\n",
+                root = root.display()
+            ),
+            false,
+        );
+
+        let templating = Templating::new().unwrap();
+        let defaults = config::defaults();
+
+        let paths = Paths {
+            root: &root,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+
+        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+
+        let last = loaded.sources.last().unwrap();
+        assert!(last.global);
+        assert!(last.repos.iter().all(|r| !r.ignored));
+
+        let config = loaded.config;
+        let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
+        assert_eq!(keys, ["x"]);
+
+        let (repos, _) = collect_repos(&config, &root, None).unwrap();
+        let root_repo = &Repo::new([RepoSource::Git], Default::default(), None);
+        let x = repos.iter().find(|r| r.path() == "x").unwrap();
+
+        // The project's configuration takes precedence over the section.
+        assert_eq!(config.branch(root_repo), Some("root"));
+        assert_eq!(config.license(root_repo), "project");
+
+        assert_eq!(config.branch(x), Some("own"));
+        assert_eq!(config.license(x), "x");
+
+        // The url is the project's.
+        let urls = config.repos[RelativePath::new("x")]
+            .urls
+            .iter()
+            .map(|u| u.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(urls, ["https://example.com/x"]);
+    }
+
+    /// A variable which is never set, used to test interpolation errors and
+    /// fallbacks.
+    const UNSET: &str = "KICK_TEST_UNSET_61D2B90B";
+
+    #[test]
+    fn project_paths_are_interpolated() {
+        // NB: Cargo sets this when running tests.
+        assert_eq!(
+            std::env::var("CARGO_PKG_NAME").ok().as_deref(),
+            Some(env!("CARGO_PKG_NAME"))
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir_all(dir.path().join("home")).unwrap();
+        fs::create_dir_all(root.join("templates")).unwrap();
+        fs::write(root.join("templates/lib.md"), "lib template\n").unwrap();
+
+        fs::write(
+            root.join("Kick.toml"),
+            format!(
+                "lib = \"${{{UNSET}:-templates}}/lib.md\"\n\
+                 \n\
+                 [repo.\"repos/$CARGO_PKG_NAME\"]\n\
+                 url = \"https://example.com/kick\"\n\
+                 cargo_toml = \"$$weird/${{CARGO_PKG_NAME}}.toml\"\n\
+                 \n\
+                 [repo.\"~/elsewhere\"]\n\
+                 url = \"https://example.com/elsewhere\"\n"
+            ),
+        )
+        .unwrap();
+
+        let global = global_config(dir.path(), "", false);
+
+        let templating = Templating::new().unwrap();
+        let defaults = config::defaults();
+
+        let paths = Paths {
+            root: &root,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+
+        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        let config = loaded.config;
+
+        // `~` expands to the home directory and environment variables are
+        // interpolated in repo keys.
+        let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
+        assert_eq!(keys, ["../home/elsewhere", "repos/kick"]);
+
+        let (repos, _) = collect_repos(&config, &root, None).unwrap();
+        let kick = repos.iter().find(|r| r.path() == "repos/kick").unwrap();
+
+        // `$$` is a literal `$`.
+        assert_eq!(
+            config.cargo_toml(kick).map(|p| p.as_str()),
+            Some("$weird/kick.toml")
+        );
+
+        // The fallback is used for the unset variable.
+        assert!(config.lib(kick).is_some());
+    }
+
+    #[test]
+    fn global_paths_are_interpolated() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(home.join("templates")).unwrap();
+        fs::write(home.join("templates/lib.md"), "lib template\n").unwrap();
+
+        fs::create_dir_all(dir.path().join("config/kick")).unwrap();
+        fs::write(
+            dir.path().join("config/kick/config.toml"),
+            "version = \"1.0\"\nroot = \"~/repo\"\n",
+        )
+        .unwrap();
+
+        let global = global_config(
+            dir.path(),
+            &format!(
+                "lib = \"~/${{{UNSET}:-templates}}/lib.md\"\n\
+                 \n\
+                 [repo.\"~/src/$CARGO_PKG_NAME\"]\n\
+                 url = \"https://example.com/kick\"\n\
+                 \n\
+                 [repo.\"${{{UNSET}:-~/other}}\"]\n\
+                 url = \"https://example.com/other\"\n"
+            ),
+            true,
+        );
+
+        let templating = Templating::new().unwrap();
+        let defaults = config::defaults();
+
+        let paths = Paths {
+            root: &home,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+
+        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        let config = loaded.config;
+
+        // NB: `~` is only expanded at the start of a value, so the fallback
+        // `~/other` is a relative path starting with a directory named `~`,
+        // which resolves against `root` in `config.toml`.
+        let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
+        assert_eq!(keys, ["repo/~/other", "src/kick"]);
+
+        let (repos, _) = collect_repos(&config, &home, None).unwrap();
+        let kick = repos.iter().find(|r| r.path() == "src/kick").unwrap();
+
+        // The key is kept as written.
+        assert!(
+            kick.source_list()
+                .any(|s| *s == RepoSource::Global(String::from("~/src/$CARGO_PKG_NAME")))
+        );
+
+        assert!(config.lib(kick).is_some());
+
+        // The source lists the repos by the path they resolve to.
+        let source = loaded.sources.iter().find(|s| s.global).unwrap();
+        assert!(source.repos.iter().any(|r| r.path == "src/kick"));
+    }
+
+    #[test]
+    fn unset_variables_are_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir_all(dir.path().join("home")).unwrap();
+        fs::create_dir_all(&root).unwrap();
+
+        fs::write(
+            root.join("Kick.toml"),
+            format!(
+                "[repo.\"repos/${UNSET}\"]\n\
+                 url = \"https://example.com/a\"\n\
+                 \n\
+                 [repo.\"b\"]\n\
+                 url = \"https://example.com/b\"\n\
+                 cargo_toml = \"${{{UNSET}}}/Cargo.toml\"\n"
+            ),
+        )
+        .unwrap();
+
+        let global = global_config(dir.path(), &format!("lib = \"~/${UNSET}/lib.md\"\n"), false);
+
+        let templating = Templating::new().unwrap();
+        let defaults = config::defaults();
+
+        let paths = Paths {
+            root: &root,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+
+        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        let errors = loaded
+            .errors
+            .iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>();
+
+        assert_eq!(errors.len(), 3, "{errors:?}");
+
+        let project = root.join("Kick.toml");
+        let project = project.display();
+
+        // Each error names the file, the key and the variable.
+        let find = |needle: &str| {
+            errors
+                .iter()
+                .find(|e| e.contains(needle))
+                .unwrap_or_else(|| panic!("no error containing {needle:?} in {errors:?}"))
+        };
+
+        let repo_key = find(&format!("repos/${UNSET}"));
+        assert!(repo_key.starts_with(&format!("{project}: ")), "{repo_key}");
+        assert!(
+            repo_key.contains(&format!("environment variable `{UNSET}` is not set")),
+            "{repo_key}"
+        );
+
+        let cargo_toml = find("cargo_toml");
+        assert!(
+            cargo_toml.starts_with(&format!("{project}: ")),
+            "{cargo_toml}"
+        );
+        assert!(cargo_toml.contains(&format!("`{UNSET}`")), "{cargo_toml}");
+
+        let lib = find("lib");
+        assert!(
+            lib.starts_with(&format!("{}: .lib: ", global.path.display())),
+            "{lib}"
+        );
+        assert!(lib.contains(&format!("`{UNSET}`")), "{lib}");
+    }
+
+    fn test_repos(paths: &[&str]) -> Vec<Repo> {
+        let url = url::Url::parse("https://example.com/repo").unwrap();
+
+        paths
+            .iter()
+            .map(|path| Repo::new([RepoSource::Git], (*path).into(), url.clone()))
+            .collect()
+    }
+
+    /// Resolve `-p` arguments from `current`, returning the paths of the
+    /// matching repos for each.
+    fn select(
+        raw: &[&str],
+        current: &Path,
+        home: &Path,
+        root: &Path,
+        repos: &[Repo],
+    ) -> Vec<Vec<String>> {
+        raw.iter()
+            .map(|raw| {
+                let filter = PathFilter::new(raw, current, Some(home), root, repos);
+
+                repos
+                    .iter()
+                    .filter(|repo| filter.is_match(repo.path()))
+                    .map(|repo| repo.path().to_string())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn path_filter_spellings() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let root = home.join("projects");
+
+        fs::create_dir_all(root.join("repos/a/src/nested")).unwrap();
+        fs::create_dir_all(root.join("repos/ab")).unwrap();
+        fs::create_dir_all(root.join("repos/b")).unwrap();
+        fs::create_dir_all(root.join("other")).unwrap();
+
+        let repos = test_repos(&["repos/a", "repos/ab", "repos/b"]);
+        let repos_dir = root.join("repos");
+        let a = &[vec![String::from("repos/a")]][..];
+
+        // Relative to the current directory.
+        assert_eq!(select(&["a"], &repos_dir, &home, &root, &repos), a);
+        assert_eq!(select(&["./a"], &repos_dir, &home, &root, &repos), a);
+        assert_eq!(select(&["a/"], &repos_dir, &home, &root, &repos), a);
+        assert_eq!(select(&["../repos/a"], &repos_dir, &home, &root, &repos), a);
+        assert_eq!(
+            select(
+                &["../../projects/repos/a/"],
+                &repos_dir,
+                &home,
+                &root,
+                &repos
+            ),
+            a
+        );
+        assert_eq!(
+            select(&[".."], &root.join("repos/a/src"), &home, &root, &repos),
+            a
+        );
+        assert_eq!(
+            select(&["."], &root.join("repos/a"), &home, &root, &repos),
+            a
+        );
+
+        // Absolute and home-relative.
+        let absolute = root.join("repos/a");
+        let absolute = absolute.to_str().unwrap();
+        assert_eq!(select(&[absolute], &home, &home, &root, &repos), a);
+        assert_eq!(
+            select(&["~/projects/repos/a"], &root, &home, &root, &repos),
+            a
+        );
+        assert_eq!(
+            select(&["~/projects/repos/a/"], &root, &home, &root, &repos),
+            a
+        );
+
+        // A directory inside of a repo selects the repo.
+        assert_eq!(
+            select(&["a/src/nested"], &repos_dir, &home, &root, &repos),
+            a
+        );
+
+        // Spelled as a path relative to the root (from the root) as before.
+        assert_eq!(select(&["repos/a"], &root, &home, &root, &repos), a);
+
+        // A root which is relative to the current directory.
+        assert_eq!(
+            select(&["a"], &repos_dir, &home, Path::new(".."), &repos),
+            a
+        );
+
+        // Symlinks resolve to the repo they point to.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("repos/a"), home.join("link")).unwrap();
+            assert_eq!(select(&["~/link"], &root, &home, &root, &repos), a);
+            assert_eq!(select(&["link/src"], &home, &home, &root, &repos), a);
+        }
+    }
+
+    #[test]
+    fn path_filter_glob_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let root = home.join("projects");
+
+        fs::create_dir_all(root.join("repos/a")).unwrap();
+        fs::create_dir_all(root.join("repos/b")).unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+
+        let repos = test_repos(&["repos/a", "repos/b"]);
+        let sub = root.join("sub");
+
+        // Not a directory relative to the current directory, so it is matched
+        // against the repo paths relative to the root.
+        assert_eq!(
+            select(&["repos/*", "repos/b", "*a"], &sub, &home, &root, &repos),
+            [
+                vec![String::from("repos/a"), String::from("repos/b")],
+                vec![String::from("repos/b")],
+                vec![String::from("repos/a")],
+            ]
+        );
+
+        // An existing directory which is not inside of a repo falls back as
+        // well, and matches nothing.
+        assert_eq!(
+            select(&[".", "nope"], &root, &home, &root, &repos),
+            [Vec::<String>::new(), Vec::new()]
+        );
+
+        // The unmatched error names the arguments as typed.
+        let raw = [
+            String::from("repos/a"),
+            String::from("."),
+            String::from("nope"),
+        ];
+        let filters = raw
+            .iter()
+            .map(|r| PathFilter::new(r, &root, Some(&home), &root, &repos))
+            .collect::<Vec<_>>();
+        let message =
+            unmatched_path_filters_message(&root, &raw, &filters, repos.iter().map(|r| r.path()))
+                .expect("unmatched filters should fail");
+        assert!(
+            message.contains("filters `.`, `nope` do not match"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn global_repos_from_inside_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let project = home.join("project");
+        let other = home.join("src/other");
+
+        fs::create_dir_all(project.join("repos/inner/src")).unwrap();
+        fs::create_dir_all(other.join("src")).unwrap();
+        fs::create_dir_all(home.join("src/third")).unwrap();
+        fs::create_dir_all(home.join("unregistered")).unwrap();
+        fs::write(project.join("Kick.toml"), "license = \"MIT\"\n").unwrap();
+
+        const GLOBAL: &str = "[repo.\"~/src/other\"]\nurl = \"https://example.com/other\"\n\
+             [repo.\"~/src/third\"]\nurl = \"https://example.com/third\"\n\
+             [repo.\"~/project\"]\nurl = \"https://example.com/project\"\n";
+
+        let global = global_config(&base, GLOBAL, true);
+
+        let current = project.join("repos/inner/src");
+        let (root, _, global_repos) = super::find_root(&current, Some(&home), Some(&global));
+        assert!(!global_repos);
+        assert_eq!(current.join(&root).canonicalize().unwrap(), project);
+
+        let opts = |all: bool, paths: &[&str]| RepoOptions {
+            all,
+            repos: paths.iter().map(|p| p.to_string()).collect(),
+            ..RepoOptions::default()
+        };
+
+        let switch = |opts: &RepoOptions, global: &crate::global::Global| {
+            selects_global_repos(&current, &root, Some(opts), global)
+        };
+
+        // A directory outside of the project inside of a global repo.
+        assert!(switch(&opts(false, &["../../../../src/other"]), &global));
+        assert!(switch(&opts(false, &["~/src/other/src"]), &global));
+        let absolute = other.to_str().unwrap();
+        assert!(switch(&opts(false, &[absolute]), &global));
+        // `--all` and `--set` switch to the global repos.
+        assert!(switch(&opts(true, &[]), &global));
+        let with_set = RepoOptions {
+            set: vec!["bad".parse().unwrap()],
+            ..RepoOptions::default()
+        };
+        assert!(switch(&with_set, &global));
+        let empty_set = RepoOptions {
+            set: vec![super::SetOperations::default()],
+            ..RepoOptions::default()
+        };
+        assert!(!switch(&empty_set, &global));
+
+        // Directories inside of the project, globs and directories outside of
+        // any global repo stay in the project.
+        assert!(!switch(&opts(false, &[]), &global));
+        assert!(!switch(&opts(false, &["."]), &global));
+        assert!(!switch(&opts(false, &["~/project/repos/inner"]), &global));
+        assert!(!switch(&opts(false, &["repos/*"]), &global));
+        assert!(!switch(&opts(false, &["~/unregistered"]), &global));
+
+        // Without global repos nothing changes.
+        let empty = global_config(&base, "license = \"MIT\"\n", true);
+        assert!(!switch(&opts(true, &[]), &empty));
+        assert!(!switch(&with_set, &empty));
+        assert!(!switch(&opts(false, &["~/src/other"]), &empty));
+
+        // Once switched, the root is the home directory and the same arguments
+        // select among the global repos.
+        let global = global_config(&base, GLOBAL, true);
+
+        let templating = Templating::new().unwrap();
+        let defaults = config::defaults();
+
+        let paths = Paths {
+            root: &home,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+
+        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        let (repos, from_group) = collect_repos(&loaded.config, &home, None).unwrap();
+        assert!(from_group);
+
+        let mut all = repos
+            .iter()
+            .map(|r| r.path().to_string())
+            .collect::<Vec<_>>();
+        all.sort();
+        assert_eq!(all, ["project", "src/other", "src/third"]);
+
+        assert_eq!(
+            select(
+                &["../../../../src/other", "~/src/third/", ".."],
+                &current,
+                &home,
+                &home,
+                &repos
+            ),
+            [
+                vec![String::from("src/other")],
+                vec![String::from("src/third")],
+                vec![String::from("project")],
+            ]
+        );
+    }
+
+    #[test]
+    fn clap_definition() {
+        use clap::CommandFactory;
+        super::Opts::command().debug_assert();
+    }
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn select_by_name_matches() {
+        let named = [
+            ("a", RelativePath::new("repos/a")),
+            ("b", RelativePath::new("repos/b")),
+            ("dup", RelativePath::new("one/dup")),
+            ("dup", RelativePath::new("two/dup")),
+            ("root", RelativePath::new("")),
+        ];
+
+        assert_eq!(
+            super::select_by_name(&names(&["b", "a", "root"]), &named).unwrap(),
+            ["repos/b", "repos/a", ""]
+                .map(relative_path::RelativePathBuf::from)
+                .to_vec()
+        );
+
+        let message = super::select_by_name(&names(&["nope"]), &named).unwrap_err();
+        assert_eq!(
+            message,
+            "The `-n`/`--repo-name` name `nope` does not match any repo. Known names are `a`, `b`, `dup`, `root`.\n\
+             \n\
+             A repo's name is its `alias` if configured, else its `name`, else the last component of its directory."
+        );
+
+        let message = super::select_by_name(&names(&["a", "dup"]), &named).unwrap_err();
+        assert_eq!(
+            message,
+            "The `-n`/`--repo-name` name matches more than one repo: `dup` matches `one/dup`, `two/dup`.\n\
+             Select one of them with `-p`/`--path`, or give it a distinct `alias` in its configuration.\n\
+             \n\
+             A repo's name is its `alias` if configured, else its `name`, else the last component of its directory."
+        );
+
+        // Every problem is reported at once.
+        let message = super::select_by_name(&names(&["x", "dup", "y", "a"]), &named).unwrap_err();
+        assert!(
+            message.contains("names `x`, `y` do not match any repo"),
+            "{message}"
+        );
+        assert!(
+            message.contains("`dup` matches `one/dup`, `two/dup`"),
+            "{message}"
+        );
+
+        // The known names are capped.
+        let many = (0..7)
+            .map(|i| (format!("r{i}"), RelativePath::new("x")))
+            .collect::<Vec<_>>();
+        let message = super::select_by_name(&names(&["nope"]), &many).unwrap_err();
+        assert!(
+            message.contains("`r0`, `r1`, `r2`, `r3`, `r4`, and 2 more."),
+            "{message}"
+        );
+
+        let message = super::select_by_name::<&str>(&names(&["nope"]), &[]).unwrap_err();
+        assert!(message.contains("No repos are configured."), "{message}");
+    }
+
+    #[test]
+    fn selection_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("project");
+        fs::create_dir_all(root.join("repos/plain")).unwrap();
+        fs::create_dir_all(root.join("repos/named")).unwrap();
+        fs::create_dir_all(root.join("repos/aliased")).unwrap();
+        fs::create_dir_all(root.join("repos/own")).unwrap();
+
+        fs::write(
+            root.join("Kick.toml"),
+            "[repo.\"repos/plain\"]\nurl = \"https://example.com/plain\"\n\
+             [repo.\"repos/named\"]\nurl = \"https://example.com/named\"\nname = \"crate-name\"\n\
+             [repo.\"repos/aliased\"]\nurl = \"https://example.com/aliased\"\nname = \"crate\"\nalias = \"short\"\n\
+             [repo.\"repos/own\"]\nurl = \"https://example.com/own\"\nname = \"outer\"\n",
+        )
+        .unwrap();
+
+        // A repo's own Kick.toml is more specific than the project's.
+        fs::write(root.join("repos/own/Kick.toml"), "alias = \"inner\"\n").unwrap();
+
+        let templating = Templating::new().unwrap();
+        let defaults = config::defaults();
+
+        let paths = Paths {
+            root: &root,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+
+        let loaded = config::load_all(paths, &templating, &defaults);
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+
+        let name = |path: &str| {
+            loaded
+                .config
+                .selection_name(&root, RelativePath::new(path))
+                .map(|n| n.into_owned())
+        };
+
+        assert_eq!(name("repos/plain").as_deref(), Some("plain"));
+        assert_eq!(name("repos/named").as_deref(), Some("crate-name"));
+        assert_eq!(name("repos/aliased").as_deref(), Some("short"));
+        assert_eq!(name("repos/own").as_deref(), Some("inner"));
+        // `alias` does not change the crate name.
+        let aliased = Repo::new(
+            [RepoSource::Git],
+            "repos/aliased".into(),
+            url::Url::parse("https://example.com/aliased").unwrap(),
+        );
+        assert_eq!(loaded.config.name(&aliased), Some("crate"));
+        // The root itself is named after its directory.
+        assert_eq!(name("").as_deref(), Some("project"));
+    }
+
+    #[test]
+    fn global_repos_by_name_from_inside_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let project = home.join("project");
+
+        fs::create_dir_all(project.join("repos/inner/src")).unwrap();
+        fs::create_dir_all(project.join("repos/shared")).unwrap();
+        fs::create_dir_all(home.join("src/other")).unwrap();
+        fs::create_dir_all(home.join("src/aiocp")).unwrap();
+        fs::create_dir_all(home.join("src/shared")).unwrap();
+        fs::write(
+            project.join("Kick.toml"),
+            "[repo.\"repos/inner\"]\nurl = \"https://example.com/inner\"\n\
+             [repo.\"repos/shared\"]\nurl = \"https://example.com/shared\"\n",
+        )
+        .unwrap();
+
+        const GLOBAL: &str = "[repo.\"~/src/other\"]\nurl = \"https://example.com/other\"\n\
+             [repo.\"~/src/aiocp\"]\nurl = \"https://example.com/aiocp\"\nname = \"iocp\"\n\
+             [repo.\"~/src/shared\"]\nurl = \"https://example.com/shared\"\n";
+
+        let global = global_config(&base, GLOBAL, true);
+
+        let current = project.join("repos/inner/src");
+        let (root, _, global_repos) = super::find_root(&current, Some(&home), Some(&global));
+        assert!(!global_repos);
+
+        let opts = |names: &[&str]| RepoOptions {
+            names: super::tests::names(names),
+            ..RepoOptions::default()
+        };
+
+        let switch =
+            |opts: &RepoOptions| selects_global_repos(&current, &root, Some(opts), &global);
+
+        // Names only found among the global repos switch to them.
+        assert!(switch(&opts(&["other"])));
+        assert!(switch(&opts(&["iocp"])));
+        // The directory name is not the name when `name` is set.
+        assert!(!switch(&opts(&["aiocp"])));
+        // Names in the project stay in the project, even if a global repo has
+        // the same name.
+        assert!(!switch(&opts(&["inner"])));
+        assert!(!switch(&opts(&["shared"])));
+        // Names matching nothing stay, and are reported as unknown later.
+        assert!(!switch(&opts(&["nope"])));
+        assert!(!switch(&opts(&[])));
+
+        // Without global repos nothing changes.
+        let empty = global_config(&base, "license = \"MIT\"\n", true);
+        assert!(!selects_global_repos(
+            &current,
+            &root,
+            Some(&opts(&["other"])),
+            &empty
+        ));
+    }
+
+    #[test]
+    fn project_root_repo_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let home = base.join("home");
+        // A standalone project without `[repo]` sections, so the root is the
+        // repo, named after its directory.
+        let project = home.join("standalone");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(home.join("src/standalone")).unwrap();
+        fs::write(project.join("Kick.toml"), "license = \"MIT\"\n").unwrap();
+
+        let global = global_config(
+            &base,
+            "[repo.\"~/src/standalone\"]\nurl = \"https://example.com/standalone\"\n",
+            true,
+        );
+
+        let opts = RepoOptions {
+            names: names(&["standalone"]),
+            ..RepoOptions::default()
+        };
+
+        assert!(!selects_global_repos(
+            &project,
+            &project,
+            Some(&opts),
+            &global
+        ));
+    }
+
+    #[test]
+    fn set_implies_all_in_nested_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        init(root);
+        let wt = root.join("wt");
+        git(
+            root,
+            &["worktree", "add", "-b", "branch", wt.to_str().unwrap()],
+        );
+
+        let url = url::Url::parse("https://example.com/project").unwrap();
+        let repos = vec![Repo::new([RepoSource::Git], ".".into(), url)];
+        let paths = Paths {
+            root,
+            current: Some(RelativePath::new("wt")),
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+
+        let plain = RepoOptions::default();
+        assert!(
+            nested_worktree(paths, Some(&plain), false, &repos, false)
+                .unwrap()
+                .is_some()
+        );
+
+        let with_set = RepoOptions {
+            set: vec!["bad".parse().unwrap()],
+            ..RepoOptions::default()
+        };
+        assert!(with_set.is_all());
+        assert_eq!(
+            nested_worktree(paths, Some(&with_set), false, &repos, false).unwrap(),
+            None
+        );
+    }
+}
