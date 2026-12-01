@@ -9,9 +9,9 @@ use anyhow::Result;
 use clap::Parser;
 
 use crate::cli::WithRepos;
+use crate::cli::variables::variables;
 use crate::config::Config;
-use crate::ctxt::Ctxt;
-use crate::model::{Repo, RepoRef};
+use crate::model::RepoRef;
 use crate::tui;
 
 #[derive(Default, Debug, Parser)]
@@ -37,18 +37,6 @@ pub(crate) fn entry(with_repos: &mut WithRepos<'_>, _: &Opts) -> Result<()> {
         tui::write_output(out.as_bytes(), &[]);
         Ok(())
     })
-}
-
-/// The variables templates are rendered with, which for a repo without a
-/// Cargo package are only those configured.
-fn variables(cx: &Ctxt<'_>, repo: &Repo) -> Result<toml::Table> {
-    let Some(crates) = repo.try_workspace(cx)? else {
-        return Ok(cx.config.variables(repo));
-    };
-
-    let package = crates.primary_package()?.ensure_package()?;
-    let params = cx.repo_params(package, repo)?;
-    Ok(toml::Table::try_from(&params)?)
 }
 
 fn document(

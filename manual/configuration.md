@@ -149,6 +149,8 @@ repo = "example/hello"
 description = "Says hello."
 ```
 
+To print only the effective variables for each repo, use `kick variables`.
+
 For a quick trace on any command, add `-V`. It prints each configuration file
 as it is loaded, and whether each `[repo."<path>"]` section applied:
 

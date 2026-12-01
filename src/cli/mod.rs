@@ -29,4 +29,5 @@ pub(crate) mod set;
 pub(crate) mod sync;
 pub(crate) mod update;
 pub(crate) mod upgrade;
+pub(crate) mod variables;
 pub(crate) mod version;

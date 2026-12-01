@@ -2494,6 +2494,16 @@ mod tests {
         let mut edits = edits::Edits::default();
         assert!(check_env_deny_warnings(doc.as_ref().as_mapping().unwrap(), &mut edits).is_some());
         assert!(edits.is_empty());
+
+        // 5. Missing `jobs:` falls back to appending `env:` at the end.
+        let doc = nondestructive::yaml::from_slice("name: CI\non:\n  push: {}\n").unwrap();
+        let mut edits = edits::Edits::default();
+        assert!(check_env_deny_warnings(doc.as_ref().as_mapping().unwrap(), &mut edits).is_none());
+        let updated = edited_workflow(Path::new("ci.yml"), &doc, &edits).unwrap();
+        assert_eq!(
+            updated.to_string(),
+            "name: CI\non:\n  push: {}\nenv:\n  RUSTFLAGS: -D warnings\n  RUSTDOCFLAGS: -D warnings\n"
+        );
     }
 
     #[test]

@@ -302,6 +302,12 @@ enum Command {
     ///
     /// The changes are staged and only written with `--save`.
     Upgrade(SharedAction<cli::upgrade::Opts>),
+    /// Print the effective variables of each repo.
+    ///
+    /// Prints every templating variable which applies to the repo, including
+    /// merged `[variables]` layers and derived package, rust version and
+    /// pseudo-random variables.
+    Variables(SharedAction<cli::variables::Opts>),
     /// Modify package versions.
     Version(SharedAction<cli::version::Opts>),
     /// Build a .zip package.
@@ -343,6 +349,7 @@ impl Command {
             Command::Sync(c) => &c.shared,
             Command::Update(shared) => shared,
             Command::Upgrade(c) => &c.shared,
+            Command::Variables(c) => &c.shared,
             Command::Version(c) => &c.shared,
             Command::Zip(c) => &c.shared,
         }
@@ -378,6 +385,7 @@ impl Command {
             Command::Sync(c) => Some(&c.repo),
             Command::Update(..) => None,
             Command::Upgrade(c) => Some(&c.repo),
+            Command::Variables(c) => Some(&c.repo),
             Command::Version(c) => Some(&c.repo),
             Command::Zip(c) => Some(&c.repo),
         }
@@ -1294,6 +1302,10 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
         Command::Cat(opts) => {
             read_only = true;
             cli::cat::entry(&mut with_repos, &opts.action)?;
+        }
+        Command::Variables(opts) => {
+            read_only = true;
+            cli::variables::entry(&mut with_repos, &opts.action)?;
         }
         Command::Check(opts) => {
             check_problems = Some(cli::check::entry(&mut with_repos, &opts.action).await?);
