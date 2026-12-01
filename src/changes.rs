@@ -424,6 +424,32 @@ where
     Ok(())
 }
 
+fn write_feature_note<W>(o: &mut W, feature_id: &str) -> Result<()>
+where
+    W: ?Sized + WriteColor,
+{
+    let mut note_label = ColorSpec::new();
+    note_label.set_fg(Some(Color::Cyan)).set_bold(true);
+
+    let mut dim = ColorSpec::new();
+    dim.set_dimmed(true);
+
+    o.set_color(&note_label)?;
+    write!(o, "note")?;
+    o.reset()?;
+    write!(o, ": feature ")?;
+    o.set_color(&note_label)?;
+    write!(o, "`{feature_id}`")?;
+    o.reset()?;
+    o.set_color(&dim)?;
+    writeln!(
+        o,
+        " — run `kick features show {feature_id}` to configure or disable"
+    )?;
+    o.reset()?;
+    Ok(())
+}
+
 fn report_warning_slice<W>(o: &mut W, cx: &Ctxt<'_>, warnings: &[&Warning]) -> Result<()>
 where
     W: ?Sized + WriteColor,
@@ -443,12 +469,6 @@ where
         }
     }
 
-    let mut note_label = ColorSpec::new();
-    note_label.set_fg(Some(Color::Cyan)).set_bold(true);
-
-    let mut dim = ColorSpec::new();
-    dim.set_dimmed(true);
-
     for (idx, (feature_id, group)) in groups.into_iter().enumerate() {
         if idx > 0 {
             writeln!(o)?;
@@ -458,19 +478,7 @@ where
             report_warning(o, cx, warning)?;
         }
 
-        o.set_color(&note_label)?;
-        write!(o, "note")?;
-        o.reset()?;
-        write!(o, ": feature ")?;
-        o.set_color(&note_label)?;
-        write!(o, "`{feature_id}`")?;
-        o.reset()?;
-        o.set_color(&dim)?;
-        writeln!(
-            o,
-            " — run `kick features show {feature_id}` to configure or disable"
-        )?;
-        o.reset()?;
+        write_feature_note(o, feature_id)?;
     }
 
     Ok(())
@@ -915,8 +923,25 @@ where
 
         report_warning_slice(o, cx, &repo_warnings)?;
 
-        for change in repo_changes {
+        let mut noted_features: Vec<&str> = Vec::new();
+        for warning in &repo_warnings {
+            let id = warning.feature();
+            if !noted_features.contains(&id) {
+                noted_features.push(id);
+            }
+        }
+
+        let mut change_features: Vec<&str> = Vec::new();
+        for change in &repo_changes {
             apply(o, cx, change, save)?;
+            change.collect_features(&mut change_features);
+        }
+
+        for feature_id in change_features {
+            if !noted_features.contains(&feature_id) {
+                noted_features.push(feature_id);
+                write_feature_note(o, feature_id)?;
+            }
         }
 
         for write in repo_writes {
@@ -1212,22 +1237,26 @@ where
             ..
         } => {
             let path = cx.to_path(path);
+            let mut feature_color = ColorSpec::new();
+            feature_color.set_fg(Some(Color::Cyan));
 
             for change in edits.changes() {
-                let (edits::Change::Insert { reason, .. }
-                | edits::Change::InsertBefore { reason, .. }
-                | edits::Change::Set { reason, .. }
-                | edits::Change::RemoveKey { reason, .. }
-                | edits::Change::Push { reason, .. }
-                | edits::Change::RemoveItem { reason, .. }) = change;
-
-                writeln!(o, "{}: {reason}", path.tilde())?;
+                let feature = change.feature().unwrap_or(crate::features::CI);
+                write!(o, "{}: ", path.tilde())?;
+                o.set_color(&feature_color)?;
+                write!(o, "[{feature}]")?;
+                o.reset()?;
+                writeln!(o, " {}", change.reason())?;
             }
 
             for change in errors {
                 match change {
                     WorkflowError::Error { name, reason } => {
-                        writeln!(o, "{}: {name}: {reason}", path.tilde())?;
+                        write!(o, "{}: ", path.tilde())?;
+                        o.set_color(&feature_color)?;
+                        write!(o, "[{}]", crate::features::CI)?;
+                        o.reset()?;
+                        writeln!(o, " {name}: {reason}")?;
                     }
                 }
             }
@@ -1933,6 +1962,29 @@ impl Change {
             Change::SavePackage { manifest } => overlay::key(&cx.to_path(manifest.path())),
             Change::Replace { replaced } => overlay::key(replaced.path()),
             Change::Publish { manifest_dir, .. } => overlay::key(&cx.to_path(manifest_dir)),
+        }
+    }
+
+    /// Collect kick feature IDs responsible for this change (deduplicated).
+    fn collect_features<'a>(&'a self, out: &mut Vec<&'a str>) {
+        let mut push = |id: &'a str| {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        };
+
+        match self {
+            Change::MissingWorkflow { .. } => push(crate::features::CI),
+            Change::BadWorkflow { edits, errors, .. } => {
+                for edit in edits.changes() {
+                    push(edit.feature().unwrap_or(crate::features::CI));
+                }
+                if !errors.is_empty() {
+                    push(crate::features::CI);
+                }
+            }
+            Change::UpdateLib { .. } | Change::UpdateReadme { .. } => push(crate::features::README),
+            _ => {}
         }
     }
 }

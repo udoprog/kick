@@ -969,3 +969,69 @@ fn apply_changes_emits_per_repo_not_grouped_by_kind() {
         "expected repo-b issue before diff:\n{output}"
     );
 }
+
+#[test]
+fn bad_workflow_edits_report_feature_and_note() {
+    let project = Project::new();
+    let ((), cx) = project.with_cx(|r| {
+        let doc = nondestructive::yaml::from_slice(
+            "name: CI\non:\n  push: {}\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo check --lib\n",
+        )
+        .unwrap();
+        let steps_id = doc
+            .as_ref()
+            .as_mapping()
+            .unwrap()
+            .get("jobs")
+            .unwrap()
+            .as_mapping()
+            .unwrap()
+            .get("test")
+            .unwrap()
+            .as_mapping()
+            .unwrap()
+            .get("steps")
+            .unwrap()
+            .as_sequence()
+            .unwrap()
+            .id();
+
+        let mut edits = crate::edits::Edits::default();
+        edits.for_feature(crate::features::CI_FEATURE_COMBOS).push(
+            steps_id,
+            "add `cargo check --lib --no-default-features`",
+            crate::edits::Value::Mapping(vec![(
+                "run".into(),
+                crate::edits::Value::String("cargo check --lib --no-default-features".into()),
+            )]),
+        );
+        edits.for_feature(crate::features::CI_FEATURE_COMBOS).push(
+            steps_id,
+            "add `cargo check --lib --all-features`",
+            crate::edits::Value::Mapping(vec![(
+                "run".into(),
+                crate::edits::Value::String("cargo check --lib --all-features".into()),
+            )]),
+        );
+
+        r.cx.change(crate::changes::Change::BadWorkflow {
+            path: relative_path::RelativePathBuf::from("proj/.github/workflows/ci.yml"),
+            doc,
+            edits,
+            errors: Vec::new(),
+        })?;
+        Ok(())
+    });
+
+    let (output, failed) = apply(&cx, false, false);
+    assert_eq!(failed, 0);
+    assert!(
+        output.contains("[ci-feature-combos] add `cargo check --lib --no-default-features`"),
+        "{output}"
+    );
+    assert_eq!(
+        output.matches("note: feature `ci-feature-combos`").count(),
+        1,
+        "{output}"
+    );
+}

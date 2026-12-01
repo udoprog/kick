@@ -372,7 +372,7 @@ fn check_action(
     };
 
     if let Some((reason, uses)) = ci.actions.outdated(&name) {
-        ci.edits.set(at, reason, uses);
+        ci.edits.for_feature(features::CI).set(at, reason, uses);
     }
 
     if ci.actions.is_denied(base) {
@@ -419,7 +419,7 @@ fn check_uses_rust_version(
     match policy {
         RustVersionPolicy::Named(name) => {
             if version != name {
-                ci.edits.set(
+                ci.edits.for_feature(features::CI).set(
                     at,
                     "Expected stable rust toolchain",
                     format_args!("{author}/rust-toolchain@{name}"),
@@ -436,7 +436,7 @@ fn check_uses_rust_version(
             };
 
             if rust_version > version {
-                ci.edits.set(
+                ci.edits.for_feature(features::CI).set(
                     at,
                     format_args!(
                         "Outdated rust version in rust-toolchain action: got `{version}` but expected `{rust_version}`"
@@ -469,7 +469,7 @@ fn check_if_rust_version(ci: &mut Ci<'_>, at: Id, value: &str) -> Result<()> {
     };
 
     if rust_version > version {
-        ci.edits.set(
+        ci.edits.for_feature(features::CI).set(
             at,
             format_args!(
                 "Outdated matrix.rust condition: got `{version}` but expected `{rust_version}`"
@@ -499,7 +499,7 @@ fn check_strategy_rust_version(ci: &mut Ci, job: &Job) {
         };
 
         if rust_version > version {
-            ci.edits.set(
+            ci.edits.for_feature(features::CI).set(
                 id,
                 format_args!(
                     "build.{id}.strategy.matrix.rust: Found rust version `{version}` but expected `{rust_version}`",
@@ -572,7 +572,9 @@ fn validate_on(
     }
 
     if !edits.is_empty() {
-        ci.edits.edit_mapping(&mut keys, m, edits);
+        ci.edits
+            .for_feature(features::CI)
+            .edit_mapping(&mut keys, m, edits);
     }
 }
 
@@ -746,13 +748,14 @@ fn try_fix_missing_features(
     rewritten_runs: &mut HashMap<yaml::Id, String>,
 ) -> bool {
     let missing_set: HashSet<&str> = cargo.missing_features.iter().map(String::as_str).collect();
+    let mut edits = ci.edits.for_feature(features::CI_FEATURE_EXISTS_FIX);
 
     if cargo.single_literal_run {
         if let Some(run_id) = cargo.run_id
             && let Some(rewritten) = remove_missing_features_from_cmd(&cargo.raw, &missing_set)
         {
             if edited_ids.insert(run_id) {
-                ci.edits.set(
+                edits.set(
                     run_id,
                     format_args!("remove unknown feature(s) from `{}`", cargo.raw),
                     rewritten.as_str(),
@@ -775,7 +778,7 @@ fn try_fix_missing_features(
 
         if missing_set.contains(val) {
             if edited_ids.insert(item_id) {
-                ci.edits.remove_item(
+                edits.remove_item(
                     seq_id,
                     item_id,
                     format_args!("remove unknown feature `{val}` from matrix.{key}"),
@@ -793,7 +796,7 @@ fn try_fix_missing_features(
 
             if edited_ids.insert(item_id) {
                 if duplicate {
-                    ci.edits.remove_item(
+                    edits.remove_item(
                         seq_id,
                         item_id,
                         format_args!(
@@ -801,7 +804,7 @@ fn try_fix_missing_features(
                         ),
                     );
                 } else {
-                    ci.edits.set(
+                    edits.set(
                         item_id,
                         format_args!("remove unknown feature(s) from matrix.{key} entry `{val}`"),
                         rewritten,
@@ -992,7 +995,7 @@ fn verify_feature_combos(
             let ws = if uses_workspace { "--workspace " } else { "" };
             let cmd = format!("cargo {verb} {ws}--lib --no-default-features");
             let reason = format!("add `{cmd}`");
-            ci.edits.push(
+            ci.edits.for_feature(features::CI_FEATURE_COMBOS).push(
                 steps_id,
                 reason,
                 edits::Value::Mapping(vec![("run".into(), edits::Value::String(cmd))]),
@@ -1010,7 +1013,7 @@ fn verify_feature_combos(
             let ws = if uses_workspace { "--workspace " } else { "" };
             let cmd = format!("cargo {verb} {ws}--lib --all-features");
             let reason = format!("add `{cmd}`");
-            ci.edits.push(
+            ci.edits.for_feature(features::CI_FEATURE_COMBOS).push(
                 steps_id,
                 reason,
                 edits::Value::Mapping(vec![("run".into(), edits::Value::String(cmd))]),
@@ -1025,8 +1028,9 @@ fn verify_feature_combos(
 
     if !report.uncovered.is_empty() {
         if let Some(seq_id) = layout.feature_matrix_seq {
+            let mut edits = ci.edits.for_feature(features::CI_FEATURE_COMBOS);
             for feat in &report.uncovered {
-                ci.edits.push(
+                edits.push(
                     seq_id,
                     format_args!("add uncovered feature `{feat}` to matrix"),
                     feat.as_str(),
@@ -1036,10 +1040,11 @@ fn verify_feature_combos(
             && let Some((steps_id, uses_workspace, verb)) = lib_job_steps
         {
             let ws = if uses_workspace { "--workspace " } else { "" };
+            let mut edits = ci.edits.for_feature(features::CI_FEATURE_COMBOS);
             for feat in &report.uncovered {
                 let cmd = format!("cargo {verb} {ws}--lib --no-default-features --features {feat}");
                 let reason = format!("add `{cmd}`");
-                ci.edits.push(
+                edits.push(
                     steps_id,
                     reason,
                     edits::Value::Mapping(vec![("run".into(), edits::Value::String(cmd))]),
@@ -1096,7 +1101,7 @@ fn verify_feature_combos(
                     ]),
                 ),
             ]);
-            ci.edits.insert(
+            ci.edits.for_feature(features::CI_FEATURE_MATRIX).insert(
                 jobs_id,
                 format_args!(
                     "add `feature` matrix job covering {}",
@@ -1117,6 +1122,9 @@ fn verify_feature_combos(
     let mut fixed_combos = HashSet::new();
 
     if !features.is_empty() && opts.non_lib_feature_combos && opts.non_lib_feature_combos_fix {
+        let mut edits = ci
+            .edits
+            .for_feature(features::CI_NON_LIB_FEATURE_COMBOS_FIX);
         for cargo in cargos {
             if !cargo.is_non_lib_target()
                 || !cargo.has_feature_combo_flags()
@@ -1134,7 +1142,7 @@ fn verify_feature_combos(
                                 .map(String::as_str)
                                 .unwrap_or(&cargo.raw);
                             let rewritten = insert_cargo_flag(current, "--lib");
-                            ci.edits.set(
+                            edits.set(
                                 run_id,
                                 format_args!("add `--lib` to `{}`", cargo.raw),
                                 rewritten.as_str(),
@@ -1154,7 +1162,7 @@ fn verify_feature_combos(
                     if job_has_all_features_test {
                         if let (Some(steps_id), Some(step_id)) = (cargo.steps_id, cargo.step_id) {
                             if edited_ids.insert(step_id) {
-                                ci.edits.remove_item(
+                                edits.remove_item(
                                     steps_id,
                                     step_id,
                                     format_args!(
@@ -1172,7 +1180,7 @@ fn verify_feature_combos(
                                 .map(String::as_str)
                                 .unwrap_or(&cargo.raw);
                             let rewritten = replace_feature_flags_with_all(current);
-                            ci.edits.set(
+                            edits.set(
                                 run_id,
                                 format_args!("use `--all-features` in `{}`", cargo.raw),
                                 rewritten.as_str(),
@@ -1190,7 +1198,7 @@ fn verify_feature_combos(
                                 .map(String::as_str)
                                 .unwrap_or(&cargo.raw);
                             let rewritten = replace_feature_flags_with_all(current);
-                            ci.edits.set(
+                            edits.set(
                                 run_id,
                                 format_args!("use `--all-features` in `{}`", cargo.raw),
                                 rewritten.as_str(),
@@ -1220,6 +1228,7 @@ fn verify_feature_combos(
     let mut fixed_missing_all = HashSet::new();
 
     if !features.is_empty() && opts.non_lib_all_features {
+        let mut edits = ci.edits.for_feature(features::CI_NON_LIB_ALL_FEATURES);
         for cargo in cargos {
             if !cargo.is_non_lib_target()
                 || cargo.has_feature_combo_flags()
@@ -1237,7 +1246,7 @@ fn verify_feature_combos(
                         .map(String::as_str)
                         .unwrap_or(&cargo.raw);
                     let rewritten = insert_cargo_flag(current, "--all-features");
-                    ci.edits.set(
+                    edits.set(
                         run_id,
                         format_args!("add `--all-features` to `{}`", cargo.raw),
                         rewritten.as_str(),
@@ -1312,11 +1321,13 @@ fn verify_deny_warnings(
 
             if let Some(rewritten) = remove_manual_deny_warnings(current) {
                 fixed_run_ids.insert(run_id);
-                ci.edits.set(
-                    run_id,
-                    format_args!("remove manual `-D warnings` from `{}`", cargo.raw),
-                    rewritten.as_str(),
-                );
+                ci.edits
+                    .for_feature(features::CI_NO_MANUAL_DENY_WARNINGS)
+                    .set(
+                        run_id,
+                        format_args!("remove manual `-D warnings` from `{}`", cargo.raw),
+                        rewritten.as_str(),
+                    );
                 rewritten_runs.insert(run_id, rewritten);
                 continue;
             }
@@ -1338,6 +1349,8 @@ fn verify_deny_warnings(
 fn check_env_deny_warnings(table: yaml::Mapping<'_>, edits: &mut edits::Edits) -> Option<yaml::Id> {
     const DENY: &str = "-D warnings";
     const KEYS: [&str; 2] = ["RUSTFLAGS", "RUSTDOCFLAGS"];
+
+    let mut edits = edits.for_feature(features::CI_DENY_WARNINGS);
 
     let default_env = || {
         edits::Value::Mapping(vec![

@@ -129,6 +129,8 @@ impl ActionsCheck for ActionsRsToolchainActionsCheck {
             "stable"
         };
 
+        let mut edits = edits.for_feature(crate::features::CI);
+
         let toolchain = if !toolchain.starts_with("${{") {
             edits.remove_key(mapping.id, "With is incorrect", String::from("with"));
             toolchain
