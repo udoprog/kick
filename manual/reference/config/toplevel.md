@@ -426,6 +426,10 @@ This validates the GitHub workflows in `.github/workflows`, such as:
   `rust-toolchain` action test with your `rust-version` (if defined in
   `Cargo.toml`), and that a `clippy` job uses `stable`.
 * Checking the `name` of a workflow configured in [`[workflows]`](./workflows.md).
+* Ensuring CI workflows running Rust builds set top-level `env.RUSTFLAGS` and
+  `env.RUSTDOCFLAGS` with `-D warnings` (`ci-deny-warnings`), and removing
+  redundant manual `-D warnings` flags from cargo invocations
+  (`ci-no-manual-deny-warnings`).
 
 To disable, specify:
 

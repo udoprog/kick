@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::mem::take;
 
@@ -47,6 +47,9 @@ enum CargoKind {
     Check,
     Test,
     Clippy,
+    Doc,
+    Rustc,
+    Rustdoc,
     None,
 }
 
@@ -55,6 +58,7 @@ struct Cargo {
     lib: bool,
     workspace: bool,
     release: bool,
+    manual_deny_warnings: bool,
     raw: String,
     features: CargoFeatures,
     missing_features: Vec<String>,
@@ -63,6 +67,7 @@ struct Cargo {
     steps_id: Option<yaml::Id>,
     step_id: Option<yaml::Id>,
     run_id: Option<yaml::Id>,
+    single_command_run: bool,
     single_literal_run: bool,
 }
 
@@ -79,12 +84,32 @@ impl Cargo {
         match self.kind {
             CargoKind::Test => true,
             CargoKind::Build | CargoKind::Check | CargoKind::Clippy => !self.lib,
-            CargoKind::None => false,
+            CargoKind::Doc | CargoKind::Rustc | CargoKind::Rustdoc | CargoKind::None => false,
         }
     }
 
     fn is_test(&self) -> bool {
         self.kind == CargoKind::Test
+    }
+
+    fn is_ci_rust_build(&self) -> bool {
+        match self.kind {
+            CargoKind::Build => !self.release,
+            CargoKind::Check
+            | CargoKind::Test
+            | CargoKind::Clippy
+            | CargoKind::Doc
+            | CargoKind::Rustc
+            | CargoKind::Rustdoc => true,
+            CargoKind::None => false,
+        }
+    }
+
+    fn accepts_compiler_flags_after_sep(&self) -> bool {
+        matches!(
+            self.kind,
+            CargoKind::Clippy | CargoKind::Rustc | CargoKind::Rustdoc
+        )
     }
 
     fn has_feature_flags(&self) -> bool {
@@ -234,6 +259,7 @@ fn validate_jobs(
     // at most once even if it appears in multiple jobs or matrix entries.
     let mut missing_features = HashSet::new();
     let mut edited_ids = HashSet::new();
+    let mut rewritten_runs = HashMap::new();
     let features = if ci.crates.is_single_crate() {
         Some(ci.package.features())
     } else {
@@ -267,20 +293,19 @@ fn validate_jobs(
                 .find(|uses| uses.starts_with("actions/checkout@"));
         }
 
-        if let Some(features) = &features {
-            collect_job_cargos(
-                cx,
-                ci,
-                w,
-                &job,
-                features,
-                &feature_opts,
-                &mut missing_features,
-                &mut edited_ids,
-                &mut layout,
-                &mut cargos,
-            );
-        }
+        collect_job_cargos(
+            cx,
+            ci,
+            w,
+            &job,
+            features.as_ref(),
+            &feature_opts,
+            &mut missing_features,
+            &mut edited_ids,
+            &mut rewritten_runs,
+            &mut layout,
+            &mut cargos,
+        );
     }
 
     if let Some(features) = &features {
@@ -293,8 +318,19 @@ fn validate_jobs(
             &feature_opts,
             &layout,
             &mut edited_ids,
+            &mut rewritten_runs,
         );
     }
+
+    verify_deny_warnings(
+        cx,
+        ci,
+        w,
+        table,
+        &cargos,
+        &feature_opts,
+        &mut rewritten_runs,
+    );
 
     Ok(())
 }
@@ -550,6 +586,8 @@ struct FeatureCheckOptions {
     non_lib_feature_combos: bool,
     non_lib_feature_combos_fix: bool,
     non_lib_all_features: bool,
+    deny_warnings: bool,
+    no_manual_deny_warnings: bool,
 }
 
 impl Default for FeatureCheckOptions {
@@ -563,6 +601,8 @@ impl Default for FeatureCheckOptions {
             non_lib_feature_combos: true,
             non_lib_feature_combos_fix: false,
             non_lib_all_features: true,
+            deny_warnings: true,
+            no_manual_deny_warnings: true,
         }
     }
 }
@@ -588,6 +628,10 @@ impl FeatureCheckOptions {
             non_lib_all_features: cx
                 .config
                 .is_enabled(repo, features::CI_NON_LIB_ALL_FEATURES),
+            deny_warnings: cx.config.is_enabled(repo, features::CI_DENY_WARNINGS),
+            no_manual_deny_warnings: cx
+                .config
+                .is_enabled(repo, features::CI_NO_MANUAL_DENY_WARNINGS),
         }
     }
 }
@@ -607,28 +651,34 @@ fn collect_job_cargos(
     ci: &mut Ci<'_>,
     w: &WorkflowManifest<'_, '_>,
     job: &Job,
-    features: &HashSet<String>,
+    features: Option<&HashSet<String>>,
     opts: &FeatureCheckOptions,
     reported: &mut HashSet<String>,
     edited_ids: &mut HashSet<yaml::Id>,
+    rewritten_runs: &mut HashMap<yaml::Id, String>,
     layout: &mut WorkflowLayout,
     cargos: &mut Vec<Cargo>,
 ) {
+    let empty_features = HashSet::new();
+    let feature_set = features.unwrap_or(&empty_features);
+
     for (matrix, steps) in &job.matrices {
         for (step, mapping) in steps.steps.iter().zip(&steps.step_mappings) {
             if let Some(run) = &step.run {
                 let commands = split_commands(run);
-                let single_literal_run = commands.len() == 1 && !run.contains("${{");
+                let single_command_run = commands.len() == 1 && !run.contains('\n');
+                let single_literal_run = single_command_run && !run.contains("${{");
 
                 for command in commands {
                     let args = evaluate_args(Eval::new(&step.tree), &command);
-                    let identity = identify_command(&command, &args, features);
+                    let identity = identify_command(&command, &args, feature_set);
 
                     if let RunIdentity::Cargo(mut cargo) = identity {
                         cargo.job_id.clone_from(&job.id);
                         cargo.steps_id = job.steps_id;
                         cargo.step_id = Some(mapping.id);
                         cargo.run_id = mapping.run;
+                        cargo.single_command_run = single_command_run;
                         cargo.single_literal_run = single_literal_run;
 
                         if cargo.is_lib_build() {
@@ -651,9 +701,19 @@ fn collect_job_cargos(
                             }
                         }
 
-                        if opts.feature_exists && !cargo.missing_features.is_empty() {
+                        if features.is_some()
+                            && opts.feature_exists
+                            && !cargo.missing_features.is_empty()
+                        {
                             let fixed = opts.feature_exists_fix
-                                && try_fix_missing_features(ci, job, matrix, &cargo, edited_ids);
+                                && try_fix_missing_features(
+                                    ci,
+                                    job,
+                                    matrix,
+                                    &cargo,
+                                    edited_ids,
+                                    rewritten_runs,
+                                );
 
                             if !fixed {
                                 for feature in &cargo.missing_features {
@@ -683,6 +743,7 @@ fn try_fix_missing_features(
     matrix: &crate::workflows::Matrix,
     cargo: &Cargo,
     edited_ids: &mut HashSet<yaml::Id>,
+    rewritten_runs: &mut HashMap<yaml::Id, String>,
 ) -> bool {
     let missing_set: HashSet<&str> = cargo.missing_features.iter().map(String::as_str).collect();
 
@@ -694,8 +755,9 @@ fn try_fix_missing_features(
                 ci.edits.set(
                     run_id,
                     format_args!("remove unknown feature(s) from `{}`", cargo.raw),
-                    rewritten,
+                    rewritten.as_str(),
                 );
+                rewritten_runs.insert(run_id, rewritten);
             }
             return true;
         }
@@ -892,6 +954,7 @@ fn verify_feature_combos(
     opts: &FeatureCheckOptions,
     layout: &WorkflowLayout,
     edited_ids: &mut HashSet<yaml::Id>,
+    rewritten_runs: &mut HashMap<yaml::Id, String>,
 ) {
     let report = check_feature_combos(features, cargos, opts);
 
@@ -1066,12 +1129,17 @@ fn verify_feature_combos(
                 CargoKind::Build | CargoKind::Check => {
                     if let Some(run_id) = cargo.run_id {
                         if edited_ids.insert(run_id) {
-                            let rewritten = insert_cargo_flag(&cargo.raw, "--lib");
+                            let current = rewritten_runs
+                                .get(&run_id)
+                                .map(String::as_str)
+                                .unwrap_or(&cargo.raw);
+                            let rewritten = insert_cargo_flag(current, "--lib");
                             ci.edits.set(
                                 run_id,
                                 format_args!("add `--lib` to `{}`", cargo.raw),
-                                rewritten,
+                                rewritten.as_str(),
                             );
+                            rewritten_runs.insert(run_id, rewritten);
                         }
                         fixed_combos.insert(cargo.raw.clone());
                     }
@@ -1099,12 +1167,17 @@ fn verify_feature_combos(
                         }
                     } else if let Some(run_id) = cargo.run_id {
                         if edited_ids.insert(run_id) {
-                            let rewritten = replace_feature_flags_with_all(&cargo.raw);
+                            let current = rewritten_runs
+                                .get(&run_id)
+                                .map(String::as_str)
+                                .unwrap_or(&cargo.raw);
+                            let rewritten = replace_feature_flags_with_all(current);
                             ci.edits.set(
                                 run_id,
                                 format_args!("use `--all-features` in `{}`", cargo.raw),
-                                rewritten,
+                                rewritten.as_str(),
                             );
+                            rewritten_runs.insert(run_id, rewritten);
                         }
                         fixed_combos.insert(cargo.raw.clone());
                     }
@@ -1112,17 +1185,22 @@ fn verify_feature_combos(
                 CargoKind::Clippy => {
                     if let Some(run_id) = cargo.run_id {
                         if edited_ids.insert(run_id) {
-                            let rewritten = replace_feature_flags_with_all(&cargo.raw);
+                            let current = rewritten_runs
+                                .get(&run_id)
+                                .map(String::as_str)
+                                .unwrap_or(&cargo.raw);
+                            let rewritten = replace_feature_flags_with_all(current);
                             ci.edits.set(
                                 run_id,
                                 format_args!("use `--all-features` in `{}`", cargo.raw),
-                                rewritten,
+                                rewritten.as_str(),
                             );
+                            rewritten_runs.insert(run_id, rewritten);
                         }
                         fixed_combos.insert(cargo.raw.clone());
                     }
                 }
-                CargoKind::None => {}
+                CargoKind::Doc | CargoKind::Rustc | CargoKind::Rustdoc | CargoKind::None => {}
             }
         }
     }
@@ -1154,12 +1232,17 @@ fn verify_feature_combos(
 
             if let Some(run_id) = cargo.run_id {
                 if edited_ids.insert(run_id) {
-                    let rewritten = insert_cargo_flag(&cargo.raw, "--all-features");
+                    let current = rewritten_runs
+                        .get(&run_id)
+                        .map(String::as_str)
+                        .unwrap_or(&cargo.raw);
+                    let rewritten = insert_cargo_flag(current, "--all-features");
                     ci.edits.set(
                         run_id,
                         format_args!("add `--all-features` to `{}`", cargo.raw),
-                        rewritten,
+                        rewritten.as_str(),
                     );
+                    rewritten_runs.insert(run_id, rewritten);
                 }
                 fixed_missing_all.insert(cargo.raw.clone());
             }
@@ -1177,6 +1260,265 @@ fn verify_feature_combos(
             is_test,
         });
     }
+}
+
+/// Check top-level `env.RUSTFLAGS` / `env.RUSTDOCFLAGS` deny-warnings and
+/// remove redundant manual `-D warnings` flags from cargo invocations.
+fn verify_deny_warnings(
+    cx: &Ctxt<'_>,
+    ci: &mut Ci<'_>,
+    w: &WorkflowManifest<'_, '_>,
+    table: yaml::Mapping<'_>,
+    cargos: &[Cargo],
+    opts: &FeatureCheckOptions,
+    rewritten_runs: &mut HashMap<yaml::Id, String>,
+) {
+    if opts.deny_warnings
+        && cargos.iter().any(Cargo::is_ci_rust_build)
+        && let Some(actual) = check_env_deny_warnings(table, &mut ci.edits)
+    {
+        cx.warning(Warning::ActionMissingKey {
+            path: w.path.clone(),
+            key: Box::from("env"),
+            expected: ActionExpected::Mapping,
+            doc: w.doc.clone(),
+            actual: Some(actual),
+        });
+    }
+
+    if !opts.no_manual_deny_warnings {
+        return;
+    }
+
+    let mut fixed_run_ids = HashSet::new();
+    let mut warned_commands = HashSet::new();
+
+    for cargo in cargos {
+        if !cargo.accepts_compiler_flags_after_sep() || !cargo.manual_deny_warnings {
+            continue;
+        }
+
+        if cargo.single_command_run
+            && let Some(run_id) = cargo.run_id
+        {
+            if fixed_run_ids.contains(&run_id) {
+                continue;
+            }
+
+            let current = rewritten_runs
+                .get(&run_id)
+                .map(String::as_str)
+                .unwrap_or(&cargo.raw);
+
+            if let Some(rewritten) = remove_manual_deny_warnings(current) {
+                fixed_run_ids.insert(run_id);
+                ci.edits.set(
+                    run_id,
+                    format_args!("remove manual `-D warnings` from `{}`", cargo.raw),
+                    rewritten.as_str(),
+                );
+                rewritten_runs.insert(run_id, rewritten);
+                continue;
+            }
+        }
+
+        if warned_commands.insert(cargo.raw.clone()) {
+            cx.warning(Warning::ManualDenyWarnings {
+                path: w.path.clone(),
+                command: cargo.raw.clone(),
+            });
+        }
+    }
+}
+
+/// Check that top-level `env:` defines `RUSTFLAGS` and `RUSTDOCFLAGS` with
+/// `-D warnings`, staging edits to add or update them.
+///
+/// Returns `Some(env_id)` if `env:` exists as a non-mapping, non-null value.
+fn check_env_deny_warnings(table: yaml::Mapping<'_>, edits: &mut edits::Edits) -> Option<yaml::Id> {
+    const DENY: &str = "-D warnings";
+    const KEYS: [&str; 2] = ["RUSTFLAGS", "RUSTDOCFLAGS"];
+
+    let default_env = || {
+        edits::Value::Mapping(vec![
+            (
+                String::from("RUSTFLAGS"),
+                edits::Value::String(String::from(DENY)),
+            ),
+            (
+                String::from("RUSTDOCFLAGS"),
+                edits::Value::String(String::from(DENY)),
+            ),
+        ])
+    };
+
+    let Some(env_val) = table.get("env") else {
+        edits.insert(
+            table.id(),
+            "add top-level `env` with `RUSTFLAGS` and `RUSTDOCFLAGS` set to `-D warnings`",
+            String::from("env"),
+            default_env(),
+        );
+        return None;
+    };
+
+    let Some(env) = env_val.as_mapping() else {
+        if matches!(env_val.as_any(), yaml::Any::Null) {
+            edits.set(
+                env_val.id(),
+                "set top-level `env` with `RUSTFLAGS` and `RUSTDOCFLAGS` set to `-D warnings`",
+                default_env(),
+            );
+            return None;
+        }
+
+        return Some(env_val.id());
+    };
+
+    for key in KEYS {
+        let Some(val) = env.get(key) else {
+            edits.insert(
+                env.id(),
+                format_args!("set `env.{key}` to `{DENY}`"),
+                String::from(key),
+                edits::Value::String(String::from(DENY)),
+            );
+            continue;
+        };
+
+        if let Some(existing) = val.as_str() {
+            if !flags_deny_warnings(existing) {
+                let updated = if existing.trim().is_empty() {
+                    String::from(DENY)
+                } else {
+                    format!("{} {DENY}", existing.trim_end())
+                };
+                edits.set(
+                    val.id(),
+                    format_args!("add `{DENY}` to `env.{key}`"),
+                    updated,
+                );
+            }
+        } else if matches!(val.as_any(), yaml::Any::Null) {
+            edits.set(val.id(), format_args!("set `env.{key}` to `{DENY}`"), DENY);
+        }
+    }
+
+    None
+}
+
+/// Test whether a `RUSTFLAGS` / `RUSTDOCFLAGS` string already denies or forbids
+/// warnings.
+fn flags_deny_warnings(flags: &str) -> bool {
+    let mut it = flags.split_whitespace();
+
+    while let Some(arg) = it.next() {
+        let arg = arg.trim_matches(|c| matches!(c, '\'' | '"'));
+        match arg {
+            "-Dwarnings" | "--deny=warnings" | "-Fwarnings" | "--forbid=warnings" => {
+                return true;
+            }
+            "-D" | "--deny" | "-F" | "--forbid" => {
+                if let Some(next) = it.next()
+                    && next.trim_matches(|c| matches!(c, '\'' | '"')) == "warnings"
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    false
+}
+
+/// Test whether evaluated cargo arguments pass a manual warning-denial flag
+/// (`-D warnings`, `-Dwarnings`, `--deny warnings`, `--deny=warnings`) after `--`.
+fn has_manual_deny_warnings(args: &[Option<String>]) -> bool {
+    let mut it = args.iter().map(Option::as_deref);
+
+    for arg in it.by_ref() {
+        if arg == Some("--") {
+            break;
+        }
+    }
+
+    while let Some(arg) = it.next() {
+        let Some(arg) = arg else {
+            continue;
+        };
+
+        match arg {
+            "-Dwarnings" | "--deny=warnings" => return true,
+            "-D" | "--deny" => {
+                if let Some(Some(next)) = it.next()
+                    && next == "warnings"
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    false
+}
+
+/// Remove manual warning-denial flags (`-D warnings`, `-Dwarnings`,
+/// `--deny warnings`, `--deny=warnings`) passed after `--`, dropping a trailing
+/// `--` when no other arguments remain after it.
+fn remove_manual_deny_warnings(cmd: &str) -> Option<String> {
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    let mut it = split_args(cmd).into_iter();
+    let mut saw_sep = false;
+
+    for arg in it.by_ref() {
+        if arg == "--" {
+            saw_sep = true;
+            break;
+        }
+        before.push(arg);
+    }
+
+    if !saw_sep {
+        return None;
+    }
+
+    let mut removed = false;
+
+    while let Some(arg) = it.next() {
+        let unquoted = arg.trim_matches(|c| matches!(c, '\'' | '"'));
+        match unquoted {
+            "-Dwarnings" | "--deny=warnings" => {
+                removed = true;
+            }
+            "-D" | "--deny" => {
+                if let Some(next) = it.next() {
+                    if next.trim_matches(|c| matches!(c, '\'' | '"')) == "warnings" {
+                        removed = true;
+                    } else {
+                        after.push(arg);
+                        after.push(next);
+                    }
+                } else {
+                    after.push(arg);
+                }
+            }
+            _ => after.push(arg),
+        }
+    }
+
+    if !removed {
+        return None;
+    }
+
+    if !after.is_empty() {
+        before.push("--");
+        before.extend(after);
+    }
+
+    Some(before.join(" "))
 }
 
 fn insert_cargo_flag(cmd: &str, flag: &str) -> String {
@@ -1495,9 +1837,13 @@ fn identify_command(raw: &str, args: &[Option<String>], features: &HashSet<Strin
             Some(Some("check")) => CargoKind::Check,
             Some(Some("test")) => CargoKind::Test,
             Some(Some("clippy")) => CargoKind::Clippy,
+            Some(Some("doc")) => CargoKind::Doc,
+            Some(Some("rustc")) => CargoKind::Rustc,
+            Some(Some("rustdoc")) => CargoKind::Rustdoc,
             _ => CargoKind::None,
         };
 
+        let manual_deny_warnings = has_manual_deny_warnings(args);
         let (lib, workspace, release, cargo_features, missing_features, features_list) =
             process_features(it, features);
 
@@ -1506,6 +1852,7 @@ fn identify_command(raw: &str, args: &[Option<String>], features: &HashSet<Strin
             lib,
             workspace,
             release,
+            manual_deny_warnings,
             raw: raw.to_owned(),
             features: cargo_features,
             missing_features,
@@ -1514,6 +1861,7 @@ fn identify_command(raw: &str, args: &[Option<String>], features: &HashSet<Strin
             steps_id: None,
             step_id: None,
             run_id: None,
+            single_command_run: false,
             single_literal_run: false,
         });
     }
@@ -1616,13 +1964,18 @@ fn process_features<'a>(
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::path::Path;
 
+    use crate::changes::edited_workflow;
+    use crate::edits;
     use crate::features::FeatureLevel;
     use crate::workflows::{Eval, Tree};
 
     use super::{
-        Cargo, FeatureCheckOptions, FeatureComboReport, RunIdentity, check_feature_combos,
-        evaluate_args, identify_command, split_args, split_commands,
+        Cargo, FeatureCheckOptions, FeatureComboReport, RunIdentity, check_env_deny_warnings,
+        check_feature_combos, evaluate_args, flags_deny_warnings, has_manual_deny_warnings,
+        identify_command, insert_cargo_flag, remove_manual_deny_warnings, split_args,
+        split_commands,
     };
 
     fn parse_cargos(commands: &[&str], features: &HashSet<String>) -> Vec<Cargo> {
@@ -1852,6 +2205,8 @@ mod tests {
             non_lib_feature_combos: false,
             non_lib_feature_combos_fix: false,
             non_lib_all_features: false,
+            deny_warnings: false,
+            no_manual_deny_warnings: false,
         };
         let mixed = parse_cargos(
             &[
@@ -2009,5 +2364,246 @@ mod tests {
             extract_matrix_feature_var("cargo check --lib --features=std"),
             None
         );
+    }
+
+    #[test]
+    fn flags_deny_warnings_detection() {
+        assert!(flags_deny_warnings("-D warnings"));
+        assert!(flags_deny_warnings("-Dwarnings"));
+        assert!(flags_deny_warnings("--deny warnings"));
+        assert!(flags_deny_warnings("--deny=warnings"));
+        assert!(flags_deny_warnings("-F warnings"));
+        assert!(flags_deny_warnings("--forbid=warnings"));
+        assert!(flags_deny_warnings("--cfg docsrs -D warnings"));
+        assert!(flags_deny_warnings("-D warnings -C target-cpu=native"));
+        assert!(flags_deny_warnings("\"-D\" \"warnings\""));
+
+        assert!(!flags_deny_warnings(""));
+        assert!(!flags_deny_warnings("--cfg docsrs"));
+        assert!(!flags_deny_warnings("-D clippy::all"));
+        assert!(!flags_deny_warnings("-W warnings"));
+        assert!(!flags_deny_warnings("-D"));
+    }
+
+    #[test]
+    fn env_deny_warnings_adds_and_updates_without_clobbering() {
+        // 1. Missing top-level `env:` inserts both RUSTFLAGS and RUSTDOCFLAGS.
+        let doc = nondestructive::yaml::from_slice(
+            "name: CI\non:\n  push: {}\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo test\n",
+        )
+        .unwrap();
+        let mut edits = edits::Edits::default();
+        assert!(check_env_deny_warnings(doc.as_ref().as_mapping().unwrap(), &mut edits).is_none());
+        assert!(!edits.is_empty());
+
+        let updated = edited_workflow(Path::new("ci.yml"), &doc, &edits).unwrap();
+        let reparsed = nondestructive::yaml::from_slice(updated.to_string()).unwrap();
+        let env = reparsed
+            .as_ref()
+            .as_mapping()
+            .unwrap()
+            .get("env")
+            .unwrap()
+            .as_mapping()
+            .unwrap();
+        assert_eq!(env.get("RUSTFLAGS").unwrap().as_str(), Some("-D warnings"));
+        assert_eq!(
+            env.get("RUSTDOCFLAGS").unwrap().as_str(),
+            Some("-D warnings")
+        );
+
+        // Re-running on the updated document produces no edits.
+        let mut second_edits = edits::Edits::default();
+        assert!(
+            check_env_deny_warnings(reparsed.as_ref().as_mapping().unwrap(), &mut second_edits)
+                .is_none()
+        );
+        assert!(second_edits.is_empty());
+
+        // 2. Existing `env:` with unrelated keys and custom flags preserves them.
+        let doc = nondestructive::yaml::from_slice(
+            "name: CI\nenv:\n  CARGO_TERM_COLOR: always\n  RUSTFLAGS: --cfg tokio_unstable\njobs:\n  test:\n    steps:\n      - run: cargo test\n",
+        )
+        .unwrap();
+        let mut edits = edits::Edits::default();
+        assert!(check_env_deny_warnings(doc.as_ref().as_mapping().unwrap(), &mut edits).is_none());
+
+        let updated = edited_workflow(Path::new("ci.yml"), &doc, &edits).unwrap();
+        let reparsed = nondestructive::yaml::from_slice(updated.to_string()).unwrap();
+        let env = reparsed
+            .as_ref()
+            .as_mapping()
+            .unwrap()
+            .get("env")
+            .unwrap()
+            .as_mapping()
+            .unwrap();
+        assert_eq!(
+            env.get("CARGO_TERM_COLOR").unwrap().as_str(),
+            Some("always")
+        );
+        assert_eq!(
+            env.get("RUSTFLAGS").unwrap().as_str(),
+            Some("--cfg tokio_unstable -D warnings")
+        );
+        assert_eq!(
+            env.get("RUSTDOCFLAGS").unwrap().as_str(),
+            Some("-D warnings")
+        );
+
+        // 3. Existing `env:` with RUSTFLAGS already denying warnings only inserts RUSTDOCFLAGS.
+        let doc = nondestructive::yaml::from_slice(
+            "name: CI\nenv:\n  RUSTFLAGS: -Dwarnings\njobs:\n  test:\n    steps:\n      - run: cargo test\n",
+        )
+        .unwrap();
+        let mut edits = edits::Edits::default();
+        assert!(check_env_deny_warnings(doc.as_ref().as_mapping().unwrap(), &mut edits).is_none());
+        assert_eq!(edits.changes().count(), 1);
+
+        let updated = edited_workflow(Path::new("ci.yml"), &doc, &edits).unwrap();
+        let reparsed = nondestructive::yaml::from_slice(updated.to_string()).unwrap();
+        let env = reparsed
+            .as_ref()
+            .as_mapping()
+            .unwrap()
+            .get("env")
+            .unwrap()
+            .as_mapping()
+            .unwrap();
+        assert_eq!(env.get("RUSTFLAGS").unwrap().as_str(), Some("-Dwarnings"));
+        assert_eq!(
+            env.get("RUSTDOCFLAGS").unwrap().as_str(),
+            Some("-D warnings")
+        );
+
+        // 4. Non-mapping `env:` reports its id rather than panicking.
+        let doc = nondestructive::yaml::from_slice("name: CI\nenv: invalid\njobs: {}\n").unwrap();
+        let mut edits = edits::Edits::default();
+        assert!(check_env_deny_warnings(doc.as_ref().as_mapping().unwrap(), &mut edits).is_some());
+        assert!(edits.is_empty());
+    }
+
+    #[test]
+    fn ci_rust_build_scoping() {
+        let feats = HashSet::new();
+
+        // Non-Rust / pages workflow has no cargos.
+        let pages = parse_cargos(
+            &["trug build -c site/Trug.toml --release --locked --public-url /kick/"],
+            &feats,
+        );
+        assert!(!pages.iter().any(Cargo::is_ci_rust_build));
+
+        // Release-only workflow is skipped.
+        let release = parse_cargos(&["cargo build --release"], &feats);
+        assert!(!release.iter().any(Cargo::is_ci_rust_build));
+
+        // Format-only workflow is skipped.
+        let fmt_only = parse_cargos(&["cargo fmt --check --all"], &feats);
+        assert!(!fmt_only.iter().any(Cargo::is_ci_rust_build));
+
+        // Standard CI Rust commands (build, check, test, clippy, doc) are included.
+        for cmd in [
+            "cargo build --workspace",
+            "cargo check --lib",
+            "cargo test --all-features",
+            "cargo clippy --workspace --all-targets",
+            "cargo doc --no-deps",
+            "cargo rustdoc -- -D warnings",
+        ] {
+            let cargos = parse_cargos(&[cmd], &feats);
+            assert!(cargos.iter().any(Cargo::is_ci_rust_build), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn manual_deny_warnings_detection_and_removal() {
+        // Basic forms with dangling `--` removed.
+        assert_eq!(
+            remove_manual_deny_warnings(
+                "cargo clippy --workspace --all-features --all-targets -- -D warnings"
+            ),
+            Some("cargo clippy --workspace --all-features --all-targets".into())
+        );
+        assert_eq!(
+            remove_manual_deny_warnings("cargo clippy --all-targets -- -Dwarnings"),
+            Some("cargo clippy --all-targets".into())
+        );
+        assert_eq!(
+            remove_manual_deny_warnings("cargo clippy --all-targets -- --deny warnings"),
+            Some("cargo clippy --all-targets".into())
+        );
+        assert_eq!(
+            remove_manual_deny_warnings("cargo clippy --all-targets -- --deny=warnings"),
+            Some("cargo clippy --all-targets".into())
+        );
+
+        // Keeps `--` and other flags when additional arguments remain.
+        assert_eq!(
+            remove_manual_deny_warnings(
+                "cargo clippy --all-targets -- -D warnings -W clippy::pedantic"
+            ),
+            Some("cargo clippy --all-targets -- -W clippy::pedantic".into())
+        );
+        assert_eq!(
+            remove_manual_deny_warnings(
+                "cargo clippy --all-targets -- -A clippy::needless_return -D warnings"
+            ),
+            Some("cargo clippy --all-targets -- -A clippy::needless_return".into())
+        );
+
+        // Preserves GitHub expressions in cargo args while stripping `-D warnings`.
+        assert_eq!(
+            remove_manual_deny_warnings(
+                "cargo clippy --features ${{ matrix.feature }} -- -D warnings"
+            ),
+            Some("cargo clippy --features ${{ matrix.feature }}".into())
+        );
+
+        // Leaves non-warnings lint flags untouched.
+        assert_eq!(
+            remove_manual_deny_warnings("cargo clippy --all-targets -- -D clippy::all"),
+            None
+        );
+        assert_eq!(
+            remove_manual_deny_warnings("cargo clippy --all-targets -- -W clippy::pedantic"),
+            None
+        );
+        assert_eq!(
+            remove_manual_deny_warnings("cargo clippy --all-targets"),
+            None
+        );
+
+        // Composes cleanly with inserting `--all-features`.
+        let with_all = insert_cargo_flag(
+            "cargo clippy --workspace --all-targets -- -D warnings",
+            "--all-features",
+        );
+        assert_eq!(
+            remove_manual_deny_warnings(&with_all),
+            Some("cargo clippy --workspace --all-targets --all-features".into())
+        );
+
+        // Only clippy / rustc / rustdoc accept compiler flags after `--`.
+        let feats = HashSet::new();
+        let clippy = parse_cargos(&["cargo clippy -- -D warnings"], &feats);
+        assert!(clippy[0].accepts_compiler_flags_after_sep());
+        assert!(clippy[0].manual_deny_warnings);
+
+        let rustdoc = parse_cargos(&["cargo rustdoc -- -D warnings"], &feats);
+        assert!(rustdoc[0].accepts_compiler_flags_after_sep());
+        assert!(rustdoc[0].manual_deny_warnings);
+
+        let test_cmd = parse_cargos(&["cargo test -- -D warnings"], &feats);
+        assert!(!test_cmd[0].accepts_compiler_flags_after_sep());
+
+        let run_cmd = parse_cargos(&["cargo run -- -D warnings"], &feats);
+        assert!(!run_cmd[0].accepts_compiler_flags_after_sep());
+
+        // Matrix-evaluated args are detected by `has_manual_deny_warnings`.
+        let mut tree = Tree::new();
+        tree.insert(["matrix", "args"], "--all-targets -- -D warnings");
+        let args = evaluate_args(Eval::new(&tree), "cargo clippy ${{ matrix.args }}");
+        assert!(has_manual_deny_warnings(&args));
     }
 }

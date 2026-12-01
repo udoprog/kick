@@ -683,6 +683,20 @@ where
             }
             write_help(o, format_args!("add `--all-features`"))?;
         }
+        Warning::ManualDenyWarnings { path, command } => {
+            let path = cx.to_path(path);
+            write_warning_head(
+                o,
+                format_args!("manual `-D warnings` flag in cargo command: `{command}`"),
+                format_args!("{}", path.tilde()),
+            )?;
+            write_help(
+                o,
+                format_args!(
+                    "remove `-D warnings` from the command and set `RUSTFLAGS: -D warnings` and `RUSTDOCFLAGS: -D warnings` in top-level `env:`"
+                ),
+            )?;
+        }
         Warning::ActionMissingKey {
             path,
             key,
@@ -996,7 +1010,11 @@ pub(crate) fn stage(cx: &Ctxt<'_>, change: &Change) -> Result<Vec<(PathBuf, Vec<
 }
 
 /// Apply the edits of a bad workflow to its document.
-fn edited_workflow(path: &Path, doc: &yaml::Document, edits: &Edits) -> Result<yaml::Document> {
+pub(crate) fn edited_workflow(
+    path: &Path,
+    doc: &yaml::Document,
+    edits: &Edits,
+) -> Result<yaml::Document> {
     let mut doc = doc.clone();
 
     for change in edits.changes() {
@@ -1528,6 +1546,10 @@ pub(crate) enum Warning {
         command: String,
         is_test: bool,
     },
+    ManualDenyWarnings {
+        path: RelativePathBuf,
+        command: String,
+    },
     ActionMissingKey {
         path: RelativePathBuf,
         key: Box<str>,
@@ -1560,6 +1582,7 @@ impl Warning {
             | Warning::UncoveredFeatures { .. } => features::CI_FEATURE_COMBOS,
             Warning::NonLibFeatureCombo { .. } => features::CI_NON_LIB_FEATURE_COMBOS,
             Warning::NonLibMissingAllFeatures { .. } => features::CI_NON_LIB_ALL_FEATURES,
+            Warning::ManualDenyWarnings { .. } => features::CI_NO_MANUAL_DENY_WARNINGS,
         }
     }
 }

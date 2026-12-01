@@ -27,6 +27,8 @@ pub(crate) const CI_FEATURE_MATRIX: &str = "ci-feature-matrix";
 pub(crate) const CI_NON_LIB_FEATURE_COMBOS: &str = "ci-non-lib-feature-combos";
 pub(crate) const CI_NON_LIB_FEATURE_COMBOS_FIX: &str = "ci-non-lib-feature-combos-fix";
 pub(crate) const CI_NON_LIB_ALL_FEATURES: &str = "ci-non-lib-all-features";
+pub(crate) const CI_DENY_WARNINGS: &str = "ci-deny-warnings";
+pub(crate) const CI_NO_MANUAL_DENY_WARNINGS: &str = "ci-no-manual-deny-warnings";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum FeatureLevel {
@@ -160,6 +162,35 @@ stages workflow edits to add `--all-features` where unambiguous.
 
 Running tests and non-`--lib` targets with `--all-features` ensures that
 feature-gated tests and targets are always compiled and executed.",
+        vars: &[],
+    },
+    Feature {
+        id: CI_DENY_WARNINGS,
+        default_enabled: true,
+        summary: "Require top-level `RUSTFLAGS` and `RUSTDOCFLAGS` to deny warnings in CI.",
+        docs: "\
+Checks that GitHub Actions workflows running Rust build, check, test, clippy,
+or doc commands define top-level `env.RUSTFLAGS` and `env.RUSTDOCFLAGS` with
+`-D warnings`.
+
+Stages workflow edits to add a top-level `env:` block, insert missing
+`RUSTFLAGS` / `RUSTDOCFLAGS` entries, or append `-D warnings` to existing flags
+without clobbering other entries. Workflows without Rust CI builds (such as
+pages/deploy or release-only workflows) are skipped.",
+        vars: &[],
+    },
+    Feature {
+        id: CI_NO_MANUAL_DENY_WARNINGS,
+        default_enabled: true,
+        summary: "Remove manual `-D warnings` flags from CI cargo commands.",
+        docs: "\
+Detects manual warning-denial flags (`-D warnings`, `-Dwarnings`,
+`--deny warnings`, `--deny=warnings`) passed after `--` to `cargo clippy`,
+`cargo rustc`, or `cargo rustdoc` commands in CI workflows.
+
+Stages workflow edits to remove these manual flags (along with a trailing `--`
+when no other arguments remain) in favor of global `RUSTFLAGS` and
+`RUSTDOCFLAGS` environment variables.",
         vars: &[],
     },
     Feature {
