@@ -67,3 +67,19 @@ jobs:
       run: |
         $msi = (Get-ChildItem "$env:RUNNER_TEMP\dist\*.msi" | Select-Object -First 1).FullName
         .\scripts\packages\verify-msi.ps1 -Msi $msi
+
+  msix:
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@stable
+    - name: Build kick
+      run: cargo build --release --bin kick
+    - name: Build and bundle sample project (.msix)
+      shell: pwsh
+      run: .\scripts\packages\build-sample.ps1 -Kick target\release\kick.exe -Format msix -OutDir "$env:RUNNER_TEMP\dist"
+    - name: Install and verify .msix on Windows
+      shell: pwsh
+      run: |
+        $msix = (Get-ChildItem "$env:RUNNER_TEMP\dist\*.msix" | Select-Object -First 1).FullName
+        .\scripts\packages\verify-msix.ps1 -Msix $msix

@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$Kick,
-    [Parameter(Mandatory = $true)][string]$OutDir
+    [Parameter(Mandatory = $true)][string]$OutDir,
+    [ValidateSet("msi", "msix")][string]$Format = "msi"
 )
 
 $ErrorActionPreference = "Stop"
@@ -48,8 +49,8 @@ dest = "etc/sample-app"
     try {
         git init -q
         cargo build --release
-        & $kickPath msi --version 0.1.0 --output dist
-        Copy-Item -Path (Join-Path $sample "dist\*.msi") -Destination $outPath
+        & $kickPath $Format --version 0.1.0 --output dist
+        Copy-Item -Path (Join-Path $sample "dist\*.$Format") -Destination $outPath
         Get-ChildItem $outPath
     } finally {
         Pop-Location
