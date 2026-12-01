@@ -2539,10 +2539,10 @@ impl<'a> Cx<'a> {
 
             for (id, value) in std::mem::take(table) {
                 let Some(lint) = crate::lints::get(&id) else {
-                    cx.capture(format_args!(
-                        "unknown lint `{id}`, run `kick lint ls` to list available lints"
-                    ));
-                    failed = true;
+                    tracing::warn!(
+                        "{}: unknown lint `{id}`, run `kick lint ls` to list available lints",
+                        cx.config_file().tilde(),
+                    );
                     continue;
                 };
 
@@ -2557,10 +2557,10 @@ impl<'a> Cx<'a> {
 
                 for (key, val) in &vars {
                     let Some(var) = lint.var(key) else {
-                        cx.capture(format_args!(
-                            "unknown variable `{key}` for lint `{id}`, run `kick lint show {id}`"
-                        ));
-                        failed = true;
+                        tracing::warn!(
+                            "{}: unknown variable `{key}` for lint `{id}`, run `kick lint show {id}`",
+                            cx.config_file().tilde(),
+                        );
                         continue;
                     };
 
@@ -5010,20 +5010,16 @@ level = \"standard\"
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].contains("unknown lint `bogus`"), "{errors:?}");
 
+        // Unknown `[lint.*]` sections and variables only warn and do not fail loading.
         let errors = load_badges_config("[lint.bogus]\nlevel = \"pedantic\"\n", &defaults, |_| {});
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].contains("unknown lint `bogus`"), "{errors:?}");
+        assert!(errors.is_empty(), "{errors:?}");
 
         let errors = load_badges_config(
             "[lint.ci-feature-combos]\nunknown = \"x\"\n",
             &defaults,
             |_| {},
         );
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(
-            errors[0].contains("unknown variable `unknown`"),
-            "{errors:?}"
-        );
+        assert!(errors.is_empty(), "{errors:?}");
 
         let errors = load_badges_config(
             "[lint.ci-feature-combos]\nlevel = \"ultra\"\n",
