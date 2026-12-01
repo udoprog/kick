@@ -12,8 +12,8 @@ use crate::changes::{Change, Warning, WorkflowError};
 use crate::config::{WorkflowConfig, WorkflowFeature};
 use crate::ctxt::Ctxt;
 use crate::edits;
-use crate::features::{self, FeatureLevel};
 use crate::keys::Keys;
+use crate::lints::{self, LintLevel};
 use crate::model::Repo;
 use crate::rstr::RStr;
 use crate::workflows::{Eval, Job, Step, StepMapping, WorkflowManifest, WorkflowManifests};
@@ -372,7 +372,7 @@ fn check_action(
     };
 
     if let Some((reason, uses)) = ci.actions.outdated(&name) {
-        ci.edits.for_feature(features::CI).set(at, reason, uses);
+        ci.edits.for_lint(lints::CI).set(at, reason, uses);
     }
 
     if ci.actions.is_denied(base) {
@@ -419,7 +419,7 @@ fn check_uses_rust_version(
     match policy {
         RustVersionPolicy::Named(name) => {
             if version != name {
-                ci.edits.for_feature(features::CI).set(
+                ci.edits.for_lint(lints::CI).set(
                     at,
                     "Expected stable rust toolchain",
                     format_args!("{author}/rust-toolchain@{name}"),
@@ -436,7 +436,7 @@ fn check_uses_rust_version(
             };
 
             if rust_version > version {
-                ci.edits.for_feature(features::CI).set(
+                ci.edits.for_lint(lints::CI).set(
                     at,
                     format_args!(
                         "Outdated rust version in rust-toolchain action: got `{version}` but expected `{rust_version}`"
@@ -469,7 +469,7 @@ fn check_if_rust_version(ci: &mut Ci<'_>, at: Id, value: &str) -> Result<()> {
     };
 
     if rust_version > version {
-        ci.edits.for_feature(features::CI).set(
+        ci.edits.for_lint(lints::CI).set(
             at,
             format_args!(
                 "Outdated matrix.rust condition: got `{version}` but expected `{rust_version}`"
@@ -499,7 +499,7 @@ fn check_strategy_rust_version(ci: &mut Ci, job: &Job) {
         };
 
         if rust_version > version {
-            ci.edits.for_feature(features::CI).set(
+            ci.edits.for_lint(lints::CI).set(
                 id,
                 format_args!(
                     "build.{id}.strategy.matrix.rust: Found rust version `{version}` but expected `{rust_version}`",
@@ -573,7 +573,7 @@ fn validate_on(
 
     if !edits.is_empty() {
         ci.edits
-            .for_feature(features::CI)
+            .for_lint(lints::CI)
             .edit_mapping(&mut keys, m, edits);
     }
 }
@@ -583,7 +583,7 @@ struct FeatureCheckOptions {
     feature_exists: bool,
     feature_exists_fix: bool,
     feature_combos: bool,
-    feature_combos_level: FeatureLevel,
+    feature_combos_level: LintLevel,
     feature_matrix: bool,
     non_lib_feature_combos: bool,
     non_lib_feature_combos_fix: bool,
@@ -598,7 +598,7 @@ impl Default for FeatureCheckOptions {
             feature_exists: true,
             feature_exists_fix: false,
             feature_combos: true,
-            feature_combos_level: FeatureLevel::Standard,
+            feature_combos_level: LintLevel::Standard,
             feature_matrix: false,
             non_lib_feature_combos: true,
             non_lib_feature_combos_fix: false,
@@ -612,28 +612,24 @@ impl Default for FeatureCheckOptions {
 impl FeatureCheckOptions {
     fn from_config(cx: &Ctxt<'_>, repo: &Repo) -> Self {
         Self {
-            feature_exists: cx.config.is_enabled(repo, features::CI_FEATURE_EXISTS),
-            feature_exists_fix: cx.config.is_enabled(repo, features::CI_FEATURE_EXISTS_FIX),
-            feature_combos: cx.config.is_enabled(repo, features::CI_FEATURE_COMBOS),
+            feature_exists: cx.config.is_enabled(repo, lints::CI_FEATURE_EXISTS),
+            feature_exists_fix: cx.config.is_enabled(repo, lints::CI_FEATURE_EXISTS_FIX),
+            feature_combos: cx.config.is_enabled(repo, lints::CI_FEATURE_COMBOS),
             feature_combos_level: cx
                 .config
-                .feature_str(repo, features::CI_FEATURE_COMBOS, "level")
-                .and_then(FeatureLevel::parse)
+                .lint_str(repo, lints::CI_FEATURE_COMBOS, "level")
+                .and_then(LintLevel::parse)
                 .unwrap_or_default(),
-            feature_matrix: cx.config.is_enabled(repo, features::CI_FEATURE_MATRIX),
-            non_lib_feature_combos: cx
-                .config
-                .is_enabled(repo, features::CI_NON_LIB_FEATURE_COMBOS),
+            feature_matrix: cx.config.is_enabled(repo, lints::CI_FEATURE_MATRIX),
+            non_lib_feature_combos: cx.config.is_enabled(repo, lints::CI_NON_LIB_FEATURE_COMBOS),
             non_lib_feature_combos_fix: cx
                 .config
-                .is_enabled(repo, features::CI_NON_LIB_FEATURE_COMBOS_FIX),
-            non_lib_all_features: cx
-                .config
-                .is_enabled(repo, features::CI_NON_LIB_ALL_FEATURES),
-            deny_warnings: cx.config.is_enabled(repo, features::CI_DENY_WARNINGS),
+                .is_enabled(repo, lints::CI_NON_LIB_FEATURE_COMBOS_FIX),
+            non_lib_all_features: cx.config.is_enabled(repo, lints::CI_NON_LIB_ALL_FEATURES),
+            deny_warnings: cx.config.is_enabled(repo, lints::CI_DENY_WARNINGS),
             no_manual_deny_warnings: cx
                 .config
-                .is_enabled(repo, features::CI_NO_MANUAL_DENY_WARNINGS),
+                .is_enabled(repo, lints::CI_NO_MANUAL_DENY_WARNINGS),
         }
     }
 }
@@ -748,7 +744,7 @@ fn try_fix_missing_features(
     rewritten_runs: &mut HashMap<yaml::Id, String>,
 ) -> bool {
     let missing_set: HashSet<&str> = cargo.missing_features.iter().map(String::as_str).collect();
-    let mut edits = ci.edits.for_feature(features::CI_FEATURE_EXISTS_FIX);
+    let mut edits = ci.edits.for_lint(lints::CI_FEATURE_EXISTS_FIX);
 
     if cargo.single_literal_run {
         if let Some(run_id) = cargo.run_id
@@ -889,8 +885,8 @@ fn check_feature_combos(
     }
 
     let has_ci_cargo = match opts.feature_combos_level {
-        FeatureLevel::Standard => !lib_builds.is_empty() || !featured_non_lib.is_empty(),
-        FeatureLevel::Pedantic => {
+        LintLevel::Standard => !lib_builds.is_empty() || !featured_non_lib.is_empty(),
+        LintLevel::Pedantic => {
             !lib_builds.is_empty()
                 || !featured_non_lib.is_empty()
                 || cargos
@@ -995,7 +991,7 @@ fn verify_feature_combos(
             let ws = if uses_workspace { "--workspace " } else { "" };
             let cmd = format!("cargo {verb} {ws}--lib --no-default-features");
             let reason = format!("add `{cmd}`");
-            ci.edits.for_feature(features::CI_FEATURE_COMBOS).push(
+            ci.edits.for_lint(lints::CI_FEATURE_COMBOS).push(
                 steps_id,
                 reason,
                 edits::Value::Mapping(vec![("run".into(), edits::Value::String(cmd))]),
@@ -1013,7 +1009,7 @@ fn verify_feature_combos(
             let ws = if uses_workspace { "--workspace " } else { "" };
             let cmd = format!("cargo {verb} {ws}--lib --all-features");
             let reason = format!("add `{cmd}`");
-            ci.edits.for_feature(features::CI_FEATURE_COMBOS).push(
+            ci.edits.for_lint(lints::CI_FEATURE_COMBOS).push(
                 steps_id,
                 reason,
                 edits::Value::Mapping(vec![("run".into(), edits::Value::String(cmd))]),
@@ -1028,7 +1024,7 @@ fn verify_feature_combos(
 
     if !report.uncovered.is_empty() {
         if let Some(seq_id) = layout.feature_matrix_seq {
-            let mut edits = ci.edits.for_feature(features::CI_FEATURE_COMBOS);
+            let mut edits = ci.edits.for_lint(lints::CI_FEATURE_COMBOS);
             for feat in &report.uncovered {
                 edits.push(
                     seq_id,
@@ -1040,7 +1036,7 @@ fn verify_feature_combos(
             && let Some((steps_id, uses_workspace, verb)) = lib_job_steps
         {
             let ws = if uses_workspace { "--workspace " } else { "" };
-            let mut edits = ci.edits.for_feature(features::CI_FEATURE_COMBOS);
+            let mut edits = ci.edits.for_lint(lints::CI_FEATURE_COMBOS);
             for feat in &report.uncovered {
                 let cmd = format!("cargo {verb} {ws}--lib --no-default-features --features {feat}");
                 let reason = format!("add `{cmd}`");
@@ -1101,7 +1097,7 @@ fn verify_feature_combos(
                     ]),
                 ),
             ]);
-            ci.edits.for_feature(features::CI_FEATURE_MATRIX).insert(
+            ci.edits.for_lint(lints::CI_FEATURE_MATRIX).insert(
                 jobs_id,
                 format_args!(
                     "add `feature` matrix job covering {}",
@@ -1122,9 +1118,7 @@ fn verify_feature_combos(
     let mut fixed_combos = HashSet::new();
 
     if !features.is_empty() && opts.non_lib_feature_combos && opts.non_lib_feature_combos_fix {
-        let mut edits = ci
-            .edits
-            .for_feature(features::CI_NON_LIB_FEATURE_COMBOS_FIX);
+        let mut edits = ci.edits.for_lint(lints::CI_NON_LIB_FEATURE_COMBOS_FIX);
         for cargo in cargos {
             if !cargo.is_non_lib_target()
                 || !cargo.has_feature_combo_flags()
@@ -1228,7 +1222,7 @@ fn verify_feature_combos(
     let mut fixed_missing_all = HashSet::new();
 
     if !features.is_empty() && opts.non_lib_all_features {
-        let mut edits = ci.edits.for_feature(features::CI_NON_LIB_ALL_FEATURES);
+        let mut edits = ci.edits.for_lint(lints::CI_NON_LIB_ALL_FEATURES);
         for cargo in cargos {
             if !cargo.is_non_lib_target()
                 || cargo.has_feature_combo_flags()
@@ -1321,13 +1315,11 @@ fn verify_deny_warnings(
 
             if let Some(rewritten) = remove_manual_deny_warnings(current) {
                 fixed_run_ids.insert(run_id);
-                ci.edits
-                    .for_feature(features::CI_NO_MANUAL_DENY_WARNINGS)
-                    .set(
-                        run_id,
-                        format_args!("remove manual `-D warnings` from `{}`", cargo.raw),
-                        rewritten.as_str(),
-                    );
+                ci.edits.for_lint(lints::CI_NO_MANUAL_DENY_WARNINGS).set(
+                    run_id,
+                    format_args!("remove manual `-D warnings` from `{}`", cargo.raw),
+                    rewritten.as_str(),
+                );
                 rewritten_runs.insert(run_id, rewritten);
                 continue;
             }
@@ -1350,7 +1342,7 @@ fn check_env_deny_warnings(table: yaml::Mapping<'_>, edits: &mut edits::Edits) -
     const DENY: &str = "-D warnings";
     const KEYS: [&str; 2] = ["RUSTFLAGS", "RUSTDOCFLAGS"];
 
-    let mut edits = edits.for_feature(features::CI_DENY_WARNINGS);
+    let mut edits = edits.for_lint(lints::CI_DENY_WARNINGS);
 
     let default_env = || {
         edits::Value::Mapping(vec![
@@ -1982,7 +1974,7 @@ mod tests {
 
     use crate::changes::edited_workflow;
     use crate::edits;
-    use crate::features::FeatureLevel;
+    use crate::lints::LintLevel;
     use crate::workflows::{Eval, Tree};
 
     use super::{
@@ -2193,7 +2185,7 @@ mod tests {
 
         // Pedantic level requires `--lib` feature combination builds even on test-only workflows.
         let pedantic = FeatureCheckOptions {
-            feature_combos_level: FeatureLevel::Pedantic,
+            feature_combos_level: LintLevel::Pedantic,
             ..FeatureCheckOptions::default()
         };
         assert_eq!(
@@ -2214,7 +2206,7 @@ mod tests {
             feature_exists: false,
             feature_exists_fix: false,
             feature_combos: false,
-            feature_combos_level: FeatureLevel::Pedantic,
+            feature_combos_level: LintLevel::Pedantic,
             feature_matrix: false,
             non_lib_feature_combos: false,
             non_lib_feature_combos_fix: false,

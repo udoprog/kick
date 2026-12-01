@@ -424,7 +424,7 @@ where
     Ok(())
 }
 
-fn write_feature_note<W>(o: &mut W, feature_id: &str) -> Result<()>
+fn write_lint_note<W>(o: &mut W, lint_id: &str) -> Result<()>
 where
     W: ?Sized + WriteColor,
 {
@@ -437,14 +437,14 @@ where
     o.set_color(&note_label)?;
     write!(o, "note")?;
     o.reset()?;
-    write!(o, ": feature ")?;
+    write!(o, ": lint ")?;
     o.set_color(&note_label)?;
-    write!(o, "`{feature_id}`")?;
+    write!(o, "`{lint_id}`")?;
     o.reset()?;
     o.set_color(&dim)?;
     writeln!(
         o,
-        " — run `kick features show {feature_id}` to configure or disable"
+        " — run `kick lint show {lint_id}` to configure or disable"
     )?;
     o.reset()?;
     Ok(())
@@ -461,7 +461,7 @@ where
     let mut groups: Vec<(&'static str, Vec<&Warning>)> = Vec::new();
 
     for &warning in warnings {
-        let id = warning.feature();
+        let id = warning.lint();
         if let Some((_, list)) = groups.iter_mut().find(|(g, _)| *g == id) {
             list.push(warning);
         } else {
@@ -469,7 +469,7 @@ where
         }
     }
 
-    for (idx, (feature_id, group)) in groups.into_iter().enumerate() {
+    for (idx, (lint_id, group)) in groups.into_iter().enumerate() {
         if idx > 0 {
             writeln!(o)?;
         }
@@ -478,7 +478,7 @@ where
             report_warning(o, cx, warning)?;
         }
 
-        write_feature_note(o, feature_id)?;
+        write_lint_note(o, lint_id)?;
     }
 
     Ok(())
@@ -619,7 +619,7 @@ where
             write_help(
                 o,
                 format_args!(
-                    "remove `{feature}` from the workflow, or run `kick check -F ci-feature-exists-fix`"
+                    "remove `{feature}` from the workflow, or run `kick check -L ci-feature-exists-fix`"
                 ),
             )?;
         }
@@ -923,24 +923,24 @@ where
 
         report_warning_slice(o, cx, &repo_warnings)?;
 
-        let mut noted_features: Vec<&str> = Vec::new();
+        let mut noted_lints: Vec<&str> = Vec::new();
         for warning in &repo_warnings {
-            let id = warning.feature();
-            if !noted_features.contains(&id) {
-                noted_features.push(id);
+            let id = warning.lint();
+            if !noted_lints.contains(&id) {
+                noted_lints.push(id);
             }
         }
 
-        let mut change_features: Vec<&str> = Vec::new();
+        let mut change_lints: Vec<&str> = Vec::new();
         for change in &repo_changes {
             apply(o, cx, change, save)?;
-            change.collect_features(&mut change_features);
+            change.collect_lints(&mut change_lints);
         }
 
-        for feature_id in change_features {
-            if !noted_features.contains(&feature_id) {
-                noted_features.push(feature_id);
-                write_feature_note(o, feature_id)?;
+        for lint_id in change_lints {
+            if !noted_lints.contains(&lint_id) {
+                noted_lints.push(lint_id);
+                write_lint_note(o, lint_id)?;
             }
         }
 
@@ -1237,14 +1237,14 @@ where
             ..
         } => {
             let path = cx.to_path(path);
-            let mut feature_color = ColorSpec::new();
-            feature_color.set_fg(Some(Color::Cyan));
+            let mut lint_color = ColorSpec::new();
+            lint_color.set_fg(Some(Color::Cyan));
 
             for change in edits.changes() {
-                let feature = change.feature().unwrap_or(crate::features::CI);
+                let lint = change.lint().unwrap_or(crate::lints::CI);
                 write!(o, "{}: ", path.tilde())?;
-                o.set_color(&feature_color)?;
-                write!(o, "[{feature}]")?;
+                o.set_color(&lint_color)?;
+                write!(o, "[{lint}]")?;
                 o.reset()?;
                 writeln!(o, " {}", change.reason())?;
             }
@@ -1253,8 +1253,8 @@ where
                 match change {
                     WorkflowError::Error { name, reason } => {
                         write!(o, "{}: ", path.tilde())?;
-                        o.set_color(&feature_color)?;
-                        write!(o, "[{}]", crate::features::CI)?;
+                        o.set_color(&lint_color)?;
+                        write!(o, "[{}]", crate::lints::CI)?;
                         o.reset()?;
                         writeln!(o, " {name}: {reason}")?;
                     }
@@ -1741,25 +1741,23 @@ impl Warning {
         }
     }
 
-    pub(crate) fn feature(&self) -> &'static str {
-        use crate::features;
+    pub(crate) fn lint(&self) -> &'static str {
+        use crate::lints;
 
         match self {
             Warning::MissingReadme { .. }
             | Warning::ToplevelHeadings { .. }
-            | Warning::MissingPreceedingBr { .. } => features::README,
+            | Warning::MissingPreceedingBr { .. } => lints::README,
             Warning::WrongWorkflowName { .. }
             | Warning::ActionMissingKey { .. }
-            | Warning::ActionExpectedEmptyMapping { .. } => features::CI,
-            Warning::MissingFeature { .. } | Warning::NoFeatures { .. } => {
-                features::CI_FEATURE_EXISTS
-            }
+            | Warning::ActionExpectedEmptyMapping { .. } => lints::CI,
+            Warning::MissingFeature { .. } | Warning::NoFeatures { .. } => lints::CI_FEATURE_EXISTS,
             Warning::MissingEmptyFeatures { .. }
             | Warning::MissingAllFeatures { .. }
-            | Warning::UncoveredFeatures { .. } => features::CI_FEATURE_COMBOS,
-            Warning::NonLibFeatureCombo { .. } => features::CI_NON_LIB_FEATURE_COMBOS,
-            Warning::NonLibMissingAllFeatures { .. } => features::CI_NON_LIB_ALL_FEATURES,
-            Warning::ManualDenyWarnings { .. } => features::CI_NO_MANUAL_DENY_WARNINGS,
+            | Warning::UncoveredFeatures { .. } => lints::CI_FEATURE_COMBOS,
+            Warning::NonLibFeatureCombo { .. } => lints::CI_NON_LIB_FEATURE_COMBOS,
+            Warning::NonLibMissingAllFeatures { .. } => lints::CI_NON_LIB_ALL_FEATURES,
+            Warning::ManualDenyWarnings { .. } => lints::CI_NO_MANUAL_DENY_WARNINGS,
         }
     }
 }
@@ -1965,8 +1963,8 @@ impl Change {
         }
     }
 
-    /// Collect kick feature IDs responsible for this change (deduplicated).
-    fn collect_features<'a>(&'a self, out: &mut Vec<&'a str>) {
+    /// Collect kick lint IDs responsible for this change (deduplicated).
+    fn collect_lints<'a>(&'a self, out: &mut Vec<&'a str>) {
         let mut push = |id: &'a str| {
             if !out.contains(&id) {
                 out.push(id);
@@ -1974,16 +1972,16 @@ impl Change {
         };
 
         match self {
-            Change::MissingWorkflow { .. } => push(crate::features::CI),
+            Change::MissingWorkflow { .. } => push(crate::lints::CI),
             Change::BadWorkflow { edits, errors, .. } => {
                 for edit in edits.changes() {
-                    push(edit.feature().unwrap_or(crate::features::CI));
+                    push(edit.lint().unwrap_or(crate::lints::CI));
                 }
                 if !errors.is_empty() {
-                    push(crate::features::CI);
+                    push(crate::lints::CI);
                 }
             }
-            Change::UpdateLib { .. } | Change::UpdateReadme { .. } => push(crate::features::README),
+            Change::UpdateLib { .. } | Change::UpdateReadme { .. } => push(crate::lints::README),
             _ => {}
         }
     }

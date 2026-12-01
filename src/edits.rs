@@ -12,13 +12,13 @@ pub(crate) struct Edits {
 }
 
 /// A scoped view of [`Edits`] that attributes every recorded edit to a kick
-/// check feature.
-pub(crate) struct FeatureEdits<'a> {
+/// check lint.
+pub(crate) struct LintEdits<'a> {
     edits: &'a mut Edits,
-    feature: &'static str,
+    lint: &'static str,
 }
 
-impl FeatureEdits<'_> {
+impl LintEdits<'_> {
     /// Insert the given key into a mapping identified by `at`.
     pub(crate) fn insert(
         &mut self,
@@ -28,7 +28,7 @@ impl FeatureEdits<'_> {
         value: Value,
     ) {
         self.edits
-            .insert_with_feature(at, reason, key, value, Some(self.feature));
+            .insert_with_lint(at, reason, key, value, Some(self.lint));
     }
 
     /// Insert the given key into a mapping identified by `at`, before `before`
@@ -42,19 +42,18 @@ impl FeatureEdits<'_> {
         value: Value,
     ) {
         self.edits
-            .insert_before_with_feature(at, before, reason, key, value, Some(self.feature));
+            .insert_before_with_lint(at, before, reason, key, value, Some(self.lint));
     }
 
     /// Set the given value at a value identified by `at`.
     pub(crate) fn set(&mut self, at: yaml::Id, reason: impl fmt::Display, value: impl Into<Value>) {
-        self.edits
-            .set_with_feature(at, reason, value, Some(self.feature));
+        self.edits.set_with_lint(at, reason, value, Some(self.lint));
     }
 
     /// Remove the specified key in mapping `mapping`.
     pub(crate) fn remove_key(&mut self, mapping: yaml::Id, reason: impl fmt::Display, key: String) {
         self.edits
-            .remove_key_with_feature(mapping, reason, key, Some(self.feature));
+            .remove_key_with_lint(mapping, reason, key, Some(self.lint));
     }
 
     /// Push the given value onto a sequence identified by `at`.
@@ -65,7 +64,7 @@ impl FeatureEdits<'_> {
         value: impl Into<Value>,
     ) {
         self.edits
-            .push_with_feature(at, reason, value, Some(self.feature));
+            .push_with_lint(at, reason, value, Some(self.lint));
     }
 
     /// Remove the item identified by `item` from `sequence`.
@@ -76,7 +75,7 @@ impl FeatureEdits<'_> {
         reason: impl fmt::Display,
     ) {
         self.edits
-            .remove_item_with_feature(sequence, item, reason, Some(self.feature));
+            .remove_item_with_lint(sequence, item, reason, Some(self.lint));
     }
 
     /// Add an edit using a dynamic mapping.
@@ -87,17 +86,14 @@ impl FeatureEdits<'_> {
         items: impl IntoIterator<Item = (String, Value)>,
     ) {
         self.edits
-            .edit_mapping_with_feature(keys, mapping, items, Some(self.feature));
+            .edit_mapping_with_lint(keys, mapping, items, Some(self.lint));
     }
 }
 
 impl Edits {
-    /// Return a scoped editor that tags all edits with `feature`.
-    pub(crate) fn for_feature(&mut self, feature: &'static str) -> FeatureEdits<'_> {
-        FeatureEdits {
-            edits: self,
-            feature,
-        }
+    /// Return a scoped editor that tags all edits with `lint`.
+    pub(crate) fn for_lint(&mut self, lint: &'static str) -> LintEdits<'_> {
+        LintEdits { edits: self, lint }
     }
 
     /// Insert the given key into a mapping identified by `at`.
@@ -108,23 +104,23 @@ impl Edits {
         key: String,
         value: Value,
     ) {
-        self.insert_with_feature(at, reason, key, value, None);
+        self.insert_with_lint(at, reason, key, value, None);
     }
 
-    fn insert_with_feature(
+    fn insert_with_lint(
         &mut self,
         at: yaml::Id,
         reason: impl fmt::Display,
         key: String,
         value: Value,
-        feature: Option<&'static str>,
+        lint: Option<&'static str>,
     ) {
         self.changes.push(Change::Insert {
             reason: reason.to_string(),
             key,
             value,
             at,
-            feature: feature.map(str::to_owned),
+            lint: lint.map(str::to_owned),
         });
     }
 
@@ -139,17 +135,17 @@ impl Edits {
         key: String,
         value: Value,
     ) {
-        self.insert_before_with_feature(at, before, reason, key, value, None);
+        self.insert_before_with_lint(at, before, reason, key, value, None);
     }
 
-    fn insert_before_with_feature(
+    fn insert_before_with_lint(
         &mut self,
         at: yaml::Id,
         before: String,
         reason: impl fmt::Display,
         key: String,
         value: Value,
-        feature: Option<&'static str>,
+        lint: Option<&'static str>,
     ) {
         self.changes.push(Change::InsertBefore {
             reason: reason.to_string(),
@@ -157,47 +153,47 @@ impl Edits {
             key,
             value,
             at,
-            feature: feature.map(str::to_owned),
+            lint: lint.map(str::to_owned),
         });
     }
 
     /// Set the given value at a value identified by `at`.
     pub(crate) fn set(&mut self, at: yaml::Id, reason: impl fmt::Display, value: impl Into<Value>) {
-        self.set_with_feature(at, reason, value, None);
+        self.set_with_lint(at, reason, value, None);
     }
 
-    fn set_with_feature(
+    fn set_with_lint(
         &mut self,
         at: yaml::Id,
         reason: impl fmt::Display,
         value: impl Into<Value>,
-        feature: Option<&'static str>,
+        lint: Option<&'static str>,
     ) {
         self.changes.push(Change::Set {
             reason: reason.to_string(),
             value: value.into(),
             at,
-            feature: feature.map(str::to_owned),
+            lint: lint.map(str::to_owned),
         });
     }
 
     /// Remove the specified key in mapping `mapping`.
     pub(crate) fn remove_key(&mut self, mapping: yaml::Id, reason: impl fmt::Display, key: String) {
-        self.remove_key_with_feature(mapping, reason, key, None);
+        self.remove_key_with_lint(mapping, reason, key, None);
     }
 
-    fn remove_key_with_feature(
+    fn remove_key_with_lint(
         &mut self,
         mapping: yaml::Id,
         reason: impl fmt::Display,
         key: String,
-        feature: Option<&'static str>,
+        lint: Option<&'static str>,
     ) {
         self.changes.push(Change::RemoveKey {
             reason: reason.to_string(),
             key,
             mapping,
-            feature: feature.map(str::to_owned),
+            lint: lint.map(str::to_owned),
         });
     }
 
@@ -208,21 +204,21 @@ impl Edits {
         reason: impl fmt::Display,
         value: impl Into<Value>,
     ) {
-        self.push_with_feature(at, reason, value, None);
+        self.push_with_lint(at, reason, value, None);
     }
 
-    fn push_with_feature(
+    fn push_with_lint(
         &mut self,
         at: yaml::Id,
         reason: impl fmt::Display,
         value: impl Into<Value>,
-        feature: Option<&'static str>,
+        lint: Option<&'static str>,
     ) {
         self.changes.push(Change::Push {
             reason: reason.to_string(),
             value: value.into(),
             at,
-            feature: feature.map(str::to_owned),
+            lint: lint.map(str::to_owned),
         });
     }
 
@@ -233,21 +229,21 @@ impl Edits {
         item: yaml::Id,
         reason: impl fmt::Display,
     ) {
-        self.remove_item_with_feature(sequence, item, reason, None);
+        self.remove_item_with_lint(sequence, item, reason, None);
     }
 
-    fn remove_item_with_feature(
+    fn remove_item_with_lint(
         &mut self,
         sequence: yaml::Id,
         item: yaml::Id,
         reason: impl fmt::Display,
-        feature: Option<&'static str>,
+        lint: Option<&'static str>,
     ) {
         self.changes.push(Change::RemoveItem {
             sequence,
             item,
             reason: reason.to_string(),
-            feature: feature.map(str::to_owned),
+            lint: lint.map(str::to_owned),
         });
     }
 
@@ -261,88 +257,88 @@ impl Edits {
     }
 
     /// Add an edit using a dynamic value.
-    fn edit_with_feature(
+    fn edit_with_lint(
         &mut self,
         keys: &mut Keys,
         actual: yaml::Value<'_>,
         value: Value,
-        feature: Option<&'static str>,
+        lint: Option<&'static str>,
     ) {
         match value {
             Value::String(string) => {
                 if actual.as_str().is_none_or(|actual| actual != string) {
-                    self.set_with_feature(
+                    self.set_with_lint(
                         actual.id(),
                         format_args!("{keys}: expected string `{string}`"),
                         string.as_str(),
-                        feature,
+                        lint,
                     );
                 }
             }
             Value::Array(array) => {
                 let Some(actual) = actual.as_sequence() else {
-                    self.set_with_feature(
+                    self.set_with_lint(
                         actual.id(),
                         format_args!("{keys}: expected array"),
                         array,
-                        feature,
+                        lint,
                     );
                     return;
                 };
 
-                self.edit_sequence_with_feature(keys, actual, array, feature);
+                self.edit_sequence_with_lint(keys, actual, array, lint);
             }
             Value::Mapping(mapping) => {
                 let Some(actual) = actual.as_mapping() else {
-                    self.set_with_feature(
+                    self.set_with_lint(
                         actual.id(),
                         format_args!("{keys}: expected mapping"),
                         mapping,
-                        feature,
+                        lint,
                     );
                     return;
                 };
 
-                self.edit_mapping_with_feature(keys, actual, mapping, feature);
+                self.edit_mapping_with_lint(keys, actual, mapping, lint);
             }
         }
     }
 
     /// Add an edit using a dynamic mapping.
-    fn edit_mapping_with_feature(
+    fn edit_mapping_with_lint(
         &mut self,
         keys: &mut Keys,
         mapping: yaml::Mapping<'_>,
         items: impl IntoIterator<Item = (String, Value)>,
-        feature: Option<&'static str>,
+        lint: Option<&'static str>,
     ) {
         for (key, value) in items {
             keys.field(&key);
 
             let Some(actual) = mapping.get(&key) else {
-                self.insert_with_feature(
+                self.insert_with_lint(
                     mapping.id(),
                     format_args!("{keys}: expected mapping"),
                     key,
                     value,
-                    feature,
+                    lint,
                 );
 
                 continue;
             };
 
-            self.edit_with_feature(keys, actual, value, feature);
+            self.edit_with_lint(keys, actual, value, lint);
             keys.pop();
         }
     }
 
     /// Add an edit using a dynamic sequence.
-    fn edit_sequence_with_feature<I>(
+    fn edit_sequence_with_lint<I>(
         &mut self,
         keys: &mut Keys,
         sequence: yaml::Sequence<'_>,
         array: I,
-        feature: Option<&'static str>,
+        lint: Option<&'static str>,
     ) where
         I: IntoIterator<Item = Value>,
         I::IntoIter: ExactSizeIterator,
@@ -350,11 +346,11 @@ impl Edits {
         let array = array.into_iter();
 
         if array.len() != sequence.len() {
-            self.set_with_feature(
+            self.set_with_lint(
                 sequence.id(),
                 format_args!("{keys}: expected array of length {}", array.len()),
                 array.into_iter().collect::<Vec<_>>(),
-                feature,
+                lint,
             );
 
             return;
@@ -362,7 +358,7 @@ impl Edits {
 
         for ((index, value), actual) in array.into_iter().enumerate().zip(sequence) {
             keys.index(index);
-            self.edit_with_feature(keys, actual, value, feature);
+            self.edit_with_lint(keys, actual, value, lint);
             keys.pop();
         }
     }
@@ -378,7 +374,7 @@ pub(crate) enum Change {
         key: String,
         value: Value,
         #[musli(default)]
-        feature: Option<String>,
+        lint: Option<String>,
     },
     /// Insert an entry into a map before an existing key if present.
     InsertBefore {
@@ -388,7 +384,7 @@ pub(crate) enum Change {
         key: String,
         value: Value,
         #[musli(default)]
-        feature: Option<String>,
+        lint: Option<String>,
     },
     /// Oudated version of an action.
     Set {
@@ -396,7 +392,7 @@ pub(crate) enum Change {
         reason: String,
         value: Value,
         #[musli(default)]
-        feature: Option<String>,
+        lint: Option<String>,
     },
     /// Change to remove a key.
     RemoveKey {
@@ -404,7 +400,7 @@ pub(crate) enum Change {
         reason: String,
         key: String,
         #[musli(default)]
-        feature: Option<String>,
+        lint: Option<String>,
     },
     /// Push a value onto a sequence.
     Push {
@@ -412,7 +408,7 @@ pub(crate) enum Change {
         reason: String,
         value: Value,
         #[musli(default)]
-        feature: Option<String>,
+        lint: Option<String>,
     },
     /// Remove an item from a sequence.
     RemoveItem {
@@ -420,7 +416,7 @@ pub(crate) enum Change {
         item: yaml::Id,
         reason: String,
         #[musli(default)]
-        feature: Option<String>,
+        lint: Option<String>,
     },
 }
 
@@ -436,14 +432,14 @@ impl Change {
         }
     }
 
-    pub(crate) fn feature(&self) -> Option<&str> {
+    pub(crate) fn lint(&self) -> Option<&str> {
         match self {
-            Change::Insert { feature, .. }
-            | Change::InsertBefore { feature, .. }
-            | Change::Set { feature, .. }
-            | Change::RemoveKey { feature, .. }
-            | Change::Push { feature, .. }
-            | Change::RemoveItem { feature, .. } => feature.as_deref(),
+            Change::Insert { lint, .. }
+            | Change::InsertBefore { lint, .. }
+            | Change::Set { lint, .. }
+            | Change::RemoveKey { lint, .. }
+            | Change::Push { lint, .. }
+            | Change::RemoveItem { lint, .. } => lint.as_deref(),
         }
     }
 }

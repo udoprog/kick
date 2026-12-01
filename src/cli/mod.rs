@@ -9,12 +9,12 @@ mod define;
 mod deploy;
 mod deps;
 mod execution;
-mod features;
 mod gh;
 mod github_action;
 mod init;
 mod inspect;
 mod install;
+mod lint;
 mod login;
 mod msi;
 mod msix;
@@ -105,8 +105,9 @@ enum Command {
     /// Inspect, continue, or garbage-collect serialized execution plans.
     #[command(alias = "exec")]
     Execution(ExecutionAction),
-    /// List and inspect configurable check features.
-    Features(FeaturesAction),
+    /// List and inspect configurable check lints.
+    #[command(alias = "lints")]
+    Lint(LintAction),
     /// Interact with the github API parameterized over repositories.
     #[command(name = "gh")]
     Github(SharedAction<self::gh::Opts>),
@@ -192,7 +193,7 @@ impl Command {
             Command::Deploy(c) => &c.shared,
             Command::Deps(c) => &c.shared,
             Command::Execution(c) => &c.shared,
-            Command::Features(c) => &c.shared,
+            Command::Lint(c) => &c.shared,
             Command::Github(c) => &c.shared,
             Command::GithubAction(c) => &c.shared,
             Command::Gzip(c) => &c.shared,
@@ -241,7 +242,7 @@ impl Command {
             Command::Msix(c) => Some(&c.repo),
             Command::Msrv(c) => Some(&c.repo),
             Command::Config(..) => None,
-            Command::Features(..) => None,
+            Command::Lint(..) => None,
             Command::Publish(c) => Some(&c.repo),
             Command::Rpm(c) => Some(&c.repo),
             Command::Run(c) => Some(&c.repo),
@@ -258,10 +259,9 @@ impl Command {
     #[inline]
     fn needs_ctrlc_handler(&self) -> bool {
         match self {
-            Command::Login(..)
-            | Command::Config(..)
-            | Command::Features(..)
-            | Command::Init(..) => false,
+            Command::Login(..) | Command::Config(..) | Command::Lint(..) | Command::Init(..) => {
+                false
+            }
             Command::Set(c) => !c.action.is_edit(),
             _ => true,
         }
@@ -616,9 +616,9 @@ struct ConfigAction {
 
 #[derive(Parser)]
 #[command(version = None)]
-struct FeaturesAction {
+struct LintAction {
     #[command(flatten)]
-    action: self::features::Opts,
+    action: self::lint::Opts,
     #[command(flatten)]
     shared: SharedOptions,
 }
@@ -740,8 +740,8 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    if let Command::Features(features) = &opts.action {
-        self::features::entry(&features.action)?;
+    if let Command::Lint(lint) = &opts.action {
+        self::lint::entry(&lint.action)?;
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -1129,7 +1129,7 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
     };
 
     if let Command::Check(check) = &opts.action {
-        config.apply_feature_overrides(&check.action.features)?;
+        config.apply_lint_overrides(&check.action.lints)?;
     }
 
     let cx = ctxt::Ctxt {
@@ -1275,8 +1275,8 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
         Command::Config(..) => {
             unreachable!("config is handled before configuration is loaded")
         }
-        Command::Features(..) => {
-            bail!("features is handled before configuration is loaded")
+        Command::Lint(..) => {
+            bail!("lint is handled before configuration is loaded")
         }
         Command::Init(..) => {
             bail!("init is handled before configuration is loaded")

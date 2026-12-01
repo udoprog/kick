@@ -1,21 +1,21 @@
-/// A configurable variable under `[feature.<id>]`.
+/// A configurable variable under `[lint.<id>]`.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct FeatureVar {
+pub(crate) struct LintVar {
     pub(crate) name: &'static str,
     pub(crate) default: &'static str,
     pub(crate) values: &'static [&'static str],
     pub(crate) description: &'static str,
 }
 
-/// A named kick check feature that can be enabled or disabled via `features = [...]`
-/// and configured via `[feature.<id>]`.
+/// A named kick check lint that can be enabled or disabled via `lints = [...]`
+/// and configured via `[lint.<id>]`.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Feature {
+pub(crate) struct Lint {
     pub(crate) id: &'static str,
     pub(crate) default_enabled: bool,
     pub(crate) summary: &'static str,
     pub(crate) docs: &'static str,
-    pub(crate) vars: &'static [FeatureVar],
+    pub(crate) vars: &'static [LintVar],
 }
 
 pub(crate) const CI: &str = "ci";
@@ -31,13 +31,13 @@ pub(crate) const CI_DENY_WARNINGS: &str = "ci-deny-warnings";
 pub(crate) const CI_NO_MANUAL_DENY_WARNINGS: &str = "ci-no-manual-deny-warnings";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum FeatureLevel {
+pub(crate) enum LintLevel {
     #[default]
     Standard,
     Pedantic,
 }
 
-impl FeatureLevel {
+impl LintLevel {
     pub(crate) fn parse(value: &str) -> Option<Self> {
         match value {
             "standard" => Some(Self::Standard),
@@ -47,15 +47,15 @@ impl FeatureLevel {
     }
 }
 
-const CI_FEATURE_COMBOS_VARS: &[FeatureVar] = &[FeatureVar {
+const CI_FEATURE_COMBOS_VARS: &[LintVar] = &[LintVar {
     name: "level",
     default: "standard",
     values: &["standard", "pedantic"],
     description: "Controls strictness: `standard` checks workflows that already run `--lib` or featured builds; `pedantic` also warns when a workflow has no `--lib` feature builds at all.",
 }];
 
-pub(crate) const ALL: &[Feature] = &[
-    Feature {
+pub(crate) const ALL: &[Lint] = &[
+    Lint {
         id: CI,
         default_enabled: true,
         summary: "Check GitHub Actions workflows.",
@@ -63,10 +63,10 @@ pub(crate) const ALL: &[Feature] = &[
 Validates GitHub Actions workflows under `.github/workflows/`: action versions,
 MSRV matrix/toolchain alignment, `on:` triggers, and cargo feature checks.
 
-Disabling `ci` skips all workflow checks, including all `ci-*` features.",
+Disabling `ci` skips all workflow checks, including all `ci-*` lints.",
         vars: &[],
     },
-    Feature {
+    Lint {
         id: CI_FEATURE_EXISTS,
         default_enabled: true,
         summary: "Verify cargo features referenced in CI exist in Cargo.toml.",
@@ -80,7 +80,7 @@ Enable `ci-feature-exists-fix` to automatically remove unknown features from
 matrix entries or `--features` lists.",
         vars: &[],
     },
-    Feature {
+    Lint {
         id: CI_FEATURE_EXISTS_FIX,
         default_enabled: false,
         summary: "Remove unknown cargo features from CI workflows.",
@@ -92,7 +92,7 @@ Disabled by default because an unknown feature name may be a typo rather than a
 deleted feature.",
         vars: &[],
     },
-    Feature {
+    Lint {
         id: CI_FEATURE_COMBOS,
         default_enabled: true,
         summary: "Check `--lib` feature combination coverage across all CI jobs.",
@@ -111,7 +111,7 @@ feature matrix). Enable `ci-feature-matrix` to also insert a new `feature`
 matrix job when many features are uncovered.",
         vars: CI_FEATURE_COMBOS_VARS,
     },
-    Feature {
+    Lint {
         id: CI_FEATURE_MATRIX,
         default_enabled: false,
         summary: "Insert a `feature` matrix job when many features are uncovered.",
@@ -123,7 +123,7 @@ matrix job running `cargo check --lib --no-default-features --features ${{ matri
 Disabled by default because adding a new CI job is opinionated.",
         vars: &[],
     },
-    Feature {
+    Lint {
         id: CI_NON_LIB_FEATURE_COMBOS,
         default_enabled: true,
         summary: "Warn when tests or non-`--lib` builds use feature combinations.",
@@ -137,7 +137,7 @@ tests and other targets should run with `--all-features` instead. Enable
 `ci-non-lib-feature-combos-fix` to automatically rewrite or remove these steps.",
         vars: &[],
     },
-    Feature {
+    Lint {
         id: CI_NON_LIB_FEATURE_COMBOS_FIX,
         default_enabled: false,
         summary: "Rewrite or remove non-`--lib` commands that use feature combinations.",
@@ -150,7 +150,7 @@ removes redundant `cargo test` feature-combo steps (or switches them to
 Disabled by default because the intended replacement can be ambiguous.",
         vars: &[],
     },
-    Feature {
+    Lint {
         id: CI_NON_LIB_ALL_FEATURES,
         default_enabled: true,
         summary: "Warn when tests or non-`--lib` builds omit `--all-features`.",
@@ -164,7 +164,7 @@ Running tests and non-`--lib` targets with `--all-features` ensures that
 feature-gated tests and targets are always compiled and executed.",
         vars: &[],
     },
-    Feature {
+    Lint {
         id: CI_DENY_WARNINGS,
         default_enabled: true,
         summary: "Require top-level `RUSTFLAGS` and `RUSTDOCFLAGS` to deny warnings in CI.",
@@ -179,7 +179,7 @@ without clobbering other entries. Workflows without Rust CI builds (such as
 pages/deploy or release-only workflows) are skipped.",
         vars: &[],
     },
-    Feature {
+    Lint {
         id: CI_NO_MANUAL_DENY_WARNINGS,
         default_enabled: true,
         summary: "Remove manual `-D warnings` flags from CI cargo commands.",
@@ -193,7 +193,7 @@ when no other arguments remain) in favor of global `RUSTFLAGS` and
 `RUSTDOCFLAGS` environment variables.",
         vars: &[],
     },
-    Feature {
+    Lint {
         id: README,
         default_enabled: true,
         summary: "Check and generate README.md from crate documentation.",
@@ -205,12 +205,12 @@ toplevel headings and formatting issues.",
     },
 ];
 
-pub(crate) fn get(id: &str) -> Option<&'static Feature> {
-    ALL.iter().find(|f| f.id == id)
+pub(crate) fn get(id: &str) -> Option<&'static Lint> {
+    ALL.iter().find(|l| l.id == id)
 }
 
-impl Feature {
-    pub(crate) fn var(&self, name: &str) -> Option<&'static FeatureVar> {
+impl Lint {
+    pub(crate) fn var(&self, name: &str) -> Option<&'static LintVar> {
         self.vars.iter().find(|v| v.name == name)
     }
 }

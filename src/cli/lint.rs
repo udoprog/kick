@@ -4,7 +4,7 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use termcolor::{Color, ColorSpec, StandardStream, WriteColor};
 
-use crate::{features, tui};
+use crate::{lints, tui};
 
 #[derive(Debug, Parser)]
 pub(crate) struct Opts {
@@ -14,12 +14,12 @@ pub(crate) struct Opts {
 
 #[derive(Debug, Subcommand)]
 enum Action {
-    /// List all available features.
+    /// List all available lints.
     #[command(alias = "list")]
     Ls,
-    /// Show documentation and variables for a feature.
+    /// Show documentation and variables for a lint.
     Show {
-        /// Feature identifier.
+        /// Lint identifier.
         id: String,
     },
 }
@@ -41,15 +41,15 @@ pub(crate) fn entry(opts: &Opts) -> Result<()> {
 
     match &opts.action {
         Action::Ls => {
-            let width = features::ALL.iter().map(|f| f.id.len()).max().unwrap_or(0);
+            let width = lints::ALL.iter().map(|l| l.id.len()).max().unwrap_or(0);
 
-            for feature in features::ALL {
+            for lint in lints::ALL {
                 o.set_color(&bold)?;
-                write!(o, "{:<width$}", feature.id)?;
+                write!(o, "{:<width$}", lint.id)?;
                 o.reset()?;
 
                 write!(o, "  ")?;
-                if feature.default_enabled {
+                if lint.default_enabled {
                     o.set_color(&green)?;
                     write!(o, "[on ]")?;
                 } else {
@@ -58,20 +58,20 @@ pub(crate) fn entry(opts: &Opts) -> Result<()> {
                 }
                 o.reset()?;
 
-                writeln!(o, "  {}", feature.summary)?;
+                writeln!(o, "  {}", lint.summary)?;
             }
         }
         Action::Show { id } => {
-            let Some(feature) = features::get(id) else {
-                bail!("Unknown feature `{id}`, run `kick features ls` to list available features");
+            let Some(lint) = lints::get(id) else {
+                bail!("Unknown lint `{id}`, run `kick lint ls` to list available lints");
             };
 
             o.set_color(&bold)?;
-            write!(o, "{}", feature.id)?;
+            write!(o, "{}", lint.id)?;
             o.reset()?;
 
             write!(o, " ")?;
-            if feature.default_enabled {
+            if lint.default_enabled {
                 o.set_color(&green)?;
                 writeln!(o, "(enabled by default)")?;
             } else {
@@ -81,24 +81,24 @@ pub(crate) fn entry(opts: &Opts) -> Result<()> {
             o.reset()?;
 
             writeln!(o)?;
-            writeln!(o, "{}", feature.summary)?;
+            writeln!(o, "{}", lint.summary)?;
             writeln!(o)?;
-            writeln!(o, "{}", feature.docs)?;
+            writeln!(o, "{}", lint.docs)?;
             writeln!(o)?;
 
             o.set_color(&heading)?;
             writeln!(o, "Configuration:")?;
             o.reset()?;
-            writeln!(o, "  Enable:  features = [\"+{}\"]", feature.id)?;
-            writeln!(o, "  Disable: features = [\"-{}\"]", feature.id)?;
+            writeln!(o, "  Enable:  lints = [\"+{}\"]", lint.id)?;
+            writeln!(o, "  Disable: lints = [\"-{}\"]", lint.id)?;
 
-            if !feature.vars.is_empty() {
+            if !lint.vars.is_empty() {
                 writeln!(o)?;
                 o.set_color(&heading)?;
-                writeln!(o, "Variables ([feature.{}]):", feature.id)?;
+                writeln!(o, "Variables ([lint.{}]):", lint.id)?;
                 o.reset()?;
 
-                for var in feature.vars {
+                for var in lint.vars {
                     write!(o, "  ")?;
                     o.set_color(&bold)?;
                     write!(o, "{}", var.name)?;
@@ -137,13 +137,13 @@ mod tests {
 
     #[test]
     fn parse_subcommands_and_aliases() {
-        let ls = Opts::try_parse_from(["features", "ls"]).unwrap();
+        let ls = Opts::try_parse_from(["lint", "ls"]).unwrap();
         assert!(matches!(ls.action, Action::Ls));
 
-        let list = Opts::try_parse_from(["features", "list"]).unwrap();
+        let list = Opts::try_parse_from(["lint", "list"]).unwrap();
         assert!(matches!(list.action, Action::Ls));
 
-        let show = Opts::try_parse_from(["features", "show", "ci-feature-combos"]).unwrap();
+        let show = Opts::try_parse_from(["lint", "show", "ci-feature-combos"]).unwrap();
         assert!(matches!(show.action, Action::Show { ref id } if id == "ci-feature-combos"));
     }
 }

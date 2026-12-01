@@ -826,13 +826,12 @@ fn report_warnings_groups_by_feature_with_deduplicated_note() {
     let text = String::from_utf8(out.into_inner()).unwrap();
 
     assert_eq!(
-        text.matches("note: feature `ci-feature-combos`").count(),
+        text.matches("note: lint `ci-feature-combos`").count(),
         1,
         "{text}"
     );
     assert_eq!(
-        text.matches("note: feature `ci-non-lib-all-features`")
-            .count(),
+        text.matches("note: lint `ci-non-lib-all-features`").count(),
         1,
         "{text}"
     );
@@ -846,7 +845,7 @@ fn report_warnings_groups_by_feature_with_deduplicated_note() {
         "{text}"
     );
     assert!(
-        text.contains("note: feature `ci-feature-combos` — run `kick features show ci-feature-combos` to configure or disable"),
+        text.contains("note: lint `ci-feature-combos` — run `kick lint show ci-feature-combos` to configure or disable"),
         "{text}"
     );
 }
@@ -997,7 +996,7 @@ fn bad_workflow_edits_report_feature_and_note() {
             .id();
 
         let mut edits = crate::edits::Edits::default();
-        edits.for_feature(crate::features::CI_FEATURE_COMBOS).push(
+        edits.for_lint(crate::lints::CI_FEATURE_COMBOS).push(
             steps_id,
             "add `cargo check --lib --no-default-features`",
             crate::edits::Value::Mapping(vec![(
@@ -1005,7 +1004,7 @@ fn bad_workflow_edits_report_feature_and_note() {
                 crate::edits::Value::String("cargo check --lib --no-default-features".into()),
             )]),
         );
-        edits.for_feature(crate::features::CI_FEATURE_COMBOS).push(
+        edits.for_lint(crate::lints::CI_FEATURE_COMBOS).push(
             steps_id,
             "add `cargo check --lib --all-features`",
             crate::edits::Value::Mapping(vec![(
@@ -1030,7 +1029,7 @@ fn bad_workflow_edits_report_feature_and_note() {
         "{output}"
     );
     assert_eq!(
-        output.matches("note: feature `ci-feature-combos`").count(),
+        output.matches("note: lint `ci-feature-combos`").count(),
         1,
         "{output}"
     );

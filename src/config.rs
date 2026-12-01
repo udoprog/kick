@@ -991,10 +991,10 @@ pub(crate) struct RepoConfig {
     pub(crate) cargo_toml: Option<RelativePathBuf>,
     /// Disabled modules.
     pub(crate) disabled: BTreeSet<String>,
-    /// Selection of kick check features (`+id` / `-id`).
-    pub(crate) features: IdSet,
-    /// Per-feature configuration variables (`[feature.<id>]`).
-    pub(crate) feature: BTreeMap<String, toml::Table>,
+    /// Selection of kick check lints (`+id` / `-id`).
+    pub(crate) lints: IdSet,
+    /// Per-lint configuration variables (`[lint.<id>]`).
+    pub(crate) lint: BTreeMap<String, toml::Table>,
     /// Badges used in both the lib file and readmes, applied before
     /// `lib_badges` and `readme_badges`.
     pub(crate) select_badges: IdSet,
@@ -1049,10 +1049,10 @@ impl RepoConfig {
         self.badges.append(&mut other.badges);
         self.cargo_toml = other.cargo_toml.or(self.cargo_toml.take());
         self.disabled.extend(other.disabled);
-        self.features.merge_with(other.features);
+        self.lints.merge_with(other.lints);
 
-        for (id, vars) in other.feature {
-            merge_map(self.feature.entry(id).or_default(), vars);
+        for (id, vars) in other.lint {
+            merge_map(self.lint.entry(id).or_default(), vars);
         }
         // NB: A later layer's `badges` overrides what earlier layers said
         // about the same badge in `lib_badges` and `readme_badges`, just as it
@@ -1259,7 +1259,7 @@ pub(crate) struct Config<'a> {
     pub(crate) base: RepoConfig,
     pub(crate) repos: BTreeMap<RelativePathBuf, RepoConfig>,
     pub(crate) defaults: &'a toml::Table,
-    pub(crate) feature_overrides: IdSet,
+    pub(crate) lint_overrides: IdSet,
 }
 
 impl Config<'_> {
@@ -1549,23 +1549,23 @@ impl Config<'_> {
             .next()
     }
 
-    /// Test if a named feature is enabled for the given repo.
-    pub(crate) fn is_enabled(&self, repo: &RepoRef, feature: &str) -> bool {
-        let mut enabled = crate::features::get(feature).is_none_or(|f| f.default_enabled);
+    /// Test if a named lint is enabled for the given repo.
+    pub(crate) fn is_enabled(&self, repo: &RepoRef, lint: &str) -> bool {
+        let mut enabled = crate::lints::get(lint).is_none_or(|l| l.default_enabled);
 
         for layer in self.repos(repo) {
-            if layer.disabled.contains(feature) {
+            if layer.disabled.contains(lint) {
                 enabled = false;
             }
 
-            enabled = layer.features.is_enabled(feature, enabled);
+            enabled = layer.lints.is_enabled(lint, enabled);
         }
 
-        self.feature_overrides.is_enabled(feature, enabled)
+        self.lint_overrides.is_enabled(lint, enabled)
     }
 
-    /// Apply ad-hoc feature overrides (`id`, `+id`, or `-id`) from CLI flags.
-    pub(crate) fn apply_feature_overrides(&mut self, overrides: &[String]) -> Result<()> {
+    /// Apply ad-hoc lint overrides (`id`, `+id`, or `-id`) from CLI flags.
+    pub(crate) fn apply_lint_overrides(&mut self, overrides: &[String]) -> Result<()> {
         let mut parsed = Vec::with_capacity(overrides.len());
 
         for raw in overrides {
@@ -1577,10 +1577,8 @@ impl Config<'_> {
                 (true, raw.as_str())
             };
 
-            if crate::features::get(name).is_none() {
-                bail!(
-                    "unknown feature `{name}`, run `kick features ls` to list available features"
-                );
+            if crate::lints::get(name).is_none() {
+                bail!("unknown lint `{name}`, run `kick lint ls` to list available lints");
             }
 
             parsed.push(if enabled {
@@ -1590,21 +1588,20 @@ impl Config<'_> {
             });
         }
 
-        self.feature_overrides
-            .merge_with(parsed.into_iter().collect());
+        self.lint_overrides.merge_with(parsed.into_iter().collect());
         Ok(())
     }
 
-    /// Get a variable configured under `[feature.<id>]` for the given repo.
-    pub(crate) fn feature_var(&self, repo: &RepoRef, id: &str, key: &str) -> Option<&toml::Value> {
+    /// Get a variable configured under `[lint.<id>]` for the given repo.
+    pub(crate) fn lint_var(&self, repo: &RepoRef, id: &str, key: &str) -> Option<&toml::Value> {
         self.repos(repo)
             .rev()
-            .find_map(|r| r.feature.get(id)?.get(key))
+            .find_map(|r| r.lint.get(id)?.get(key))
     }
 
-    /// Get a string variable configured under `[feature.<id>]` for the given repo.
-    pub(crate) fn feature_str(&self, repo: &RepoRef, id: &str, key: &str) -> Option<&str> {
-        self.feature_var(repo, id, key)?.as_str()
+    /// Get a string variable configured under `[lint.<id>]` for the given repo.
+    pub(crate) fn lint_str(&self, repo: &RepoRef, id: &str, key: &str) -> Option<&str> {
+        self.lint_var(repo, id, key)?.as_str()
     }
 
     /// Get version replacements.
@@ -2449,8 +2446,8 @@ impl<'a> Cx<'a> {
         let upgrade = self.in_key(table, "upgrade", Self::upgrade);
 
         let disabled = self.in_array(table, "disabled", None, Self::string);
-        let features = self.in_array(table, "features", None, Self::feature_id);
-        let feature = self.in_key(table, "feature", Self::feature_tables);
+        let lints = self.in_array(table, "lints", None, Self::lint_id);
+        let lint = self.in_key(table, "lint", Self::lint_tables);
 
         let package = self.in_key(table, "package", Self::package);
 
@@ -2484,8 +2481,8 @@ impl<'a> Cx<'a> {
             badges: badges?,
             cargo_toml: cargo_toml?,
             disabled: disabled?,
-            features: features?,
-            feature: feature?.unwrap_or_default(),
+            lints: lints?,
+            lint: lint?.unwrap_or_default(),
             select_badges: select_badges?,
             lib_badges: lib_badges?,
             readme_badges: readme_badges?,
@@ -2502,24 +2499,24 @@ impl<'a> Cx<'a> {
         })
     }
 
-    /// Parse a single `+id` / `-id` entry in `features = [...]`.
-    fn feature_id(&self, value: toml::Value) -> Result<Id, ErrorMarker> {
+    /// Parse a single `+id` / `-id` entry in `lints = [...]`.
+    fn lint_id(&self, value: toml::Value) -> Result<Id, ErrorMarker> {
         let id: Id = self.parse(value)?;
         let name = match &id {
             Id::Enabled(name) | Id::Disabled(name) => name.as_str(),
         };
 
-        if crate::features::get(name).is_none() {
+        if crate::lints::get(name).is_none() {
             return Err(self.capture(format_args!(
-                "unknown feature `{name}`, run `kick features ls` to list available features"
+                "unknown lint `{name}`, run `kick lint ls` to list available lints"
             )));
         }
 
         Ok(id)
     }
 
-    /// Parse `[feature.<id>]` variable tables.
-    fn feature_tables(
+    /// Parse `[lint.<id>]` variable tables.
+    fn lint_tables(
         &self,
         value: toml::Value,
     ) -> Result<BTreeMap<String, toml::Table>, ErrorMarker> {
@@ -2529,9 +2526,9 @@ impl<'a> Cx<'a> {
             let mut failed = false;
 
             for (id, value) in std::mem::take(table) {
-                let Some(feature) = crate::features::get(&id) else {
+                let Some(lint) = crate::lints::get(&id) else {
                     cx.capture(format_args!(
-                        "unknown feature `{id}`, run `kick features ls` to list available features"
+                        "unknown lint `{id}`, run `kick lint ls` to list available lints"
                     ));
                     failed = true;
                     continue;
@@ -2539,7 +2536,7 @@ impl<'a> Cx<'a> {
 
                 let toml::Value::Table(vars) = value else {
                     cx.capture(format_args!(
-                        "expected table for `feature.{id}`, got {}",
+                        "expected table for `lint.{id}`, got {}",
                         value.type_str()
                     ));
                     failed = true;
@@ -2547,9 +2544,9 @@ impl<'a> Cx<'a> {
                 };
 
                 for (key, val) in &vars {
-                    let Some(var) = feature.var(key) else {
+                    let Some(var) = lint.var(key) else {
                         cx.capture(format_args!(
-                            "unknown variable `{key}` for feature `{id}`, run `kick features show {id}`"
+                            "unknown variable `{key}` for lint `{id}`, run `kick lint show {id}`"
                         ));
                         failed = true;
                         continue;
@@ -2566,13 +2563,13 @@ impl<'a> Cx<'a> {
                                     .collect::<Vec<_>>()
                                     .join(", ");
                                 cx.capture(format_args!(
-                                    "invalid value `{s}` for `feature.{id}.{key}`, expected one of: {allowed}"
+                                    "invalid value `{s}` for `lint.{id}.{key}`, expected one of: {allowed}"
                                 ));
                                 failed = true;
                             }
                             None => {
                                 cx.capture(format_args!(
-                                    "expected string for `feature.{id}.{key}`, got {}",
+                                    "expected string for `lint.{id}.{key}`, got {}",
                                     val.type_str()
                                 ));
                                 failed = true;
@@ -3438,7 +3435,7 @@ pub(crate) fn load_all_with<'a>(
             base,
             repos,
             defaults,
-            feature_overrides: IdSet::default(),
+            lint_overrides: IdSet::default(),
         },
         sources: cx.sources.into_inner(),
         errors: cx.errors.into_inner(),
@@ -4699,7 +4696,7 @@ host = \"moore\"",
                 base,
                 repos: repos.into_iter().map(|(path, (_, c))| (path, c)).collect(),
                 defaults,
-                feature_overrides: super::IdSet::default(),
+                lint_overrides: super::IdSet::default(),
             };
 
             f(&config);
@@ -4902,18 +4899,18 @@ enabled = false
     }
 
     #[test]
-    fn features_selection_and_variables_layer_with_repo() {
+    fn lints_selection_and_variables_layer_with_repo() {
         let defaults = toml::Table::new();
         let config = "\
-features = [\"-ci-non-lib-all-features\"]
+lints = [\"-ci-non-lib-all-features\"]
 
-[feature.ci-feature-combos]
+[lint.ci-feature-combos]
 level = \"pedantic\"
 
 [repo.\"sub\"]
-features = [\"+ci-non-lib-all-features\", \"-ci-feature-exists\"]
+lints = [\"+ci-non-lib-all-features\", \"-ci-feature-exists\"]
 
-[repo.\"sub\".feature.ci-feature-combos]
+[repo.\"sub\".lint.ci-feature-combos]
 level = \"standard\"
 ";
         let mut root_state = None;
@@ -4925,13 +4922,13 @@ level = \"standard\"
             root_state = Some((
                 c.is_enabled(&root, "ci-non-lib-all-features"),
                 c.is_enabled(&root, "ci-feature-exists"),
-                c.feature_str(&root, "ci-feature-combos", "level")
+                c.lint_str(&root, "ci-feature-combos", "level")
                     .map(str::to_owned),
             ));
             sub_state = Some((
                 c.is_enabled(&sub, "ci-non-lib-all-features"),
                 c.is_enabled(&sub, "ci-feature-exists"),
-                c.feature_str(&sub, "ci-feature-combos", "level")
+                c.lint_str(&sub, "ci-feature-combos", "level")
                     .map(str::to_owned),
             ));
         });
@@ -4942,13 +4939,13 @@ level = \"standard\"
     }
 
     #[test]
-    fn feature_overrides_apply_on_top_of_config() {
+    fn lint_overrides_apply_on_top_of_config() {
         let defaults = toml::Table::new();
         let mut config = super::Config {
             base: super::RepoConfig::default(),
             repos: std::collections::BTreeMap::new(),
             defaults: &defaults,
-            feature_overrides: super::IdSet::default(),
+            lint_overrides: super::IdSet::default(),
         };
         let root = crate::model::RepoRef::for_test("", None);
 
@@ -4956,7 +4953,7 @@ level = \"standard\"
         assert!(config.is_enabled(&root, "ci-non-lib-all-features"));
 
         config
-            .apply_feature_overrides(&[
+            .apply_lint_overrides(&[
                 "ci-feature-matrix".into(),
                 "+ci-feature-exists-fix".into(),
                 "-ci-non-lib-all-features".into(),
@@ -4968,29 +4965,25 @@ level = \"standard\"
         assert!(!config.is_enabled(&root, "ci-non-lib-all-features"));
 
         let err = config
-            .apply_feature_overrides(&["no-such-feature".into()])
+            .apply_lint_overrides(&["no-such-lint".into()])
             .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("unknown feature `no-such-feature`")
-        );
+        assert!(err.to_string().contains("unknown lint `no-such-lint`"));
     }
 
     #[test]
-    fn features_validation_rejects_unknown_ids_and_vars() {
+    fn lints_validation_rejects_unknown_ids_and_vars() {
         let defaults = toml::Table::new();
 
-        let errors = load_badges_config("features = [\"-bogus\"]\n", &defaults, |_| {});
+        let errors = load_badges_config("lints = [\"-bogus\"]\n", &defaults, |_| {});
         assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].contains("unknown feature `bogus`"), "{errors:?}");
+        assert!(errors[0].contains("unknown lint `bogus`"), "{errors:?}");
 
-        let errors =
-            load_badges_config("[feature.bogus]\nlevel = \"pedantic\"\n", &defaults, |_| {});
+        let errors = load_badges_config("[lint.bogus]\nlevel = \"pedantic\"\n", &defaults, |_| {});
         assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].contains("unknown feature `bogus`"), "{errors:?}");
+        assert!(errors[0].contains("unknown lint `bogus`"), "{errors:?}");
 
         let errors = load_badges_config(
-            "[feature.ci-feature-combos]\nunknown = \"x\"\n",
+            "[lint.ci-feature-combos]\nunknown = \"x\"\n",
             &defaults,
             |_| {},
         );
@@ -5001,7 +4994,7 @@ level = \"standard\"
         );
 
         let errors = load_badges_config(
-            "[feature.ci-feature-combos]\nlevel = \"ultra\"\n",
+            "[lint.ci-feature-combos]\nlevel = \"ultra\"\n",
             &defaults,
             |_| {},
         );

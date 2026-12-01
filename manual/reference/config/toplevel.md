@@ -117,14 +117,14 @@ readme_badges = ["+docs.rs"]
 
 <br>
 
-### `features` and `[feature.<id>]`
+### `lints` and `[lint.<id>]`
 
-Enables or disables named `kick check` features using `+id` and `-id` entries,
-just like [`badges`](#badges-lib_badges-and-readme_badges). Run `kick features ls`
-to list all available features and `kick features show <id>` to see how a
-feature works and which variables it accepts.
+Enables or disables named `kick check` lints using `+id` and `-id` entries,
+just like [`badges`](#badges-lib_badges-and-readme_badges). Run `kick lint ls`
+to list all available lints and `kick lint show <id>` to see how a
+lint works and which variables it accepts.
 
-Feature-specific variables live under `[feature.<id>]` (and merge across global,
+Lint-specific variables live under `[lint.<id>]` (and merge across global,
 project, and per-repo layers).
 
 <br>
@@ -132,9 +132,9 @@ project, and per-repo layers).
 #### Examples
 
 ```toml
-features = ["-ci-non-lib-all-features"]
+lints = ["-ci-non-lib-all-features"]
 
-[feature.ci-feature-combos]
+[lint.ci-feature-combos]
 level = "pedantic"
 ```
 
