@@ -10,6 +10,7 @@ use clap::Parser;
 use relative_path::RelativePath;
 use serde::Serialize;
 
+use super::{Exclusion, RepoOptions};
 use crate::cli::deploy::plan::{self, Builtins, Plan, local_home};
 use crate::cli::deploy::{Choice, Common, LOCAL_HOST, choose_profile};
 use crate::config::{
@@ -21,7 +22,6 @@ use crate::global::{ConfigRepo, Global, REPOS_D, USER_D};
 use crate::model::{Repo, RepoSource};
 use crate::systemd::{self, Directives, UnitKind};
 use crate::tilde::Tilde;
-use super::{Exclusion, RepoOptions};
 use crate::{GITHUB_TOKEN, KICK_TOML};
 
 #[derive(Default, Debug, Parser)]
@@ -1580,6 +1580,7 @@ mod tests {
 
     use relative_path::{RelativePath, RelativePathBuf};
 
+    use super::super::{Exclusion, PathFilter, RepoOptions, filter_repos};
     use super::{Collected, Inspect, Opts, Report, build};
     use crate::config::{self, Os, SourceState};
     use crate::ctxt::Paths;
@@ -1587,7 +1588,6 @@ mod tests {
     use crate::global::Global;
     use crate::model::{Repo, RepoSource};
     use crate::templates::Templating;
-    use super::super::{Exclusion, PathFilter, RepoOptions, filter_repos};
 
     fn paths(root: &Path) -> Paths<'_> {
         Paths {

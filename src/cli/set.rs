@@ -2,11 +2,11 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use relative_path::RelativePathBuf;
 
+use super::{RepoOptions, Set, SetOp, SetOperations, evaluate_sets};
 use crate::ctxt::Ctxt;
 use crate::git_cache::GitCache;
 use crate::repo_sets::{SetKind, validate_name};
 use crate::tilde::Tilde;
-use super::{RepoOptions, Set, SetOp, SetOperations, evaluate_sets};
 
 #[derive(Debug, Parser)]
 pub(crate) struct Opts {

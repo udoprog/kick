@@ -412,7 +412,8 @@ mod tests {
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
 
         let git_command = Git::new("git".into());
-        let (repos, _) = crate::cli::collect_repos(&loaded.config, &root, Some(&git_command)).unwrap();
+        let (repos, _) =
+            crate::cli::collect_repos(&loaded.config, &root, Some(&git_command)).unwrap();
         assert_eq!(repos.len(), 1);
         assert!(repos[0].url().is_none());
 

@@ -2,17 +2,15 @@ use std::borrow::Cow;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use bstr::ByteSlice;
-
-use crate::process::Command;
 
 const FIND_REQUIRES: &str = "/usr/lib/rpm/find-requires";
 
-#[allow(unused)]
-pub(super) fn detect() -> bool {
+/// Return whether `/usr/lib/rpm/find-requires` is installed and executable.
+pub fn detect() -> bool {
     let Ok(m) = fs::metadata(FIND_REQUIRES) else {
         return false;
     };
@@ -21,7 +19,6 @@ pub(super) fn detect() -> bool {
     {
         use std::os::unix::fs::PermissionsExt;
 
-        // Test if the file is executable.
         if m.permissions().mode() & 0o111 == 0 {
             tracing::warn!("Found {FIND_REQUIRES}, but it's not executable");
             return false;
@@ -31,30 +28,32 @@ pub(super) fn detect() -> bool {
     true
 }
 
-pub(super) fn find(exe: impl AsRef<Path>) -> Result<Vec<String>> {
+pub(crate) fn find(exe: impl AsRef<Path>) -> Result<Vec<String>> {
     let exe = exe.as_ref();
-    let mut set = Vec::new();
 
     let mut child = Command::new(FIND_REQUIRES)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .spawn()?;
+        .spawn()
+        .with_context(|| format!("spawning {FIND_REQUIRES}"))?;
 
-    let mut stdin = child.stdin()?;
-    let executable = as_bytes(exe);
-    stdin.write_all(executable.as_ref())?;
-    stdin.write_all(b"\n")?;
-    drop(stdin);
+    if let Some(mut stdin) = child.stdin.take() {
+        let executable = as_bytes(exe);
+        stdin.write_all(executable.as_ref())?;
+        stdin.write_all(b"\n")?;
+    }
 
     let output = child.wait_with_output()?;
+    if !output.status.success() {
+        bail!("{FIND_REQUIRES} exited with {}", output.status);
+    }
 
+    let mut set = Vec::new();
     for line in output.stdout.split(|&b| b == b'\n') {
         let line = line.trim();
-
         if line.is_empty() {
             continue;
         }
-
         set.push(String::from_utf8(line.to_vec())?);
     }
 

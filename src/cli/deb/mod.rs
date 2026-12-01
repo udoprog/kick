@@ -1,5 +1,4 @@
 use std::env::consts::EXE_SUFFIX;
-use std::fs;
 use std::path::Path;
 
 use anyhow::bail;
@@ -12,7 +11,6 @@ use crate::config::PackageFile;
 use crate::config::VersionRequirement;
 use crate::config::deb_depends;
 use crate::ctxt::Ctxt;
-use crate::deb;
 use crate::model::Repo;
 use crate::packaging::{self, Mode, Packager};
 use crate::release::ReleaseOpts;
@@ -91,13 +89,12 @@ struct DebianPackager<'a> {
 impl Packager for DebianPackager<'_> {
     fn add_binary(&mut self, name: &str, path: &Path) -> Result<()> {
         let infer = packaging::infer(path)?;
-        let contents = fs::read(path).context("reading contents of file")?;
 
         let file = self
             .builder
             .insert_file(RelativePath::new("usr/bin").join(format!("{name}{EXE_SUFFIX}")))
-            .contents(contents)
-            .mode(Mode::EXECUTABLE);
+            .from_path(path)?
+            .mode(u32::from(Mode::EXECUTABLE.regular_file()));
 
         if let Some(mtime) = infer.mtime {
             file.mtime(mtime)?;
@@ -107,12 +104,14 @@ impl Packager for DebianPackager<'_> {
     }
 
     fn add_file(&mut self, file: &PackageFile, path: &Path, dest: &RelativePath) -> Result<()> {
-        let contents = fs::read(path).context("reading contents of file")?;
-
         let infer = crate::packaging::infer(path)?;
         let mode = file.mode.unwrap_or(infer.mode);
 
-        let file = self.builder.insert_file(dest).contents(contents).mode(mode);
+        let file = self
+            .builder
+            .insert_file(dest)
+            .from_path(path)?
+            .mode(u32::from(mode.regular_file()));
 
         if let Some(mtime) = infer.mtime {
             file.mtime(mtime)?;

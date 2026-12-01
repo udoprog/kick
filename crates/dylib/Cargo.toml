@@ -1,0 +1,11 @@
+[package]
+name = "dylib"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1.0.70"
+bstr = "1.4.0"
+elf = "0.8.0"
+tracing = "0.1.37"

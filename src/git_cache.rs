@@ -6,8 +6,8 @@ use std::thread;
 use anyhow::{Context, Result};
 use relative_path::RelativePath;
 
-use crate::model::Repo;
 use crate::ctxt::Paths;
+use crate::model::Repo;
 use crate::system::{Git, System};
 use crate::tui::Progress;
 

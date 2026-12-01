@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
 
-use crate::model::Repo;
 use crate::cli::WithRepos;
 use crate::ctxt::Ctxt;
+use crate::model::Repo;
 use crate::release::ReleaseOpts;
 use crate::tilde::Tilde;
 

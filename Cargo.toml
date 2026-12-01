@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/deb", "crates/dylib", "crates/msi", "crates/rpm"]
+exclude = ["site"]
+
 [package]
 name = "kick"
 version = "0.3.9"
@@ -16,7 +20,6 @@ exclude = ["/site"]
 
 [dependencies]
 anyhow = "1.0.70"
-ar = "0.9.0"
 async-stream = "0.3.5"
 base64 = "0.23.0"
 bstr = "1.4.0"
@@ -24,14 +27,15 @@ bytes = "1.5.0"
 chrono = { version = "0.4.24", features = ["serde"] }
 clap = { version = "4.2.2", features = ["derive", "wrap_help", "unicode"] }
 ctrlc = "3.4.5"
+deb = { path = "crates/deb" }
 directories = "6.0.0"
-elf = "0.8.0"
+dylib = { path = "crates/dylib" }
 flate2 = "1.0.25"
 futures-core = "0.3.31"
 futures-util = { version = "0.3.31", default-features = false }
 handlebars = "6.2.0"
-md5 = "0.8.0"
 minijinja = { version = "3.0.4", features = ["serde"] }
+msi = { path = "crates/msi" }
 musli = { version = "0.2.0", features = ["json", "serde", "storage"] }
 nondestructive = { version = "0.0.31", features = ["musli02"] }
 # The version gix uses, for its progress tree and line renderer.
@@ -41,7 +45,7 @@ rand = "0.10.0"
 regex = "1.7.3"
 relative-path = { version = "2.0.3", features = ["musli02", "serde"] }
 reqwest = { version = "0.13.1", features = ["json", "stream"] }
-rpm = "0.30.1"
+rpm = { path = "crates/rpm" }
 semver = { version = "1.0.17", features = ["serde"] }
 serde = { version = "1.0.160", features = ["derive", "rc"] }
 serde_json = "1.0.96"
@@ -59,7 +63,6 @@ tracing = "0.1.37"
 tracing-subscriber = { version = "0.3.16", features = ["env-filter"] }
 unicycle = "0.10.2"
 url = { version = "2.3.1", features = ["serde"] }
-liblzma = { version = "0.4.4", features = ["static"] }
 zip = { version = "9.1.3", features = ["time"] }
 
 [dependencies.gix]

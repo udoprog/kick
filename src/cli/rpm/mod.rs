@@ -1,6 +1,3 @@
-mod find_requires;
-mod find_requires_by_elf;
-
 use std::collections::BTreeSet;
 use std::env::consts::{ARCH, EXE_SUFFIX};
 use std::fs::File;
@@ -17,15 +14,15 @@ use crate::ctxt::Ctxt;
 use crate::model::Repo;
 use crate::packaging::{self, Mode, Packager};
 use crate::release::ReleaseOpts;
+use crate::tilde::Tilde;
 
 use super::output::OutputOpts;
-use crate::tilde::Tilde;
 
 const DEFAULT_LICENSE: &str = "MIT OR Apache-2.0";
 
 #[derive(Default, Debug, Parser)]
 pub(crate) struct Opts {
-    /// Use RPM format version 4 for improve compatibility with older systems.
+    /// Use RPM format version 4 for improved compatibility with older systems.
     #[clap(long)]
     v4: bool,
     #[clap(flatten)]
@@ -65,28 +62,22 @@ fn rpm(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
         Some(desc) => desc,
         None => {
             default_description = format!("No description for Rust package '{name}'");
-            tracing::warn!("{name} no package.description: using '{default_description}'",);
+            tracing::warn!("{name} no package.description: using '{default_description}'");
             default_description.as_str()
         }
     };
 
-    let version = release.to_string();
-
-    let build_config = if opts.v4 {
-        rpm::BuildConfig::v4()
-    } else {
-        rpm::BuildConfig::default()
-    };
-
-    let build_config = build_config.compression(rpm::CompressionType::Gzip);
-
-    let mut pkg = rpm::PackageBuilder::new(name, &version, license, ARCH, description);
-    pkg.using_config(build_config);
+    let mut builder = rpm::Builder::new(name, ARCH);
+    builder
+        .version(&release)
+        .license(license)
+        .description(description)
+        .compression(rpm::Compression::Gzip);
 
     let mut requires = BTreeSet::new();
 
     let mut packager = RpmPackager {
-        pkg: &mut pkg,
+        builder: &mut builder,
         requires: &mut requires,
     };
 
@@ -97,39 +88,41 @@ fn rpm(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
     };
 
     for require in cx.config.get_all(repo, rpm_requires) {
-        let dep = match &require.version {
-            VersionRequirement::Any => rpm::Dependency::any(&require.package),
+        let dep = builder.insert_depends(&require.package);
+
+        match &require.version {
+            VersionRequirement::Any => {}
             VersionRequirement::Constraint(constraint, version) => match constraint {
                 VersionConstraint::Gt => {
-                    rpm::Dependency::greater(&require.package, version.to_string())
+                    dep.gt(version);
                 }
                 VersionConstraint::Ge => {
-                    rpm::Dependency::greater_eq(&require.package, version.to_string())
+                    dep.ge(version);
                 }
                 VersionConstraint::Lt => {
-                    rpm::Dependency::less(&require.package, version.to_string())
+                    dep.lt(version);
                 }
                 VersionConstraint::Le => {
-                    rpm::Dependency::less_eq(&require.package, version.to_string())
+                    dep.le(version);
                 }
-                VersionConstraint::Eq => rpm::Dependency::eq(&require.package, version.to_string()),
+                VersionConstraint::Eq => {
+                    dep.eq(version);
+                }
             },
-        };
-
-        pkg.requires(dep);
+        }
     }
 
     for require in requires {
-        pkg.requires(rpm::Dependency::any(require));
+        builder.insert_depends(require);
     }
 
-    let pkg = pkg.build()?;
     let output = opts.output.make_directory(cx, repo, "rpm");
     let output_path = output.make_path(format_args!("{name}-{release}-{ARCH}.rpm"))?;
 
     let mut out = BufWriter::new(File::create(&output_path)?);
 
-    pkg.write(&mut out)
+    builder
+        .write_to(&mut out)
         .with_context(|| anyhow!("Writing rpm to {}", output_path.tilde()))?;
 
     let mut out = out.into_inner()?;
@@ -138,23 +131,18 @@ fn rpm(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
 }
 
 struct RpmPackager<'a> {
-    pkg: &'a mut rpm::PackageBuilder,
+    builder: &'a mut rpm::Builder,
     requires: &'a mut BTreeSet<String>,
 }
 
 impl Packager for RpmPackager<'_> {
     fn add_binary(&mut self, name: &str, path: &Path) -> Result<()> {
-        let options = rpm::FileOptions::new(format!("/usr/bin/{name}{EXE_SUFFIX}"))
-            .mode(rpm::FileMode::from(Mode::EXECUTABLE.regular_file()));
+        self.builder
+            .insert_file(RelativePath::new("usr/bin").join(format!("{name}{EXE_SUFFIX}")))
+            .from_path(path)?
+            .mode(u32::from(Mode::EXECUTABLE.regular_file()));
 
-        self.pkg.with_file(path, options)?;
-
-        self.requires.extend(if find_requires::detect() {
-            find_requires::find(path)?
-        } else {
-            find_requires_by_elf::find(path)?
-        });
-
+        self.requires.extend(dylib::find_rpm_requires(path)?);
         Ok(())
     }
 
@@ -168,18 +156,14 @@ impl Packager for RpmPackager<'_> {
         };
 
         if is_exe {
-            self.requires.extend(if find_requires::detect() {
-                find_requires::find(path)?
-            } else {
-                find_requires_by_elf::find(path)?
-            });
+            self.requires.extend(dylib::find_rpm_requires(path)?);
         }
 
-        let options = rpm::FileOptions::new(format!("/{dest}")).mode(mode.regular_file());
-
-        self.pkg
-            .with_file(path, options)
-            .context("Adding file to rpm package")?;
+        self.builder
+            .insert_file(dest)
+            .from_path(path)
+            .context("Adding file to rpm package")?
+            .mode(u32::from(mode.regular_file()));
 
         Ok(())
     }

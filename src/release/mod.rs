@@ -12,9 +12,9 @@ use chrono::{Datelike, Utc};
 use clap::Parser;
 use serde::Serialize;
 
-use crate::model::Repo;
 use crate::ctxt::Ctxt;
 use crate::env::Env;
+use crate::model::Repo;
 
 /// The base year. Cannot perform releases prior to this year.
 const BASE_YEAR: u32 = 2000;

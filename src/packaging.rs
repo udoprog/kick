@@ -120,6 +120,7 @@ impl Mode {
     pub(crate) const EXECUTABLE: Self = Self { raw: 0o755 };
 
     /// The default read-write mode.
+    #[cfg(test)]
     pub(crate) const READ_WRITE: Self = Self { raw: 0o644 };
 
     /// Check if the mode is executable.

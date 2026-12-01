@@ -140,7 +140,7 @@ enum Command {
     /// writing the token to your .github-token configuration file using this
     /// command.
     Login(SharedAction<self::login::Opts>),
-    /// Build an .msi package (using wix).
+    /// Build an .msi package (builtin).
     Msi(SharedAction<self::msi::Opts>),
     /// Find the minimum supported rust version.
     Msrv(SharedAction<self::msrv::Opts>),

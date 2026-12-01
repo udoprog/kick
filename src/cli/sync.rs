@@ -8,12 +8,12 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::Parser;
 use relative_path::RelativePathBuf;
 
-use crate::model::Repo;
 use crate::cli::WithRepos;
 use crate::ctxt::Ctxt;
 use crate::execution::{
     Execution, ExecutionItem, ExecutionSpec, ExecutionStore, ItemStatus, SyncSpec,
 };
+use crate::model::Repo;
 use crate::system::Git;
 use crate::tilde::Tilde;
 
