@@ -8,6 +8,9 @@ pub enum Error {
     #[error(transparent)]
     Io(#[from] io::Error),
 
+    #[error(transparent)]
+    Zip(#[from] zip::result::ZipError),
+
     #[error("invalid {field} `{value}`: {reason}")]
     InvalidMetadata {
         field: &'static str,

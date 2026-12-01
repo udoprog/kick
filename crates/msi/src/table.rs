@@ -242,7 +242,10 @@ mod tests {
     fn column_type_bits_match_windows_installer_schema() {
         assert_eq!(Column::pk_str("Property", 72).type_bits(), 0x2d48);
         assert_eq!(Column::str("Value", 0).localizable().type_bits(), 0x0f00);
-        assert_eq!(Column::str("FileName", 255).localizable().type_bits(), 0x0fff);
+        assert_eq!(
+            Column::str("FileName", 255).localizable().type_bits(),
+            0x0fff
+        );
         assert_eq!(Column::opt_str("Version", 72).type_bits(), 0x1d48);
         assert_eq!(Column::i16("Sequence").type_bits(), 0x0502);
         assert_eq!(Column::opt_i16("Attributes").type_bits(), 0x1502);

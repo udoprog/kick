@@ -1,14 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
-use std::io::Write;
+use std::io::{Cursor, Write};
 use std::path::Path;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use relative_path::{RelativePath, RelativePathBuf};
+use sha2::{Digest as _, Sha256};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
 
 use crate::error::Error;
 use crate::png;
-use crate::zip::{EntryInfo, ZipWriter};
+
+/// MSIX block map chunk size (64 KiB).
+const BLOCK_SIZE: usize = 65_536;
 
 /// Microsoft's reserved OID required in `Identity/@Publisher` to allow
 /// installing an unsigned MSIX via `Add-AppxPackage -AllowUnsigned`.
@@ -198,7 +205,7 @@ impl Builder {
     }
 
     /// Build and write the MSIX package to the given writer.
-    pub fn write_to<O>(self, out: O) -> Result<(), Error>
+    pub fn write_to<O>(self, mut out: O) -> Result<(), Error>
     where
         O: Write,
     {
@@ -282,31 +289,82 @@ impl Builder {
             &binaries,
         );
 
-        let mut zip = ZipWriter::new(out);
-        let mut blockmap_entries: Vec<EntryInfo> = Vec::with_capacity(payload.len() + 1);
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        let mut prev_end: u64 = 0;
+        let mut blockmap_entries: Vec<BlockMapEntry> = Vec::with_capacity(payload.len() + 1);
         let mut extensions: BTreeSet<String> = BTreeSet::new();
+
+        let stored_opts =
+            SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let deflated_opts =
+            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        let mut add_blockmapped = |zip: &mut ZipWriter<Cursor<Vec<u8>>>,
+                                   path: &str,
+                                   data: &[u8]|
+         -> Result<BlockMapEntry, Error> {
+            let lfh_start = prev_end;
+            zip.start_file(path, stored_opts)?;
+            let data_start = zip
+                .get_ref()
+                .expect("stored zip writer exposes underlying cursor")
+                .position();
+            let lfh_size =
+                u32::try_from(data_start - lfh_start).map_err(|_| Error::ArchiveTooLarge)?;
+            zip.write_all(data)?;
+            prev_end = zip
+                .get_ref()
+                .expect("stored zip writer exposes underlying cursor")
+                .position();
+
+            let blocks = data
+                .chunks(BLOCK_SIZE)
+                .map(|chunk| BASE64.encode(Sha256::digest(chunk)))
+                .collect();
+
+            Ok(BlockMapEntry {
+                blockmap_name: path.replace('/', "\\"),
+                uncompressed_size: data.len() as u64,
+                lfh_size,
+                blocks,
+            })
+        };
 
         // Write payload files first.
         for (path, data) in &payload {
             if let Some(ext) = extension_of(path) {
                 extensions.insert(ext);
             }
-            blockmap_entries.push(zip.add_file(path, data)?);
+            blockmap_entries.push(add_blockmapped(&mut zip, path, data)?);
         }
 
         // Write AppxManifest.xml (included in AppxBlockMap.xml).
-        blockmap_entries.push(zip.add_file("AppxManifest.xml", manifest_xml.as_bytes())?);
+        blockmap_entries.push(add_blockmapped(
+            &mut zip,
+            "AppxManifest.xml",
+            manifest_xml.as_bytes(),
+        )?);
 
         // Write AppxBlockMap.xml and [Content_Types].xml (excluded from AppxBlockMap.xml).
         let blockmap_xml = build_blockmap_xml(&blockmap_entries);
-        zip.add_file("AppxBlockMap.xml", blockmap_xml.as_bytes())?;
+        zip.start_file("AppxBlockMap.xml", deflated_opts)?;
+        zip.write_all(blockmap_xml.as_bytes())?;
 
         let content_types_xml = build_content_types_xml(&extensions);
-        zip.add_file("[Content_Types].xml", content_types_xml.as_bytes())?;
+        zip.start_file("[Content_Types].xml", deflated_opts)?;
+        zip.write_all(content_types_xml.as_bytes())?;
 
-        zip.finish()?;
+        let cursor = zip.finish()?;
+        out.write_all(&cursor.into_inner())?;
         Ok(())
     }
+}
+
+struct BlockMapEntry {
+    blockmap_name: String,
+    uncompressed_size: u64,
+    lfh_size: u32,
+    blocks: Vec<String>,
 }
 
 fn validate_identity_name(name: &str) -> Result<(), Error> {
@@ -505,7 +563,7 @@ fn build_manifest_xml(
     xml
 }
 
-fn build_blockmap_xml(entries: &[EntryInfo]) -> String {
+fn build_blockmap_xml(entries: &[BlockMapEntry]) -> String {
     let mut xml = String::new();
     xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>\n");
     xml.push_str(
@@ -526,18 +584,8 @@ fn build_blockmap_xml(entries: &[EntryInfo]) -> String {
                 entry.uncompressed_size,
                 entry.lfh_size,
             ));
-            for block in &entry.blocks {
-                match block.compressed_size {
-                    Some(sz) => {
-                        xml.push_str(&format!(
-                            "    <Block Hash=\"{}\" Size=\"{sz}\" />\n",
-                            block.hash_b64,
-                        ));
-                    }
-                    None => {
-                        xml.push_str(&format!("    <Block Hash=\"{}\" />\n", block.hash_b64));
-                    }
-                }
+            for hash_b64 in &entry.blocks {
+                xml.push_str(&format!("    <Block Hash=\"{hash_b64}\" />\n"));
             }
             xml.push_str("  </File>\n");
         }
@@ -549,7 +597,9 @@ fn build_blockmap_xml(entries: &[EntryInfo]) -> String {
 fn build_content_types_xml(extensions: &BTreeSet<String>) -> String {
     let mut xml = String::new();
     xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    xml.push_str("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n");
+    xml.push_str(
+        "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n",
+    );
     for ext in extensions {
         let content_type = match ext.as_str() {
             "png" => "image/png",
@@ -576,10 +626,7 @@ fn build_content_types_xml(extensions: &BTreeSet<String>) -> String {
 mod tests {
     use std::io::{Cursor, Read};
 
-    use base64::Engine as _;
-    use base64::engine::general_purpose::STANDARD as BASE64;
     use relative_path::RelativePath;
-    use sha2::{Digest as _, Sha256};
 
     use super::*;
 
@@ -589,9 +636,7 @@ mod tests {
         let big_payload: Vec<u8> = (0..150_000u32).map(|i| (i % 251) as u8).collect();
 
         let mut builder = Builder::new("hello-tool", Architecture::X64);
-        builder
-            .version("1.2.3")
-            .description("A greeting tool");
+        builder.version("1.2.3").description("A greeting tool");
         builder
             .insert_binary(RelativePath::new("bin/hello.exe"))
             .contents(big_payload.clone());
