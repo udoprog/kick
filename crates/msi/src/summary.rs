@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::stringpool::CODEPAGE_UTF8;
+use crate::stringpool::{CODEPAGE_WINDOWS_1252, encode_cp1252};
 
 /// FMTID_SummaryInformation (`F29F85E0-4FF9-1068-AB91-08002B27B3D9`, mixed-endian).
 const FMTID: [u8; 16] = *b"\xe0\x85\x9f\xf2\xf9\x4f\x68\x10\xab\x91\x08\x00\x2b\x27\xb3\xd9";
@@ -30,7 +30,8 @@ impl PropValue {
         match self {
             Self::I2(_) | Self::I4(_) => 8,
             Self::LpStr(s) => {
-                let len = (s.len() + 1) as u32;
+                let bytes = encode_cp1252(s);
+                let len = (bytes.len() + 1) as u32;
                 let padded = (len + 3) & !3;
                 8 + padded
             }
@@ -50,10 +51,10 @@ impl PropValue {
             }
             Self::LpStr(s) => {
                 out.extend_from_slice(&30u32.to_le_bytes()); // VT_LPSTR
-                let bytes = s.as_bytes();
+                let bytes = encode_cp1252(s);
                 let len = (bytes.len() + 1) as u32;
                 out.extend_from_slice(&len.to_le_bytes());
-                out.extend_from_slice(bytes);
+                out.extend_from_slice(&bytes);
                 out.push(0);
                 let pad = ((len + 3) & !3) - len;
                 out.resize(out.len() + pad as usize, 0);
@@ -75,7 +76,7 @@ impl SummaryInfo {
         package_uuid: &str,
     ) -> Self {
         let mut props = BTreeMap::new();
-        props.insert(PID_CODEPAGE, PropValue::I2(CODEPAGE_UTF8 as i16));
+        props.insert(PID_CODEPAGE, PropValue::I2(CODEPAGE_WINDOWS_1252 as i16));
         props.insert(
             PID_TITLE,
             PropValue::LpStr("Installation Database".to_owned()),

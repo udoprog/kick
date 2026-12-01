@@ -779,7 +779,7 @@ mod tests {
 
     fn parse_string_pool(pool_bytes: &[u8], data_bytes: &[u8]) -> Vec<String> {
         let codepage = u32::from_le_bytes(pool_bytes[0..4].try_into().unwrap()) & 0x7fff_ffff;
-        assert_eq!(codepage, 65001);
+        assert_eq!(codepage, 1252);
         let mut out = Vec::new();
         let mut ppos = 4;
         let mut dpos = 0;

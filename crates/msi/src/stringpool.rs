@@ -2,8 +2,24 @@
 
 use std::collections::HashMap;
 
-/// UTF-8 Windows code page (`CP_UTF8`).
-pub(crate) const CODEPAGE_UTF8: u32 = 65001;
+/// Windows-1252 ANSI code page (`CP_ACP` / Western European, matching `1033` en-US).
+///
+/// Windows Installer does not support UTF-8 (65001) in `SummaryInformation` and
+/// fails to open packages with error 1620 if `PID_CODEPAGE` / `_StringPool` use 65001.
+pub(crate) const CODEPAGE_WINDOWS_1252: u32 = 1252;
+
+/// Encode a UTF-8 string into Windows-1252 bytes.
+pub(crate) fn encode_cp1252(s: &str) -> Vec<u8> {
+    if s.is_ascii() {
+        return s.as_bytes().to_vec();
+    }
+    s.chars()
+        .map(|c| match c as u32 {
+            0x00..=0x7F | 0xA0..=0xFF => c as u8,
+            _ => b'?',
+        })
+        .collect()
+}
 
 const LONG_STRING_REFS_BIT: u32 = 0x8000_0000;
 
@@ -62,14 +78,14 @@ impl StringPool {
         let mut data = Vec::new();
 
         let header = if self.long_string_refs() {
-            CODEPAGE_UTF8 | LONG_STRING_REFS_BIT
+            CODEPAGE_WINDOWS_1252 | LONG_STRING_REFS_BIT
         } else {
-            CODEPAGE_UTF8
+            CODEPAGE_WINDOWS_1252
         };
         pool.extend_from_slice(&header.to_le_bytes());
 
         for (s, refcount) in &self.strings {
-            let bytes = s.as_bytes();
+            let bytes = encode_cp1252(s);
             let len = bytes.len();
             if len > u16::MAX as usize {
                 pool.extend_from_slice(&0u16.to_le_bytes());
@@ -79,7 +95,7 @@ impl StringPool {
                 pool.extend_from_slice(&(len as u16).to_le_bytes());
                 pool.extend_from_slice(&refcount.to_le_bytes());
             }
-            data.extend_from_slice(bytes);
+            data.extend_from_slice(&bytes);
         }
 
         (pool, data)
