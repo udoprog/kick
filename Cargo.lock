@@ -2851,6 +2851,7 @@ dependencies = [
  "handlebars",
  "minijinja",
  "msi",
+ "msix",
  "musli",
  "nondestructive",
  "prodash",
@@ -3125,6 +3126,19 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "msix"
+version = "0.0.0"
+dependencies = [
+ "base64 0.23.1",
+ "flate2",
+ "relative-path",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror",
+ "zip",
 ]
 
 [[package]]
