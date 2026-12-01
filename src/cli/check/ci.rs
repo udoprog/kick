@@ -58,6 +58,7 @@ struct Cargo {
     lib: bool,
     workspace: bool,
     release: bool,
+    msrv: bool,
     manual_deny_warnings: bool,
     raw: String,
     features: CargoFeatures,
@@ -643,6 +644,50 @@ struct WorkflowLayout {
     feature_matrix_seq: Option<yaml::Id>,
 }
 
+/// Return true if this `(matrix, steps)` entry belongs to a job named `msrv`
+/// that is pinned to a specific Rust version.
+fn is_msrv_entry(
+    job: &Job,
+    matrix: &crate::workflows::Matrix,
+    steps: &crate::workflows::Steps,
+) -> bool {
+    let is_named_msrv = job.id.eq_ignore_ascii_case("msrv")
+        || job
+            .name
+            .as_deref()
+            .is_some_and(|n| n.eq_ignore_ascii_case("msrv"));
+
+    if !is_named_msrv {
+        return false;
+    }
+
+    if let Some((version, _)) = matrix.get_with_id("rust")
+        && RustVersion::parse(version.to_exposed().as_ref()).is_some()
+    {
+        return true;
+    }
+
+    for step in &steps.steps {
+        if let Some(uses) = &step.uses {
+            let uses = uses.to_exposed();
+            if let Some((name, version)) = uses.split_once('@')
+                && name.ends_with("/rust-toolchain")
+                && RustVersion::parse(version).is_some()
+            {
+                return true;
+            }
+        }
+
+        if let Some(toolchain) = step.with.get("toolchain")
+            && RustVersion::parse(toolchain).is_some()
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_job_cargos(
     cx: &Ctxt<'_>,
@@ -661,6 +706,8 @@ fn collect_job_cargos(
     let feature_set = features.unwrap_or(&empty_features);
 
     for (matrix, steps) in &job.matrices {
+        let is_msrv = is_msrv_entry(job, matrix, steps);
+
         for (step, mapping) in steps.steps.iter().zip(&steps.step_mappings) {
             if let Some(run) = &step.run {
                 let commands = split_commands(run);
@@ -676,10 +723,11 @@ fn collect_job_cargos(
                         cargo.steps_id = job.steps_id;
                         cargo.step_id = Some(mapping.id);
                         cargo.run_id = mapping.run;
+                        cargo.msrv = is_msrv;
                         cargo.single_command_run = single_command_run;
                         cargo.single_literal_run = single_literal_run;
 
-                        if cargo.is_lib_build() {
+                        if !cargo.msrv && cargo.is_lib_build() {
                             if layout.lib_job_steps.is_none()
                                 && let Some(steps_id) = job.steps_id
                             {
@@ -820,6 +868,7 @@ struct FeatureComboReport {
     missing_empty: bool,
     missing_all: bool,
     uncovered: Vec<String>,
+    msrv_bad_builds: Vec<String>,
     command: &'static str,
     non_lib_feature_combos: Vec<(String, bool)>,
     non_lib_missing_all_features: Vec<(String, bool)>,
@@ -834,19 +883,42 @@ fn check_feature_combos(
     cargos: &[Cargo],
     opts: &FeatureCheckOptions,
 ) -> FeatureComboReport {
-    let lib_builds: Vec<&Cargo> = cargos.iter().filter(|c| c.is_lib_build()).collect();
+    let lib_builds: Vec<&Cargo> = cargos
+        .iter()
+        .filter(|c| !c.msrv && c.is_lib_build())
+        .collect();
     let featured_non_lib: Vec<&Cargo> = cargos
         .iter()
-        .filter(|c| c.is_build_or_check() && !c.lib && c.has_feature_flags())
+        .filter(|c| !c.msrv && c.is_build_or_check() && !c.lib && c.has_feature_flags())
         .collect();
 
     let mut report = FeatureComboReport::default();
 
+    // Check MSRV jobs: they are ignored for feature-combo coverage and should
+    // always build `--lib` (with `--all-features` when the crate defines features).
+    if opts.feature_combos {
+        let mut seen_msrv = HashSet::new();
+        for cargo in cargos {
+            if !cargo.msrv || !cargo.is_build_or_check() {
+                continue;
+            }
+
+            let bad = !cargo.lib
+                || (!features.is_empty()
+                    && (!matches!(cargo.features, CargoFeatures::AllFeatures)
+                        || !cargo.features_list.is_empty()));
+
+            if bad && seen_msrv.insert(cargo.raw.clone()) {
+                report.msrv_bad_builds.push(cargo.raw.clone());
+            }
+        }
+    }
+
     if features.is_empty() {
-        if opts.feature_exists && (!lib_builds.is_empty() || !featured_non_lib.is_empty()) {
-            report.no_features = lib_builds
+        if opts.feature_exists {
+            report.no_features = cargos
                 .iter()
-                .chain(featured_non_lib.iter())
+                .filter(|c| c.is_build_or_check())
                 .any(|c| c.has_feature_flags());
         }
         return report;
@@ -858,7 +930,7 @@ fn check_feature_combos(
     let mut seen_missing_all = HashSet::new();
 
     for cargo in cargos {
-        if !cargo.is_non_lib_target() {
+        if cargo.msrv || !cargo.is_non_lib_target() {
             continue;
         }
 
@@ -889,9 +961,9 @@ fn check_feature_combos(
         LintLevel::Pedantic => {
             !lib_builds.is_empty()
                 || !featured_non_lib.is_empty()
-                || cargos
-                    .iter()
-                    .any(|c| c.is_non_lib_target() && !(c.kind == CargoKind::Build && c.release))
+                || cargos.iter().any(|c| {
+                    !c.msrv && c.is_non_lib_target() && !(c.kind == CargoKind::Build && c.release)
+                })
         }
     };
 
@@ -971,7 +1043,8 @@ fn verify_feature_combos(
         cargos
             .iter()
             .find(|c| {
-                c.is_build_or_check()
+                !c.msrv
+                    && c.is_build_or_check()
                     && !c.lib
                     && c.has_feature_combo_flags()
                     && c.single_literal_run
@@ -1115,12 +1188,80 @@ fn verify_feature_combos(
         }
     }
 
+    let mut fixed_msrv = HashSet::new();
+
+    if opts.feature_combos {
+        let mut edits = ci.edits.for_lint(lints::CI_FEATURE_COMBOS);
+        for cargo in cargos {
+            if !cargo.msrv || !cargo.is_build_or_check() || !cargo.single_literal_run {
+                continue;
+            }
+
+            let needs_lib = !cargo.lib;
+            let needs_all = !features.is_empty()
+                && (!matches!(cargo.features, CargoFeatures::AllFeatures)
+                    || !cargo.features_list.is_empty());
+
+            if !(needs_lib || needs_all) {
+                continue;
+            }
+
+            if let Some(run_id) = cargo.run_id {
+                if edited_ids.insert(run_id) {
+                    let mut rewritten = rewritten_runs
+                        .get(&run_id)
+                        .cloned()
+                        .unwrap_or_else(|| cargo.raw.clone());
+
+                    if needs_lib {
+                        rewritten = insert_cargo_flag(&rewritten, "--lib");
+                    }
+
+                    if needs_all {
+                        if cargo.has_feature_combo_flags() {
+                            rewritten = replace_feature_flags_with_all(&rewritten);
+                        } else {
+                            rewritten = insert_cargo_flag(&rewritten, "--all-features");
+                        }
+                    }
+
+                    let expected = if !features.is_empty() {
+                        "--lib --all-features"
+                    } else {
+                        "--lib"
+                    };
+
+                    edits.set(
+                        run_id,
+                        format_args!("use `{expected}` in MSRV build `{}`", cargo.raw),
+                        rewritten.as_str(),
+                    );
+                    rewritten_runs.insert(run_id, rewritten);
+                }
+                fixed_msrv.insert(cargo.raw.clone());
+            }
+        }
+    }
+
+    for command in report.msrv_bad_builds {
+        if fixed_msrv.contains(&command) {
+            continue;
+        }
+
+        cx.warning(Warning::MsrvBuildFlags {
+            path: w.path.clone(),
+            command,
+            has_features: !features.is_empty(),
+        });
+    }
+
     let mut fixed_combos = HashSet::new();
 
     if !features.is_empty() && opts.non_lib_feature_combos && opts.non_lib_feature_combos_fix {
         let mut edits = ci.edits.for_lint(lints::CI_NON_LIB_FEATURE_COMBOS_FIX);
         for cargo in cargos {
-            if !cargo.is_non_lib_target()
+            if cargo.msrv
+                || !cargo.is_non_lib_target()
                 || !cargo.has_feature_combo_flags()
                 || !cargo.single_literal_run
             {
@@ -1224,7 +1365,8 @@ fn verify_feature_combos(
     if !features.is_empty() && opts.non_lib_all_features {
         let mut edits = ci.edits.for_lint(lints::CI_NON_LIB_ALL_FEATURES);
         for cargo in cargos {
-            if !cargo.is_non_lib_target()
+            if cargo.msrv
+                || !cargo.is_non_lib_target()
                 || cargo.has_feature_combo_flags()
                 || !matches!(cargo.features, CargoFeatures::Default)
                 || (cargo.kind == CargoKind::Build && cargo.release)
@@ -1858,6 +2000,7 @@ fn identify_command(raw: &str, args: &[Option<String>], features: &HashSet<Strin
             lib,
             workspace,
             release,
+            msrv: false,
             manual_deny_warnings,
             raw: raw.to_owned(),
             features: cargo_features,
@@ -2087,6 +2230,7 @@ mod tests {
                 missing_all: false,
                 uncovered: Vec::new(),
                 command: "check",
+                msrv_bad_builds: Vec::new(),
                 non_lib_feature_combos: Vec::new(),
                 non_lib_missing_all_features: Vec::new(),
             }
@@ -2111,6 +2255,7 @@ mod tests {
                 missing_all: true,
                 uncovered: vec!["serde".into(), "std".into(), "yaml".into()],
                 command: "build",
+                msrv_bad_builds: Vec::new(),
                 non_lib_feature_combos: vec![
                     ("cargo build --no-default-features".into(), false),
                     ("cargo test --lib --no-default-features".into(), true),
@@ -2196,6 +2341,7 @@ mod tests {
                 missing_all: true,
                 uncovered: vec!["serde".into(), "std".into(), "yaml".into()],
                 command: "check",
+                msrv_bad_builds: Vec::new(),
                 non_lib_feature_combos: Vec::new(),
                 non_lib_missing_all_features: Vec::new(),
             }
@@ -2247,6 +2393,7 @@ mod tests {
                 missing_all: false,
                 uncovered: vec!["serde".into(), "yaml".into()],
                 command: "check",
+                msrv_bad_builds: Vec::new(),
                 non_lib_feature_combos: Vec::new(),
                 non_lib_missing_all_features: Vec::new(),
             }
@@ -2269,6 +2416,7 @@ mod tests {
                 missing_all: false,
                 uncovered: Vec::new(),
                 command: "build",
+                msrv_bad_builds: Vec::new(),
                 non_lib_feature_combos: Vec::new(),
                 non_lib_missing_all_features: Vec::new(),
             }
@@ -2309,6 +2457,7 @@ mod tests {
                 missing_all: false,
                 uncovered: Vec::new(),
                 command: "check",
+                msrv_bad_builds: Vec::new(),
                 non_lib_feature_combos: Vec::new(),
                 non_lib_missing_all_features: Vec::new(),
             }
@@ -2646,5 +2795,85 @@ mod tests {
         tree.insert(["matrix", "args"], "--all-targets -- -D warnings");
         let args = evaluate_args(Eval::new(&tree), "cargo clippy ${{ matrix.args }}");
         assert!(has_manual_deny_warnings(&args));
+    }
+
+    #[test]
+    fn msrv_builds_ignored_in_feature_combos_and_checked_for_lib_all_features() {
+        let feats = features();
+
+        // An MSRV job running `cargo build --lib --all-features` is ignored by
+        // feature-combo coverage (so standard mode does not complain when no
+        // other job does `--lib` builds) and passes its own MSRV check.
+        let mut msrv_ok = parse_cargos(&["cargo build --lib --all-features"], &feats);
+        msrv_ok[0].msrv = true;
+        assert_eq!(
+            check_feature_combos(&feats, &msrv_ok, &FeatureCheckOptions::default()),
+            FeatureComboReport::default()
+        );
+
+        // An MSRV job missing `--all-features` or `--lib` is flagged in
+        // `msrv_bad_builds`, and still does not trigger feature-combo checks.
+        let mut msrv_bad = parse_cargos(
+            &[
+                "cargo build --lib",
+                "cargo build --all-features",
+                "cargo check --lib --no-default-features",
+            ],
+            &feats,
+        );
+        for c in &mut msrv_bad {
+            c.msrv = true;
+        }
+        let report = check_feature_combos(&feats, &msrv_bad, &FeatureCheckOptions::default());
+        assert!(!report.missing_empty);
+        assert!(!report.missing_all);
+        assert!(report.uncovered.is_empty());
+        assert!(report.non_lib_feature_combos.is_empty());
+        assert!(report.non_lib_missing_all_features.is_empty());
+        assert_eq!(
+            report.msrv_bad_builds,
+            vec![
+                "cargo build --lib",
+                "cargo build --all-features",
+                "cargo check --lib --no-default-features",
+            ]
+        );
+
+        // On a crate with no features, `cargo build --lib` in MSRV is valid,
+        // while `cargo build` (missing `--lib`) is flagged.
+        let no_feats = HashSet::new();
+        let mut msrv_no_feats_ok = parse_cargos(&["cargo build --lib"], &no_feats);
+        msrv_no_feats_ok[0].msrv = true;
+        assert_eq!(
+            check_feature_combos(
+                &no_feats,
+                &msrv_no_feats_ok,
+                &FeatureCheckOptions::default()
+            ),
+            FeatureComboReport::default()
+        );
+
+        let mut msrv_no_feats_bad = parse_cargos(&["cargo build"], &no_feats);
+        msrv_no_feats_bad[0].msrv = true;
+        let report = check_feature_combos(
+            &no_feats,
+            &msrv_no_feats_bad,
+            &FeatureCheckOptions::default(),
+        );
+        assert_eq!(report.msrv_bad_builds, vec!["cargo build"]);
+
+        // An MSRV build does not satisfy `--all-features` for non-MSRV feature-combo jobs.
+        let mut mixed = parse_cargos(
+            &[
+                "cargo build --lib --all-features",
+                "cargo check --lib --no-default-features",
+                "cargo check --lib --no-default-features --features std,yaml,serde",
+            ],
+            &feats,
+        );
+        mixed[0].msrv = true;
+        let report = check_feature_combos(&feats, &mixed, &FeatureCheckOptions::default());
+        assert!(report.missing_all);
+        assert!(report.msrv_bad_builds.is_empty());
     }
 }

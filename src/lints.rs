@@ -98,12 +98,17 @@ deleted feature.",
         summary: "Check `--lib` feature combination coverage across all CI jobs.",
         docs: "\
 Aggregates all `cargo build --lib` and `cargo check --lib` commands across every
-job in a workflow (ignoring tests and non-`--lib` targets) and verifies that:
+job in a workflow (ignoring tests, non-`--lib` targets, and jobs named `msrv`
+pinned to a specific Rust version) and verifies that:
 
 - `--no-default-features` (empty features) is built,
 - `--all-features` is built, and
 - when the crate defines more than one feature, each feature is covered in at
   least one `--lib` build.
+
+MSRV jobs (named `msrv` and pinned to a specific Rust version) are excluded
+from feature-combination coverage and checked to always build with `--lib`
+(and `--all-features` when the crate defines features).
 
 Stages workflow edits for unambiguous additions (appending missing `--lib` steps
 to an existing `--lib` job, or appending uncovered features to an existing

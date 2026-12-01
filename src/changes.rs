@@ -700,6 +700,24 @@ where
                 )?;
             }
         }
+        Warning::MsrvBuildFlags {
+            path,
+            command,
+            has_features,
+        } => {
+            let path = cx.to_path(path);
+            let expected = if *has_features {
+                "`--lib --all-features`"
+            } else {
+                "`--lib`"
+            };
+            write_warning_head(
+                o,
+                format_args!("MSRV build should use {expected}: `{command}`"),
+                format_args!("{}", path.tilde()),
+            )?;
+            write_help(o, format_args!("update the MSRV build to pass {expected}"))?;
+        }
         Warning::NonLibFeatureCombo {
             path,
             command,
@@ -1743,6 +1761,11 @@ pub(crate) enum Warning {
         features: Vec<String>,
         command: &'static str,
     },
+    MsrvBuildFlags {
+        path: RelativePathBuf,
+        command: String,
+        has_features: bool,
+    },
     NonLibFeatureCombo {
         path: RelativePathBuf,
         command: String,
@@ -1782,6 +1805,7 @@ impl Warning {
             | Warning::MissingEmptyFeatures { path, .. }
             | Warning::MissingAllFeatures { path, .. }
             | Warning::UncoveredFeatures { path, .. }
+            | Warning::MsrvBuildFlags { path, .. }
             | Warning::NonLibFeatureCombo { path, .. }
             | Warning::NonLibMissingAllFeatures { path, .. }
             | Warning::ManualDenyWarnings { path, .. }
@@ -1803,7 +1827,8 @@ impl Warning {
             Warning::MissingFeature { .. } | Warning::NoFeatures { .. } => lints::CI_FEATURE_EXISTS,
             Warning::MissingEmptyFeatures { .. }
             | Warning::MissingAllFeatures { .. }
-            | Warning::UncoveredFeatures { .. } => lints::CI_FEATURE_COMBOS,
+            | Warning::UncoveredFeatures { .. }
+            | Warning::MsrvBuildFlags { .. } => lints::CI_FEATURE_COMBOS,
             Warning::NonLibFeatureCombo { .. } => lints::CI_NON_LIB_FEATURE_COMBOS,
             Warning::NonLibMissingAllFeatures { .. } => lints::CI_NON_LIB_ALL_FEATURES,
             Warning::ManualDenyWarnings { .. } => lints::CI_NO_MANUAL_DENY_WARNINGS,
