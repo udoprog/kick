@@ -32,8 +32,15 @@ fn index_path(name: &str) -> String {
     match name.len() {
         1 => format!("1/{name}"),
         2 => format!("2/{name}"),
-        3 => format!("3/{}/{name}", &name[..1]),
-        _ => format!("{}/{}/{name}", &name[..2], &name[2..4]),
+        3 => {
+            let a = name.get(..1).unwrap_or_default();
+            format!("3/{a}/{name}")
+        }
+        _ => {
+            let a = name.get(..2).unwrap_or_default();
+            let b = name.get(2..4).unwrap_or_default();
+            format!("{a}/{b}/{name}")
+        }
     }
 }
 
