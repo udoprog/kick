@@ -793,6 +793,7 @@ fn check_wasm_target(dir: &Path) -> Result<()> {
         .args(["--print", "sysroot"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .current_dir(dir)
         .output()?;
 
@@ -876,7 +877,11 @@ pub(crate) fn check_trug_packaged(dir: &Path, name: &str, wasm: &RelativePathBuf
         .output()?;
 
     if !output.status.success() {
-        bail!("Failed to list the files of the package: {}", output.status);
+        bail!(
+            "Failed to list the files of the package: {}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim_end()
+        );
     }
 
     if !is_packaged(&String::from_utf8_lossy(&output.stdout), wasm) {

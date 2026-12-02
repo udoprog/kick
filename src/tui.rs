@@ -86,6 +86,12 @@ pub(crate) fn is_enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
+/// Returns whether a live TUI progress display is currently being drawn, in
+/// which case anything written straight to the terminal interleaves with it.
+pub(crate) fn is_active() -> bool {
+    lock(output_lock()).is_some()
+}
+
 /// Returns whether ANSI colors are enabled.
 #[inline]
 pub(crate) fn is_colored() -> bool {

@@ -285,6 +285,50 @@ impl Command {
         Ok(output)
     }
 
+    /// Run the command and capture its stdout and stderr merged into a single
+    /// byte stream in chronological order.
+    #[tracing::instrument(skip_all, fields(command = self.display().abbreviated().to_string(), current_dir = ?self.current_dir_repr()))]
+    pub(crate) fn merged_output(&mut self) -> Result<MergedOutput> {
+        let command = self.command();
+        let output = run_merged(command)
+            .with_context(|| anyhow!("Executing `{}`", self.display().abbreviated()))?;
+        tracing::trace!(status = output.status.to_string());
+        Ok(output)
+    }
+
+    /// Run the command like [`Command::status`] without disturbing a live TUI
+    /// progress display.
+    ///
+    /// While one is shown the output of the command is captured, and only
+    /// printed if the command fails. Otherwise it is passed through as is.
+    pub(crate) fn status_in_tui(&mut self) -> Result<ExitStatus> {
+        self.status_captured_if(crate::tui::is_active(), crate::tui::write_stderr)
+    }
+
+    /// Run the command, capturing its output if `capture` is set and handing
+    /// it to `on_failure` if the command fails.
+    fn status_captured_if(
+        &mut self,
+        capture: bool,
+        on_failure: impl FnOnce(&[u8]),
+    ) -> Result<ExitStatus> {
+        if !capture {
+            return self.status();
+        }
+
+        let mut output = self.merged_output()?;
+
+        if !output.status.success() && !output.output.is_empty() {
+            if !output.output.ends_with(b"\n") {
+                output.output.push(b'\n');
+            }
+
+            on_failure(&output.output);
+        }
+
+        Ok(output.status)
+    }
+
     pub(crate) fn stdin<T>(&mut self, stdin: T) -> &mut Self
     where
         T: Into<Stdio>,
@@ -537,6 +581,28 @@ fn run_merged(mut command: std::process::Command) -> io::Result<MergedOutput> {
 mod tests {
     use super::Command;
     use crate::shell::Shell;
+
+    #[cfg(unix)]
+    #[test]
+    fn captured_status_prints_output_only_on_failure() {
+        let mut printed = None;
+
+        let status = Command::new("sh")
+            .args(["-c", "echo '   Compiling demo v0.1.0' >&2; echo done"])
+            .status_captured_if(true, |bytes| printed = Some(bytes.to_vec()))
+            .unwrap();
+
+        assert!(status.success());
+        assert_eq!(printed, None);
+
+        let status = Command::new("sh")
+            .args(["-c", "echo out; echo err >&2; printf tail; exit 3"])
+            .status_captured_if(true, |bytes| printed = Some(bytes.to_vec()))
+            .unwrap();
+
+        assert_eq!(status.code(), Some(3));
+        assert_eq!(printed.as_deref(), Some(&b"out\nerr\ntail\n"[..]));
+    }
 
     #[test]
     fn abbreviate_long_arguments() {

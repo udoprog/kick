@@ -138,6 +138,7 @@ fn msrv(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
 
         if !output.status.success() {
             tracing::info!("Installing rust {version}");
+            crate::tui::set_step(format!("installing Rust {version}"));
 
             let status = Command::new("rustup")
                 .args([
@@ -147,7 +148,8 @@ fn msrv(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
                     "minimal",
                     &version_string,
                 ])
-                .status()?;
+                .stdin(Stdio::null())
+                .status_in_tui()?;
 
             if !status.success() {
                 bail!("Failed to install Rust {version}");

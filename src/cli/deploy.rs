@@ -795,6 +795,8 @@ fn build_project(
     pre_build(o, opts, &plan.build, root)?;
 
     if plan.custom {
+        crate::tui::set_step("building");
+
         for command in &plan.config.commands {
             run(o, opts, &mut command.to_command(root))?;
         }
@@ -2324,6 +2326,7 @@ fn pre_build(o: &mut dyn WriteColor, opts: &Opts, build: &Build, root: &Path) ->
         .filter_map(|c| ConfigCommand::split(c));
 
     for pre_build in build.pre_build.iter().cloned().chain(extra) {
+        crate::tui::set_step("pre-build");
         run(o, opts, &mut pre_build.to_command(root))?;
     }
 
@@ -2719,10 +2722,12 @@ fn run_as(o: &mut dyn WriteColor, opts: &Opts, command: &mut Command, repr: &str
 
     tracing::info!("{repr}");
 
+    // NB: Neither cargo nor any other command may write to the terminal
+    // while the TUI is drawing, see `Command::status_in_tui`.
     let status = if crate::cargo::runner::is_cargo_command(command) {
         crate::cargo::runner::run(command)?.status
     } else {
-        command.status()?
+        command.status_in_tui()?
     };
 
     if !status.success() {
@@ -2750,16 +2755,50 @@ fn run_with_payload(
 
     tracing::info!("{repr}");
 
+    // NB: While the TUI is drawing, what the command prints is captured and
+    // only shown if it fails, like `Command::status_in_tui` does.
+    let reader = if crate::tui::is_active() {
+        let (reader, writer) = std::io::pipe()?;
+        let writer_err = writer.try_clone()?;
+        command.stdout(writer).stderr(writer_err);
+        Some(reader)
+    } else {
+        None
+    };
+
     let mut child = command.stdin(Stdio::piped()).spawn()?;
     let stdin = child.stdin()?;
 
     // NB: The remote end hanging up while the archive is being written is
     // reported through its exit status, which is the more useful of the two
     // errors since it comes with whatever the remote script printed.
-    let written = write_payload(stdin, files).map(drop);
-    let status = child.wait_with_output()?.status;
+    let (written, captured) = std::thread::scope(|scope| {
+        let reader = reader.map(|mut reader| {
+            scope.spawn(move || {
+                let mut output = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut reader, &mut output);
+                output
+            })
+        });
+
+        let written = write_payload(stdin, files).map(drop);
+        let captured = reader.and_then(|handle| handle.join().ok());
+        (written, captured)
+    });
+
+    let status = child.wait()?;
 
     if !status.success() {
+        if let Some(mut captured) = captured
+            && !captured.is_empty()
+        {
+            if !captured.ends_with(b"\n") {
+                captured.push(b'\n');
+            }
+
+            crate::tui::write_stderr(&captured);
+        }
+
         bail!("Command failed with {status}: {repr}");
     }
 
