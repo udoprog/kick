@@ -165,6 +165,16 @@ that each crate packages without publishing anything. Name crates to only
 publish those, `--skip <crate>` to leave one out, and pass anything else to
 `cargo publish` with `--option`, such as `--option=--locked`.
 
+While planning, kick looks up each crate's version on the crates.io index and
+leaves out the ones already published, yanked versions included since cargo
+can't publish those again, logging `<crate>@<version> is already published,
+skipping`. So after a release only the crates that still need publishing are
+listed, and a publish that stopped halfway picks up where it left off. If the
+index can't be reached kick warns and plans the crate anyway, and the publish
+is skipped if cargo then reports the version as already uploaded. Publishing to
+another registry, pass `--index` with its sparse index URL (`sparse+https://...`)
+or a local directory with the same layout.
+
 A dev-dependency on a crate which is published later would make `cargo
 publish` fail, since that version isn't on the registry yet. kick removes such
 dev-dependencies from `Cargo.toml` while publishing and puts them back

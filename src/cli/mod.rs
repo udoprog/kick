@@ -11,6 +11,7 @@ mod deps;
 mod execution;
 mod gh;
 mod github_action;
+mod index;
 mod init;
 mod inspect;
 mod install;
@@ -1296,7 +1297,7 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
             self::version::entry(&mut with_repos, &opts.action)?;
         }
         Command::Publish(opts) => {
-            self::publish::entry(&mut with_repos, &opts.action)?;
+            self::publish::entry(&mut with_repos, &opts.action).await?;
         }
         Command::Upgrade(opts) => {
             self::upgrade::entry(&mut with_repos, &opts.action)?;

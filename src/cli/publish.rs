@@ -16,12 +16,14 @@ use crate::cargo::{
 };
 use crate::changes::{AllowDirty, Change, NoVerify};
 use crate::cli::WithRepos;
+use crate::cli::index::{CRATES_IO, Index};
 use crate::ctxt::{Ctxt, Paths};
 use crate::model::Repo;
 use crate::process::Command;
 use crate::restore::restore_written;
 use crate::system::Git;
 use crate::tilde::Tilde;
+use crate::version_groups;
 use crate::workspace::{CARGO_TOML, Crates};
 
 /// Directory, relative to the package being published, where the original
@@ -68,25 +70,36 @@ pub(crate) struct Opts {
     /// Options passed to cargo publish.
     #[arg(long = "option", short = 'O')]
     cargo_options: Vec<OsString>,
+    /// The registry index checked while planning for versions which are
+    /// already published, which are then skipped: a sparse index URL
+    /// (`sparse+https://...`), a `file://` URL or a local directory with the
+    /// same layout.
+    #[arg(long, value_name = "URL", default_value = CRATES_IO)]
+    index: String,
     /// List of crates to consider when publishing.
     crates: Vec<String>,
 }
 
-pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
-    with_repos.run(
-        "cargo publish",
-        format_args!("publish: {opts:?}"),
-        |cx, repo| {
-            crate::tui::set_step("planning publish");
-            publish(cx, opts, repo)
-        },
-    )?;
+pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
+    let index = Index::open(&opts.index)?.without_missing_warning();
+
+    with_repos
+        .run_async(
+            "cargo publish",
+            format_args!("publish: {opts:?}"),
+            async |cx, repo| {
+                crate::tui::set_step("planning publish");
+                publish(cx, opts, repo, &index).await
+            },
+            |()| Ok(()),
+        )
+        .await?;
 
     Ok(())
 }
 
 #[tracing::instrument(skip_all)]
-fn publish(cx: &Ctxt<'_>, opts: &Opts, repo: &Repo) -> Result<()> {
+async fn publish(cx: &Ctxt<'_>, opts: &Opts, repo: &Repo, index: &Index) -> Result<()> {
     let workspace = repo.workspace(cx)?;
     let no_verify = opts.no_verify.iter().cloned().collect::<HashSet<_>>();
     let allow_dirty = opts.allow_dirty.iter().cloned().collect::<HashSet<_>>();
@@ -106,12 +119,13 @@ fn publish(cx: &Ctxt<'_>, opts: &Opts, repo: &Repo) -> Result<()> {
         filter.contains(name)
     };
 
-    for planned in plan(workspace)? {
-        let name = planned.name;
+    let planned = plan(workspace)?
+        .into_iter()
+        .filter(|planned| filter(planned.name))
+        .collect::<Vec<_>>();
 
-        if !filter(name) {
-            continue;
-        }
+    for planned in unpublished(workspace, planned, index).await? {
+        let name = planned.name;
 
         let circular = !planned.circular_dev.is_empty();
 
@@ -161,6 +175,64 @@ fn publish(cx: &Ctxt<'_>, opts: &Opts, repo: &Repo) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Drop the planned crates whose current version is already on the index,
+/// yanked versions included since cargo cannot publish them again.
+///
+/// Crates which could not be looked up are kept, leaving it to `cargo publish`
+/// to tell whether they are already published.
+async fn unpublished<'a>(
+    workspace: &Crates,
+    planned: Vec<Planned<'a>>,
+    index: &Index,
+) -> Result<Vec<Planned<'a>>> {
+    let workspace_version = version_groups::workspace_version(workspace)?;
+
+    let mut versions = Vec::with_capacity(planned.len());
+
+    for p in &planned {
+        let version = match p.manifest.as_package() {
+            Some(package) => version_groups::package_version(package, workspace_version.as_ref())?
+                .version()
+                .cloned(),
+            None => None,
+        };
+
+        versions.push(version);
+    }
+
+    let lookups = planned
+        .iter()
+        .zip(&versions)
+        .map(|(p, version)| async move {
+            let version = version.as_ref()?;
+            Some(index.is_published(p.name, version).await)
+        });
+
+    let published = futures_util::future::join_all(lookups).await;
+
+    let mut output = Vec::with_capacity(planned.len());
+
+    for ((p, version), published) in planned.into_iter().zip(&versions).zip(published) {
+        match (version, published) {
+            (Some(version), Some(Ok(true))) => {
+                tracing::info!("{}@{version} is already published, skipping", p.name);
+                continue;
+            }
+            (Some(version), Some(Err(error))) => {
+                tracing::warn!(
+                    "Could not check if {}@{version} is already published: {error:#}",
+                    p.name
+                );
+            }
+            _ => {}
+        }
+
+        output.push(p);
+    }
+
+    Ok(output)
 }
 
 /// A dev-dependency which is removed from a manifest while publishing since

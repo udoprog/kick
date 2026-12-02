@@ -11,10 +11,12 @@ use crate::ctxt::Paths;
 use crate::system::Git;
 use crate::workspace::Crates;
 
+use crate::cli::index::{Index, write_for_test};
+
 use super::{
     CircularDev, ManifestBackup, check_clean_except, check_leftover_backup, copy_wasm,
     is_already_exists, is_packaged, plan, strip_dev_dependencies, trug_build_args,
-    trug_module_wasm, wasm_artifact,
+    trug_module_wasm, unpublished, wasm_artifact,
 };
 
 fn workspace(manifests: &[(&str, &str)]) -> Result<Crates> {
@@ -102,6 +104,98 @@ fn circular_dev_dependency() -> Result<()> {
         ]
     );
 
+    Ok(())
+}
+
+/// The crates planned for publishing which are not on `index`, with the crates
+/// each depends on.
+async fn unpublished_names(crates: &Crates, index: &Path) -> Result<Vec<(String, Vec<String>)>> {
+    let index = Index::open(&format!("file://{}", index.display()))?.without_missing_warning();
+
+    Ok(unpublished(crates, plan(crates)?, &index)
+        .await?
+        .into_iter()
+        .map(|p| (p.name.to_owned(), p.depends_on))
+        .collect())
+}
+
+#[tokio::test]
+async fn already_published_is_skipped() -> Result<()> {
+    let crates = workspace(&[
+        ("Cargo.toml", ROOT),
+        ("a/Cargo.toml", A),
+        ("b/Cargo.toml", B),
+    ])?;
+
+    let dir = tempfile::tempdir()?;
+
+    // Nothing is published yet.
+    assert_eq!(
+        unpublished_names(&crates, dir.path()).await?,
+        [
+            (String::from("b"), vec![]),
+            (String::from("a"), vec![String::from("b")]),
+        ]
+    );
+
+    // `b` is published, `a` only in another version. `a` still depends on
+    // `b`, which is not staged and so can't fail.
+    write_for_test(dir.path(), "b", &[("0.0.1", false), ("0.1.0", false)]);
+    write_for_test(dir.path(), "a", &[("0.0.1", false)]);
+
+    assert_eq!(
+        unpublished_names(&crates, dir.path()).await?,
+        [(String::from("a"), vec![String::from("b")])]
+    );
+
+    // A yanked version can't be published again either.
+    write_for_test(dir.path(), "a", &[("0.1.0", true)]);
+    assert!(unpublished_names(&crates, dir.path()).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn already_published_inherited_version() -> Result<()> {
+    let crates = workspace(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"a\"]\n[workspace.package]\nversion = \"0.2.0\"\n",
+        ),
+        (
+            "a/Cargo.toml",
+            "[package]\nname = \"a\"\nversion.workspace = true\n",
+        ),
+    ])?;
+
+    let dir = tempfile::tempdir()?;
+    write_for_test(dir.path(), "a", &[("0.1.0", false)]);
+    assert_eq!(
+        unpublished_names(&crates, dir.path()).await?,
+        [(String::from("a"), vec![])]
+    );
+
+    write_for_test(dir.path(), "a", &[("0.1.0", false), ("0.2.0", false)]);
+    assert!(unpublished_names(&crates, dir.path()).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_lookup_is_planned() -> Result<()> {
+    let crates = workspace(&[
+        ("Cargo.toml", ROOT),
+        ("a/Cargo.toml", A),
+        ("b/Cargo.toml", B),
+    ])?;
+
+    let dir = tempfile::tempdir()?;
+    write_for_test(dir.path(), "a", &[("0.1.0", false)]);
+    // An unreadable index entry for `b`.
+    fs::write(dir.path().join("1/b"), "{")?;
+
+    assert_eq!(
+        unpublished_names(&crates, dir.path()).await?,
+        [(String::from("b"), vec![])]
+    );
     Ok(())
 }
 

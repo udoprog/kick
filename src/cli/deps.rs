@@ -1,23 +1,18 @@
 use core::fmt;
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
-use std::rc::Rc;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use relative_path::RelativePath;
-use reqwest::{StatusCode, Url};
 use semver::{Op, Version, VersionReq};
-use tokio::sync::OnceCell;
 
 use crate::cargo::{
     BUILD_DEPENDENCIES, DEPENDENCIES, DEPS, DEV_DEPENDENCIES, Dependencies, DependencyItem,
     Manifest,
 };
 use crate::cli::WithRepos;
+use crate::cli::index::{CRATES_IO, Index, Release};
 use crate::ctxt::Ctxt;
 use crate::model::Repo;
 use crate::tilde::Tilde;
@@ -72,8 +67,6 @@ pub(crate) struct Opts {
     )]
     index: String,
 }
-
-const CRATES_IO: &str = "sparse+https://index.crates.io/";
 
 #[derive(Debug, Clone)]
 struct Spec {
@@ -643,13 +636,6 @@ async fn outdated<'a>(
     Ok(output)
 }
 
-/// A version published on an index.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Release {
-    version: Version,
-    yanked: bool,
-}
-
 /// The newest non-yanked release, ignoring pre-releases unless the
 /// requirement names one.
 fn latest<'a>(releases: &'a [Release], requirement: &VersionReq) -> Option<&'a Version> {
@@ -666,176 +652,6 @@ fn newest(releases: &[Release], pre: bool) -> Option<&Version> {
         .filter(|r| !r.yanked && (pre || r.version.pre.is_empty()))
         .map(|r| &r.version)
         .max()
-}
-
-/// The path of a crate's file in an index, relative to its root.
-fn index_path(name: &str) -> String {
-    let name = name.to_ascii_lowercase();
-
-    match name.len() {
-        1 => format!("1/{name}"),
-        2 => format!("2/{name}"),
-        3 => format!("3/{}/{name}", &name[..1]),
-        _ => format!("{}/{}/{name}", &name[..2], &name[2..4]),
-    }
-}
-
-/// Parse the JSON lines of an index file.
-fn parse_releases(input: &str) -> Result<Vec<Release>> {
-    #[derive(serde::Deserialize)]
-    struct Line {
-        vers: String,
-        #[serde(default)]
-        yanked: bool,
-    }
-
-    let mut releases = Vec::new();
-
-    for line in input.lines() {
-        let line = line.trim();
-
-        if line.is_empty() {
-            continue;
-        }
-
-        let line: Line = serde_json::from_str(line)?;
-
-        let Ok(version) = Version::parse(&line.vers) else {
-            tracing::warn!("Ignoring unparseable version `{}` on index", line.vers);
-            continue;
-        };
-
-        releases.push(Release {
-            version,
-            yanked: line.yanked,
-        });
-    }
-
-    Ok(releases)
-}
-
-enum Source {
-    Sparse { client: reqwest::Client, base: Url },
-    Local(PathBuf),
-}
-
-type Cached = Rc<OnceCell<Option<Rc<[Release]>>>>;
-
-/// A registry index, looking up each crate at most once.
-struct Index {
-    source: Source,
-    cache: RefCell<HashMap<String, Cached>>,
-}
-
-impl Index {
-    fn open(index: &str) -> Result<Self> {
-        let source = if let Some(url) = index.strip_prefix("sparse+") {
-            let mut base = Url::parse(url).with_context(|| anyhow!("Invalid index `{index}`"))?;
-
-            if !base.path().ends_with('/') {
-                base.set_path(&format!("{}/", base.path()));
-            }
-
-            let client = reqwest::Client::builder()
-                .user_agent(crate::USER_AGENT.clone())
-                .build()?;
-
-            Source::Sparse { client, base }
-        } else if index.starts_with("file://") {
-            let url = Url::parse(index).with_context(|| anyhow!("Invalid index `{index}`"))?;
-
-            let path = url
-                .to_file_path()
-                .map_err(|()| anyhow!("Invalid index `{index}`: not a local path"))?;
-
-            Source::Local(path)
-        } else if index.contains("://") {
-            bail!(
-                "Unsupported index `{index}`, expected `sparse+<url>`, `file://<path>` or a directory"
-            );
-        } else {
-            Source::Local(PathBuf::from(index))
-        };
-
-        Ok(Self {
-            source,
-            cache: RefCell::new(HashMap::new()),
-        })
-    }
-
-    /// The releases of a crate, or `None` with a warning if the index does
-    /// not have it.
-    async fn releases(&self, name: &str) -> Result<Option<Rc<[Release]>>> {
-        let cell = self
-            .cache
-            .borrow_mut()
-            .entry(name.to_ascii_lowercase())
-            .or_default()
-            .clone();
-
-        let releases = cell
-            .get_or_try_init(async || {
-                let releases = self.fetch(name).await?;
-
-                if releases.is_none() {
-                    tracing::warn!("Crate `{name}` was not found on the index");
-                }
-
-                Ok::<_, anyhow::Error>(releases.map(Rc::from))
-            })
-            .await?;
-
-        Ok(releases.clone())
-    }
-
-    async fn fetch(&self, name: &str) -> Result<Option<Vec<Release>>> {
-        let path = index_path(name);
-
-        let input = match &self.source {
-            Source::Sparse { client, base } => {
-                let url = base.join(&path)?;
-
-                let response = client
-                    .get(url.clone())
-                    .send()
-                    .await
-                    .with_context(|| anyhow!("Fetching {url}"))?;
-
-                if matches!(
-                    response.status(),
-                    StatusCode::NOT_FOUND
-                        | StatusCode::GONE
-                        | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
-                ) {
-                    return Ok(None);
-                }
-
-                let response = response
-                    .error_for_status()
-                    .with_context(|| anyhow!("Fetching {url}"))?;
-
-                response
-                    .text()
-                    .await
-                    .with_context(|| anyhow!("Fetching {url}"))?
-            }
-            Source::Local(root) => {
-                let path = root.join(&path);
-
-                match fs::read_to_string(&path) {
-                    Ok(input) => input,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-                    Err(e) => {
-                        return Err(e).with_context(|| anyhow!("Reading {}", path.tilde()));
-                    }
-                }
-            }
-        };
-
-        let releases =
-            parse_releases(&input).with_context(|| anyhow!("Parsing index entry for `{name}`"))?;
-        Ok(Some(releases))
-    }
 }
 
 /// A declaration of the searched for crate.
@@ -1490,16 +1306,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn index_paths() {
-        assert_eq!(index_path("a"), "1/a");
-        assert_eq!(index_path("xz"), "2/xz");
-        assert_eq!(index_path("syn"), "3/s/syn");
-        assert_eq!(index_path("serde"), "se/rd/serde");
-        assert_eq!(index_path("Inflector"), "in/fl/inflector");
-        assert_eq!(index_path("tokio-util"), "to/ki/tokio-util");
-    }
-
     fn releases(input: &[(&str, bool)]) -> Vec<Release> {
         input
             .iter()
@@ -1534,59 +1340,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parse_index_lines() {
-        let input = concat!(
-            "{\"name\":\"a\",\"vers\":\"0.1.0\",\"deps\":[],\"cksum\":\"x\",\"features\":{},\"yanked\":false}\n",
-            "\n",
-            "{\"name\":\"a\",\"vers\":\"0.2.0\",\"yanked\":true,\"v\":2}\n",
-            "{\"name\":\"a\",\"vers\":\"not-a-version\",\"yanked\":false}\n",
-        );
-
-        assert_eq!(
-            parse_releases(input).unwrap(),
-            releases(&[("0.1.0", false), ("0.2.0", true)])
-        );
-        assert!(parse_releases("{").is_err());
-    }
-
-    #[test]
-    fn index_sources() {
-        assert!(matches!(
-            Index::open(CRATES_IO).unwrap().source,
-            Source::Sparse { ref base, .. } if base.as_str() == "https://index.crates.io/"
-        ));
-        assert!(matches!(
-            Index::open("sparse+http://localhost/index").unwrap().source,
-            Source::Sparse { ref base, .. } if base.as_str() == "http://localhost/index/"
-        ));
-        assert!(matches!(
-            Index::open("file:///srv/index").unwrap().source,
-            Source::Local(ref path) if path == std::path::Path::new("/srv/index")
-        ));
-        assert!(matches!(
-            Index::open("some/index").unwrap().source,
-            Source::Local(ref path) if path == std::path::Path::new("some/index")
-        ));
-        assert!(Index::open("https://index.crates.io/").is_err());
-    }
-
-    fn write_index(root: &std::path::Path, name: &str, versions: &[(&str, bool)]) {
-        let path = root.join(index_path(name));
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-
-        let lines = versions
-            .iter()
-            .map(|(vers, yanked)| {
-                format!(
-                    "{{\"name\":\"{name}\",\"vers\":\"{vers}\",\"deps\":[],\"yanked\":{yanked}}}\n"
-                )
-            })
-            .collect::<String>();
-
-        fs::write(path, lines).unwrap();
-    }
-
     async fn search_outdated(crates: &Crates, spec: Option<&str>, index: &Index) -> Vec<String> {
         let spec = spec.map(|spec| parse_spec(spec).unwrap());
 
@@ -1602,18 +1355,22 @@ mod tests {
     async fn outdated_local_index() {
         let dir = tempfile::tempdir().unwrap();
 
-        write_index(
+        crate::cli::index::write_for_test(
             dir.path(),
             "serde",
             &[("1.0.100", false), ("1.0.228", false), ("1.0.229", true)],
         );
-        write_index(dir.path(), "syn", &[("1.0.109", false), ("2.0.100", false)]);
-        write_index(
+        crate::cli::index::write_for_test(
+            dir.path(),
+            "syn",
+            &[("1.0.109", false), ("2.0.100", false)],
+        );
+        crate::cli::index::write_for_test(
             dir.path(),
             "rand",
             &[("0.8.5", false), ("0.9.0-beta.1", false)],
         );
-        write_index(dir.path(), "bytes", &[("1.10.1", false)]);
+        crate::cli::index::write_for_test(dir.path(), "bytes", &[("1.10.1", false)]);
 
         let crates = crates(&[
             (
@@ -1671,11 +1428,10 @@ mod tests {
         );
 
         // Every crate was read once, unknown ones included.
-        let cached = index.cache.borrow();
-        let mut names = cached.keys().map(String::as_str).collect::<Vec<_>>();
-        names.sort();
+        let cached = index.cached_for_test();
+        let names = cached.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>();
         assert_eq!(names, ["bytes", "missing", "rand", "serde", "syn"]);
-        assert!(cached["missing"].get().unwrap().is_none());
+        assert!(cached.contains(&("missing".to_owned(), false)));
     }
 
     const LOCK: &str = r#"
@@ -1762,14 +1518,22 @@ mod tests {
     async fn transitive_local_index() {
         let dir = tempfile::tempdir().unwrap();
 
-        write_index(
+        crate::cli::index::write_for_test(
             dir.path(),
             "serde",
             &[("1.0.100", false), ("1.0.228", false)],
         );
-        write_index(dir.path(), "serde_json", &[("1.0.100", false)]);
-        write_index(dir.path(), "itoa", &[("1.0.1", false), ("1.0.15", false)]);
-        write_index(dir.path(), "syn", &[("1.0.109", false), ("2.0.100", false)]);
+        crate::cli::index::write_for_test(dir.path(), "serde_json", &[("1.0.100", false)]);
+        crate::cli::index::write_for_test(
+            dir.path(),
+            "itoa",
+            &[("1.0.1", false), ("1.0.15", false)],
+        );
+        crate::cli::index::write_for_test(
+            dir.path(),
+            "syn",
+            &[("1.0.109", false), ("2.0.100", false)],
+        );
 
         let crates = crates(&[(
             "Cargo.toml",
