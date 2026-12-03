@@ -1,7 +1,7 @@
 ### `workflows.<id>`
 
-Defines configuration for a workflow defined in the `.github/workflows/<id>.yml`
-file, which the [`ci` module](./toplevel.md#ci-module) of `kick check` uses:
+Configures a workflow in `.github/workflows/<id>.yml`, used by the
+[`ci` module](./toplevel.md#ci-module) of `kick check`:
 
 * `template` a [handlebars template](./templates.md#handlebars) the workflow is
   written from when the file is missing.

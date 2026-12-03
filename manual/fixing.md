@@ -8,12 +8,11 @@ This continues with the `hello` repository from
 
 ## Staged changes
 
-When a kick command proposes changes and you didn't ask it to save them, it
-stages them: it stores them per project in your state directory
-(`~/.local/state/kick/projects/` on Linux), never in the project itself. They
-stay there until you apply them or the next command replaces them. (A
-`changes.gz` in the root of a project, left there by older versions of kick, is
-still read, and removed once changes are saved again.)
+When a kick command proposes edits and you do not pass `--save`, it stages
+them in your state directory (`~/.local/state/kick/projects/` on Linux) rather
+than inside the repository. They remain there until you apply them or a later
+command replaces them. Older `changes.gz` files in a project root are still
+read and cleaned up on the next save.
 
 Review what is staged at any time with:
 
@@ -72,11 +71,11 @@ change waiting to be applied. If you run a command over only some repos of a
 project (as in [Managing many repositories](many-repos.md)), what it proposes
 replaces everything that was staged for that project.
 
-A git worktree of a repo counts as its own checkout: changes staged by
-`kick check` in a worktree are kept apart from those of the main checkout, and
-`kick changes --save` run from the worktree writes them into it. Staged changes
-are never saved into a checkout other than the one they were staged in, kick
-refuses instead.
+A git worktree of a repo counts as its own checkout. Changes staged by
+`kick check` in a worktree are kept separate from the main checkout, and
+`kick changes --save` run in the worktree writes them there. kick refuses to
+apply staged changes into a different checkout than the one they were staged
+in.
 
 ## Fix the findings
 
@@ -128,24 +127,27 @@ you commit keeps the two from drifting apart.
 
 ## Checking in CI
 
-`kick check` only exits successfully when it leaves nothing to do. It exits
-with status 3 when it staged changes you didn't save, or reported something it
-can't fix for you, like a missing description. Errors exit with status 1, and
-mistakes on the command line with status 2. So a CI step which runs
+`kick check` exits with status `0` only when there is nothing left to fix:
+
+* `0`: everything is clean (or `--save` saved all changes and no manual
+  findings remain).
+* `1`: an error occurred.
+* `2`: invalid command-line arguments.
+* `3`: changes were staged without `--save`, or manual findings remain.
+
+That makes `kick check` work directly as a CI gate:
 
 ```sh
 kick check
 ```
 
-fails whenever the repository has drifted from what kick expects, such as a
-README which is out of step with the crate documentation. `kick check --save`
-exits successfully once it saved every change, as long as nothing is left to fix
-by hand.
+The step fails whenever the repository drifts from what kick expects—for
+example, when `README.md` is out of sync with the crate documentation.
 
 ## When kick gets it wrong for you
 
-kick's defaults are opinions. Where one doesn't suit you, configure it rather
-than fight it:
+kick's defaults reflect one set of conventions. When a default does not fit a
+project, configure it rather than working around it:
 
 * The license and authors it proposes come from your configuration, see
   [Configuring a project](configuration.md).

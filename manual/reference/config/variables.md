@@ -2,10 +2,10 @@ The `variables` section defines an arbitrary collection of extra variables that
 can be used in templates. These are the [handlebars templates](./templates.md#handlebars)
 in `Kick.toml`, such as [badges](./badges.md), not systemd unit templates.
 
-These are overriden on a per-repo basis in the following ways:
+These are overridden on a per-repo basis in the following ways:
 
 * Arrays are extended.
-* Maps are extended, conflicting keys are overriden by the order in which they
+* Maps are extended; conflicting keys are overridden in the order in which they
   are defined.
 
 <br>

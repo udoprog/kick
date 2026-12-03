@@ -20,15 +20,13 @@ Defines a list of *available* badges to use, with the following options:
 * `src` the source image of the badge.
 * `href` the link of the badge.
 * `height` the height of the badge.
-* `enabled` whether or not the badge should be enabled by default. This can be
-  overrided in [`badges`, `lib_badges` and `readme_badges`][lib-readme-badges].
+* `enabled` whether the badge is enabled by default. This can be overridden in
+  [`badges`, `lib_badges` and `readme_badges`][lib-readme-badges].
 
 Badges can also be defined with the older `[[badges]]` spelling, which is still
-accepted. Since `badges` is also the setting which selects badges, a file which
-uses that setting has to define its badges with `[[badge]]`, and a file can't
-define badges in both `[[badge]]` and `[[badges]]`.
-
-[lib-readme-badges]: ./toplevel.md#badges-lib_badges-and-readme_badges
+accepted. Since `badges` is also the setting that selects badges, a file using
+that setting must define its badges with `[[badge]]`, and a file cannot define
+badges in both `[[badge]]` and `[[badges]]`.
 
 <br>
 

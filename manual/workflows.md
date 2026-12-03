@@ -2,7 +2,7 @@
 
 **What you'll do:** run the jobs of a GitHub workflow on your own machine, keep
 the actions your workflows use up to date, trigger workflows on GitHub, and use
-kick inside of GitHub Actions.
+kick inside GitHub Actions.
 
 Waiting for CI to tell you that `cargo fmt` fails is slow. kick reads your
 `.github/workflows/*.yml` files and runs their steps locally, so you find out
@@ -36,7 +36,7 @@ jobs:
     - run: cargo fmt --check
 ```
 
-List the jobs kick found, with every combination of their matrix:
+List the jobs kick found, including every combination in their build matrix:
 
 ```sh
 kick run --list-jobs
@@ -73,9 +73,9 @@ A few things to know about how jobs run:
 * Other `uses:` steps are real actions. kick downloads them, caches them and
   runs them.
 * `runs-on` decides where a job runs. A job for your own operating system runs
-  directly; on Windows, a Linux job can run under WSL. A job kick can't run here
-  is skipped with a warning, such as the `windows-latest` half of `test` on
-  Linux.
+  directly; on Windows, a Linux job can run under WSL (Windows Subsystem for
+  Linux). A job kick can't run on your machine is skipped with a warning, such
+  as the `windows-latest` half of `test` on Linux.
 * `--same-os` ignores `runs-on` and runs every job on the current system.
 * `--matrix-filter os=ubuntu-latest` only runs the matrix combinations with
   that value, and `--matrix-ignore <key>` drops a matrix variable.
@@ -107,10 +107,10 @@ through every repository by hand. For the workflow above, once
 17       - run: cargo test
 ```
 
-The upgrade is a [staged change](fixing.md) like any other. A use keeps the
-style of its ref: `@v4` is upgraded to the latest major version, `@v4.1.2` to
-the latest full version, such as `@v5.0.1`, and branches such as `@main` or
-commit hashes are left alone. Actions are never downgraded.
+The upgrade is a [staged change](fixing.md) like any other. Each action
+reference keeps its version format: `@v4` upgrades to the latest major version,
+`@v4.1.2` upgrades to the latest full version (such as `@v5.0.1`), and branches
+such as `@main` or commit hashes are left alone. Actions are never downgraded.
 
 kick finds the latest versions by listing the tags and branches of each action's
 repository on GitHub, and keeps them in a cache (`~/.cache/kick/actions/latest.json` on
@@ -141,9 +141,10 @@ replacing it is up to you. Put the section in your
 [global configuration](configuration.md#your-own-defaults-the-global-configuration)
 and it applies to every repo.
 
-`kick check` also keeps the Rust version a job tests with in step with the
-`rust-version` in `Cargo.toml`. For a crate with `rust-version = "1.85"` and an
-`msrv` job using `dtolnay/rust-toolchain@1.80`, it proposes `@1.85`:
+`kick check` also keeps the Rust version a job tests with in sync with
+`rust-version` (your minimum supported Rust version) in `Cargo.toml`. For a
+crate with `rust-version = "1.85"` and an `msrv` job using
+`dtolnay/rust-toolchain@1.80`, it proposes `@1.85`:
 
 ```text
 ./.github/workflows/ci.yml: Outdated rust version in rust-toolchain action: got `1.80` but expected `1.85`
@@ -181,12 +182,13 @@ jobs:
     - run: kick --version
 ```
 
-kick's own release workflow, trimmed a little, shows what it can do there.
-Every job agrees on the version being released through `KICK_VERSION`, a
-[wobbly version](reference/wobbly-versions.md) which picks the version input of
-a manual run, or else the pushed tag. Each platform builds a package with
-[`kick gzip` or `kick zip`](packaging.md), and the last job creates the GitHub
-release and uploads them:
+kick's own release workflow (trimmed slightly) shows how it fits into CI. Every
+job agrees on the release version through `KICK_VERSION`, a
+[wobbly version](reference/wobbly-versions.md) (kick's fallback version
+expression) that picks the manual run's version input or falls back to the
+pushed tag. Each platform builds a package with
+[`kick gzip` or `kick zip`](packaging.md), and the final job creates the GitHub
+release and uploads the archives:
 
 ```yaml
 env:

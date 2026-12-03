@@ -1,10 +1,10 @@
 # Packaging
 
 **What you'll do:** describe what goes into a package of your project once, and
-build `.tar.gz`, `.zip`, `.rpm`, `.deb` and `.msi` packages from it.
+build `.tar.gz`, `.zip`, `.rpm`, `.deb`, `.msi`, and `.msix` packages from it.
 
-kick builds packages itself, so you don't need `rpmbuild`, `dpkg-deb` or an
-archiver for any of them. Only `.msi` packages need an external tool, WiX.
+kick builds every package format directly, with no external packaging tools
+(`rpmbuild`, `dpkg-deb`, `tar`, or WiX) required.
 
 ## Describe the package
 
@@ -24,8 +24,9 @@ dest = "usr/share/applications/"
 * `binaries = true` includes the binaries of your crates, as built into
   `target/release`. Leave one out with `binaries = { exclude = ["web"] }`.
 * Each `[[package.files]]` entry copies files into the package. `source` may be
-  a wildcard such as `"assets/*"`, and `dest` is where they go. Set `mode`, such
-  as `mode = "0755"`, to change a file's mode, which is otherwise kept as it is.
+  a wildcard such as `"assets/*"`, and `dest` is where they go. Set Unix file
+  permissions with `mode` (such as `mode = "0755"`), or omit it to preserve the
+  source file's permissions.
 
 kick packages what is already built, so build first:
 
@@ -46,12 +47,12 @@ INFO kick::packaging: Adding regular file ./desktop/tool.desktop to usr/share/ap
 INFO kick::cli::output: Writing ./dist/tool-0.1.0-x86_64-linux.tar.gz
 ```
 
-The archive is named `{project}-{release}-{arch}-{os}`. The release is the
-crate's version unless you give one with `--version` or `KICK_VERSION`, which
-take any [wobbly version](reference/wobbly-versions.md), such as `--version
-%date` for a dated nightly. `--arch` and `--os` override the platform in the
-name, and `--name` changes the name altogether. It's a template whose variables
-use single braces:
+The archive is named `{project}-{release}-{arch}-{os}`. The release defaults to
+the crate's version unless you pass `--version` or set `KICK_VERSION`, which
+accept any [wobbly version](reference/wobbly-versions.md) (such as `--version
+%date` for a dated nightly build). `--arch` and `--os` override the platform in
+the filename, and `--name` replaces the filename template altogether, using
+single braces for variables:
 
 ```sh
 kick gzip --output dist --version 1.0.0 --name "{project}-{release}-{os}"
@@ -88,22 +89,22 @@ Packages often depend on system packages. Declare them per format, with a
 
 ## Build Windows installers
 
-`kick msi` builds an `.msi` installer with [WiX](https://wixtoolset.org/), from
-a single `wix/<name>.wsx` file in the repo. kick defines variables your `.wsx`
-should use, so one file works for every version and platform:
+```sh
+kick msi --output dist --version 1.0.0
+kick msix --output dist --version 1.0.0
+```
 
-* `Root`: the root directory of the project. Use it for every file you refer
-  to.
-* `Version`: the version of the package, in the format MSI expects.
-* `Platform`: `x86` or `x64`, for the `Platform` attribute of the `Package`
-  element.
-* `Win64`: for elements with a `Win64` attribute.
-* `ProgramFilesFolder`: the program files folder of the platform.
-* `BinaryName`: the name of the main binary.
-* `BinaryPath`: the path to the main binary, without the `Root` prefix.
+These build `.msi` and `.msix` packages directly from your `[package]`
+configuration and `Cargo.toml` metadata, writing files such as
+`dist/tool-1.0.0-windows-x86_64.msi` and `dist/tool-1.0.0-windows-x86_64.msix`.
+Binaries are placed under `bin/`, and any `[[package.files]]` entries are added
+at their configured destinations.
 
-For a complete example, see the
-[`wix` directory of the `jpv` project](https://github.com/udoprog/jpv/tree/main/wix).
+For `.msix`, pass `--publisher "CN=Your Name"` to set the package publisher
+identity. When omitted, kick defaults to `CN=<name>` with Microsoft's
+unsigned-package OID so the package can be installed locally with
+`Add-AppxPackage -AllowUnsigned`. Pass `--unsigned` to include that OID even
+when `--publisher` is set.
 
 ## Packaging in CI
 

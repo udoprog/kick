@@ -15,27 +15,27 @@ const FROM_SOURCE: &str = "cargo install --locked --git https://github.com/udopr
 const STRENGTHS: &[(&str, &str)] = &[
     (
         "No configuration needed",
-        "Run it in any git repository. A Kick.toml only changes the defaults, and one in your home configuration applies to all of your projects.",
+        "Run kick in any git repository using its built-in defaults. Add a Kick.toml only when you want to override a default, or keep shared defaults in your global configuration file.",
     ),
     (
-        "Nothing happens behind your back",
-        "Every change kick proposes is shown as a diff and staged for you to review, and only written with --save.",
+        "Changes are staged first",
+        "Every edit kick proposes is shown as a diff and saved outside the repository for you to review. Files are only modified when you pass --save.",
     ),
     (
-        "The README follows the docs",
-        "It is generated from the crate documentation, with rustdoc links rendered as docs.rs links, so the two never disagree.",
+        "README generated from crate docs",
+        "README.md is generated from your crate's top-level documentation comments, with rustdoc item links rewritten to docs.rs URLs so the two stay in sync.",
     ),
     (
-        "One command, every repo",
-        "Check, upgrade or run any command over all of your repositories, or a selection by path, name or set, and retry just the ones that failed.",
+        "One command across many repos",
+        "Check, upgrade, or run shell commands across multiple repositories at once. Filter by path, name, or saved repo groups, and retry just the ones that failed.",
     ),
     (
-        "CI on your machine",
-        "Run the jobs of your GitHub workflows locally, matrix included, and keep the actions they use up to date.",
+        "Run GitHub workflows locally",
+        "Run jobs from .github/workflows on your own machine, including matrix combinations, and update pinned GitHub Actions versions automatically.",
     ),
     (
-        "Ship it",
-        "Bump versions, make release commits and tags, publish workspaces in dependency order, build zip, tar.gz, rpm, deb and msi packages, and install or deploy over ssh as a systemd service.",
+        "Version, package, and deploy",
+        "Bump versions, tag releases, and publish workspace crates in dependency order. Build zip, tar.gz, rpm, deb, msi, and msix packages, or deploy binaries over SSH with systemd.",
     ),
 ];
 
@@ -50,7 +50,7 @@ struct Demo {
 const DEMOS: &[Demo] = &[
     Demo {
         title: "Check a repository",
-        about: "kick reports what is missing or out of date and stages the fixes for you to review.",
+        about: "kick reports missing or outdated metadata and stages proposed fixes for review.",
         transcript: "> kick check
 ./README.md: Missing README
 ./Cargo.toml:
@@ -80,8 +80,8 @@ cargo fmt --check",
         chapter: ("workflows", "Running GitHub workflows locally"),
     },
     Demo {
-        title: "Work across every repo",
-        about: "Any command runs over all of your repositories, and the ones that failed are remembered.",
+        title: "Work across many repos",
+        about: "Run any command across multiple repositories. Repositories where a command fails are saved to the \"bad\" set so you can retry them.",
         transcript: "> kick run git status --short
 # In repos/alpha
 git status --short
@@ -136,10 +136,10 @@ pub fn Home() -> Html {
                 <Stack gap={Gap::Loose}>
                     <h1 class={class::HERO_TITLE}>{ "Give your projects a good 🦶" }</h1>
                     <p class={class::LEAD}>
-                        { "kick keeps every one of your repositories in shape, with a valid \
-                           configuration, up-to-date dependencies and a consistent style, and takes \
-                           the chores around them off your hands, from running CI on your own \
-                           machine to cutting a release." }
+                        { "kick is a command-line tool for maintaining Rust repositories. It checks \
+                           and updates repository files, runs GitHub Actions workflows locally, runs \
+                           commands across multiple repositories, and handles versioning, packaging, \
+                           and deployment." }
                     </p>
                     <Cluster>
                         <Button variant={ButtonVariant::Primary} href="#/manual/">{ "Read the manual" }</Button>
@@ -151,7 +151,7 @@ pub fn Home() -> Html {
 
             <section class={class::SECTION}>
                 <Stack gap={Gap::Loose}>
-                    <SectionHead title={html! { "Why kick" }} />
+                    <SectionHead title={html! { "What kick does" }} />
                     <CardGrid size={GridSize::Wide}>
                         { for STRENGTHS.iter().map(|(title, text)| html! {
                             <Card tag="li" gap={Gap::Snug}>
@@ -165,7 +165,7 @@ pub fn Home() -> Html {
 
             <section class={class::SECTION}>
                 <Stack gap={Gap::Loose}>
-                    <SectionHead title={html! { "See it work" }} />
+                    <SectionHead title={html! { "Examples" }} />
                     <div class={class::DEMOS}>
                         { for DEMOS.iter().map(|demo| html! {
                             <Card gap={Gap::Tight} inset={Inset::Compact}>
@@ -196,8 +196,8 @@ pub fn Home() -> Html {
                     <p class={class::MUTED}>
                         { "Set " }<code>{ "KICK_INSTALL_DIR" }</code>{ " to install elsewhere, or " }
                         <code>{ "KICK_VERSION" }</code>
-                        { " to a release tag such as 2026-05-04 to pin one. On Windows, download the zip from the " }
-                        <a href={format!("{GITHUB}/releases")}>{ "releases" }</a>
+                        { " to a release tag such as 0.3.13 to pin a version. On Windows, download the zip archive from the " }
+                        <a href={format!("{GITHUB}/releases")}>{ "releases page" }</a>
                         { ". Once installed, " }<code>{ "kick update" }</code>{ " upgrades kick itself." }
                     </p>
                     <p>{ "Or build it from source with cargo:" }</p>

@@ -1,4 +1,4 @@
-Kick renders user-written templates in three places, and they don't all use the
+kick renders user-written templates in three places, and they don't all use the
 same syntax. This page says which one applies where.
 
 | Where | Engine | Syntax | Undefined variables |
@@ -11,9 +11,9 @@ same syntax. This page says which one applies where.
 
 ## Handlebars
 
-Values in `Kick.toml` which are expanded with the project's [variables] use
-[handlebars]. Kick registers two helpers on top of the standard ones, which are
-called with helper syntax, as in `{{dash_escape package.repo}}`:
+Values in `Kick.toml` that are expanded with the project's [variables] use
+[handlebars]. kick registers two helpers on top of the standard ones, called
+with helper syntax as in `{{dash_escape package.repo}}`:
 
 * `dash_escape` replaces every `-` with `--`, which is how shields.io badges
   escape a dash in a badge label.
@@ -33,8 +33,8 @@ and referring to a variable which hasn't been defined is an error.
 ## Archive names
 
 The `--name` option to `kick zip` and `kick gzip` is a [minijinja] template
-whose variables use single braces instead of double ones, so that the default
-`{project}-{release}-{arch}-{os}` reads as it did before. The following
+whose variables use single braces instead of double ones, keeping the default
+`{project}-{release}-{arch}-{os}` compact and easy to read. The following
 variables are available:
 
 * `project` the name of the primary package.

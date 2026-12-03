@@ -11,9 +11,9 @@ command.
 ## Your first `Kick.toml`
 
 In [Your first check](first-check.md), kick proposed `license =
-"MIT/Apache-2.0"` and an empty `authors` list. Say your projects use the SPDX
-form `MIT OR Apache-2.0`. Put a `Kick.toml` in the root of the `hello`
-repository:
+"MIT/Apache-2.0"` and an empty `authors` list. Suppose your projects use the
+standard SPDX expression `MIT OR Apache-2.0`. Put a `Kick.toml` in the root of
+the `hello` repository:
 
 ```toml
 license = "MIT OR Apache-2.0"
@@ -43,7 +43,8 @@ for CI.
 
 ## Adding badges
 
-Badges are a good example of configuration with templates in it. Add one to the
+Badges are a good example of configuration using templates—placeholders like
+`{{package.repo}}` that kick fills in for each repository. Add one to
 `Kick.toml`:
 
 ```toml
@@ -75,24 +76,25 @@ described under [`[variables]`](reference/config/variables.md) and
 
 ## Where kick finds `Kick.toml`
 
-kick works out a *root* for every command from the directory you run it in:
+kick determines a *root* for every command from your current directory:
 
-* It looks in the current directory and every parent, and the root is the
-  **outermost** directory which holds a `Kick.toml`.
-* Without one, the root is the git checkout you're in.
+* It searches the current directory and its parent directories; the root is the
+  **outermost** directory (closest to the filesystem root) containing a
+  `Kick.toml`.
+* If no `Kick.toml` is found, the root is the git checkout you are in.
 
-This is why a `Kick.toml` can sit above a whole tree of repositories, as
-[Managing many repositories](many-repos.md) shows. It's also why a stray
-`Kick.toml` in a parent directory, such as your home directory, takes over
-every project below it.
+This lets a single `Kick.toml` sit above a whole tree of repositories, as
+[Managing many repositories](many-repos.md) shows. It also means a stray
+`Kick.toml` in a parent directory, such as your home directory, will take over
+every project underneath it.
 
-Configuration is layered, from least to most specific:
+Configuration is layered from least to most specific:
 
 1. kick's built-in defaults.
 2. Your [global configuration](#your-own-defaults-the-global-configuration).
 3. The `Kick.toml` at the root.
 4. For one repo: a `[repo."<path>"]` section naming it, or a `Kick.toml` inside
-   of it.
+   it.
 
 A more specific layer wins per key, and lists such as `authors` are added to
 rather than replaced.
@@ -184,15 +186,17 @@ instead:
 ```
 
 The global configuration can also hold the list of projects you work on, which
-the next chapter makes use of. If you keep `~/.config/kick` in a public git
-repository, anything private can go in `*.toml` files under
-`~/.config/kick/user.d/` instead, which are loaded after the global `Kick.toml`.
+the next chapter covers.
 
-To split your configuration over several repositories, such as a public and a
-private one, check each out under `~/.config/kick/repos.d/<name>/`. Top-level
-settings in a configuration repo only apply to the repositories listed in it,
-and when a repository is listed in more than one, they are layered in the order
-of the `priority` set in each `Kick.toml`:
+If you keep `~/.config/kick` in a public git repository, put private settings
+in `*.toml` files under `~/.config/kick/user.d/`. Those files are loaded after
+the global `Kick.toml`.
+
+To split your configuration across multiple repositories—such as a public one
+and a private one—check each out under `~/.config/kick/repos.d/<name>/`.
+Top-level settings in a configuration repo apply only to the repositories
+listed in it. When a repository appears in more than one configuration repo,
+they layer in ascending order of the `priority` set in each `Kick.toml`:
 
 ```toml
 # ~/.config/kick/repos.d/private/Kick.toml

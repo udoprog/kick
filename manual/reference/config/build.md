@@ -2,8 +2,8 @@ Build configuration.
 
 The `[build]` section describes how the project is built, and is shared by
 [`kick install`](./install.md) and [`kick deploy`](./deploy.md). Both build the
-project in the same way and then install the binary it produced, so how the
-binary comes about is only said once.
+project the same way before installing the binary, so you only configure the
+build once.
 
 <br>
 
@@ -105,7 +105,7 @@ Both `kick install` and `kick deploy` take the following options:
 * `<binary>` overrides `binary`.
 * `--package <package>` overrides `package`.
 * `--profile <profile>` overrides `profile`. Note that this is the cargo build
-  profile, the install or deploy profile is selected with `--to`.
+  profile; the install or deploy profile is selected with `--to`.
 * `--features <features>` adds to `features`, can be used more than once and
   takes comma-separated lists.
 * `--pre-build <command>` adds to `pre_build`, can be used more than once.

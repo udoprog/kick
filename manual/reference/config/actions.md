@@ -15,11 +15,11 @@ From those refs two versions are picked for each action:
 * The latest version, the highest among refs named like `v4.2.2` or `4.2.2`.
   Pre-releases are not considered.
 
-A use keeps the style of its ref. A major version such as
+Each action reference keeps its version format. A major version such as
 `actions/checkout@v4` is upgraded to the latest major version, and a full
-version such as `actions/checkout@v4.1.2` to the latest version. Any other ref,
-such as a branch like `@main` or a commit hash, is left alone, and actions are
-never downgraded.
+version such as `actions/checkout@v4.1.2` to the latest full version. Any other
+ref, such as a branch like `@main` or a commit hash, is left alone, and actions
+are never downgraded.
 
 If an action can't be looked up, for example when offline, when its repo is gone
 or when rate limited, `kick check` warns about it and uses the version cached

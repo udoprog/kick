@@ -1,10 +1,10 @@
-The following section documents toplevel configuration available for use in
+The following section documents top-level configuration available in
 `Kick.toml`, either at the top of the file or in a `[repo."<path>"]` section for
 a single repo.
 
 ### `url`
 
-The url of the repo, such as `https://github.com/udoprog/kick`.
+The URL of the repo, such as `https://github.com/udoprog/kick`.
 
 It is what [`kick sync --init`](../../many-repos.md#clone-whats-missing) clones
 a missing repo from, and is detected from the `origin` remote of a repo which
@@ -44,9 +44,9 @@ branch = "master"
 
 Set the name of the primary crate.
 
-By default the name is derived as the last component of the repo it belongs to,
-so if an origin matching `https://github.com/udoprog/awesome` the name would be
-`awesome`. A repo without a GitHub `origin` uses the name of its directory.
+By default, the name is derived from the last component of the repo URL—so for
+an origin like `https://github.com/udoprog/awesome`, the name is `awesome`. A
+repo without a GitHub `origin` uses its directory name.
 
 This is primarily used to figure out which is the primary crate in a workspace.
 It is also the name the repo is selected by with `-n`/`--repo-name`, unless an
@@ -89,12 +89,13 @@ url = "https://github.com/udoprog/aiocp"
 
 ### `badges`, `lib_badges` and `readme_badges`
 
-Defines set of badges to use: `badges` for both the `lib` and `readme` file,
-`lib_badges` only for the `lib` file and `readme_badges` only for the `readme`
-file.
+Defines the set of badges to use: `badges` applies to both the `lib` and
+`readme` files, `lib_badges` only to the `lib` file, and `readme_badges` only
+to the `readme` file.
 
-Badges are either included by prefixing them with a `+`, or excluded by
-prefixing them with a `-`. This overrides their default option (see above).
+Badges are either included by prefixing them with `+`, or excluded by prefixing
+them with `-`. This overrides each badge's default `enabled` setting (see
+[badges](./badges.md)).
 
 `badges` is applied first, so `lib_badges` and `readme_badges` take priority
 over it. Each configuration layer (the global configuration, then the project
@@ -225,9 +226,7 @@ documentation = "{{docs_rs}}/{{package.name}}"
 Path to templates:
 * `lib` generates the documentation header for `main.rs` or `lib.rs`
   entrypoints.
-* `readme` generated the `README.md` file.
-
-<br>
+* `readme` generates the `README.md` file.
 
 <br>
 
@@ -249,8 +248,8 @@ variables are available for expansion, beyond what's defined in the
 * `wordmark` the [`wordmark`](#wordmark) of the primary crate, as
   `{html: string, markdown: string}` (optional).
 * `header_marker` a header marker that can be used to indicate the end of a
-  generated documentation header, this will only be set if there's a
-  trailing documentation section in use (optional).
+  generated documentation header; this is only set if a trailing documentation
+  section is in use (optional).
 * `job_name` the name of the CI job, as specified in the `job_name` setting.
 * `rust_versions.rustc` the rust version detected by running `rustc
   --version` (optional).
@@ -268,9 +267,9 @@ variables are available for expansion, beyond what's defined in the
 * `package.rust_version` the rust-version read from its primary `Cargo.toml`
   manifest (optional).
 
-The following is an example `lib` template stored in `data/rune.lib.md`,
-note that the optional `header_marker` is used here in case there is a
-trailing comment in use.
+The following is an example `lib` template stored in `data/rune.lib.md`. Note
+that the optional `header_marker` is used here in case a trailing comment is in
+use.
 
 ```md
 <img alt="rune logo" src="https://raw.githubusercontent.com/rune-rs/rune/main/assets/icon.png" />

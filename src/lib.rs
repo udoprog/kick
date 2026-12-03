@@ -3,27 +3,29 @@
 //!
 //! Give your projects a good 🦶!
 //!
-//! kick is an omnibus project management tool. It keeps every one of your
-//! repositories in shape, with a valid configuration, up-to-date dependencies and
-//! a consistent style, and takes the chores around them off your hands, from
-//! running CI on your own machine to cutting a release.
+//! kick is a command-line tool for maintaining Rust repositories. It checks and
+//! updates repository files, runs GitHub Actions workflows locally, runs
+//! commands across multiple repositories, and handles versioning, packaging,
+//! and deployment.
 //!
-//! * **No configuration needed.** Run it in any git repository. A `Kick.toml`
-//!   only changes the defaults, and one in your home configuration applies to all
-//!   of your projects.
-//! * **Nothing happens behind your back.** Every change kick proposes is shown as
-//!   a diff and staged for you to review, and only written with `--save`.
-//! * **The README follows the docs.** It is generated from the crate
-//!   documentation, with rustdoc links rendered as docs.rs links, so the two never
-//!   disagree.
-//! * **One command, every repo.** Check, upgrade or run any command over all of
-//!   your repositories, or a selection by path, name or set, and retry just the
-//!   ones that failed.
-//! * **CI on your machine.** Run the jobs of your GitHub workflows locally, matrix
-//!   included, and keep the actions they use up to date.
-//! * **Ship it.** Bump versions, make release commits and tags, publish
-//!   workspaces in dependency order, build zip, tar.gz, rpm, deb and msi packages,
-//!   and install or deploy over ssh as a systemd service.
+//! * **No configuration needed.** Run kick in any git repository using its
+//!   built-in defaults. Add a `Kick.toml` only when you want to override a
+//!   default, or keep shared defaults in your global configuration file.
+//! * **Changes are staged first.** Every edit kick proposes is shown as a diff
+//!   and saved outside the repository for you to review. Files are only
+//!   modified when you pass `--save`.
+//! * **README generated from crate docs.** `README.md` is generated from your
+//!   crate's top-level documentation comments, with rustdoc item links
+//!   rewritten to docs.rs URLs so the two stay in sync.
+//! * **One command across many repos.** Check, upgrade, or run shell commands
+//!   across multiple repositories at once. Filter by path, name, or saved repo
+//!   groups, and retry just the ones that failed.
+//! * **Run GitHub workflows locally.** Run jobs from `.github/workflows` on
+//!   your own machine, including matrix combinations, and update pinned GitHub
+//!   Actions versions automatically.
+//! * **Version, package, and deploy.** Bump versions, tag releases, and publish
+//!   workspace crates in dependency order. Build `zip`, `tar.gz`, `rpm`, `deb`,
+//!   `msi`, and `msix` packages, or deploy binaries over SSH with systemd.
 //!
 //! **[Read the manual 📖][manual]**, which teaches kick one task at a time.
 //!
@@ -61,30 +63,34 @@
 //! ```
 //!
 //! Nothing has been changed yet. Review what kick proposed with `kick changes`,
-//! and apply it with `kick changes --save`, or run `kick check --save` to apply it
-//! straight away. What kick reports but can't fix, like a missing description, is
-//! up to you. [Your first check][first-check] walks through it.
+//! and apply it with `kick changes --save`, or run `kick check --save` to apply
+//! changes right away. Anything kick reports but cannot fix automatically, like
+//! a missing description, is left for you to edit. [Your first
+//! check][first-check] walks through it.
 //!
 //! <br>
 //!
 //! ## Key concepts
 //!
-//! * **`Kick.toml`**: kick's configuration. The outermost `Kick.toml` above the
-//!   current directory is the root of the project, which can declare any number of
-//!   repositories, and `~/.config/kick/Kick.toml` holds your own defaults and
-//!   projects. `kick inspect` shows what was loaded. See [Configuring a
+//! * **`Kick.toml`**: kick's configuration file. The outermost `Kick.toml`
+//!   (closest to the filesystem root above the current directory) is the root of
+//!   the project and can declare any number of repositories.
+//!   `~/.config/kick/Kick.toml` holds your global defaults and projects. Run
+//!   `kick inspect` to see what was loaded. See [Configuring a
 //!   project][configuration] and the [`Kick.toml` reference][reference].
-//! * **Staged changes**: proposed changes are kept outside of the project until
-//!   you save them, and only saved if the files haven't changed since. See [Fixing
-//!   what check finds][fixing].
-//! * **Repos and sets**: every command runs over the selected repos, picked with
-//!   `-p`, `-n` and `--all`, or with sets such as `bad` (where the last run
-//!   failed) and `@dirty`, combined into expressions like `@all - @dirty`. See
-//!   [Managing many repositories][many-repos] and [Repo sets][sets].
-//! * **Wobbly versions**: packaging and release commands take a version like
-//!   `1.2.3`, `nightly` or `%date`, or an expression such as
-//!   `${{github.event.inputs.version}} || %date` picking the first which isn't
-//!   empty. See the [wobbly version specification][wobbly-versions].
+//! * **Staged changes**: proposed edits are stored outside the repository until
+//!   you save them, and kick refuses to overwrite any file modified in the
+//!   meantime. See [Fixing what check finds][fixing].
+//! * **Repos and sets**: every command runs over the selected repositories,
+//!   picked with `-p`, `-n`, and `--all`, or with repo sets such as `bad`
+//!   (where the last run failed) and `@dirty` (uncommitted changes), combined
+//!   into expressions like `@all - @dirty`. See [Managing many
+//!   repositories][many-repos] and [Repo sets][sets].
+//! * **Wobbly versions**: flexible version strings for packaging and release
+//!   commands—either a literal like `1.2.3`, `nightly`, or `%date`, or a
+//!   fallback expression like `${{github.event.inputs.version}} || %date` that
+//!   picks the first non-empty value. See the [wobbly version
+//!   specification][wobbly-versions].
 //!
 //! [configuration]: https://udoprog.github.io/kick/#/manual/configuration
 //! [first-check]: https://udoprog.github.io/kick/#/manual/first-check

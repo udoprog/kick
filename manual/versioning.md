@@ -80,11 +80,11 @@ INFO kick::changes: Tagging `hello-0.1.1`
 INFO kick::changes: Tagging `hello-cli-0.3.2`
 ```
 
-The same happens, named or not, when the crates end up with different
-versions, such as when `--patch` bumps crates which are on versions of their
-own. When they all end up on one version, and no crates or every crate which
-would change with none named are named, the commit and tag are the bare
-`Release <version>` and `<version>`.
+The same per-crate naming is used whenever updated crates end up at different
+versions (for example, when `--patch` bumps crates that were already on
+different versions). When all updated crates share a single version—and you did
+not restrict the command to a subset of crates—kick uses the shorter
+`Release <version>` commit message and `<version>` tag.
 
 The crates of a [version group](#version-several-crates-together) are one
 entry in the message and get one tag, named after the group's `name`, or else
@@ -116,8 +116,9 @@ Documentation often tells people which version to depend on:
 ```
 
 List the files and a pattern for such references with
-[`[[version]]`](reference/config/versions.md), and `kick version` replaces them
-too. The `version` group of the regular expression is what gets replaced:
+[`[[version]]`](reference/config/versions.md), and `kick version` updates them
+too. The named capture group `(?P<version>...)` in the regular expression marks
+the part that gets replaced:
 
 ```toml
 [[version]]
@@ -130,8 +131,9 @@ of some other crate in the same file is left alone.
 
 ## Version several crates together
 
-A crate and its proc-macro crate are usually released together, with the same
-version. Say so with a [`[[version_group]]`](reference/config/versions.md#version_group):
+A crate and its procedural macro crate are usually released together at the
+same version. Declare that with a
+[`[[version_group]]`](reference/config/versions.md#version_group):
 
 ```toml
 [[version_group]]
@@ -165,25 +167,26 @@ that each crate packages without publishing anything. Name crates to only
 publish those, `--skip <crate>` to leave one out, and pass anything else to
 `cargo publish` with `--option`, such as `--option=--locked`.
 
-While planning, kick looks up each crate's version on the crates.io index and
-leaves out the ones already published, yanked versions included since cargo
-can't publish those again, logging `<crate>@<version> is already published,
-skipping`. So after a release only the crates that still need publishing are
-listed, and a publish that stopped halfway picks up where it left off. If the
-index can't be reached kick warns and plans the crate anyway, and the publish
-is skipped if cargo then reports the version as already uploaded. Publishing to
-another registry, pass `--index` with its sparse index URL (`sparse+https://...`)
-or a local directory with the same layout.
+While planning, kick checks each crate's version against the crates.io index
+and skips versions that are already published (including yanked versions, which
+cargo cannot re-upload), logging `<crate>@<version> is already published,
+skipping`. After a release, only unpublished crates are listed, and an
+interrupted publish picks up where it left off.
 
-A dev-dependency on a crate which is published later would make `cargo
-publish` fail, since that version isn't on the registry yet. kick removes such
-dev-dependencies from `Cargo.toml` while publishing and puts them back
-afterwards. Pass `--keep-circular-dev` to leave the manifest alone and only pass
-`--no-verify` instead.
+If the index cannot be reached, kick warns and plans the crate anyway, skipping
+it if `cargo publish` reports the version is already uploaded. To publish to
+another registry, pass `--index` with its sparse index URL
+(`sparse+https://...`) or a local directory with the same layout.
 
-A [trug] module crate can ship a prebuilt wasm, named in its manifest. kick
-rebuilds it before publishing the crate, so the package never carries a stale
-one:
+A dev-dependency on a crate published later in the same workspace would make
+`cargo publish` fail, because that version is not on the registry yet. kick
+temporarily removes such dev-dependencies from `Cargo.toml` during publishing
+and restores them afterwards. Pass `--keep-circular-dev` to leave the manifest
+alone and pass `--no-verify` instead.
+
+If you maintain a [trug] web-bundler module crate that ships a prebuilt
+WebAssembly (`.wasm`) file declared in its manifest, kick rebuilds it before
+publishing so the package never ships a stale binary:
 
 ```toml
 [package]
@@ -197,23 +200,25 @@ abi = 1
 wasm = "trug/module.wasm"
 ```
 
-kick builds the library for `wasm32-unknown-unknown` the way trug builds
-modules from source (release, `opt-level = "s"`, `lto = true`,
-`codegen-units = 1`) and copies it to the `wasm` path, which has to be inside
-the crate and listed in `include`. Add the target with `rustup target add
-wasm32-unknown-unknown` if it is missing. Keep the file out of git with
-`.gitignore`: cargo counts it as uncommitted, so kick checks with git that
-nothing else in the crate is, and then passes `--allow-dirty` for it. With
-`--allow-dirty <crate>` that check is skipped.
+kick builds the library for `wasm32-unknown-unknown` with the same release
+settings trug uses (`opt-level = "s"`, `lto = true`, `codegen-units = 1`) and
+copies the output to the `wasm` path, which must be inside the crate and listed
+in `include`. Install the target first with `rustup target add
+wasm32-unknown-unknown` if needed.
+
+Keep the generated `.wasm` file out of git via `.gitignore`. Because cargo
+treats the generated file as uncommitted, kick verifies with git that nothing
+else in the crate is dirty and then passes `--allow-dirty` for that crate. Pass
+`--allow-dirty <crate>` to skip that check.
 
 [trug]: https://github.com/udoprog/trug
 
 ## Versions outside of Cargo.toml
 
-Packages, GitHub releases and CI builds need a version too, often one that
-isn't a crate's version, like a dated nightly. Commands which need one take
-`--version`, or the `KICK_VERSION` environment variable, which can be a plain
-version, a date or a name:
+Packages, GitHub releases, and CI builds also need a version—often one that is
+not a crate's `Cargo.toml` version, such as a dated nightly build. Commands
+that need one take `--version` or the `KICK_VERSION` environment variable,
+which can be a plain version, a date, or a tag name:
 
 ```sh
 kick define --version 1.2.3
@@ -248,11 +253,10 @@ shows it in a release workflow.
 
 ## Checking the version being released
 
-A release workflow which is triggered by a tag should make sure the tag
-agrees with the version in `Cargo.toml`, so that a package isn't built with
-one version from a crate which has another. `kick version --verify` compares
-the version given through `--version` or `KICK_VERSION` to it, and fails if
-they differ:
+A release workflow triggered by a tag should verify that the tag matches the
+version in `Cargo.toml`, so a package is not built with the wrong version.
+`kick version --verify` compares the version from `--version` or `KICK_VERSION`
+against `Cargo.toml` and fails if they differ:
 
 ```sh
 KICK_VERSION=0.1.4 kick version --verify

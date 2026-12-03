@@ -1,18 +1,17 @@
-Version replacement in Kick.
+Version replacement and version groups in kick.
 
-Sometimes you want to reference the specific version of the package being
-replaced. The `[[version]]` array allows you to define files and patterns that
-should be replaced with newly updated version.
+Sometimes you want to reference the specific version of a package in files
+outside `Cargo.toml`. The `[[version]]` array lets you define files and
+patterns that should be updated to the new version automatically.
 
-Note that replacement will be performed when a version is bumped, and only
-patterns which matches the version you previously bumped *from* will be
-replaced. A match which is part of a longer dotted number, like `0.0.0` in
-`0.0.0.0:3004`, is never replaced.
+Replacement runs when a version is bumped, and only matches of the version you
+bumped *from* are replaced. A match that is part of a longer dotted number,
+like `0.0.0` in `0.0.0.0:3004`, is never replaced.
 
 ### `[[version]]`
 
-Defines a list of files for which we match a regular expression for version
-replacements.
+Defines files and a regular expression for replacing version strings when
+bumping versions.
 
 Available fields are:
 

@@ -20,11 +20,11 @@ It downloads the latest release for your platform and puts `kick` in
 
 * `KICK_INSTALL_DIR` installs somewhere else, such as
   `KICK_INSTALL_DIR=~/bin`.
-* `KICK_VERSION` installs a specific release instead of the latest. Releases
-  are tagged by date, such as `2026-05-04`.
+* `KICK_VERSION` installs a specific release instead of the latest, using a
+  release tag such as `0.3.13`.
 
 ```sh
-curl -fsSL https://udoprog.github.io/kick/install.sh | KICK_VERSION=2026-05-04 sh
+curl -fsSL https://udoprog.github.io/kick/install.sh | KICK_VERSION=0.3.13 sh
 ```
 
 If the directory isn't on your `PATH`, the script says so. Add it to your shell
@@ -55,9 +55,10 @@ kick --version
 kick info
 ```
 
-`kick info` lists the paths kick uses on your machine. The interesting one for
-now is `Global config`, the user-global `Kick.toml` you'll meet in
-[Configuring a project](configuration.md#your-own-defaults-the-global-configuration):
+`kick info` lists the paths kick uses on your machine. The main one to note for
+now is `Global config`, your user-global `Kick.toml` configuration file, which
+[Configuring a project](configuration.md#your-own-defaults-the-global-configuration)
+covers:
 
 ```text
 Os: Linux
@@ -69,11 +70,12 @@ Cache: /home/me/.cache/kick
 Global config: /home/me/.config/kick/Kick.toml (absent)
 ```
 
-You will also see a warning that no GitHub token was found. Most commands don't
-need one; the ones that talk to the GitHub API do (`kick gh`), and others
-fetching from GitHub are rate limited without one. Run `kick login --help` for
-how to set one up: either the `GITHUB_TOKEN` environment variable, the
-`--github-token` option, or a token saved with `kick login`.
+You may also see a warning that no GitHub token was found. Most commands do not
+need one. Commands that call the GitHub API (`kick gh`) require a token, and
+other commands that fetch from GitHub face stricter rate limits without one.
+Run `kick login --help` to see how to provide a token: through the
+`GITHUB_TOKEN` environment variable, the `--github-token` option, or a token
+saved with `kick login`.
 
 ## Keeping kick up to date
 

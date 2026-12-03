@@ -5,9 +5,10 @@ use them, start with [Configuring a project](../configuration.md) in the
 [manual](../README.md).
 
 Configuration for kick is stored in a `Kick.toml` file. Whenever you run a
-command it looks through the current directory and its parents for the
-`Kick.toml` in the shallowest filesystem location, which is the root of the
-project. Without one, the root is the git checkout of the current directory.
+command, kick searches the current directory and its parent directories for the
+outermost `Kick.toml` (closest to the filesystem root), which becomes the root
+of the project. Without one, the root is the git checkout of the current
+directory.
 
 Configuration is loaded in a hierarchy, and each option can be extended or
 overridden on a per-repo basis. This is usually done through a `[repo."<path>"]`
@@ -31,14 +32,16 @@ variables](#paths-and-environment-variables)).
 
 Every `*.toml` file under `user.d/` next to the global `Kick.toml`
 (`~/.config/kick/user.d/` on Linux), recursively, is loaded after it as a
-further global layer with the same schema. The files are loaded sorted by their
+further global layer with the same schema. Files are loaded sorted by their
 path relative to `user.d/`, and later files take precedence over earlier ones;
-a `[repo."<path>"]` declared in more than one global file is merged, the later
-file winning per key. Hidden files and directories (such as `.git`) are
-skipped, a missing `user.d/` is not an error, and relative paths in a file are
-resolved against the directory holding that file. This lets a private checkout
-at, for example, `~/.config/kick/user.d/private/` declare repos and carry
-templates which a public `~/.config/kick` must not contain:
+a `[repo."<path>"]` declared in more than one global file is merged, with the
+later file winning per key.
+
+Hidden files and directories (such as `.git`) are skipped, a missing `user.d/`
+is not an error, and relative paths in a file resolve against the directory
+holding that file. This lets a private checkout at
+`~/.config/kick/user.d/private/` declare repos and templates that a public
+`~/.config/kick` repository should not contain:
 
 ```toml
 # ~/.config/kick/user.d/private/repos.toml
@@ -48,15 +51,16 @@ lib = "data/lib.md"  # ~/.config/kick/user.d/private/data/lib.md
 ```
 
 Every directory `repos.d/<name>/` next to the global `Kick.toml`
-(`~/.config/kick/repos.d/` on Linux) which holds a `Kick.toml` is a further
-configuration repo, each typically a git repository of its own, such as a
-public and a private one. A repo is loaded like the top-level configuration:
-its `Kick.toml`, then the `*.toml` files under its own `user.d/`. Directories
-without a `Kick.toml` and hidden ones are skipped, and a missing `repos.d/` is
-not an error. Repos are ordered by an optional top-level integer
-[`priority`](config/toplevel.md#priority) in their `Kick.toml`, `0` if unset,
-and repos of the same priority by `<name>`. Relative paths in a repo's files
-resolve against the directory holding the file, so against the repo.
+(`~/.config/kick/repos.d/` on Linux) that holds a `Kick.toml` is a separate
+configuration repo—typically its own git repository, such as a public one and a
+private one. Each repo is loaded like the top-level configuration: its
+`Kick.toml`, followed by the `*.toml` files under its own `user.d/`.
+
+Directories without a `Kick.toml` and hidden directories are skipped, and a
+missing `repos.d/` is not an error. Repos are ordered by an optional top-level
+integer [`priority`](config/toplevel.md#priority) in their `Kick.toml` (`0` if
+unset), breaking ties by `<name>`. Relative paths in a repo's files resolve
+against the directory holding the file.
 
 The global layers are loaded in this order, each taking precedence over the
 ones before it, and all of them under the project configuration:
@@ -93,31 +97,33 @@ each global file it loaded, along with the `[repo."<path>"]` sections it
 declares. With `-V`, every command prints the same for each file as it loads
 it.
 
-Outside of a project (no `Kick.toml` or git checkout in the current directory
-or its parents) kick acts on the repos declared in the global configuration.
-Inside of a project kick acts on the project's repos instead, unless `--all` is
-passed, a `-p`/`--path` names a directory outside of the project which is inside
-of one of the global repos, or a `-n`/`--repo-name` matches no repo in the
-project but one of them (see [`alias`](config/toplevel.md#alias)), in which case
-kick acts on the global repos instead. A global `[repo]` section whose path is
-the project root or one of its repos still applies to it, layered over the rest
-of the global configuration and under the project's own configuration (a
-section for the root applies to the whole project, like its root `Kick.toml`).
-Its `url` is not used, the project decides where its repos are. The other
-global `[repo]` sections are ignored inside of a project, which `kick inspect`
-reports. Use `kick config add`, `kick config ls`, `kick config
-rm` and `kick config mv` (which changes the directory a project is
-registered at) to manage them; `kick config add --config <path>` registers a project
-in a file under `user.d/` instead of the global `Kick.toml`, and `kick config
---id <name>` scopes any of them to the configuration repo `repos.d/<name>/` (or
-`--id .` to the top-level configuration; see [Managing many
-repositories](../many-repos.md) for the default one). `kick config repos
-ls|add|rm|default` manages the configuration repos themselves and the
-`default` in `config.toml`, and `kick config migrate [<name>]` moves a
-top-level configuration checkout into `repos.d/<name>/` (see [Migrating a
-single checkout](../many-repos.md#migrating-a-single-checkout)). If the global
-configuration directory is a git checkout, these commit each file they change,
-and `kick config sync` synchronizes the checkout with its upstream branch.
+Outside any project (no `Kick.toml` or git checkout in the current directory or
+its parents), kick acts on the repos declared in the global configuration.
+Inside a project, kick acts on the project's repos instead—unless you pass
+`--all`, pass a `-p`/`--path` pointing inside a global repo outside the
+project, or pass a `-n`/`--repo-name` that matches a global repo instead of a
+project repo (see [`alias`](config/toplevel.md#alias)).
+
+Even inside a project, any global `[repo]` section whose path matches the
+project root or one of its repos still applies to it, layered above the rest of
+the global configuration and below the project's own configuration. Its `url`
+is ignored, since the project decides where its repos live. Other global
+`[repo]` sections are ignored inside a project, which `kick inspect` reports.
+
+Manage global repos with `kick config add`, `kick config ls`, `kick config rm`,
+and `kick config mv` (which updates a moved checkout's path). Pass
+`--config <path>` to `add` to write into a file under `user.d/`, or
+`--id <name>` to scope any subcommand to `repos.d/<name>/` (`--id .` for the
+top-level configuration; see
+[Managing many repositories](../many-repos.md)).
+
+Manage configuration repos themselves with `kick config repos ls|add|rm|default`,
+and move a top-level checkout into `repos.d/<name>/` with
+`kick config migrate [<name>]` (see
+[Migrating a single checkout](../many-repos.md#migrating-a-single-checkout)).
+When the global configuration directory is a git checkout, these commands
+commit each file they change, and `kick config sync` synchronizes with the
+upstream branch.
 
 ```toml
 [repo."repos/OxidizeBot"]
@@ -130,10 +136,9 @@ exclude = [
 ]
 ```
 
-The equivalent would be to put the following inside of
-`repos/OxidizeBot/Kick.toml`, but this is usually not desirable since you might
-not want to contaminate the project folder with a random file nobody knows what
-it is.
+The equivalent would be to put the following inside `repos/OxidizeBot/Kick.toml`,
+though keeping it in the parent `Kick.toml` avoids adding a kick-specific file
+to a repository that does not otherwise use kick:
 
 ```toml
 # repos/OxidizeBot/Kick.toml
@@ -180,21 +185,21 @@ cargo_toml = "costs-$$5/Cargo.toml"  # a directory named `costs-$5`
 ```
 
 In a project `Kick.toml`, template paths and `[repo."<path>"]` keys may be
-absolute or start with `~`, and otherwise are relative to the directory of the
-`Kick.toml`. Other paths, like `cargo_toml`, must still be relative to the repo
-once interpolated. The global configuration behaves the same: relative
-template paths and `[repo."<path>"]` keys are resolved against the directory
-holding the global `Kick.toml`, or the `user.d/` file which sets them. The `dest` of a `[deploy]` file is a path on the
-remote host, so it is not interpolated.
+absolute, start with `~`, or be relative to the directory holding `Kick.toml`.
+Other paths, like `cargo_toml`, must remain relative to the repo once
+interpolated.
+
+The global configuration follows the same rules: relative template paths and
+`[repo."<path>"]` keys resolve against the directory holding the global
+`Kick.toml` (or the `user.d/` file setting them). The `dest` of a `[deploy]`
+file is a path on the remote host, so it is not interpolated locally.
 
 Values are interpolated when they are loaded, not when they are written:
 `kick config add` stores keys as `~/...`, and keys you write by hand are kept
 as you wrote them.
 
-Any option defined in the following section can be used either as an
-override, or as part of its own repo-specific configuration.
-
-See the following sections for documentation on the various configuration sections.
+Any option in the sections below can be set at the top level or overridden per
+repository:
 
 * [Repository configuration](./config/toplevel.md)
 * [Defining re-usable `[variables]`](./config/variables.md)

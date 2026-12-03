@@ -1,27 +1,27 @@
 # The wobbly version specification
 
-Kick supports "wobbly version specification", which is a very flexible format
-for specifying which version to select when building a package.
+A *wobbly version* is kick's flexible version format for packaging and release
+commands (`--version` and `KICK_VERSION`).
 
-In its simplest expression, versions are specified either as plain version
-strings, dates, or just tags, such as `1.2.3`, `2023-12-11`, or `nightly1`.
+In its simplest form, a version is a plain version number, a date, or a tag
+name, such as `1.2.3`, `2023-12-11`, or `nightly1`.
 
-But certain environments might need to pick between multiple different candidate
-sources for a version. Such as when using a variable defined in a Github Action
-which by default will simply result in an empty string.
+In CI environments, you often need to pick between multiple version sources—for
+example, a GitHub Actions workflow input that evaluates to an empty string when
+the workflow runs on a schedule or tag push.
 
-To support this well, a wobbly version expression is supported, which is
-version candidates separated by `||`, such as:
+A wobbly version expression handles this by listing candidate versions
+separated by `||`:
 
 ```text
 %custom || ${{github.event.inputs.release}} || %date
 ```
 
-If used in a github action, this will evaluate the first non-empty result. If a
-variable is missing (like `%custom` above), it is considered empty. The use of
-`${{github.event.inputs.release}}` inside of a Github action is an example of a
-variable which externally might evaluate to an empty value. For a
-`workflow_dispatch` job it might be defined like this:
+kick evaluates the candidates left to right and picks the first non-empty
+value. A missing variable (such as `%custom` above) counts as empty. In a
+GitHub Actions workflow, `${{github.event.inputs.release}}` may also evaluate
+to an empty string when not triggered manually. For a `workflow_dispatch` job,
+it might look like this:
 
 ```yaml
 on:
@@ -44,34 +44,41 @@ env:
   RUST_LOG: kick=trace
 ```
 
-For the version itself, a number of formats are supported:
- * A version number potentially with custom tags, like `1.2.3-pre1`.
- * A simple naive date with custom tags, like `2023-12-11-pre1`.
- * An alphabetical name, like `nightly` which will result in a dated version
-   number where version numbers are strictly required. A version suffixed with a
-   number like `nightly1` will be treated as a pre-release.
+Several formats are accepted for the version itself:
 
-A version or a date can be prefixed with a name, like the `<crate>-<version>`
-tags made by `kick version --commit`:
- * `trug-0.1.4` is the version `0.1.4` named `trug`.
- * `trug-module-v0.1.1` is the version `v0.1.1` named `trug-module`.
+* A version number, optionally with custom tags, like `1.2.3-pre1`.
+* A calendar date (`YYYY-MM-DD`), optionally with custom tags, like
+  `2023-12-11-pre1`.
+* An alphabetical name, like `nightly`, which maps to a dated version number
+  where numeric versions are strictly required. A name suffixed with a number,
+  like `nightly1`, is treated as a pre-release.
 
-A name is made up of identifiers separated by `-`, and is only parsed as one
-when it is followed by a version number or a date, so `nightly1` or
-`beta-patch1` are tags as before. The version is used without its name, so
-packages built from `trug-0.1.4` have the version `0.1.4`, while `kick gh
-release` creates the release for the tag `trug-0.1.4` and `kick define --format
-json` includes it as `name`. `kick version --verify` uses the name to pick
-which crate or version group to compare the version to, see
+A version or date can be prefixed with a name, matching the `<crate>-<version>`
+tags created by `kick version --commit`:
+
+* `trug-0.1.4` is the version `0.1.4` named `trug`.
+* `trug-module-v0.1.1` is the version `v0.1.1` named `trug-module`.
+
+A name consists of identifiers separated by `-`, and is only parsed as a name
+prefix when followed by a version number or date—so `nightly1` and
+`beta-patch1` are still parsed as tag names.
+
+Packaging commands use the version without its name prefix (so packages built
+from `trug-0.1.4` use version `0.1.4`), while `kick gh release` creates the
+release for the full tag `trug-0.1.4` and `kick define --format json` includes
+`name`. `kick version --verify` uses the name to pick which crate or version
+group to check against; see
 [Checking the version being released](../versioning.md#checking-the-version-being-released).
 
-Note that if a tag itself contains a variable and the variable is missing like
-`1.2.3-%custom`, only the tag will be omitted.
+If a tag contains a variable and that variable is missing (like
+`1.2.3-%custom`), only the tag portion is omitted.
 
-By default, the following variables are defined:
- * `%date` - The current date.
- * `%{github.tag}` - The tag name from GITHUB_REF if available.
- * `%{github.head}` - The branch name from GITHUB_REF if available.
+By default, these variables are built in:
 
-Finally you can define your own variables using `--define <key>=<value>`. If the
-value is empty, the variable will be considered undefined.
+* `%date` - The current date.
+* `%{github.tag}` - The tag name from `GITHUB_REF` (set by GitHub Actions), if
+  available.
+* `%{github.head}` - The branch name from `GITHUB_REF`, if available.
+
+You can also define custom variables with `--define <key>=<value>`. An empty
+value is treated as undefined.

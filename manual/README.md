@@ -1,15 +1,15 @@
 # The kick manual
 
-kick keeps your Rust projects in shape. It checks that a repository's README,
-`Cargo.toml`, CI workflows and badges are what they should be and proposes
-fixes, runs your GitHub workflows on your own machine, runs commands over many
-repositories at once, and takes care of versioning, publishing, packaging,
-installing and deploying.
+kick is a command-line tool for maintaining Rust repositories. It checks your
+README, `Cargo.toml`, CI workflows, and badges, and stages proposed fixes for
+review. It also runs GitHub Actions workflows locally, runs commands across
+multiple repositories at once, and handles versioning, publishing, packaging,
+installing, and deploying.
 
-This manual teaches kick one task at a time. Each chapter says what you will
-do, walks you through it with small examples you can run, shows what to
-expect, and points you to where to go next. Read it in order the first time;
-later, jump to the chapter for the task at hand.
+This manual teaches kick one task at a time. Each chapter explains what you
+will do, walks through small runnable examples, shows what to expect, and links
+to the next step. Read the chapters in order the first time; later, jump
+directly to the task you need.
 
 ## Getting started
 
@@ -19,15 +19,15 @@ later, jump to the chapter for the task at hand.
    read what it reports.
 3. [Fixing what check finds](fixing.md): review and apply the changes kick
    proposes, with `--save` and `kick changes`.
-4. [Configuring a project](configuration.md): write a `Kick.toml`, find out
-   what kick loaded, and keep your own defaults in the global configuration.
+4. [Configuring a project](configuration.md): write a `Kick.toml`, inspect
+   what kick loaded, and store shared defaults in your global configuration.
 
 ## Working with many repositories
 
-5. [Managing many repositories](many-repos.md): declare repos, pick which ones
-   a command runs over, and run commands across all of them.
-6. [Repo sets](sets.md): remember groups of repos, retry the ones that failed,
-   and combine sets into expressions.
+5. [Managing many repositories](many-repos.md): declare repositories, choose
+   which ones a command targets, and run commands across all of them.
+6. [Repo sets](sets.md): save named groups of repositories, retry the ones
+   that failed, and combine sets into expressions.
 
 ## Everyday maintenance
 
@@ -40,15 +40,15 @@ later, jump to the chapter for the task at hand.
 
 ## Shipping
 
-10. [Packaging](packaging.md): build `.zip`, `.tar.gz`, `.rpm`, `.deb` and
-    `.msi` packages.
+10. [Packaging](packaging.md): build `.zip`, `.tar.gz`, `.rpm`, `.deb`, `.msi`,
+    and `.msix` packages.
 11. [Installing and deploying](deploying.md): install a project on your
-    machine, or deploy it to a server over ssh as a systemd service.
+    machine, or deploy it to a server over SSH as a systemd service.
 
 ## Reference
 
 * [The `Kick.toml` reference](reference/config.md): every configuration
   section and key.
-* [The wobbly version specification](reference/wobbly-versions.md): the
-  version expressions `--version` and `KICK_VERSION` accept.
+* [The wobbly version specification](reference/wobbly-versions.md): flexible
+  version expressions accepted by `--version` and `KICK_VERSION`.
 * `kick --help` and `kick <command> --help` describe every command and option.

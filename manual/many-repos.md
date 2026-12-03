@@ -15,7 +15,7 @@ kick only acts on repositories you declare. There are two places to do it.
 ### In a projects directory
 
 Make a directory to hold your repositories, with a `Kick.toml` declaring each
-one by its path relative to the directory and its url:
+one by its relative path and its URL:
 
 ```toml
 # ~/projects/Kick.toml
@@ -28,12 +28,11 @@ url = "https://github.com/example/alpha"
 url = "https://github.com/example/beta"
 ```
 
-Since this `Kick.toml` is the outermost one, `~/projects` is the root for any
-command run inside of it, and the settings in it apply to every repo. The
-directory itself can be a git repository too, which is a good way to keep the
-list and shared configuration, such as templates, under version control. For a
-complete example, see the owner's
-[`projects` repository](https://github.com/udoprog/projects).
+Because this `Kick.toml` is the outermost one, `~/projects` is the root for any
+command run inside it, and its top-level settings apply to every repo. The
+directory itself can also be a git repository, which is a convenient way to
+version-control the repo list and shared templates. For a real-world example,
+see the [`projects` repository](https://github.com/udoprog/projects).
 
 Git submodules are not repos to kick: a repository only becomes one by being
 declared. A root without any declared repos is a single repository, which is
@@ -63,7 +62,7 @@ file:
 url = "https://github.com/example/alpha"
 ```
 
-The rest of the family manages the list:
+Other `kick config` subcommands manage the list:
 
 ```sh
 kick config ls
@@ -121,23 +120,23 @@ If the top-level directory is itself a git checkout, it sees each repo under
 add `/repos.d/` to its `.gitignore`; kick points this out when it adds a repo.
 
 If your global configuration directory (`~/.config/kick` on Linux) is a git
-checkout, say to share it between machines, each of these commits the file it
-changed, with a message naming the command such as `kick config add
-~/src/beta`. Only that file is committed. `kick config sync` then brings the
-checkout up to date with its upstream branch: it fast-forwards if you are
-behind, pushes if you are ahead, and if both have new commits it rebases yours
-onto the upstream before pushing, aborting the rebase if it conflicts:
+checkout—for example, to share it between machines—each `kick config` command
+commits only the file it changed, with a message naming the command (such as
+`kick config add ~/src/beta`).
+
+`kick config sync` keeps the checkout in sync with its upstream branch. It
+fast-forwards if you are behind, pushes if you are ahead, and rebases before
+pushing if both sides have new commits (aborting the rebase on conflict):
 
 ```sh
 kick config sync
 ```
 
 With repos under `repos.d/`, `kick config sync` synchronizes the top-level
-directory if it is a git checkout and each repo which is a checkout of its own;
-`--id <name>` synchronizes just one.
+directory (if it is a git checkout) along with each repo that is its own
+checkout. Pass `--id <name>` to synchronize just one.
 
-On a new machine, `kick init` sets the directory up from such a repository by
-cloning it into place:
+On a new machine, `kick init` clones a configuration repository into place:
 
 ```sh
 kick init https://github.com/example/kick-config
@@ -159,10 +158,10 @@ instead, next to whatever the directory already holds, the same as `kick config
 repos add <name> <url>`; with `--force` an existing repo of that name is moved
 aside to a hidden `repos.d/.<name>.bak-<timestamp>`, which kick doesn't load.
 
-When you run kick *outside* of any project, that is with no `Kick.toml` or git
-checkout in the current directory or its parents, it acts on these global
-repos. Inside of a project it acts on the project's own repos, unless you ask
-for the global ones with `--all`.
+When you run kick *outside* any project (with no `Kick.toml` or git checkout in
+the current directory or its parents), it acts on these global repos. Inside a
+project, it acts on the project's own repos unless you pass `--all` to target
+the global ones.
 
 ## Splitting public and private configuration
 
@@ -225,20 +224,22 @@ Moved the configuration checkout to ~/.config/kick/repos.d/public
 Set `default = "public"` in ~/.config/kick/config.toml
 ```
 
-Everything at the top level moves, `.git` included, so the history, the
-remote and any uncommitted or untracked files come along. What kick keeps
-there as machine-local state stays: `.github-token`, `sets/`, `changes.gz`,
-`executions/`, `config.toml` and `repos.d/` itself. kick warns if the checkout
-tracks one of them, since the moved checkout then sees it as deleted. Unless
-`config.toml` already names another repo as the default, `default = "<name>"`
-is set in it, so `kick config add` keeps writing to the same configuration.
+Everything at the top level moves, including `.git`, so your history, remote,
+and any uncommitted or untracked files come along. Machine-local state stays
+behind: `.github-token`, `sets/`, `changes.gz`, `executions/`, `config.toml`,
+and `repos.d/` itself. kick warns if the checkout tracks any of those, since
+the moved checkout will see them as deleted.
 
-The entries are moved into a hidden `repos.d/.migrate-<name>/` first, which
-kick doesn't load, and that is renamed into place once all of them are there;
-if a move fails, the ones already moved are moved back. `migrate` refuses if
-there is no top-level `Kick.toml`, if `repos.d/<name>/` exists, or if the
-top level isn't a git checkout of its own (or is a linked worktree), unless
-you pass `--force` for the last.
+Unless `config.toml` already sets another default repo, `migrate` sets
+`default = "<name>"` so `kick config add` continues writing to the same
+configuration.
+
+The files are first moved into a hidden `repos.d/.migrate-<name>/` directory
+(which kick ignores) and renamed into place once everything succeeds; if any
+move fails, earlier moves are rolled back. `migrate` refuses to run if there is
+no top-level `Kick.toml`, if `repos.d/<name>/` already exists, or if the top
+level is not a standalone git checkout (use `--force` to override the last
+check).
 
 Afterwards the top level is no longer a checkout, so the `/repos.d/` entry its
 `.gitignore` needed is unnecessary; kick points it out, and you can remove it
@@ -297,19 +298,19 @@ you do want to answer prompts.
 
 ## Pick the repos to run over
 
-Inside of one of the repos, kick only runs over that one. Elsewhere it runs
-over all of them. To narrow it down:
+Inside one of the repos, kick runs only over that repo. Elsewhere it runs over
+all of them. To narrow the selection:
 
 * `-p`/`--path` selects by directory. A path to an existing directory, such as
   `-p .` or `-p ~/projects/repos/alpha/src`, selects the repo containing it.
-  Anything else is matched against the repo paths from the root, with `*`
+  Anything else is matched against repo paths relative to the root, using `*`
   wildcards: `-p repos/alpha` or `-p 'repos/*'`.
 * `-n`/`--repo-name` selects by name, such as `-n alpha`. A repo's name is its
-  [`alias`](reference/config/toplevel.md#alias) if it has one, else its
-  [`name`](reference/config/toplevel.md#name), else the last part of its
-  directory. A name which matches no repo, or more than one, is an error.
-* `--all` runs over every repo even from inside of one. Inside of a project
-  this means the repos in your global configuration, if it declares any.
+  [`alias`](reference/config/toplevel.md#alias) if set, otherwise its
+  [`name`](reference/config/toplevel.md#name), otherwise its directory name. A
+  name matching zero repos or more than one is an error.
+* `--all` runs over every repo even when invoked inside one. Inside a project,
+  it selects the repos in your global configuration if any are declared.
 
 `-p` and `-n` can be repeated and combined, selecting every repo either one
 matches:

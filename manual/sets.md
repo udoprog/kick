@@ -33,9 +33,9 @@ good  temporary  0 repos (2026-11-28 18:20:11, 3 snapshots)
 ```
 
 These are *temporary* sets. kick keeps the three most recent snapshots of each
-in your state directory (`~/.local/state/kick/sets/` on Linux). Name a set of
-your own for the repos a run failed on or didn't get to, if it is interrupted,
-with `--set-remaining <name>`.
+in your state directory (`~/.local/state/kick/sets/` on Linux). If a long run
+might be interrupted, pass `--set-remaining <name>` to save any failed or
+unvisited repositories into a named set.
 
 ## Keep a group of repos
 
@@ -86,8 +86,8 @@ A few sets are computed when you use them:
 * `@outdated`: repos which are out of date with their remote. Add `--fetch` to
   fetch from the remotes first.
 * `@cached`: repos with [staged changes](fixing.md#staged-changes).
-* `@unreleased`: repos whose checked out revision has no tag on the remote,
-  which is to say something has been committed since the last release.
+* `@unreleased`: repos whose checked-out commit has no tag on the remote
+  (meaning commits were added since the last release).
 
 Commit everywhere you have work in progress, or see what's unreleased:
 
@@ -110,10 +110,9 @@ kick check --set '@all - core'            # everything but the core repos
 kick run --set 'bad - @dirty' cargo test   # retry failures you haven't touched yet
 ```
 
-Note that `--set` implies `--all`. Inside of a project whose repos you
-declared in its `Kick.toml`, that means sets select among your *global* repos
-if your global configuration declares any, so use set expressions from a
-directory where the repos you mean are the ones kick acts on.
+Note that `--set` implies `--all`. Inside a project with its own `Kick.toml`,
+that selects from your *global* repos if any are declared. Run set expressions
+from a directory where kick targets the set of repositories you intend.
 
 ## Next
 

@@ -178,5 +178,5 @@ post_install = ["kanban install"]
 
 `commands` is still available as an escape hatch, but it no longer replaces
 everything: kick still installs any files and unit, and runs `post_install` and
-`post_start` afterwards. `--command` / `-c` is gone, use `--pre-build`
+`post_start` afterwards. `--command` / `-c` is gone; use `--pre-build`
 instead.

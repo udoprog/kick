@@ -4,59 +4,53 @@ Packaging configuration.
 
 ### General
 
-The following sections describe general types being used in seval places.
+The following sections describe general types used in several places.
 
 <br>
 
 #### `[package]` section
 
-The package section defines configuration which applies to the entire packages.
+The package section defines configuration that applies to the entire package.
 
 ###### Automatically detect binaries
 
-To automatically detect and use binaries from your Rust project, you can do:
+To automatically detect and include binaries from your Rust project:
 
 ```toml
 [package]
 binaries = true
 ```
 
-This will pull any binaries which are associated to your crates and are present
-in `target/release`.
+This pulls any binaries associated with your crates that are present in
+`target/release`.
 
-So if you have a crate named `foo`, it would look for binaries in:
-`target/release/foo` (or `foo.exe` on windows).
+For example, if you have a crate named `foo`, kick looks for
+`target/release/foo` (or `foo.exe` on Windows).
 
-Binaries can be excluded with an object configuration in `binaries`:
+Binaries can be excluded with a table configuration in `binaries`:
 
-```
+```toml
 [package]
 binaries = { exclude = ["web"] }
 ```
 
 Supported options are:
-* `enabled` which will enable automatic binaries.
-* `exclude` which will be used as a set of excluded binaries.
+* `enabled` enables automatic binary detection.
+* `exclude` sets a list of binary names to exclude.
 
 #### Version Requirement
 
-A version requirement is either the sole `*` which means *any version*, or a
-string with the format `<operator> <version>` where `<operator>` is one of the
-following:
+A version requirement is either `*` (meaning *any version*), or a string with
+the format `<operator> <version>`, where `<operator>` is one of the following:
 
-* `<` which specifies that a dependency should use a version lower than the
-  specified version.
-* `<=` which specifies that a dependency should use a version lower than or
-  equal to the specified version.
-* `=` which specifies that a dependency should use a version equal to the
-  specified version.
-* `>=` which specifies that a dependency should use a version equal or greater
-  to the specified version.
-* `>` which specifies that a dependency should use a version greater than the
-  specified version.
+* `<` requires a version lower than the specified version.
+* `<=` requires a version lower than or equal to the specified version.
+* `=` requires a version equal to the specified version.
+* `>=` requires a version greater than or equal to the specified version.
+* `>` requires a version greater than the specified version.
 
-The `<version>` field can be anything, and its exact semantic depends on the
-package system in use.
+The `<version>` field can be anything; its exact meaning depends on the package
+system in use.
 
 <br>
 
@@ -94,9 +88,9 @@ mode = "0775"
 Define an RPM dependency.
 
 Each element has the following fields:
-* `package` which is the name of the package being dependend on.
-* `version` which is the [version requirement](#version-requirement) of the
-  specified package.
+* `package` the name of the package being depended on.
+* `version` the [version requirement](#version-requirement) of the specified
+  package.
 
 <br>
 
@@ -118,12 +112,12 @@ A table-like structure is also supported:
 
 ### `[package.deb.depends]`
 
-Define an Debian dependency.
+Define a Debian dependency.
 
 Each element has the following fields:
-* `package` which is the name of the package being dependend on.
-* `version` which is the [version requirement](#version-requirement) of the
-  specified package..
+* `package` the name of the package being depended on.
+* `version` the [version requirement](#version-requirement) of the specified
+  package.
 
 <br>
 

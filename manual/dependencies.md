@@ -23,9 +23,10 @@ repos/beta: Cargo.toml [dependencies] serde = "1.0.150"
 2 declarations in 2 repos
 ```
 
-It reads every `Cargo.toml` in each repo's workspace, and finds renamed,
-target-specific and workspace dependencies too. Add a semver selector to only
-see the declarations which could still pick an affected version:
+It reads every `Cargo.toml` in each repo's workspace, including renamed,
+target-specific, and workspace dependencies. Add a SemVer version requirement
+(such as `'<1.0.120'`) to see only declarations that could match an affected
+version:
 
 ```sh
 kick deps serde '<1.0.120'
@@ -36,14 +37,15 @@ repos/alpha: Cargo.toml [dependencies] serde = "1.0.100"
 1 declaration in 1 repo
 ```
 
-A declaration matches when the lowest version its requirement admits does, so
-`1.2` is tested as `1.2.0`. The selector can also be written as `serde@^1`.
+A declaration matches if the lowest version allowed by its requirement matches
+the selector (for example, `1.2` is tested as `1.2.0`). You can also write the
+selector inline as `serde@^1`.
 
-This only reads your local manifests. Nothing is fetched.
+This only reads your local manifests. Nothing is fetched from the network.
 
 ## What's out of date?
 
-`--outdated` checks your requirements against the newest versions on
+`--outdated` checks your version requirements against the newest versions on
 crates.io:
 
 ```sh
@@ -55,25 +57,25 @@ repos/beta: Cargo.toml [dependencies] syn = "1.0.50" (latest 3.0.10)
 1 outdated declaration in 1 repo
 ```
 
-A dependency is outdated when its requirement doesn't admit the newest
-version. `serde = "1.0.100"` isn't reported, since it admits every `1.x`
-release; `cargo update` is enough to move it. Give a crate name to only check
-that one.
+A dependency is outdated when its requirement does not allow the newest
+release. `serde = "1.0.100"` is not reported because it already allows every
+`1.x` release; `cargo update` is enough to update it. Pass a crate name to
+check only that crate.
 
-Add `--transitive` to also check every package locked in `Cargo.lock`, each
+Add `--transitive` to check every package locked in `Cargo.lock` as well,
 labelled with what it takes to update it:
 
-* `requirement`: the manifest has to change.
-* `locked`: the requirement is fine but the locked version is older, which
-  `cargo update` fixes.
-* `transitive`: something you don't depend on directly, with the packages
-  pulling it in.
+* `requirement`: the manifest must be updated.
+* `locked`: the version requirement already allows the latest release, so
+  `cargo update` fixes it.
+* `transitive`: an indirect dependency, listed alongside the packages pulling
+  it in.
 
 To compare against another registry, pass `--index` with a sparse index URL or
 a local directory with the same layout.
 
-`kick deps --patched` lists the crates you've overridden with `[patch]` or
-`[replace]`, which is easy to forget about once the fix you were waiting for has
+`kick deps --patched` lists crates overridden with `[patch]` or `[replace]`
+sections in `Cargo.toml`, which are easy to forget once an upstream fix has
 been released.
 
 ## Upgrade
@@ -113,9 +115,9 @@ kick run cargo test
 
 ## Which Rust version do I need?
 
-`kick msrv` finds the oldest Rust version a crate builds with, by building it
-with each version through `rustup` and narrowing it down. It needs `rustup`,
-and installs the toolchains it tries.
+`kick msrv` finds your crate's MSRV (minimum supported Rust version)—the oldest
+Rust release that builds it—by testing versions through `rustup` and narrowing
+down the result. It requires `rustup` and installs the toolchains it tests.
 
 ```sh
 kick msrv

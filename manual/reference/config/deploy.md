@@ -181,7 +181,7 @@ The following options are available:
   `StrictHostKeyChecking=accept-new`. Setting any of the multiplexing options
   turns off the [connection sharing](#connections) `kick` does by itself.
 * `sudo` whether privileged remote commands are prefixed with `sudo`. Defaults
-  to `true` over ssh and `false` for a local deployment, set it to `false` when
+  to `true` over ssh and `false` for a local deployment; set it to `false` when
   deploying as `root`. See [sudo and interactivity](#sudo-and-interactivity),
   since sudo must not require a password over ssh.
 * `bin_dir` the directory the binary is installed into. Defaults to
@@ -381,7 +381,7 @@ local deployment is that the deployment installs a systemd unit by default.
 
 The kanban board runs as a user service on the machine it is developed on. Its
 frontend is built by `trunk` and bundled into the binary, which is installed
-into `~/.cargo/bin` and started with `kanban serve` from the checkout:
+into `~/.local/bin` and started with `kanban serve` from the checkout:
 
 ```toml
 [build]
@@ -413,14 +413,14 @@ home directory of the user running `kick`:
 
 ```sh
 set -eu
-# ... compare <repo>/target/release/kanban with ~/.cargo/bin/kanban and
+# ... compare <repo>/target/release/kanban with ~/.local/bin/kanban and
 # <rendered unit> with ~/.config/systemd/user/kanban.service, then:
 if [ -n "$kick_bin" ]; then
   systemctl --user stop kanban 2>/dev/null || true
 fi
 if [ -n "$kick_bin" ]; then
-  mkdir -p ~/.cargo/bin
-  install -m 0755 <repo>/target/release/kanban ~/.cargo/bin/kanban
+  mkdir -p ~/.local/bin
+  install -m 0755 <repo>/target/release/kanban ~/.local/bin/kanban
 fi
 if [ -n "$kick_unit" ]; then
   mkdir -p ~/.config/systemd/user
@@ -431,7 +431,7 @@ systemctl --user enable kanban
 # ... restart kanban if anything changed, or start it if it isn't running
 ```
 
-This is abbreviated, `--dry-run` prints the whole script, which also reports
+This is abbreviated; `--dry-run` prints the whole script, which also reports
 what it does as it goes (see [only what changed](#only-what-changed)).
 
 Which installs the following unit into `~/.config/systemd/user/kanban.service`:
@@ -444,7 +444,7 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=/home/me/repo/kanban
-ExecStart=/home/me/.cargo/bin/kanban serve
+ExecStart=/home/me/.local/bin/kanban serve
 Restart=on-failure
 RestartSec=5
 
@@ -843,8 +843,8 @@ listen_stream = "/run/kanban/kanban.sock"
   the socket unit.
 
 Every other key in the section is a variable the socket unit is rendered with.
-These are the socket's own, a variable defined for the service is not visible to
-the socket and the other way around, but the [built-in
+These are the socket's own; a variable defined for the service is not visible
+to the socket and the other way around, but the [built-in
 variables](#template-variables) are available to both, with `name` being the name
 of the socket unit. A socket template also has `service`, the file name of the
 service it activates such as `kanban.service`. A service template with a socket
@@ -969,8 +969,8 @@ if [ "$socket_changed" = yes ]; then
   systemctl --user stop kanban 2>/dev/null || true
   systemctl --user stop kanban.socket 2>/dev/null || true
 fi
-mkdir -p ~/.cargo/bin
-install -m 0755 <repo>/target/release/kanban ~/.cargo/bin/kanban
+mkdir -p ~/.local/bin
+install -m 0755 <repo>/target/release/kanban ~/.local/bin/kanban
 mkdir -p ~/.config/systemd/user
 reload=no
 if ! cmp -s <rendered unit> ~/.config/systemd/user/kanban.service; then
@@ -1074,8 +1074,8 @@ is refused for it.
 
 Unit templates are rendered with [minijinja], so they use jinja2 syntax, unlike
 values elsewhere in `Kick.toml` which use handlebars (see [template
-syntax](./templates.md)). The template is otherwise used verbatim, it is a
-regular unit file which happens to have some holes in it, and can be linted with
+syntax](./templates.md)). The template is otherwise used verbatim; it is a
+regular unit file with placeholders, and can be linted with
 `systemd-analyze verify` once rendered.
 
 Templates are compiled when the configuration is loaded, so a syntax error is
@@ -1420,7 +1420,8 @@ Every remote host being deployed to is expected to:
   terminal `kick` is being run from.
 * Allow `sudo` without a password when `sudo` is enabled, see
   [sudo and interactivity](#sudo-and-interactivity).
-* Use a POSIX-compatible login shell.
+* Have a POSIX-compatible `/bin/sh` available (the login shell itself does not
+  need to be POSIX-compatible).
 * Have `install` and `stat` available, which are part of coreutils.
 * Have `tar` available, which the files being deployed are sent as. Any of GNU
   tar, bsdtar and busybox tar will do.
@@ -1449,8 +1450,8 @@ was renamed to `post_install`, which says when it runs for an install too:
 
 Options which were set in a profile move to `[deploy.profiles.<name>.build]`.
 kick reports each of the old options with where it went. A local deployment
-now defaults to `bin_dir = "~/.cargo/bin"` and a user unit, so those can be
-removed from a `kind = "local"` profile:
+now defaults to `$XDG_BIN_HOME` (falling back to `~/.local/bin`) and a user
+unit, so those can be removed from a `kind = "local"` profile:
 
 ```toml
 # Before.
@@ -1461,8 +1462,8 @@ build_features = ["bundle"]
 
 [deploy.profiles.local]
 kind = "local"
-bin_dir = "~/.cargo/bin"
-pre_start = ["~/.cargo/bin/kanban install"]
+bin_dir = "~/.local/bin"
+pre_start = ["~/.local/bin/kanban install"]
 
 [deploy.profiles.local.systemd]
 scope = "user"
@@ -1475,5 +1476,5 @@ features = ["bundle"]
 
 [deploy.profiles.local]
 kind = "local"
-post_install = ["~/.cargo/bin/kanban install"]
+post_install = ["~/.local/bin/kanban install"]
 ```

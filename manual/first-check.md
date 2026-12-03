@@ -16,8 +16,8 @@ cd hello
 git remote add origin https://github.com/example/hello
 ```
 
-Give it some crate documentation in `src/lib.rs`, since kick generates the
-README from it:
+Give it some crate-level documentation (the `//!` comments at the top of
+`src/lib.rs`), since kick generates `README.md` from it:
 
 ```rust
 //! Say hello to the world.
@@ -32,9 +32,9 @@ pub fn greet() -> &'static str {
 }
 ```
 
-kick uses the `origin` remote to work out where the project lives, which it
-needs for things like the `repository` link in `Cargo.toml`. Without an
-`origin`, the project is named after its directory.
+kick reads the git `origin` remote to determine where the project lives, which
+it uses for fields like `repository` in `Cargo.toml`. Without an `origin`
+remote, the project is named after its directory.
 
 ## Run the check
 
@@ -93,16 +93,17 @@ your own, which [Configuring a project](configuration.md) shows.
 ## Nothing was changed
 
 Look at `git status`: nothing changed. Unless you pass `--save`, `kick check`
-never touches your files.
-The proposed changes were *staged*, which the last line says: they were stored
-outside of the repository, to be reviewed or applied later. The next chapter
-does exactly that.
+never modifies your files.
 
-This is true of every kick command which proposes changes, so you can run them
-freely and decide afterwards.
+Instead, as the last line shows, kick *stages* the proposed changes—saving them
+outside the repository so you can review or apply them later. The next chapter
+walks through that workflow.
 
-Since there is something left to do, `kick check` also exits with a failing
-status, which lets it [gate CI](fixing.md#checking-in-ci).
+Every kick command that proposes file edits works this way, so you can run them
+safely and decide afterwards.
+
+When findings or unsaved changes remain, `kick check` exits with a non-zero
+status so it can [gate CI](fixing.md#checking-in-ci).
 
 ## What check looks at
 
@@ -110,20 +111,20 @@ Each part of `kick check` is a module, and each module can be turned off with
 [`disabled`](reference/config/toplevel.md#disabled) if it doesn't suit a
 project:
 
-* **`readme`**: the README is generated from the crate documentation at the
-  top of `src/lib.rs` or `src/main.rs`, so the two never disagree. Code blocks
-  become `rust` blocks, and rustdoc links to the crate's own items become links
-  to docs.rs. A link kick can't resolve fails the check rather than producing a
-  README with a broken link.
-* **Cargo.toml**: the package metadata a published crate should have, kept in a
-  consistent order, with `repository` taken from the `origin` remote.
-* **`ci`**: the GitHub workflows in `.github/workflows`. kick makes sure the
-  minimum supported Rust version you declare with `rust-version` is the one CI
-  builds with, and flags actions that are outdated or that you have denied.
-  [Running GitHub workflows locally](workflows.md#keeping-actions-up-to-date)
-  shows how to configure this.
-* **Badges** and a wordmark above the crate documentation and README, once you
-  [configure them](reference/config/badges.md).
+* **`readme`**: generates `README.md` from the crate documentation at the top
+  of `src/lib.rs` or `src/main.rs`, keeping both in sync. Code blocks become
+  `rust` blocks, and rustdoc intra-doc links to your crate's items (such as
+  `[greet]`) become docs.rs links. Any link kick cannot resolve fails the check
+  instead of leaving a broken link in the README.
+* **Cargo.toml**: checks package metadata expected for a published crate,
+  orders the `[package]` keys consistently, and fills in `repository` from the
+  `origin` remote.
+* **`ci`**: checks GitHub workflows in `.github/workflows`. kick verifies that
+  your declared minimum supported Rust version (`rust-version`) matches what CI
+  builds with, and flags outdated or denied actions. See
+  [Running GitHub workflows locally](workflows.md#keeping-actions-up-to-date).
+* **Badges** and an optional wordmark (logo or banner image) above the crate
+  documentation and README, once you [configure them](reference/config/badges.md).
 
 `kick check --url-checks` also fetches every URL the documentation links to and
 reports the ones that are broken.

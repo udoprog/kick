@@ -43,9 +43,9 @@ script it runs is printed in full.
 
 ## Describe the build
 
-Most projects need a little more than `cargo build --release`. Say the binary
-embeds a web frontend built by `trunk`, behind a `bundle` feature. Pass it on
-the command line:
+Most projects need a little more than `cargo build --release`. Suppose the
+binary embeds a web frontend built with `trunk` (a Rust WebAssembly bundler)
+and enabled by a Cargo feature named `bundle`. Pass those on the command line:
 
 ```sh
 kick install --pre-build "trunk build --release" --features bundle
@@ -72,8 +72,8 @@ post_install = ["tool --refresh"]
 
 ## Deploy to a server
 
-`kick deploy` builds the same way, then sends the binary to a host over ssh,
-installs it, and makes sure a systemd unit for it is installed and running:
+`kick deploy` builds the same way, then sends the binary to a host over SSH,
+installs it, and installs and starts a systemd service unit for it:
 
 ```sh
 kick deploy --host moore
@@ -92,8 +92,9 @@ kick deploy --host moore --user integration --service-user tool --args "--bind 0
 There are two users here, and they're rarely the same:
 
 * `--user` is who kick logs into the host as to deploy. It needs `sudo`, and
-  that `sudo` must not ask for a password, since there's no terminal to type it
-  into. Give the user a `NOPASSWD` entry in sudoers.
+  that `sudo` must not ask for a password because there is no terminal to type
+  it into. Give the user a `NOPASSWD` entry in sudoers (see
+  [sudo and interactivity](reference/config/deploy.md#sudo-and-interactivity)).
 * `--service-user` is who the service runs as. `--group` defaults to the same
   name.
 
@@ -172,7 +173,8 @@ you'll need next:
   same project, such as to a server or to your own machine, selected with
   `--to <profile>`.
 * [Local deployments](reference/config/deploy.md#local-deployments): installing
-  a service on the machine you're on, as a systemd user unit.
+  a service on the machine you're on, as a systemd user unit (running under
+  your own account without `sudo`).
 * [Your own unit template](reference/config/deploy.md#templates), extra
   [files](reference/config/deploy.md#deployfiles) and
   [commands run on the host](reference/config/deploy.md#target-commands).
