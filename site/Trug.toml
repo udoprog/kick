@@ -2,6 +2,10 @@
 target = "index.html"
 dist = "dist"
 
+[style]
+classes = "src/style.rs"
+prefix = "site-"
+
 [watch]
 ignore = ["target", "dist"]
 

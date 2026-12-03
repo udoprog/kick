@@ -2,6 +2,8 @@
 // dark), the page frame, the landing page's sections and the manual's frame.
 // Every class starts `site-`.
 
+@use "sockel" as p;
+
 @mixin light {
     --bg: #fafaf8;
     --surface: #ffffff;
