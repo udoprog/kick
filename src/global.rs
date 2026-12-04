@@ -35,8 +35,8 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use nondestructive::toml::{Document, Entry, Table, TableMut};
 use relative_path::RelativePathBuf;
-use toml_edit::{DocumentMut, Item, Key, Table, Value};
 
 use crate::interpolate;
 use crate::tilde::Tilde;
@@ -599,20 +599,24 @@ impl Global {
             Err(e) => return Err(e).with_context(|| format!("Reading {}", read_path.tilde())),
         };
 
-        let mut doc = string
-            .parse::<DocumentMut>()
+        let mut doc = nondestructive::toml::from_slice(&string)
             .with_context(|| format!("Parsing {}", read_path.tilde()))?;
+
+        let mut root = doc
+            .as_mut()
+            .into_table_mut()
+            .with_context(|| format!("{} is not a table", read_path.tilde()))?;
 
         match value {
             Some(value) => {
-                if doc.get(VERSION).is_none() {
-                    doc[VERSION] = toml_edit::value(CONFIG_VERSION);
+                if !root.contains_key(VERSION) {
+                    root.insert_string(VERSION, CONFIG_VERSION);
                 }
 
-                doc[key] = toml_edit::value(value);
+                set_string(&mut root, key, value);
             }
             None => {
-                if doc.remove(key).is_none() {
+                if !root.remove(key) {
                     return Ok(());
                 }
             }
@@ -624,6 +628,15 @@ impl Global {
 
         fs::write(&write_path, doc.to_string())
             .with_context(|| format!("Writing {}", write_path.tilde()))
+    }
+}
+
+/// Set `key` in `table` to the string `value`, replacing its value in place if
+/// it is already set so it keeps its place and the comments around it.
+fn set_string(table: &mut nondestructive::toml::TableMut<'_>, key: &str, value: &str) {
+    match table.get_mut(key) {
+        Some(mut existing) => existing.set_string(value),
+        None => table.insert_string(key, value),
     }
 }
 
@@ -1072,7 +1085,7 @@ pub(crate) struct Projects {
     home: PathBuf,
     root: Option<PathBuf>,
     config_toml: PathBuf,
-    doc: DocumentMut,
+    doc: Document,
 }
 
 impl Projects {
@@ -1103,13 +1116,14 @@ impl Projects {
         root: Option<&Path>,
         config_toml: &Path,
     ) -> Result<Self> {
-        let doc = match fs::read_to_string(path) {
-            Ok(string) => string
-                .parse::<DocumentMut>()
-                .with_context(|| format!("Parsing {}", path.tilde()))?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => DocumentMut::new(),
+        let string = match fs::read_to_string(path) {
+            Ok(string) => string,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e).with_context(|| format!("Reading {}", path.tilde())),
         };
+
+        let doc = nondestructive::toml::from_slice(&string)
+            .with_context(|| format!("Parsing {}", path.tilde()))?;
 
         Ok(Self {
             path: path.to_owned(),
@@ -1124,13 +1138,13 @@ impl Projects {
     /// are resolved against the configured sync `root` (failing if none is
     /// set).
     pub(crate) fn list(&self) -> Vec<Project> {
-        let Some(repos) = self.doc.get("repo").and_then(|r| r.as_table_like()) else {
+        let Some(repos) = self.repos() else {
             return Vec::new();
         };
 
         repos
             .iter()
-            .map(|(key, item)| Project {
+            .map(|(key, value)| Project {
                 key: key.to_owned(),
                 path: resolve_repo_path(
                     &self.home,
@@ -1139,8 +1153,8 @@ impl Projects {
                     key,
                     interpolate::env,
                 ),
-                url: item
-                    .as_table_like()
+                url: value
+                    .as_table()
                     .and_then(|t| t.get("url"))
                     .and_then(|u| u.as_str())
                     .map(str::to_owned),
@@ -1175,21 +1189,9 @@ impl Projects {
         }
 
         let key = repo_storage_key(&self.home, self.root.as_deref(), path);
-
-        let repos = self
-            .doc
-            .entry("repo")
-            .or_insert_with(|| {
-                let mut table = Table::new();
-                table.set_implicit(true);
-                Item::Table(table)
-            })
-            .as_table_mut()
+        let mut repos = repos_mut(&mut self.doc, &self.path, true)?
             .context("`repo` in the global configuration is not a table")?;
-
-        let mut table = Table::new();
-        table.insert("url", toml_edit::value(url));
-        repos.insert(&key, Item::Table(table));
+        repos.insert_table(&key).insert_string("url", url);
         Ok(key)
     }
 
@@ -1204,63 +1206,33 @@ impl Projects {
             );
         };
 
-        if let Some(repos) = self.doc.get_mut("repo").and_then(|r| r.as_table_like_mut()) {
+        if let Some(mut repos) = repos_mut(&mut self.doc, &self.path, false)? {
             repos.remove(&project.key);
         }
 
         Ok(project)
     }
 
-    /// Remove the project registered under `key` and return its formatted key
-    /// and TOML item so it can be inserted into another configuration file
-    /// without losing settings or comments.
-    pub(crate) fn take_entry(&mut self, key: &str) -> Result<(Key, Item)> {
-        self.repo_item(key)?;
+    /// Remove the project registered under `key` and return its entry, with
+    /// all the text written for it, so it can be inserted into another
+    /// configuration file without losing settings or comments.
+    pub(crate) fn take_entry(&mut self, key: &str) -> Result<Entry> {
+        self.repo_table(key)?;
 
-        match self.doc.get_mut("repo") {
-            Some(Item::Table(table)) => {
-                let (k, item) = table.remove_entry(key).context("Missing project")?;
-                Ok((k, item))
-            }
-            Some(Item::Value(Value::InlineTable(table))) => {
-                let (k, value) = table.remove_entry(key).context("Missing project")?;
-                let item = match value {
-                    Value::InlineTable(t) => Item::Table(t.into_table()),
-                    other => Item::Value(other),
-                };
-                Ok((k, item))
-            }
-            _ => bail!("`repo` in {} is not a table", self.path.tilde()),
-        }
+        repos_mut(&mut self.doc, &self.path, false)?
+            .and_then(|mut repos| repos.take_entry(key))
+            .context("Missing project")
     }
 
     /// Insert a project entry taken from another configuration file under
     /// `key`, preserving its settings and comments.
-    pub(crate) fn insert_entry(&mut self, key: &str, entry_key: Key, item: Item) -> Result<()> {
-        let mut item = match item {
-            Item::Value(Value::InlineTable(table)) => Item::Table(table.into_table()),
-            other => other,
-        };
-
-        if let Item::Table(table) = &mut item {
-            table.set_implicit(false);
-            table.set_position(None);
-            clear_positions(table);
-        }
-
-        let repos = self
-            .doc
-            .entry("repo")
-            .or_insert_with(|| {
-                let mut table = Table::new();
-                table.set_implicit(true);
-                Item::Table(table)
-            })
-            .as_table_mut()
+    pub(crate) fn insert_entry(&mut self, key: &str, entry: &Entry) -> Result<()> {
+        let mut repos = repos_mut(&mut self.doc, &self.path, true)?
             .with_context(|| format!("`repo` in {} is not a table", self.path.tilde()))?;
 
-        repos.insert_formatted(&renamed(&entry_key, key), item);
-        Ok(())
+        repos
+            .insert_entry(key, entry)
+            .with_context(|| format!("Inserting [repo.\"{key}\"] into {}", self.path.tilde()))
     }
 
     /// Register the project registered under `key` at the directory `path`
@@ -1279,27 +1251,16 @@ impl Projects {
         }
 
         let new = repo_storage_key(&self.home, self.root.as_deref(), path);
-        self.repo_item(key)?;
+        self.repo_table(key)?;
 
-        let order = self
-            .list()
-            .into_iter()
-            .map(|p| if p.key == key { new.clone() } else { p.key })
-            .collect::<Vec<_>>();
-        let rank = |k: &Key| order.iter().position(|o| o == k.get());
+        let renamed = repos_mut(&mut self.doc, &self.path, false)?
+            .is_some_and(|mut repos| repos.rename(key, &new));
 
-        match self.doc.get_mut("repo") {
-            Some(Item::Table(table)) => {
-                let (old, item) = table.remove_entry(key).context("Missing project")?;
-                table.insert_formatted(&renamed(&old, &new), item);
-                table.sort_values_by(|a, _, b, _| rank(a).cmp(&rank(b)));
-            }
-            Some(Item::Value(Value::InlineTable(table))) => {
-                let (old, value) = table.remove_entry(key).context("Missing project")?;
-                table.insert_formatted(&renamed(&old, &new), value);
-                table.sort_values_by(|a, _, b, _| rank(a).cmp(&rank(b)));
-            }
-            _ => bail!("`repo` in {} is not a table", self.path.tilde()),
+        if !renamed {
+            bail!(
+                "Could not rename [repo.\"{key}\"] to [repo.\"{new}\"] in {}",
+                self.path.tilde()
+            );
         }
 
         Ok(new)
@@ -1320,81 +1281,85 @@ impl Projects {
     }
 
     /// The settings of the project registered under `key`, which is the body
-    /// of its `[repo."<key>"]` table, as TOML.
+    /// of its `[repo."<key>"]` table, as TOML. The headers of its sub-tables
+    /// are written relative to it, such as `[workflows.ci]`.
     pub(crate) fn settings(&self, key: &str) -> Result<String> {
-        let table = match self.repo_item(key)? {
-            Item::Table(table) => table.clone(),
-            Item::Value(Value::InlineTable(table)) => table.clone().into_table(),
-            _ => bail!("[repo.\"{key}\"] in {} is not a table", self.path.tilde()),
-        };
+        let table = self.repo_table(key)?;
 
-        let mut doc = DocumentMut::new();
-        let root = doc.as_table_mut();
-        *root = table;
-        root.decor_mut().clear();
-        root.set_implicit(false);
-        root.set_position(Some(0));
-        Ok(doc.to_string())
+        if !table.contains_key("repo")
+            && let Some(body) = table.body()
+            && let Some(settings) = relative_body(&body, key)
+        {
+            return Ok(settings);
+        }
+
+        copy_entries(&table)
     }
 
     /// Replace the settings of the project registered under `key` with
-    /// `settings`, which is the body of its `[repo."<key>"]` table as TOML.
+    /// `settings`, which is the body of its `[repo."<key>"]` table as TOML
+    /// as given by [`Projects::settings`].
     ///
     /// The table keeps its place and the comments in front of its header,
-    /// and the rest of the configuration is left untouched.
+    /// and the rest of the configuration is left untouched. Nothing is
+    /// changed on errors.
     pub(crate) fn set_settings(&mut self, key: &str, settings: &str) -> Result<()> {
-        let mut doc = settings.parse::<DocumentMut>()?;
+        let edited = nondestructive::toml::from_slice(settings)?;
+        let has_body = self.repo_table(key)?.body().is_some();
+        let repos = self.repos().context("Missing `repo` table")?;
+        let has_headers = has_headers(&repos, key);
+        let index = repos
+            .iter()
+            .position(|(k, _)| k == key)
+            .unwrap_or(usize::MAX);
 
-        let path = self.path.clone();
-        let item = self.repo_item_mut(key)?;
+        let mut doc = self.doc.clone();
+        let mut repos = repos_mut(&mut doc, &self.path, false)?
+            .with_context(|| format!("`repo` in {} is not a table", self.path.tilde()))?;
 
-        let mut table = std::mem::take(doc.as_table_mut());
-        clear_positions(&mut table);
+        // Replace the body of a `[repo."<key>"]` table in place, or else the
+        // whole entry, as an inline table if it is written as key-value lines
+        // and as a `[repo."<key>"]` table otherwise.
+        let replaced = if has_body {
+            absolute_body(&edited, key).and_then(|body| {
+                repos
+                    .get_mut(key)
+                    .and_then(|value| value.into_table_mut())
+                    .context("Missing project")?
+                    .replace_body(&body)?;
+                Ok(())
+            })
+        } else if !has_headers {
+            inline_entry(&edited).and_then(|entry| Ok(repos.insert_entry_at(index, key, &entry)?))
+        } else {
+            Err(anyhow::anyhow!("No body to replace"))
+        };
 
-        match item {
-            Item::Table(old) => {
-                *table.decor_mut() = old.decor().clone();
-                table.set_implicit(false);
-                table.set_position(old.position());
-                *old = table;
-            }
-            Item::Value(Value::InlineTable(old)) => {
-                let mut table = table.into_inline_table();
-                *table.decor_mut() = old.decor().clone();
-                *old = table;
-            }
-            _ => bail!("[repo.\"{key}\"] in {} is not a table", path.tilde()),
+        if replaced.is_err() {
+            repos.insert_entry_at(index, key, &header_entry(&edited, key)?)?;
         }
 
+        self.doc = doc;
         Ok(())
     }
 
-    fn repo_item(&self, key: &str) -> Result<&Item> {
-        self.doc
-            .get("repo")
-            .and_then(|r| r.as_table_like())
-            .and_then(|r| r.get(key))
-            .with_context(|| {
-                format!(
-                    "No project registered as [repo.\"{key}\"] in {}",
-                    self.path.tilde()
-                )
-            })
+    /// The `repo` table, if any.
+    fn repos(&self) -> Option<Table<'_>> {
+        self.doc.as_ref().as_table()?.get("repo")?.as_table()
     }
 
-    fn repo_item_mut(&mut self, key: &str) -> Result<&mut Item> {
-        let path = &self.path;
+    /// The table of the project registered under `key`.
+    fn repo_table(&self, key: &str) -> Result<Table<'_>> {
+        let value = self.repos().and_then(|r| r.get(key)).with_context(|| {
+            format!(
+                "No project registered as [repo.\"{key}\"] in {}",
+                self.path.tilde()
+            )
+        })?;
 
-        self.doc
-            .get_mut("repo")
-            .and_then(|r| r.as_table_like_mut())
-            .and_then(|r| r.get_mut(key))
-            .with_context(|| {
-                format!(
-                    "No project registered as [repo.\"{key}\"] in {}",
-                    path.tilde()
-                )
-            })
+        value
+            .as_table()
+            .with_context(|| format!("[repo.\"{key}\"] in {} is not a table", self.path.tilde()))
     }
 
     /// Write the configuration back to disk, creating its directory if
@@ -1409,32 +1374,215 @@ impl Projects {
     }
 }
 
-/// The key `old` renamed to `new`, keeping its surrounding whitespace and
-/// comments.
-fn renamed(old: &Key, new: &str) -> Key {
-    Key::new(new)
-        .with_leaf_decor(old.leaf_decor().clone())
-        .with_dotted_decor(old.dotted_decor().clone())
+/// The `repo` table of `doc`, which is read from `path`. If there is none, it
+/// is added as an implicit table if `create` is set, so that only the
+/// headers of the projects inserted into it are written.
+fn repos_mut<'a>(doc: &'a mut Document, path: &Path, create: bool) -> Result<Option<TableMut<'a>>> {
+    let mut root = doc
+        .as_mut()
+        .into_table_mut()
+        .with_context(|| format!("{} is not a table", path.tilde()))?;
+
+    if !root.contains_key("repo") {
+        if !create {
+            return Ok(None);
+        }
+
+        root.insert_implicit_table("repo");
+    }
+
+    let repos = root
+        .get_into_mut("repo")
+        .and_then(|value| value.into_table_mut())
+        .with_context(|| format!("`repo` in {} is not a table", path.tilde()))?;
+
+    Ok(Some(repos))
 }
 
-/// Clear the positions of the tables nested under `table`, so that they are
-/// written directly after it in the order they are declared.
-fn clear_positions(table: &mut Table) {
-    for (_, item) in table.iter_mut() {
-        match item {
-            Item::Table(table) => {
-                table.set_position(None);
-                clear_positions(table);
-            }
-            Item::ArrayOfTables(array) => {
-                for table in array.iter_mut() {
-                    table.set_position(None);
-                    clear_positions(table);
-                }
-            }
-            _ => {}
+/// Rewrite `body`, the body of the `[repo."<key>"]` table as given by
+/// [`Table::body`], so that the headers of its sub-tables are relative to
+/// it. `None` if the body cannot be rewritten.
+fn relative_body(body: &str, key: &str) -> Option<String> {
+    let mut doc = nondestructive::toml::from_slice(body).ok()?;
+    let mut root = doc.as_mut().into_table_mut()?;
+
+    if !root.contains_key("repo") {
+        return Some(doc.to_string());
+    }
+
+    let entries = {
+        let repos = root.get_mut("repo")?.into_table_mut()?;
+
+        if repos.len() != 1 {
+            return None;
+        }
+
+        let mut table = repos.get_into_mut(key)?.into_table_mut()?;
+        let keys = table
+            .as_ref()
+            .iter()
+            .map(|(k, _)| k.to_owned())
+            .collect::<Vec<_>>();
+
+        keys.into_iter()
+            .map(|k| table.take_entry(&k).map(|entry| (k, entry)))
+            .collect::<Option<Vec<_>>>()?
+    };
+
+    root.remove("repo");
+
+    for (k, entry) in &entries {
+        root.insert_entry(k, entry).ok()?;
+    }
+
+    Some(doc.to_string())
+}
+
+/// Rewrite `settings`, the settings of the project registered under `key` as
+/// given by [`Projects::settings`], into the body of its `[repo."<key>"]`
+/// table, with the headers of its sub-tables written in full.
+fn absolute_body(settings: &Document, key: &str) -> Result<String> {
+    let table = settings
+        .as_ref()
+        .as_table()
+        .context("Settings are not a table")?;
+
+    let headers = table
+        .iter()
+        .map(|(k, _)| k)
+        .filter(|k| has_headers(&table, k))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+
+    if headers.is_empty() {
+        return Ok(settings.to_string());
+    }
+
+    // A setting named `repo` is in the way of the path of the headers.
+    if table.contains_key("repo") {
+        bail!("A `repo` setting conflicts with the headers of the settings");
+    }
+
+    let mut doc = settings.clone();
+
+    {
+        let mut root = doc.as_mut().into_table_mut().context("Missing root")?;
+
+        let entries = headers
+            .iter()
+            .map(|k| {
+                root.take_entry(k)
+                    .context("Missing setting")
+                    .map(|e| (k, e))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut repos = root.insert_implicit_table("repo");
+        let mut new = repos.insert_implicit_table(key);
+
+        for (k, entry) in &entries {
+            new.insert_entry(k, entry)?;
         }
     }
+
+    Ok(doc.to_string())
+}
+
+/// The entry of a `[repo."<key>"]` table holding `settings`, written in full.
+/// Blank lines between its key-value lines are not kept.
+fn header_entry(settings: &Document, key: &str) -> Result<Entry> {
+    let settings = settings
+        .as_ref()
+        .as_table()
+        .context("Settings are not a table")?;
+
+    let mut doc = nondestructive::toml::from_slice("")?;
+
+    {
+        let mut root = doc.as_mut().into_table_mut().context("Missing root")?;
+        let mut repos = root.insert_implicit_table("repo");
+        let mut table = repos.insert_table(key);
+
+        for (k, _) in settings.iter() {
+            let entry = settings.copy_entry(k).context("Missing setting")?;
+            table.insert_entry(k, &entry)?;
+        }
+    }
+
+    doc.as_ref()
+        .as_table()
+        .and_then(|r| r.get("repo"))
+        .and_then(|r| r.as_table())
+        .and_then(|r| r.copy_entry(key))
+        .context("Missing settings")
+}
+
+/// The entry of an inline table holding `settings`, without their comments.
+fn inline_entry(settings: &Document) -> Result<Entry> {
+    let settings = settings
+        .as_ref()
+        .as_table()
+        .context("Settings are not a table")?;
+
+    let mut doc = nondestructive::toml::from_slice("")?;
+
+    {
+        let mut root = doc.as_mut().into_table_mut().context("Missing root")?;
+        let mut table = root.insert_inline_table("settings");
+
+        for (k, _) in settings.iter() {
+            let entry = settings.copy_entry(k).context("Missing setting")?;
+            table.insert_entry(k, &entry)?;
+        }
+    }
+
+    doc.as_ref()
+        .as_table()
+        .and_then(|r| r.copy_entry("settings"))
+        .context("Missing settings")
+}
+
+/// Test if the entry at `key` in `table` is written with `[header]` sections
+/// rather than as key-value lines.
+fn has_headers(table: &Table<'_>, key: &str) -> bool {
+    let Some(entry) = table.copy_entry(key) else {
+        return false;
+    };
+
+    let Ok(mut doc) = nondestructive::toml::from_slice("") else {
+        return false;
+    };
+
+    let Some(mut root) = doc.as_mut().into_table_mut() else {
+        return false;
+    };
+
+    if root.insert_entry(key, &entry).is_err() {
+        return false;
+    }
+
+    doc.to_string()
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .is_some_and(|line| line.starts_with('['))
+}
+
+/// The entries of `table` copied into a new document, with headers relative
+/// to it.
+fn copy_entries(table: &Table<'_>) -> Result<String> {
+    let mut doc = nondestructive::toml::from_slice("")?;
+
+    {
+        let mut root = doc.as_mut().into_table_mut().context("Missing root")?;
+
+        for (k, _) in table.iter() {
+            let entry = table.copy_entry(k).context("Missing setting")?;
+            root.insert_entry(k, &entry)?;
+        }
+    }
+
+    Ok(doc.to_string())
 }
 
 /// Test if two normalized paths refer to the same directory.
@@ -1634,6 +1782,58 @@ mod tests {
     }
 
     #[test]
+    fn config_toml_edits_preserve_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let config = dir.path().join("config/kick/Kick.toml");
+        let config_toml = dir.path().join("config/kick/config.toml");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+
+        let before = concat!(
+            "# Local settings\n",
+            "version = \"1.0\"\n",
+            "root  =  \"~/old\"   # where repos live\n",
+            "\n",
+            "# trailing comment\n",
+        );
+        fs::write(&config_toml, before).unwrap();
+
+        let global = Global::new(&config, &home, false);
+
+        global.set_root(Some("~/repo")).unwrap();
+        assert_eq!(
+            fs::read_to_string(&config_toml).unwrap(),
+            before.replace("~/old", "~/repo")
+        );
+
+        global.set_default(Some("work")).unwrap();
+        assert_eq!(
+            fs::read_to_string(&config_toml).unwrap(),
+            concat!(
+                "# Local settings\n",
+                "version = \"1.0\"\n",
+                "root  =  \"~/repo\"   # where repos live\n",
+                "default  =  \"work\"\n",
+                "\n",
+                "# trailing comment\n",
+            )
+        );
+
+        global.set_default(None).unwrap();
+        assert_eq!(
+            fs::read_to_string(&config_toml).unwrap(),
+            before.replace("~/old", "~/repo")
+        );
+
+        // Unsetting a key which is not set leaves the file alone.
+        global.set_default(None).unwrap();
+        assert_eq!(
+            fs::read_to_string(&config_toml).unwrap(),
+            before.replace("~/old", "~/repo")
+        );
+    }
+
+    #[test]
     fn edits_preserve_comments() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
@@ -1768,6 +1968,145 @@ mod tests {
             .unwrap();
         let list = projects.list();
         assert_eq!(list[0].url.as_deref(), Some("https://example.com/a2"));
+    }
+
+    #[test]
+    fn edits_dotted_project_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let config = dir.path().join("Kick.toml");
+
+        fs::write(&config, "[repo]\n\"~/a\".url = \"https://example.com/a\"\n").unwrap();
+
+        let mut projects = Projects::open(&config, &home).unwrap();
+        let settings = projects.settings("~/a").unwrap();
+        assert_eq!(settings, "url = \"https://example.com/a\"\n");
+
+        projects
+            .set_settings(
+                "~/a",
+                "url = \"https://example.com/a2\"\nbranch = \"main\"\n",
+            )
+            .unwrap();
+        projects.save().unwrap();
+
+        let list = Projects::open(&config, &home).unwrap().list();
+        assert_eq!(list[0].url.as_deref(), Some("https://example.com/a2"));
+    }
+
+    #[test]
+    fn edits_project_settings_with_repo_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let config = dir.path().join("Kick.toml");
+
+        fs::write(
+            &config,
+            "[repo.\"~/a\"]\nurl = \"https://example.com/a\"\nrepo = 1\n\n[repo.\"~/a\".env]\nx = 1\n",
+        )
+        .unwrap();
+
+        let mut projects = Projects::open(&config, &home).unwrap();
+        let settings = projects.settings("~/a").unwrap();
+        assert_eq!(
+            settings,
+            "url = \"https://example.com/a\"\nrepo = 1\n\n[env]\nx = 1\n"
+        );
+
+        projects.set_settings("~/a", &settings).unwrap();
+        projects.save().unwrap();
+
+        let written = fs::read_to_string(&config).unwrap();
+        let table = toml::from_str::<toml::Table>(&written).unwrap();
+        let a = &table["repo"]["~/a"];
+        assert_eq!(a["url"].as_str(), Some("https://example.com/a"));
+        assert_eq!(a["repo"].as_integer(), Some(1));
+        assert_eq!(a["env"]["x"].as_integer(), Some(1));
+    }
+
+    #[test]
+    fn renames_project_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let config = dir.path().join("Kick.toml");
+
+        let before = concat!(
+            "# The a project\n",
+            "[repo.\"~/a\"] # a\n",
+            "url = \"https://example.com/a\"\n",
+            "\n",
+            "[repo.\"~/a\".env]\n",
+            "x = 1\n",
+            "\n",
+            "[repo.\"~/c\"]\n",
+            "url = \"https://example.com/c\"\n",
+        );
+
+        fs::write(&config, before).unwrap();
+
+        let mut projects = Projects::open(&config, &home).unwrap();
+        assert_eq!(projects.rename("~/a", &home.join("b")).unwrap(), "~/b");
+        assert!(projects.rename("~/missing", &home.join("d")).is_err());
+        assert!(projects.rename("~/b", &home.join("c")).is_err());
+        projects.save().unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            before.replace("~/a", "~/b")
+        );
+    }
+
+    #[test]
+    fn moves_entries_between_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let from = dir.path().join("From.toml");
+        let to = dir.path().join("To.toml");
+
+        fs::write(
+            &from,
+            concat!(
+                "[repo.\"~/a\"]\n",
+                "url = \"https://example.com/a\"\n",
+                "\n",
+                "# The b project\n",
+                "[repo.\"~/b\"] # b\n",
+                "url = \"https://example.com/b\"\n",
+                "\n",
+                "[repo.\"~/b\".env]\n",
+                "x = 1\n",
+            ),
+        )
+        .unwrap();
+
+        fs::write(&to, "# Config.\n").unwrap();
+
+        let mut src = Projects::open(&from, &home).unwrap();
+        let mut dst = Projects::open(&to, &home).unwrap();
+        let entry = src.take_entry("~/b").unwrap();
+        assert!(src.take_entry("~/b").is_err());
+        dst.insert_entry("~/b", &entry).unwrap();
+        src.save().unwrap();
+        dst.save().unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&from).unwrap(),
+            "[repo.\"~/a\"]\nurl = \"https://example.com/a\"\n"
+        );
+
+        assert_eq!(
+            fs::read_to_string(&to).unwrap(),
+            concat!(
+                "# Config.\n",
+                "\n",
+                "# The b project\n",
+                "[repo.\"~/b\"] # b\n",
+                "url = \"https://example.com/b\"\n",
+                "\n",
+                "[repo.\"~/b\".env]\n",
+                "x = 1\n",
+            )
+        );
     }
 
     #[test]

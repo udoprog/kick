@@ -38,7 +38,7 @@ minijinja = { version = "3.0.4", features = ["serde"] }
 msi = { path = "crates/msi" }
 msix = { path = "crates/msix" }
 musli = { version = "0.2.0", features = ["json", "serde", "storage"] }
-nondestructive = { version = "0.1", features = ["musli02", "toml"] }
+nondestructive = { version = "0.2", features = ["musli02", "toml"] }
 # The version gix uses, for its progress tree and line renderer.
 prodash = { version = "31.0.1", default-features = false, features = ["progress-tree", "render-line", "render-line-crossterm", "render-line-autoconfigure", "unit-bytes"] }
 pulldown-cmark = "0.13.0"

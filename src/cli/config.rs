@@ -667,9 +667,9 @@ fn transfer(
         }
     }
 
-    let (entry_key, item) = src_projects.take_entry(&project.key)?;
+    let entry = src_projects.take_entry(&project.key)?;
     let mut dst_projects = Projects::open_global(&dest_file, global)?;
-    dst_projects.insert_entry(&project.key, entry_key, item)?;
+    dst_projects.insert_entry(&project.key, &entry)?;
 
     // Save the destination first so a failure doesn't lose the entry.
     dst_projects.save()?;
