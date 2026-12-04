@@ -375,40 +375,7 @@ impl State {
         let spinner = SPINNER[self.tick % SPINNER.len()];
         let elapsed = format_duration(self.started.elapsed());
 
-        let filled = (self.completed.min(self.total) * BAR_WIDTH)
-            .checked_div(self.total)
-            .unwrap_or(BAR_WIDTH);
-        let empty = BAR_WIDTH.saturating_sub(filled);
-
-        let bar_filled = "━".repeat(filled);
-        let bar_empty = "━".repeat(empty);
-
-        let header_plain = if self.failed > 0 {
-            format!(
-                "{spinner} {}  {bar_filled}{bar_empty}  {}/{} ({} failed)  ({elapsed})",
-                self.label, self.completed, self.total, self.failed
-            )
-        } else {
-            format!(
-                "{spinner} {}  {bar_filled}{bar_empty}  {}/{}  ({elapsed})",
-                self.label, self.completed, self.total
-            )
-        };
-
-        if self.colored && header_plain.chars().count() <= max_width {
-            let failed_part = if self.failed > 0 {
-                format!(" \x1b[1;31m({} failed)\x1b[0m", self.failed)
-            } else {
-                String::new()
-            };
-
-            lines.push(format!(
-                "\x1b[1;36m{spinner}\x1b[0m \x1b[1m{}\x1b[0m  \x1b[32m{bar_filled}\x1b[90m{bar_empty}\x1b[0m  \x1b[1;32m{}\x1b[0m/\x1b[1m{}\x1b[0m{failed_part}  \x1b[90m({elapsed})\x1b[0m",
-                self.label, self.completed, self.total
-            ));
-        } else {
-            lines.push(truncate_str(&header_plain, max_width));
-        }
+        lines.push(self.render_header(spinner, &elapsed, max_width));
 
         if max_tasks == 0 || self.active.is_empty() {
             return lines;
@@ -427,37 +394,7 @@ impl State {
             let connector = if is_last { "└─" } else { "├─" };
             let task_elapsed = format_duration(task.started.elapsed());
 
-            let detail_plain = match (&task.detail, task.sub_progress) {
-                (Some(detail), Some((done, total))) => format!(" · {detail} [{done}/{total}]"),
-                (Some(detail), None) => format!(" · {detail}"),
-                (None, Some((done, total))) => format!(" [{done}/{total}]"),
-                (None, None) => String::new(),
-            };
-
-            let plain = format!(
-                "  {connector} {}{detail_plain} ({task_elapsed})",
-                task.label
-            );
-
-            if self.colored && plain.chars().count() <= max_width {
-                let detail_colored = match (&task.detail, task.sub_progress) {
-                    (Some(detail), Some((done, total))) => {
-                        format!(
-                            " \x1b[90m·\x1b[0m \x1b[33m{detail}\x1b[0m \x1b[32m[{done}/{total}]\x1b[0m"
-                        )
-                    }
-                    (Some(detail), None) => format!(" \x1b[90m·\x1b[0m \x1b[33m{detail}\x1b[0m"),
-                    (None, Some((done, total))) => format!(" \x1b[32m[{done}/{total}]\x1b[0m"),
-                    (None, None) => String::new(),
-                };
-
-                lines.push(format!(
-                    "  \x1b[90m{connector}\x1b[0m \x1b[36m{}\x1b[0m{detail_colored} \x1b[90m({task_elapsed})\x1b[0m",
-                    task.label
-                ));
-            } else {
-                lines.push(truncate_str(&plain, max_width));
-            }
+            lines.push(self.render_task(task, connector, &task_elapsed, max_width));
         }
 
         if overflow {
@@ -472,6 +409,133 @@ impl State {
         }
 
         lines
+    }
+
+    /// Render the header line.
+    ///
+    /// A run of a single step (as `kick install` in one project) never shows
+    /// an advancing bar, so the bar and counter are only drawn when there is
+    /// more than one step.
+    fn render_header(&self, spinner: &str, elapsed: &str, max_width: usize) -> String {
+        let label = &self.label;
+        let failed = self.failed;
+        let show_bar = self.total > 1;
+
+        let (bar_filled, bar_empty) = if show_bar {
+            let filled = (self.completed.min(self.total) * BAR_WIDTH)
+                .checked_div(self.total)
+                .unwrap_or(BAR_WIDTH);
+            let empty = BAR_WIDTH.saturating_sub(filled);
+            ("━".repeat(filled), "━".repeat(empty))
+        } else {
+            (String::new(), String::new())
+        };
+
+        let mut plain = format!("{spinner} {label}");
+
+        if show_bar {
+            plain.push_str(&format!(
+                "  {bar_filled}{bar_empty}  {}/{}",
+                self.completed, self.total
+            ));
+        }
+
+        if failed > 0 {
+            let sep = if show_bar { " " } else { "  " };
+            plain.push_str(&format!("{sep}({failed} failed)"));
+        }
+
+        plain.push_str(&format!("  ({elapsed})"));
+
+        if !self.colored || plain.chars().count() > max_width {
+            return truncate_str(&plain, max_width);
+        }
+
+        let mut out = format!("\x1b[1;36m{spinner}\x1b[0m \x1b[1m{label}\x1b[0m");
+
+        if show_bar {
+            out.push_str(&format!(
+                "  \x1b[32m{bar_filled}\x1b[90m{bar_empty}\x1b[0m  \x1b[1;32m{}\x1b[0m/\x1b[1m{}\x1b[0m",
+                self.completed, self.total
+            ));
+        }
+
+        if failed > 0 {
+            let sep = if show_bar { " " } else { "  " };
+            out.push_str(&format!("{sep}\x1b[1;31m({failed} failed)\x1b[0m"));
+        }
+
+        out.push_str(&format!("  \x1b[90m({elapsed})\x1b[0m"));
+        out
+    }
+
+    /// Render one active task line.
+    ///
+    /// A task for the current directory (labelled `.` or nothing) carries no
+    /// useful label, so its detail is shown directly after the connector.
+    fn render_task(
+        &self,
+        task: &ActiveTask,
+        connector: &str,
+        elapsed: &str,
+        max_width: usize,
+    ) -> String {
+        let label = task_label(&task.label);
+        let detail = task.detail.as_deref();
+
+        let mut plain = format!("  {connector}");
+
+        if let Some(label) = label {
+            plain.push_str(&format!(" {label}"));
+        }
+
+        if let Some(detail) = detail {
+            if label.is_some() {
+                plain.push_str(" ·");
+            }
+
+            plain.push_str(&format!(" {detail}"));
+        }
+
+        if let Some((done, total)) = task.sub_progress {
+            plain.push_str(&format!(" [{done}/{total}]"));
+        }
+
+        plain.push_str(&format!(" ({elapsed})"));
+
+        if !self.colored || plain.chars().count() > max_width {
+            return truncate_str(&plain, max_width);
+        }
+
+        let mut out = format!("  \x1b[90m{connector}\x1b[0m");
+
+        if let Some(label) = label {
+            out.push_str(&format!(" \x1b[36m{label}\x1b[0m"));
+        }
+
+        if let Some(detail) = detail {
+            if label.is_some() {
+                out.push_str(" \x1b[90m·\x1b[0m");
+            }
+
+            out.push_str(&format!(" \x1b[33m{detail}\x1b[0m"));
+        }
+
+        if let Some((done, total)) = task.sub_progress {
+            out.push_str(&format!(" \x1b[32m[{done}/{total}]\x1b[0m"));
+        }
+
+        out.push_str(&format!(" \x1b[90m({elapsed})\x1b[0m"));
+        out
+    }
+}
+
+/// The label to show for a task, or `None` for the current directory (`.`),
+/// which says nothing in a live task line.
+fn task_label(label: &str) -> Option<&str> {
+    match label.trim() {
+        "" | "." => None,
+        label => Some(label),
     }
 }
 
@@ -753,7 +817,17 @@ impl Drop for TaskGuard {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{ActiveTask, State, format_duration, is_env_truthy, truncate_str};
+    use super::{ActiveTask, State, format_duration, is_env_truthy, task_label, truncate_str};
+
+    fn task(id: u64, label: &str, detail: Option<&str>, sub: Option<(usize, usize)>) -> ActiveTask {
+        ActiveTask {
+            id,
+            label: label.to_owned(),
+            detail: detail.map(str::to_owned),
+            sub_progress: sub,
+            started: Instant::now(),
+        }
+    }
 
     #[test]
     fn env_truthy_parsing() {
@@ -805,5 +879,95 @@ mod tests {
         assert!(lines[1].contains("├─ repos/r0 · checking Cargo.toml"));
         assert!(lines[2].contains("├─ repos/r1 [2/5]"));
         assert!(lines[3].contains("└─ ... and 3 more"));
+    }
+
+    #[test]
+    fn render_lines_multi_step_keeps_bar() {
+        for colored in [false, true] {
+            let mut state = State::new(String::from("install"), 3, colored);
+            state.completed = 1;
+            let lines = state.render_lines(200, 8);
+            assert_eq!(lines.len(), 1);
+            assert!(lines[0].contains("━"), "{colored}: {}", lines[0]);
+        }
+
+        let mut state = State::new(String::from("install"), 3, false);
+        state.completed = 1;
+        let lines = state.render_lines(200, 8);
+        assert!(lines[0].contains("  1/3  ("), "{}", lines[0]);
+    }
+
+    #[test]
+    fn render_lines_single_step_has_no_bar() {
+        for colored in [false, true] {
+            let mut state = State::new(String::from("install"), 1, colored);
+            let lines = state.render_lines(200, 8);
+            assert_eq!(lines.len(), 1);
+            assert!(lines[0].contains("install"));
+            assert!(!lines[0].contains("━"), "{colored}: {}", lines[0]);
+            assert!(!lines[0].contains("0/1"), "{colored}: {}", lines[0]);
+            assert!(lines[0].contains("s)"), "{colored}: {}", lines[0]);
+
+            state.failed = 1;
+            let lines = state.render_lines(200, 8);
+            assert!(lines[0].contains("(1 failed)"), "{colored}: {}", lines[0]);
+            assert!(!lines[0].contains("━"), "{colored}: {}", lines[0]);
+        }
+
+        let state = State::new(String::from("install"), 1, false);
+        let lines = state.render_lines(200, 8);
+        assert!(lines[0].starts_with("⠋ install  ("), "{}", lines[0]);
+    }
+
+    #[test]
+    fn task_label_skips_current_directory() {
+        assert_eq!(task_label("."), None);
+        assert_eq!(task_label(""), None);
+        assert_eq!(task_label("repos/a"), Some("repos/a"));
+    }
+
+    #[test]
+    fn render_lines_current_directory_task() {
+        for colored in [false, true] {
+            let mut state = State::new(String::from("install"), 1, colored);
+            state
+                .active
+                .push_back(task(1, ".", Some("built kanban"), None));
+            state.active.push_back(task(2, ".", None, Some((2, 5))));
+            state.active.push_back(task(3, ".", None, None));
+
+            let lines = state.render_lines(200, 8);
+            assert_eq!(lines.len(), 4);
+
+            for line in &lines[1..] {
+                assert!(!line.contains(" . "), "{colored}: {line}");
+                assert!(!line.contains('·'), "{colored}: {line}");
+            }
+
+            assert!(lines[1].contains("built kanban"), "{colored}: {}", lines[1]);
+            assert!(lines[2].contains("[2/5]"), "{colored}: {}", lines[2]);
+        }
+
+        let mut state = State::new(String::from("install"), 1, false);
+        state
+            .active
+            .push_back(task(1, ".", Some("built kanban"), None));
+        state.active.push_back(task(2, ".", None, None));
+        let lines = state.render_lines(200, 8);
+        assert!(lines[1].starts_with("  ├─ built kanban ("), "{}", lines[1]);
+        assert!(lines[2].starts_with("  └─ ("), "{}", lines[2]);
+    }
+
+    #[test]
+    fn render_lines_colored_named_task_keeps_separator() {
+        let mut state = State::new(String::from("install"), 2, true);
+        state
+            .active
+            .push_back(task(1, "repos/a", Some("building"), Some((1, 2))));
+        let lines = state.render_lines(200, 8);
+        assert!(lines[1].contains("repos/a"), "{}", lines[1]);
+        assert!(lines[1].contains('·'), "{}", lines[1]);
+        assert!(lines[1].contains("building"), "{}", lines[1]);
+        assert!(lines[1].contains("[1/2]"), "{}", lines[1]);
     }
 }
