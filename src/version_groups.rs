@@ -6,7 +6,6 @@ use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{Result, bail};
 use semver::Version;
-use toml_edit::Item;
 
 use crate::cargo::Package;
 use crate::workspace::Crates;
@@ -186,7 +185,7 @@ pub(crate) fn workspace_version(crates: &Crates) -> Result<Option<Version>> {
 
 /// Determine the version of a package.
 pub(crate) fn package_version(
-    package: &Package,
+    package: Package<'_>,
     workspace: Option<&Version>,
 ) -> Result<PackageVersion> {
     if let Some(version) = package.version() {
@@ -194,10 +193,11 @@ pub(crate) fn package_version(
     }
 
     let inherited = package
-        .as_table()
+        .table()
         .get("version")
-        .and_then(|item| item.get("workspace"))
-        .and_then(Item::as_bool)
+        .and_then(|value| value.as_table())
+        .and_then(|table| table.get("workspace"))
+        .and_then(|value| value.as_bool())
         .unwrap_or(false);
 
     if inherited {

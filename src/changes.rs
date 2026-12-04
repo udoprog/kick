@@ -1134,7 +1134,7 @@ pub(crate) fn stage(cx: &Ctxt<'_>, change: &Change) -> Result<Vec<(PathBuf, Vec<
                 }
 
                 let mut manifest = manifest.clone();
-                let package = manifest.ensure_package_mut()?;
+                let mut package = manifest.ensure_package_mut()?;
                 package.sort_package_keys()?;
                 package.set_rust_version(version);
                 let path = cx.to_path(manifest.path());
@@ -1147,7 +1147,7 @@ pub(crate) fn stage(cx: &Ctxt<'_>, change: &Change) -> Result<Vec<(PathBuf, Vec<
             for manifest in workspace.packages() {
                 let mut manifest = manifest.clone();
 
-                let Some(package) = manifest.as_package_mut() else {
+                let Some(mut package) = manifest.as_package_mut() else {
                     continue;
                 };
 

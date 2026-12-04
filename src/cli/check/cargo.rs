@@ -73,13 +73,13 @@ pub(crate) fn work_cargo_toml(
     group_version: Option<&Version>,
 ) -> Result<()> {
     let mut modified_manifest = manifest.clone();
-    let package = modified_manifest.ensure_package_mut()?;
+    let mut package = modified_manifest.ensure_package_mut()?;
     let mut issues = Vec::new();
     let mut changed = false;
 
     macro_rules! check {
         ($get:ident, $insert:ident, $missing:ident, $wrong:ident) => {
-            match (package.$get(), &update.$get) {
+            match (package.as_ref().$get(), &update.$get) {
                 (None, Some(update)) => {
                     package.$insert(update.clone())?;
                     issues.push(CargoIssue::$missing);
@@ -95,7 +95,7 @@ pub(crate) fn work_cargo_toml(
         };
     }
 
-    if package.is_publish() {
+    if package.as_ref().is_publish() {
         check! {
             license,
             insert_license,
@@ -119,7 +119,9 @@ pub(crate) fn work_cargo_toml(
 
         // Cargo warns when `package.homepage` is the same as
         // `package.repository`, so remove it if it is redundant.
-        if let (Some(homepage), Some(repository)) = (package.homepage(), package.repository()) {
+        if let (Some(homepage), Some(repository)) =
+            (package.as_ref().homepage(), package.as_ref().repository())
+        {
             if homepage.trim_end_matches('/') == repository.trim_end_matches('/') {
                 package.remove_homepage();
                 issues.push(CargoIssue::RedundantPackageHomepage);
@@ -134,11 +136,17 @@ pub(crate) fn work_cargo_toml(
             WrongPackageDocumentation
         };
 
-        if package.description().filter(|d| !d.is_empty()).is_none() {
+        if package
+            .as_ref()
+            .description()
+            .filter(|d| !d.is_empty())
+            .is_none()
+        {
             issues.push(CargoIssue::PackageDescription);
         }
 
         if package
+            .as_ref()
             .categories()
             .filter(|value| !value.is_empty())
             .is_none()
@@ -147,6 +155,7 @@ pub(crate) fn work_cargo_toml(
         }
 
         if package
+            .as_ref()
             .keywords()
             .filter(|value| !value.is_empty())
             .is_none()
@@ -155,6 +164,7 @@ pub(crate) fn work_cargo_toml(
         }
 
         if package
+            .as_ref()
             .authors()
             .filter(|authors| !authors.is_empty())
             .is_none()
@@ -165,7 +175,12 @@ pub(crate) fn work_cargo_toml(
         }
     } else {
         if matches!(rust_version, Some(rust_version) if rust_version >= NO_PUBLISH_VERSION_OMIT) {
-            if package.version().filter(|d| !d.is_empty()).is_some() {
+            if package
+                .as_ref()
+                .version()
+                .filter(|d| !d.is_empty())
+                .is_some()
+            {
                 issues.push(CargoIssue::NoPublishVersion);
                 changed = true;
                 modified_manifest.ensure_package_mut()?.remove_version();
@@ -175,9 +190,9 @@ pub(crate) fn work_cargo_toml(
 
     // Sort categories and keywords even if the package is not published.
     {
-        let package = modified_manifest.ensure_package_mut()?;
+        let mut package = modified_manifest.ensure_package_mut()?;
 
-        if let Some(categories) = package.categories() {
+        if let Some(categories) = package.as_ref().categories() {
             let categories = categories
                 .iter()
                 .flat_map(|v| Some(v.as_str()?.to_owned()))
@@ -192,7 +207,7 @@ pub(crate) fn work_cargo_toml(
             }
         }
 
-        if let Some(keywords) = package.keywords() {
+        if let Some(keywords) = package.as_ref().keywords() {
             let keywords = keywords
                 .iter()
                 .flat_map(|v| Some(v.as_str()?.to_owned()))
@@ -209,11 +224,11 @@ pub(crate) fn work_cargo_toml(
     }
 
     if let Some(expected) = group_version {
-        let package = modified_manifest.ensure_package_mut()?;
+        let mut package = modified_manifest.ensure_package_mut()?;
         let expected_string = expected.to_string();
 
         match version_groups::package_version(
-            package,
+            package.as_ref(),
             version_groups::workspace_version(crates)?.as_ref(),
         )? {
             PackageVersion::Explicit(actual) => {
@@ -253,10 +268,10 @@ pub(crate) fn work_cargo_toml(
     }
 
     {
-        let package = modified_manifest.ensure_package_mut()?;
+        let mut package = modified_manifest.ensure_package_mut()?;
         let mut keys = Vec::new();
 
-        for (key, _) in package.as_table().iter() {
+        for (key, _) in package.as_ref().table().iter() {
             if let Some(key) = cargo_key(key) {
                 keys.push(key);
             }

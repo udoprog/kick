@@ -1,21 +1,20 @@
-use toml_edit::Table;
+use nondestructive::toml::Table;
 
 use crate::cargo::DependencyItem;
 
 /// Represents the `[dependencies]` section of a manifest.
-#[repr(transparent)]
-pub(super) struct DependenciesTable {
-    doc: Table,
+#[derive(Clone, Copy)]
+pub(super) struct DependenciesTable<'a> {
+    doc: Table<'a>,
 }
 
-impl DependenciesTable {
-    pub(super) fn new(doc: &Table) -> &Self {
-        // SAFETY: type is repr transparent.
-        unsafe { &*(doc as *const Table as *const Self) }
+impl<'a> DependenciesTable<'a> {
+    pub(super) fn new(doc: Table<'a>) -> Self {
+        Self { doc }
     }
 
     /// Get a dependency by its key.
-    pub(super) fn get(&self, key: &str) -> Option<&DependencyItem> {
+    pub(super) fn get(&self, key: &str) -> Option<DependencyItem<'a>> {
         Some(DependencyItem::new(self.doc.get(key)?))
     }
 }

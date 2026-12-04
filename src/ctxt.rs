@@ -251,7 +251,7 @@ impl<'a> Ctxt<'a> {
     /// Get repo parameters for the given package.
     pub(crate) fn repo_params<'m>(
         &'m self,
-        package: &'m Package,
+        package: Package<'m>,
         repo: &'m RepoRef,
     ) -> Result<RepoParams<'m>> {
         let variables = self.config.variables(repo);

@@ -1,25 +1,24 @@
 use std::iter::from_fn;
 
-use toml_edit::Table;
+use nondestructive::toml::Table;
 
 use crate::cargo::{DependenciesTable, Dependency, WorkspaceTable};
 use crate::workspace::Crates;
 
 use super::DependencyItem;
 
+/// Looks up the table a workspace dependency is inherited from.
+pub(super) type Accessor<'a> = fn(&WorkspaceTable<'a>) -> Option<DependenciesTable<'a>>;
+
 /// Represents the `[dependencies]` section of a manifest.
 pub(crate) struct Dependencies<'a> {
-    doc: &'a Table,
+    doc: Table<'a>,
     crates: &'a Crates,
-    accessor: fn(&'a WorkspaceTable) -> Option<&'a DependenciesTable>,
+    accessor: Accessor<'a>,
 }
 
 impl<'a> Dependencies<'a> {
-    pub(super) fn new(
-        doc: &'a Table,
-        crates: &'a Crates,
-        accessor: fn(&'a WorkspaceTable) -> Option<&'a DependenciesTable>,
-    ) -> Self {
+    pub(super) fn new(doc: Table<'a>, crates: &'a Crates, accessor: Accessor<'a>) -> Self {
         Self {
             doc,
             crates,

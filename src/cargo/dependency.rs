@@ -1,22 +1,23 @@
 use anyhow::Result;
 
-use crate::cargo::{DependenciesTable, DependencyItem, WorkspaceTable};
+use crate::cargo::DependencyItem;
+use crate::cargo::dependencies::Accessor;
 use crate::workspace::{Crates, PackageValue};
 
 /// A single declared dependency.
 pub(crate) struct Dependency<'a> {
     dependency: &'a str,
-    value: &'a DependencyItem,
+    value: DependencyItem<'a>,
     crates: &'a Crates,
-    accessor: fn(&'a WorkspaceTable) -> Option<&'a DependenciesTable>,
+    accessor: Accessor<'a>,
 }
 
 impl<'a> Dependency<'a> {
     pub(super) fn new(
         dependency: &'a str,
-        value: &'a DependencyItem,
+        value: DependencyItem<'a>,
         crates: &'a Crates,
-        accessor: fn(&'a WorkspaceTable) -> Option<&'a DependenciesTable>,
+        accessor: Accessor<'a>,
     ) -> Self {
         Self {
             dependency,
@@ -75,21 +76,21 @@ impl<'a> Dependency<'a> {
     /// This is complicated, because it can be declared in the workplace declaration.
     pub(crate) fn lookup<V, T>(&self, get: V) -> Result<Option<PackageValue<T>>>
     where
-        V: Fn(&'a DependencyItem) -> Option<T>,
+        V: Fn(&DependencyItem<'a>) -> Option<T>,
     {
-        if let Some(value) = get(self.value) {
+        if let Some(value) = get(&self.value) {
             return Ok(Some(PackageValue::new(value)));
         }
 
         // Handle workspace dependency.
         if let Some(true) = self.value.is_workspace() {
             for (index, workspace) in self.crates.workspaces() {
-                let Some(dep) = (self.accessor)(workspace).and_then(|d| d.get(self.dependency))
+                let Some(dep) = (self.accessor)(&workspace).and_then(|d| d.get(self.dependency))
                 else {
                     continue;
                 };
 
-                let Some(value) = get(dep) else {
+                let Some(value) = get(&dep) else {
                     continue;
                 };
 

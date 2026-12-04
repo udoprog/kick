@@ -4,7 +4,7 @@ mod dependencies;
 pub(crate) use self::dependency::Dependency;
 mod dependency;
 
-pub(crate) use self::package_manifest::Package;
+pub(crate) use self::package_manifest::{Package, PackageMut};
 mod package_manifest;
 
 pub(crate) use self::workspace_table::WorkspaceTable;
@@ -26,8 +26,8 @@ use std::{fs, io};
 
 use anyhow::{Context, Result, anyhow};
 use musli::{Decode, Encode};
+use nondestructive::toml::{Document, Table, TableMut, Value};
 use relative_path::{RelativePath, RelativePathBuf};
-use toml_edit::{DocumentMut, Item, Table, TableLike};
 
 use crate::ctxt::Ctxt;
 use crate::tilde::Tilde;
@@ -57,7 +57,8 @@ pub(crate) fn open(cx: &Ctxt<'_>, manifest_path: &RelativePath) -> Result<Option
     };
 
     Ok(Some(Manifest {
-        doc: input.parse().with_context(|| anyhow!("{manifest_path}"))?,
+        doc: nondestructive::toml::from_slice(&input)
+            .with_context(|| anyhow!("{manifest_path}"))?,
         path: manifest_path.into(),
     }))
 }
@@ -132,8 +133,8 @@ impl ManifestBinary {
 #[derive(Debug, Clone, Encode, Decode)]
 pub(crate) struct Manifest {
     path: Box<RelativePath>,
-    #[musli(with = musli::display)]
-    doc: DocumentMut,
+    #[musli(with = document)]
+    doc: Document,
 }
 
 impl Manifest {
@@ -165,10 +166,7 @@ impl Manifest {
 
     /// Find the location of the entrypoint `lib.rs`.
     pub(crate) fn entries(&self) -> Vec<RelativePathBuf> {
-        if let Some(path) = self
-            .lib()
-            .and_then(|lib| lib.get("path").and_then(Item::as_str))
-        {
+        if let Some(path) = self.lib().and_then(|lib| lib.get("path")?.as_str()) {
             vec![self.dir().join(path)]
         } else {
             vec![
@@ -178,31 +176,44 @@ impl Manifest {
         }
     }
 
+    /// The root table of the document.
+    fn root(&self) -> Option<Table<'_>> {
+        self.doc.as_ref().as_table()
+    }
+
+    /// The root table of the document, mutably.
+    pub(crate) fn root_mut(&mut self) -> Option<TableMut<'_>> {
+        self.doc.as_mut().into_table_mut()
+    }
+
+    /// Get the table at the given key of the root table.
+    fn table(&self, key: &str) -> Option<Table<'_>> {
+        self.root()?.get(key)?.as_table()
+    }
+
     /// Test if toml defines a package.
     pub(crate) fn is_package(&self) -> bool {
-        self.doc.contains_key("package")
+        self.root().is_some_and(|root| root.contains_key("package"))
     }
 
     /// Get workspace configuration.
-    pub(crate) fn as_workspace(&self) -> Option<&WorkspaceTable> {
-        let doc = self.doc.get("workspace")?.as_table()?;
-        Some(WorkspaceTable::new(doc))
+    pub(crate) fn as_workspace(&self) -> Option<WorkspaceTable<'_>> {
+        Some(WorkspaceTable::new(self.table(WORKSPACE)?))
     }
 
     /// Access `[package]` section.
-    pub(crate) fn as_package(&self) -> Option<&Package> {
-        let doc = self.doc.get("package")?.as_table()?;
-        Some(Package::new(doc))
+    pub(crate) fn as_package(&self) -> Option<Package<'_>> {
+        Some(Package::new(self.table("package")?))
     }
 
     /// Access `[package]` section mutably.
-    pub(crate) fn as_package_mut(&mut self) -> Option<&mut Package> {
-        let doc = self.doc.get_mut("package")?.as_table_mut()?;
-        Some(Package::new_mut(doc))
+    pub(crate) fn as_package_mut(&mut self) -> Option<PackageMut<'_>> {
+        let doc = self.root_mut()?.get_into_mut("package")?.into_table_mut()?;
+        Some(PackageMut::new(doc))
     }
 
     fn manifest_features(&self) -> (Vec<(String, Vec<String>)>, Vec<String>) {
-        let table = self.doc.get("features").and_then(Item::as_table_like);
+        let table = self.table("features");
 
         let features = table
             .iter()
@@ -212,15 +223,19 @@ impl Manifest {
 
         let mut optional = Vec::new();
 
-        let mut tables = vec![self.doc.get(DEPENDENCIES)];
+        let mut tables = vec![self.table(DEPENDENCIES)];
 
-        if let Some(target) = self.doc.get(TARGET).and_then(Item::as_table_like) {
-            tables.extend(target.iter().map(|(_, t)| t.get(DEPENDENCIES)));
+        if let Some(target) = self.table(TARGET) {
+            tables.extend(
+                target
+                    .iter()
+                    .map(|(_, t)| t.as_table()?.get(DEPENDENCIES)?.as_table()),
+            );
         }
 
-        for deps in tables.into_iter().flatten().filter_map(Item::as_table_like) {
+        for deps in tables.into_iter().flatten() {
             for (key, dep) in deps.iter() {
-                if dep.get("optional").and_then(Item::as_bool) == Some(true) {
+                if get(dep, "optional").and_then(|v| v.as_bool()) == Some(true) {
                     optional.push(key.to_owned());
                 }
             }
@@ -262,13 +277,12 @@ impl Manifest {
         let (features, optional) = self.manifest_features();
 
         let meta = self
-            .doc
-            .get("package")
-            .and_then(|p| p.get("metadata"))
-            .and_then(|m| m.get("docs"))
-            .and_then(|d| d.get("rs"));
+            .root()
+            .and_then(|root| get(root.get("package")?, "metadata"))
+            .and_then(|m| get(m, "docs"))
+            .and_then(|d| get(d, "rs"));
 
-        let flag = |key: &str| meta.and_then(|m| m.get(key)).and_then(Item::as_bool) == Some(true);
+        let flag = |key: &str| meta.and_then(|m| get(m, key)?.as_bool()) == Some(true);
 
         if flag("all-features") {
             return features
@@ -279,7 +293,7 @@ impl Manifest {
         }
 
         let mut queue = meta
-            .and_then(|m| m.get("features"))
+            .and_then(|m| get(m, "features"))
             .map(string_array)
             .unwrap_or_default();
 
@@ -317,36 +331,30 @@ impl Manifest {
     }
 
     /// Access `[package]` section.
-    pub(crate) fn ensure_package(&self) -> Result<&Package> {
+    pub(crate) fn ensure_package(&self) -> Result<Package<'_>> {
         self.as_package().context("missing `[package]`")
     }
 
     /// Access `[lib]` section.
-    pub(crate) fn lib(&self) -> Option<&Table> {
-        self.doc.get("lib").and_then(|table| table.as_table())
+    pub(crate) fn lib(&self) -> Option<Table<'_>> {
+        self.table("lib")
     }
 
     /// Access `[package]` section mutably.
-    pub(crate) fn ensure_package_mut(&mut self) -> Result<&mut Package> {
+    pub(crate) fn ensure_package_mut(&mut self) -> Result<PackageMut<'_>> {
         self.as_package_mut().context("missing `[package]`")
     }
 
     /// Access dependencies.
     pub(crate) fn dependencies<'a>(&'a self, crates: &'a Crates) -> Option<Dependencies<'a>> {
-        let doc = self
-            .doc
-            .get(DEPENDENCIES)
-            .and_then(|table| table.as_table())?;
+        let doc = self.table(DEPENDENCIES)?;
 
         Some(Dependencies::new(doc, crates, WorkspaceTable::dependencies))
     }
 
     /// Access dev-dependencies.
     pub(crate) fn dev_dependencies<'a>(&'a self, crates: &'a Crates) -> Option<Dependencies<'a>> {
-        let doc = self
-            .doc
-            .get(DEV_DEPENDENCIES)
-            .and_then(|table| table.as_table())?;
+        let doc = self.table(DEV_DEPENDENCIES)?;
 
         Some(Dependencies::new(
             doc,
@@ -359,10 +367,7 @@ impl Manifest {
 
     /// Access build-dependencies.
     pub(crate) fn build_dependencies<'a>(&'a self, crates: &'a Crates) -> Option<Dependencies<'a>> {
-        let doc = self
-            .doc
-            .get(BUILD_DEPENDENCIES)
-            .and_then(|table| table.as_table())?;
+        let doc = self.table(BUILD_DEPENDENCIES)?;
 
         Some(Dependencies::new(doc, crates, WorkspaceTable::dependencies))
     }
@@ -372,11 +377,7 @@ impl Manifest {
         &'a self,
         crates: &'a Crates,
     ) -> Option<Dependencies<'a>> {
-        let doc = self
-            .doc
-            .get(WORKSPACE)?
-            .get(DEPENDENCIES)
-            .and_then(Item::as_table)?;
+        let doc = self.table(WORKSPACE)?.get(DEPENDENCIES)?.as_table()?;
 
         Some(Dependencies::new(doc, crates, WorkspaceTable::dependencies))
     }
@@ -389,14 +390,14 @@ impl Manifest {
         crates: &'a Crates,
         kind: &str,
     ) -> Vec<(&'a str, Dependencies<'a>)> {
-        let Some(target) = self.doc.get(TARGET).and_then(Item::as_table) else {
+        let Some(target) = self.table(TARGET) else {
             return Vec::new();
         };
 
         let mut output = Vec::new();
 
         for (cfg, value) in target.iter() {
-            let Some(table) = value.get(kind).and_then(Item::as_table) else {
+            let Some(table) = get(value, kind).and_then(|v| v.as_table()) else {
                 continue;
             };
 
@@ -413,7 +414,7 @@ impl Manifest {
     /// Access the `[patch.<source>]` tables, together with the `<source>` they
     /// override, such as `crates-io` or a git URL.
     pub(crate) fn patches<'a>(&'a self, crates: &'a Crates) -> Vec<(&'a str, Dependencies<'a>)> {
-        let Some(patch) = self.doc.get(PATCH).and_then(Item::as_table) else {
+        let Some(patch) = self.table(PATCH) else {
             return Vec::new();
         };
 
@@ -437,7 +438,7 @@ impl Manifest {
     /// Access the legacy `[replace]` table, whose keys are package id specs
     /// such as `foo:1.2.3`.
     pub(crate) fn replace<'a>(&'a self, crates: &'a Crates) -> Option<Dependencies<'a>> {
-        let doc = self.doc.get(REPLACE).and_then(Item::as_table)?;
+        let doc = self.table(REPLACE)?;
         Some(Dependencies::new(doc, crates, WorkspaceTable::dependencies))
     }
 
@@ -447,29 +448,32 @@ impl Manifest {
     ///
     /// Returns `true` if the dependency was removed.
     pub(crate) fn remove_dev_dependency(&mut self, target: Option<&str>, key: &str) -> bool {
-        let table = match target {
-            Some(target) => self
-                .doc
-                .get_mut(TARGET)
-                .and_then(Item::as_table_like_mut)
-                .and_then(|t| t.get_mut(target))
-                .and_then(Item::as_table_like_mut)
-                .and_then(|t| t.get_mut(DEV_DEPENDENCIES)),
-            None => self.doc.get_mut(DEV_DEPENDENCIES),
-        };
-
-        let Some(table) = table.and_then(Item::as_table_like_mut) else {
+        let Some(root) = self.root_mut() else {
             return false;
         };
 
-        table.remove(key).is_some()
+        let table = match target {
+            Some(target) => root
+                .get_into_mut(TARGET)
+                .and_then(|t| t.into_table_mut())
+                .and_then(|t| t.get_into_mut(target))
+                .and_then(|t| t.into_table_mut())
+                .and_then(|t| t.get_into_mut(DEV_DEPENDENCIES)),
+            None => root.get_into_mut(DEV_DEPENDENCIES),
+        };
+
+        let Some(mut table) = table.and_then(|t| t.into_table_mut()) else {
+            return false;
+        };
+
+        table.remove(key)
     }
 
     /// Construct a manifest from a string for testing.
     #[cfg(test)]
     pub(crate) fn parse_for_test(path: &str, input: &str) -> Result<Self> {
         Ok(Self {
-            doc: input.parse()?,
+            doc: nondestructive::toml::from_slice(input)?,
             path: RelativePath::new(path).into(),
         })
     }
@@ -479,18 +483,8 @@ impl Manifest {
         self.doc.to_string()
     }
 
-    /// Get the document as a [`TableLike`].
-    pub(crate) fn as_table_like_mut(&mut self) -> &mut dyn TableLike {
-        self.doc.as_table_mut()
-    }
-
-    /// Get the given key.
-    pub(crate) fn get_mut(&mut self, key: &str) -> Option<&mut Item> {
-        self.doc.get_mut(key)
-    }
-
     pub(crate) fn remove(&mut self, key: &str) -> bool {
-        self.doc.remove(key).is_some()
+        self.root_mut().is_some_and(|mut root| root.remove(key))
     }
 
     /// Remove everything related to the given key, including target keys.
@@ -498,38 +492,76 @@ impl Manifest {
         let mut removed = self.remove(key);
 
         self.for_each_target_mut(|table| {
-            removed |= table.remove(key).is_some();
+            removed |= table.remove(key);
         });
 
         removed
     }
 
-    fn for_each_target_mut(&mut self, mut f: impl FnMut(&mut dyn TableLike)) {
-        let Some(target) = self.doc.get_mut("target") else {
+    /// Call `f` with each `[target.<cfg>]` table.
+    pub(crate) fn for_each_target_mut(&mut self, mut f: impl FnMut(&mut TableMut<'_>)) {
+        let Some(mut target) = self
+            .root_mut()
+            .and_then(|root| root.get_into_mut(TARGET))
+            .and_then(|target| target.into_table_mut())
+        else {
             return;
         };
 
-        let Some(table) = target.as_table_like_mut() else {
-            return;
-        };
+        let keys = target
+            .as_ref()
+            .iter()
+            .map(|(key, _)| key.to_owned())
+            .collect::<Vec<_>>();
 
-        for (_, value) in table.iter_mut() {
-            let Some(table) = value.as_table_like_mut() else {
+        for key in keys {
+            let Some(mut table) = target.get_mut(&key).and_then(|t| t.into_table_mut()) else {
                 continue;
             };
 
-            f(table);
+            f(&mut table);
         }
     }
 }
 
-fn string_array(item: &Item) -> Vec<String> {
-    item.as_array()
+/// Get `key` of `value` if it is a table.
+fn get<'a>(value: Value<'a>, key: &str) -> Option<Value<'a>> {
+    value.as_table()?.get(key)
+}
+
+fn string_array(value: Value<'_>) -> Vec<String> {
+    value
+        .as_array()
         .into_iter()
         .flat_map(|a| a.iter())
         .filter_map(|v| v.as_str())
         .map(str::to_owned)
         .collect()
+}
+
+/// Encode a [`Document`] as its text and decode it by parsing it again.
+mod document {
+    use musli::{Context, Decoder, Encoder};
+    use nondestructive::toml::Document;
+
+    #[inline]
+    pub(super) fn encode<E>(value: &Document, encoder: E) -> Result<(), E::Error>
+    where
+        E: Encoder,
+    {
+        musli::display::encode(value, encoder)
+    }
+
+    #[inline]
+    pub(super) fn decode<'de, D>(decoder: D) -> Result<Document, D::Error>
+    where
+        D: Decoder<'de>,
+    {
+        let cx = decoder.cx();
+        decoder.decode_unsized(|string: &str| {
+            nondestructive::toml::from_slice(string).map_err(|error| cx.message(error))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -628,6 +660,129 @@ renamed = { package = "actual", version = "1", optional = true }
         assert_eq!(
             docs_rs("[package]\nname = \"empty\"\n"),
             Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn package_edits_keep_formatting() {
+        let mut manifest = Manifest::parse_for_test(
+            "Cargo.toml",
+            r#"# The package.
+[package]
+name = "foo" # The name.
+version = "0.1.0"   # Bumped by kick.
+keywords = ["b",   "a"] # Sorted.
+
+[dependencies]
+serde = "1" # Serde.
+"#,
+        )
+        .unwrap();
+
+        let mut package = manifest.ensure_package_mut().unwrap();
+        assert!(package.set_version("0.2.0"));
+        assert!(!package.set_version("0.2.0"));
+        package.insert_keywords(["a", "b"]).unwrap();
+        package.insert_license("MIT").unwrap();
+        assert!(!manifest.remove(DEV_DEPENDENCIES));
+
+        assert_eq!(
+            manifest.to_toml_string(),
+            r#"# The package.
+[package]
+name = "foo" # The name.
+version = "0.2.0"   # Bumped by kick.
+keywords = ["a", "b"] # Sorted.
+license = "MIT"
+
+[dependencies]
+serde = "1" # Serde.
+"#
+        );
+    }
+
+    #[test]
+    fn sort_package_keys_keeps_comments() {
+        let mut manifest = Manifest::parse_for_test(
+            "Cargo.toml",
+            r#"[package]
+# About the version.
+version = "0.1.0" # Version.
+name = "foo"
+edition.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+"#,
+        )
+        .unwrap();
+
+        manifest
+            .ensure_package_mut()
+            .unwrap()
+            .sort_package_keys()
+            .unwrap();
+
+        let output = manifest.to_toml_string();
+        let package = manifest.as_package().unwrap();
+        let keys = package
+            .table()
+            .iter()
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>();
+
+        assert_eq!(keys, ["name", "version", "edition", "metadata"]);
+        assert!(package.inherits_edition());
+        assert_eq!(
+            output,
+            r#"[package]
+name = "foo"
+# About the version.
+version = "0.1.0" # Version.
+edition.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+"#
+        );
+    }
+
+    #[test]
+    fn remove_all_removes_target_tables() {
+        let mut manifest = Manifest::parse_for_test(
+            "Cargo.toml",
+            r#"[package]
+name = "foo"
+
+[dev-dependencies]
+a = "1"
+
+[target.'cfg(unix)'.dev-dependencies]
+b = "1"
+
+# Kept.
+[target.'cfg(unix)'.dependencies]
+c = "1"
+"#,
+        )
+        .unwrap();
+
+        assert!(manifest.remove_all(DEV_DEPENDENCIES));
+        assert!(!manifest.remove_all(DEV_DEPENDENCIES));
+
+        assert_eq!(
+            manifest.to_toml_string(),
+            r#"[package]
+name = "foo"
+
+# Kept.
+[target.'cfg(unix)'.dependencies]
+c = "1"
+"#
         );
     }
 }

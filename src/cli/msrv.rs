@@ -170,8 +170,8 @@ fn msrv(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
                 save |= manifest.remove_all(cargo::DEV_DEPENDENCIES);
             }
 
-            if let Some(package) = manifest.as_package_mut() {
-                if !package.is_publish() && version < NO_PUBLISH_VERSION_OMIT {
+            if let Some(mut package) = manifest.as_package_mut() {
+                if !package.as_ref().is_publish() && version < NO_PUBLISH_VERSION_OMIT {
                     tracing::debug!(
                         "{}: Setting version = \"0.0.0\" (since publish = false and rust-version=\"{version}\" is less than {NO_PUBLISH_VERSION_OMIT})",
                         manifest_path.tilde()

@@ -59,7 +59,6 @@ thiserror = "2.0.9"
 time = "0.3.30"
 tokio = { version = "1.27.0", features = ["full"] }
 toml = { version = "1.0.6", features = ["preserve_order"] }
-toml_edit = { version = "0.25.0", features = ["serde"] }
 tracing = "0.1.37"
 tracing-subscriber = { version = "0.3.16", features = ["env-filter"] }
 unicycle = "0.10.2"

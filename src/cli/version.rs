@@ -2,8 +2,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use nondestructive::toml::{TableMut, Value};
 use semver::{Comparator, Op, Prerelease, Version, VersionReq};
-use toml_edit::{Formatted, Item, TableLike, Value};
 
 use crate::cargo;
 use crate::changes::{Change, ReleasePackage};
@@ -561,54 +561,29 @@ fn version(
             }
         }
 
-        let mut handle_table_like = |table: &mut dyn TableLike| -> Result<()> {
-            if let Some(target) = table.get_mut(cargo::TARGET)
-                && let Some(targets) = target.as_table_like_mut()
-            {
-                for (_, table) in targets.iter_mut() {
-                    for key in cargo::DEPS {
-                        if let Some(deps) = table.get_mut(key).and_then(|d| d.as_table_like_mut())
-                            && modify_dependencies(deps, &versions)?
-                        {
-                            changed_manifest = true;
-                        }
-                    }
-                }
-            }
+        if let Some(mut root) = modified.root_mut() {
+            changed_manifest |= modify_manifest_table(&mut root, &versions)?;
 
-            for key in cargo::DEPS {
-                if let Some(deps) = table.get_mut(key).and_then(|d| d.as_table_like_mut())
-                    && modify_dependencies(deps, &versions)?
+            if let Some(mut workspace) = root
+                .get_into_mut(cargo::WORKSPACE)
+                .and_then(|d| d.into_table_mut())
+            {
+                changed_manifest |= modify_manifest_table(&mut workspace, &versions)?;
+
+                if let Some(new) = &new_workspace_version
+                    && let Some(mut version) = workspace
+                        .get_into_mut("package")
+                        .and_then(|p| p.into_table_mut())
+                        .and_then(|p| p.get_into_mut("version"))
+                    && let Some(old) = version.as_ref().as_str()
                 {
-                    changed_manifest = true;
-                }
-            }
+                    workspace_version_updated = true;
+                    let new = new.to_string();
 
-            Ok(())
-        };
-
-        handle_table_like(modified.as_table_like_mut())?;
-
-        if let Some(workspace) = modified
-            .get_mut(cargo::WORKSPACE)
-            .and_then(|d| d.as_table_like_mut())
-        {
-            handle_table_like(workspace)?;
-
-            if let Some(new) = &new_workspace_version
-                && let Some(version) = workspace
-                    .get_mut("package")
-                    .and_then(|p| p.as_table_like_mut())
-                    .and_then(|p| p.get_mut("version"))
-                    .and_then(Item::as_value_mut)
-                && version.as_str().is_some()
-            {
-                workspace_version_updated = true;
-                let new = new.to_string();
-
-                if version.as_str() != Some(new.as_str()) {
-                    *version = Value::String(Formatted::new(new));
-                    changed_manifest = true;
+                    if old != new {
+                        version.set_string(new);
+                        changed_manifest = true;
+                    }
                 }
             }
         }
@@ -753,49 +728,66 @@ fn update_lock(
     lock: &str,
     versions: &HashMap<String, VersionChange>,
 ) -> Result<Option<(String, Vec<String>)>> {
-    let mut doc = lock
-        .parse::<toml_edit::DocumentMut>()
-        .context("Parsing lock file")?;
+    let mut doc = nondestructive::toml::from_slice(lock).context("Parsing lock file")?;
 
-    let Some(packages) = doc
-        .get_mut("package")
-        .and_then(Item::as_array_of_tables_mut)
+    let Some(mut packages) = doc
+        .as_mut()
+        .into_table_mut()
+        .and_then(|root| root.get_into_mut("package"))
+        .and_then(|packages| packages.into_array_mut())
     else {
         return Ok(None);
     };
 
     let mut updated = BTreeSet::new();
 
-    for package in packages.iter_mut() {
+    for index in 0..packages.len() {
+        let Some(mut package) = packages
+            .get_mut(index)
+            .and_then(|package| package.into_table_mut())
+        else {
+            continue;
+        };
+
         if package.contains_key("source") {
             continue;
         }
 
-        let Some(name) = package.get("name").and_then(Item::as_str) else {
+        let Some(name) = package.as_ref().get("name").and_then(|v| v.as_str()) else {
             continue;
         };
 
         let name = name.to_owned();
 
         if let Some(change) = versions.get(&name)
-            && let Some(version) = package.get_mut("version").and_then(Item::as_value_mut)
-            && version.as_str() == Some(change.old.to_string().as_str())
             && change.old != change.new
+            && let Some(mut version) = package.get_mut("version")
+            && version.as_ref().as_str() == Some(change.old.to_string().as_str())
         {
             updated.insert(name);
-            set_string(version, change.new.to_string());
+            version.set_string(change.new.to_string());
         }
     }
 
     // Dependencies only name a version when more than one package by that
     // name is locked, as `name version` for a workspace package.
-    for package in packages.iter_mut() {
-        let Some(deps) = package.get_mut("dependencies").and_then(Item::as_array_mut) else {
+    for index in 0..packages.len() {
+        let Some(mut deps) = packages
+            .get_mut(index)
+            .and_then(|package| package.into_table_mut())
+            .and_then(|package| package.get_into_mut("dependencies"))
+            .and_then(|deps| deps.into_array_mut())
+        else {
             continue;
         };
 
-        for dep in deps.iter_mut() {
-            let Some((name, version)) = dep.as_str().and_then(|d| d.split_once(' ')) else {
+        for index in 0..deps.len() {
+            let Some(mut dep) = deps.get_mut(index) else {
+                continue;
+            };
+
+            let Some((name, version)) = dep.as_ref().as_str().and_then(|d| d.split_once(' '))
+            else {
                 continue;
             };
 
@@ -804,7 +796,7 @@ fn update_lock(
                 && updated.contains(name)
             {
                 let new = format!("{name} {}", change.new);
-                set_string(dep, new);
+                dep.set_string(new);
             }
         }
     }
@@ -814,13 +806,6 @@ fn update_lock(
     }
 
     Ok(Some((doc.to_string(), updated.into_iter().collect())))
-}
-
-/// Replace a string value, keeping the whitespace and comments around it.
-fn set_string(value: &mut Value, new: String) {
-    let decor = value.decor().clone();
-    *value = Value::String(Formatted::new(new));
-    *value.decor_mut() = decor;
 }
 
 /// List the current version of each selected candidate.
@@ -936,10 +921,60 @@ impl VersionSet {
     }
 }
 
+/// Modify the dependency tables of a manifest or `[workspace]` table, and
+/// those of its `[target.<cfg>]` tables.
+fn modify_manifest_table(
+    table: &mut TableMut<'_>,
+    versions: &HashMap<String, VersionChange>,
+) -> Result<bool> {
+    let mut changed = false;
+
+    if let Some(mut targets) = table
+        .get_mut(cargo::TARGET)
+        .and_then(|t| t.into_table_mut())
+    {
+        for cfg in keys(&targets) {
+            if let Some(mut target) = targets.get_mut(&cfg).and_then(|t| t.into_table_mut()) {
+                changed |= modify_dependency_tables(&mut target, versions)?;
+            }
+        }
+    }
+
+    changed |= modify_dependency_tables(table, versions)?;
+    Ok(changed)
+}
+
+/// Modify each kind of dependency table in `table`.
+fn modify_dependency_tables(
+    table: &mut TableMut<'_>,
+    versions: &HashMap<String, VersionChange>,
+) -> Result<bool> {
+    let mut changed = false;
+
+    for key in cargo::DEPS {
+        if let Some(mut deps) = table.get_mut(key).and_then(|d| d.into_table_mut()) {
+            changed |= modify_dependencies(&mut deps, versions)?;
+        }
+    }
+
+    Ok(changed)
+}
+
+/// The keys of a table.
+fn keys(table: &TableMut<'_>) -> Vec<String> {
+    table
+        .as_ref()
+        .iter()
+        .map(|(key, _)| key.to_owned())
+        .collect()
+}
+
 /// Extract package name.
-fn package_name<'a>(key: &'a str, dep: &'a Item) -> &'a str {
-    if let Some(Item::Value(value)) = dep.get("package")
-        && let Some(value) = value.as_str()
+fn package_name<'a>(key: &'a str, dep: Value<'a>) -> &'a str {
+    if let Some(value) = dep
+        .as_table()
+        .and_then(|t| t.get("package"))
+        .and_then(|v| v.as_str())
     {
         return value;
     }
@@ -949,53 +984,63 @@ fn package_name<'a>(key: &'a str, dep: &'a Item) -> &'a str {
 
 /// Modify dependencies in place.
 fn modify_dependencies(
-    deps: &mut dyn TableLike,
+    deps: &mut TableMut<'_>,
     versions: &HashMap<String, VersionChange>,
 ) -> Result<bool> {
     let mut changed = false;
 
-    for (key, dep) in deps.iter_mut() {
-        let name = package_name(key.get(), dep);
-
-        let (Some(VersionChange { old, new }), Some(existing)) =
-            (versions.get(name), find_version_mut(dep))
-        else {
+    for key in keys(deps) {
+        let Some(dep) = deps.as_ref().get(&key) else {
             continue;
         };
 
-        let existing_string = existing
+        let Some(VersionChange { old, new }) = versions.get(package_name(&key, dep)) else {
+            continue;
+        };
+
+        let Some(existing) = find_version(dep) else {
+            continue;
+        };
+
+        let existing = existing
             .as_str()
             .context("found version was not a string")?
             .to_owned();
 
-        let new = modify_version_req(&existing_string, old, new)?;
+        let new = modify_version_req(&existing, old, new)?;
 
-        if existing_string != new {
-            *existing = Value::String(Formatted::new(new));
-            changed = true;
+        if existing == new {
+            continue;
         }
+
+        let Some(mut dep) = deps.get_mut(&key) else {
+            continue;
+        };
+
+        if dep.as_ref().as_str().is_some() {
+            dep.set_string(new);
+        } else if let Some(mut version) =
+            dep.into_table_mut().and_then(|t| t.get_into_mut("version"))
+        {
+            version.set_string(new);
+        } else {
+            continue;
+        }
+
+        changed = true;
     }
 
     Ok(changed)
 }
 
-/// Find the value corresponding to the version in use.
-fn find_version_mut(item: &mut Item) -> Option<&mut Value> {
-    match item {
-        Item::Value(value) => match value {
-            value @ Value::String(..) => Some(value),
-            Value::InlineTable(table) => table.get_mut("version"),
-            _ => None,
-        },
-        Item::Table(table) => {
-            if let Item::Value(value) = table.get_mut("version")? {
-                Some(value)
-            } else {
-                None
-            }
-        }
-        _ => None,
+/// Find the value corresponding to the version in use: the dependency itself
+/// if it is a string, else its `version` key.
+fn find_version(dep: Value<'_>) -> Option<Value<'_>> {
+    if dep.as_str().is_some() {
+        return Some(dep);
     }
+
+    dep.as_table()?.get("version")
 }
 
 /// Parse and return a modified version requirement.
@@ -1057,8 +1102,8 @@ mod tests {
     use semver::Version;
 
     use super::{
-        Candidate, Plan, VersionChange, VersionSet, is_per_crate_release, listing, plan,
-        release_packages, report, update_lock, verify,
+        Candidate, Plan, VersionChange, VersionSet, is_per_crate_release, listing,
+        modify_manifest_table, plan, release_packages, report, update_lock, verify,
     };
     use crate::changes::ReleasePackage;
     use crate::version_groups::{PackageVersion, ResolvedGroups, VersionGroup};
@@ -1749,5 +1794,55 @@ version = "0.1.1"
 
         let versions = HashMap::from([(String::from("trug"), change("0.1.4", "0.1.4"))]);
         assert!(update_lock(LOCK, &versions).unwrap().is_none());
+    }
+
+    #[test]
+    fn dependency_versions_keep_formatting() {
+        let mut manifest = crate::cargo::Manifest::parse_for_test(
+            "Cargo.toml",
+            r#"[dependencies]
+a = "1.0.0" # Plain.
+b = { version = "=1.0.0",   path = "../b" } # Inline.
+renamed = { package = "a", version = "1.0" }
+other = "1.0.0"
+
+[dependencies.c]
+version = "1.0.0" # Table.
+
+[target.'cfg(unix)'.dev-dependencies]
+a = "1" # Target.
+"#,
+        )
+        .unwrap();
+
+        let change = |old: &str, new: &str| VersionChange {
+            old: v(old),
+            new: v(new),
+        };
+
+        let versions = HashMap::from([
+            (String::from("a"), change("1.0.0", "2.0.0")),
+            (String::from("b"), change("1.0.0", "1.1.0")),
+            (String::from("c"), change("1.0.0", "1.2.0")),
+        ]);
+
+        let mut root = manifest.root_mut().unwrap();
+        assert!(modify_manifest_table(&mut root, &versions).unwrap());
+
+        assert_eq!(
+            manifest.to_toml_string(),
+            r#"[dependencies]
+a = "2.0.0" # Plain.
+b = { version = "=1.1.0",   path = "../b" } # Inline.
+renamed = { package = "a", version = "^2.0.0" }
+other = "1.0.0"
+
+[dependencies.c]
+version = "1.2.0" # Table.
+
+[target.'cfg(unix)'.dev-dependencies]
+a = "^2.0.0" # Target.
+"#
+        );
     }
 }

@@ -147,7 +147,7 @@ impl Crates {
     }
 
     /// Iterate over manifest workspaces.
-    pub(crate) fn workspaces(&self) -> impl Iterator<Item = (usize, &WorkspaceTable)> {
+    pub(crate) fn workspaces(&self) -> impl Iterator<Item = (usize, WorkspaceTable<'_>)> {
         self.workspaces
             .iter()
             .flat_map(|&i| Some((i, self.manifests.get(i)?.as_workspace()?)))

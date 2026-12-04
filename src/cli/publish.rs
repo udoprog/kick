@@ -706,13 +706,13 @@ impl Drop for ManifestBackup {
 
 /// The prebuilt wasm of a trug module, from
 /// `[package.metadata.trug.module] wasm`, relative to the crate root.
-pub(crate) fn trug_module_wasm(package: &Package) -> Result<Option<RelativePathBuf>> {
+pub(crate) fn trug_module_wasm(package: Package<'_>) -> Result<Option<RelativePathBuf>> {
     let Some(wasm) = package
-        .as_table()
+        .table()
         .get("metadata")
-        .and_then(|item| item.get("trug"))
-        .and_then(|item| item.get("module"))
-        .and_then(|item| item.get("wasm"))
+        .and_then(|value| value.as_table()?.get("trug"))
+        .and_then(|value| value.as_table()?.get("module"))
+        .and_then(|value| value.as_table()?.get("wasm"))
     else {
         return Ok(None);
     };

@@ -1,22 +1,21 @@
+use nondestructive::toml::Table;
 use relative_path::RelativePath;
-use toml_edit::{Item, Table};
 
 use crate::cargo::{DEPENDENCIES, DependenciesTable};
 
 /// Represents the `[workspace]` section of a manifest.
-#[repr(transparent)]
-pub(crate) struct WorkspaceTable {
-    doc: Table,
+#[derive(Clone, Copy)]
+pub(crate) struct WorkspaceTable<'a> {
+    doc: Table<'a>,
 }
 
-impl WorkspaceTable {
-    pub(super) fn new(doc: &Table) -> &Self {
-        // SAFETY: type is repr transparent.
-        unsafe { &*(doc as *const Table as *const Self) }
+impl<'a> WorkspaceTable<'a> {
+    pub(super) fn new(doc: Table<'a>) -> Self {
+        Self { doc }
     }
 
     /// Get list of members.
-    pub(crate) fn members(&self) -> impl Iterator<Item = &RelativePath> {
+    pub(crate) fn members(&self) -> impl Iterator<Item = &'a RelativePath> + use<'a> {
         let members = self.doc.get("members").and_then(|v| v.as_array());
 
         members
@@ -25,19 +24,24 @@ impl WorkspaceTable {
             .flat_map(|v| Some(RelativePath::new(v.as_str()?)))
     }
 
+    /// A key of the `[workspace.package]` table.
+    fn package(&self, key: &str) -> Option<&'a str> {
+        self.doc.get("package")?.as_table()?.get(key)?.as_str()
+    }
+
     /// The `[workspace.package] version` field.
-    pub(crate) fn package_version(&self) -> Option<&str> {
-        self.doc.get("package")?.get("version")?.as_str()
+    pub(crate) fn package_version(&self) -> Option<&'a str> {
+        self.package("version")
     }
 
     /// The `[workspace.package] edition` field.
-    pub(crate) fn package_edition(&self) -> Option<&str> {
-        self.doc.get("package")?.get("edition")?.as_str()
+    pub(crate) fn package_edition(&self) -> Option<&'a str> {
+        self.package("edition")
     }
 
     /// Workspace dependencies.
-    pub(super) fn dependencies(&self) -> Option<&DependenciesTable> {
-        let doc = self.doc.get(DEPENDENCIES).and_then(Item::as_table)?;
+    pub(super) fn dependencies(&self) -> Option<DependenciesTable<'a>> {
+        let doc = self.doc.get(DEPENDENCIES)?.as_table()?;
         Some(DependenciesTable::new(doc))
     }
 }

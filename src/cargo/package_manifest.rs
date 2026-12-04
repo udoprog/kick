@@ -1,5 +1,5 @@
-use anyhow::{Result, anyhow};
-use toml_edit::{Array, Formatted, Item, Key, Table, Value};
+use anyhow::{Context, Result, anyhow};
+use nondestructive::toml::{Array, Table, TableMut};
 
 use crate::cargo::RustVersion;
 use crate::model::{PackageParams, RepoRef};
@@ -10,10 +10,7 @@ macro_rules! insert_field {
         where
             S: AsRef<str>,
         {
-            self.doc.insert(
-                $field,
-                Item::Value(Value::String(Formatted::new(value.as_ref().to_owned()))),
-            );
+            self.doc.insert_string($field, value.as_ref());
             Ok(())
         }
     };
@@ -26,134 +23,157 @@ macro_rules! insert_list {
             I: IntoIterator,
             I::Item: AsRef<str>,
         {
-            let mut array = Array::new();
-
-            for keyword in iter {
-                array.push(keyword.as_ref().to_owned());
-            }
-
-            self.doc.insert($name, Item::Value(Value::Array(array)));
+            self.insert_strings($name, iter);
             Ok(())
         }
     };
 }
 
-macro_rules! bool_field {
-    ($(
-        $(#[doc = $doc:literal])*
-        fn $get:ident($field:literal, $default:expr);
-    )*) => {
-        $(
-            $(#[doc = $doc])*
-            #[inline]
-            pub(crate) fn $get(&self) -> bool {
-                self.doc.get($field).and_then(Item::as_bool).unwrap_or($default)
-            }
-        )*
-    };
-}
-
-macro_rules! string_field {
-    ($(
-        $(#[doc = $doc:literal])*
-        fn $get:ident($field:literal);
-    )*) => {
-        $(
-            $(#[doc = $doc])*
-            #[inline]
-            pub(crate) fn $get(&self) -> Option<&str> {
-                self.doc.get($field).and_then(Item::as_str)
-            }
-        )*
-    };
-}
-
 /// Represents the `[package]` section of a manifest.
-#[repr(transparent)]
-pub(crate) struct Package {
-    doc: Table,
+#[derive(Clone, Copy)]
+pub(crate) struct Package<'a> {
+    doc: Table<'a>,
 }
 
-impl Package {
+impl<'a> Package<'a> {
     #[inline]
-    pub(crate) fn new(doc: &Table) -> &Self {
-        // SAFETY: Package is repr(transparent) over Table,
-        unsafe { &*(doc as *const _ as *const Self) }
+    pub(crate) fn new(doc: Table<'a>) -> Self {
+        Self { doc }
     }
 
+    /// The `[package]` table.
     #[inline]
-    pub(crate) fn new_mut(doc: &mut Table) -> &mut Self {
-        // SAFETY: Package is repr(transparent) over Table,
-        unsafe { &mut *(doc as *mut _ as *mut Self) }
+    pub(crate) fn table(&self) -> Table<'a> {
+        self.doc
     }
 
+    /// Get a string field.
     #[inline]
-    pub(crate) fn as_table(&self) -> &Table {
-        &self.doc
+    fn string(&self, field: &str) -> Option<&'a str> {
+        self.table().get(field)?.as_str()
     }
 
-    /// Get the name of the package.
+    /// Get an array field.
     #[inline]
-    pub(crate) fn name(&self) -> Result<&str> {
-        let name = self
-            .doc
-            .get("name")
-            .and_then(|item| item.as_str())
-            .ok_or_else(|| anyhow!("missing `[package] name`"))?;
-
-        Ok(name)
+    fn array(&self, field: &str) -> Option<Array<'a>> {
+        self.table().get(field)?.as_array()
     }
 
     /// Get authors.
     #[inline]
-    pub(crate) fn authors(&self) -> Option<&Array> {
-        self.doc.get("authors").and_then(Item::as_array)
+    pub(crate) fn authors(&self) -> Option<Array<'a>> {
+        self.array("authors")
     }
 
     /// Get categories.
     #[inline]
-    pub(crate) fn categories(&self) -> Option<&Array> {
-        self.doc.get("categories").and_then(Item::as_array)
+    pub(crate) fn categories(&self) -> Option<Array<'a>> {
+        self.array("categories")
     }
 
     /// Get keywords.
     #[inline]
-    pub(crate) fn keywords(&self) -> Option<&Array> {
-        self.doc.get("keywords").and_then(Item::as_array)
+    pub(crate) fn keywords(&self) -> Option<Array<'a>> {
+        self.array("keywords")
     }
 
     /// Get description.
     #[inline]
-    pub(crate) fn description(&self) -> Option<&str> {
-        self.doc.get("description").and_then(Item::as_str)
+    pub(crate) fn description(&self) -> Option<&'a str> {
+        self.string("description")
+    }
+
+    /// Test if package should or should not be published.
+    #[inline]
+    pub(crate) fn is_publish(&self) -> bool {
+        self.bool("publish").unwrap_or(true)
+    }
+
+    /// Get a boolean field.
+    #[inline]
+    fn bool(&self, field: &str) -> Option<bool> {
+        self.table().get(field)?.as_bool()
+    }
+
+    /// Get the version field.
+    #[inline]
+    pub(crate) fn version(&self) -> Option<&'a str> {
+        self.string("version")
+    }
+
+    /// Get the license field.
+    #[inline]
+    pub(crate) fn license(&self) -> Option<&'a str> {
+        self.string("license")
+    }
+
+    /// Get the readme field.
+    #[inline]
+    pub(crate) fn readme(&self) -> Option<&'a str> {
+        self.string("readme")
+    }
+
+    /// Get the repository field.
+    #[inline]
+    pub(crate) fn repository(&self) -> Option<&'a str> {
+        self.string("repository")
+    }
+
+    /// Get the homepage field.
+    #[inline]
+    pub(crate) fn homepage(&self) -> Option<&'a str> {
+        self.string("homepage")
+    }
+
+    /// Get the documentation field.
+    #[inline]
+    pub(crate) fn documentation(&self) -> Option<&'a str> {
+        self.string("documentation")
+    }
+
+    /// Get the name of the package.
+    #[inline]
+    pub(crate) fn name(&self) -> Result<&'a str> {
+        self.string("name")
+            .ok_or_else(|| anyhow!("missing `[package] name`"))
     }
 
     /// The `edition` field, unless it is inherited from the workspace.
     #[inline]
-    pub(crate) fn edition(&self) -> Option<&str> {
-        self.doc.get("edition").and_then(Item::as_str)
+    pub(crate) fn edition(&self) -> Option<&'a str> {
+        self.string("edition")
     }
 
     /// Whether the `edition` is inherited from the workspace, as with
     /// `edition.workspace = true`.
     #[inline]
     pub(crate) fn inherits_edition(&self) -> bool {
-        self.doc
+        self.table()
             .get("edition")
-            .and_then(|item| item.get("workspace"))
-            .and_then(Item::as_bool)
+            .and_then(|value| value.as_table())
+            .and_then(|table| table.get("workspace"))
+            .and_then(|value| value.as_bool())
             .unwrap_or(false)
     }
 
     /// Rust version.
     #[inline]
     pub(crate) fn rust_version(&self) -> Option<RustVersion> {
-        RustVersion::parse(self.doc.get("rust-version").and_then(Item::as_str)?)
+        RustVersion::parse(self.string("rust-version")?)
+    }
+
+    /// Test if package is an autobin enabled.
+    #[inline]
+    pub(crate) fn is_autobin(&self) -> bool {
+        self.bool("autobin").unwrap_or(true)
     }
 
     /// Construct crate parameters.
     #[inline]
-    pub(crate) fn package_params<'p>(&'p self, repo: &'p RepoRef) -> Result<PackageParams<'p>> {
+    pub(crate) fn package_params<'p>(&self, repo: &'p RepoRef) -> Result<PackageParams<'p>>
+    where
+        'a: 'p,
+    {
         Ok(PackageParams {
             name: self.name()?,
             repo: repo.repo(),
@@ -161,27 +181,23 @@ impl Package {
             rust_version: self.rust_version(),
         })
     }
+}
 
-    bool_field! {
-        /// Test if package is an autobin enabled.
-        fn is_autobin("autobin", true);
-        /// Test if package should or should not be published.
-        fn is_publish("publish", true);
+/// Represents the `[package]` section of a manifest, mutably.
+pub(crate) struct PackageMut<'a> {
+    doc: TableMut<'a>,
+}
+
+impl<'a> PackageMut<'a> {
+    #[inline]
+    pub(crate) fn new(doc: TableMut<'a>) -> Self {
+        Self { doc }
     }
 
-    string_field! {
-        /// Get the version field.
-        fn version("version");
-        /// Get the license field.
-        fn license("license");
-        /// Get the readme field.
-        fn readme("readme");
-        /// Get the repository field.
-        fn repository("repository");
-        /// Get the homepage field.
-        fn homepage("homepage");
-        /// Get the documentation field.
-        fn documentation("documentation");
+    /// Borrow as a read-only [`Package`].
+    #[inline]
+    pub(crate) fn as_ref(&self) -> Package<'_> {
+        Package::new(self.doc.as_ref())
     }
 
     insert_field!(insert_version, "version");
@@ -192,32 +208,51 @@ impl Package {
 
     insert_list!(insert_keywords, "keywords");
     insert_list!(insert_categories, "categories");
+    insert_list!(insert_authors, "authors");
+
+    /// Set `key` to an array of strings, replacing the contents of an
+    /// existing array in place.
+    fn insert_strings<I>(&mut self, key: &str, iter: I)
+    where
+        I: IntoIterator,
+        I::Item: AsRef<str>,
+    {
+        let is_array = self
+            .doc
+            .as_ref()
+            .get(key)
+            .is_some_and(|value| value.as_array().is_some());
+
+        let mut array = if is_array {
+            match self
+                .doc
+                .get_mut(key)
+                .and_then(|value| value.into_array_mut())
+            {
+                Some(array) => array,
+                None => return,
+            }
+        } else {
+            self.doc.insert_array(key)
+        };
+
+        array.clear();
+
+        for value in iter {
+            array.push_string(value.as_ref());
+        }
+    }
 
     /// Set version of the manifest.
     ///
     /// Returns `true` if the version string was modified.
     pub(crate) fn set_version(&mut self, version: &str) -> bool {
-        if self.doc.get("version").and_then(|item| item.as_str()) == Some(version) {
+        if self.as_ref().version() == Some(version) {
             return false;
         }
 
-        self.doc.insert(
-            "version",
-            Item::Value(Value::String(Formatted::new(version.to_owned()))),
-        );
+        self.doc.insert_string("version", version);
         true
-    }
-
-    /// Insert authors.
-    pub(crate) fn insert_authors(&mut self, authors: Vec<String>) -> Result<()> {
-        let mut array = Array::new();
-
-        for author in authors {
-            array.push(author);
-        }
-
-        self.doc.insert("authors", Item::Value(Value::Array(array)));
-        Ok(())
     }
 
     /// Sort package keys.
@@ -227,50 +262,73 @@ impl Package {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
         enum SortKey<'a> {
             CargoKey(CargoKey),
-            Other(&'a Key),
+            Other(&'a str),
         }
 
-        self.doc.sort_values_by(|a, _, b, _| {
-            let a = crate::cli::check::cargo::cargo_key(a.to_string().trim())
+        fn sort_key(key: &str) -> SortKey<'_> {
+            crate::cli::check::cargo::cargo_key(key)
                 .map(SortKey::CargoKey)
-                .unwrap_or(SortKey::Other(a));
-            let b = crate::cli::check::cargo::cargo_key(b.to_string().trim())
-                .map(SortKey::CargoKey)
-                .unwrap_or(SortKey::Other(b));
-            a.cmp(&b)
-        });
+                .unwrap_or(SortKey::Other(key))
+        }
+
+        let keys = self
+            .doc
+            .as_ref()
+            .iter()
+            .map(|(key, _)| key.to_owned())
+            .collect::<Vec<_>>();
+
+        let mut sorted = keys.clone();
+        sorted.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
+
+        if keys == sorted {
+            return Ok(());
+        }
+
+        // Take every entry out with its text, then put them back in order.
+        let mut entries = Vec::with_capacity(sorted.len());
+
+        for key in &sorted {
+            let entry = self
+                .doc
+                .take_entry(key)
+                .with_context(|| anyhow!("missing `[package] {key}`"))?;
+            entries.push((key, entry));
+        }
+
+        for (key, entry) in &entries {
+            self.doc
+                .insert_entry(key, entry)
+                .with_context(|| anyhow!("inserting `[package] {key}`"))?;
+        }
 
         Ok(())
     }
 
     /// Remove version.
     pub(crate) fn remove_version(&mut self) -> bool {
-        self.doc.remove("version").is_some()
+        self.doc.remove("version")
     }
 
     /// Remove homepage.
     pub(crate) fn remove_homepage(&mut self) -> bool {
-        self.doc.remove("homepage").is_some()
+        self.doc.remove("homepage")
     }
 
     /// Remove rust-version.
     pub(crate) fn remove_rust_version(&mut self) -> bool {
-        self.doc.remove("rust-version").is_some()
+        self.doc.remove("rust-version")
     }
 
     /// Set rust-version of the manifest.
     pub(crate) fn set_rust_version(&mut self, version: &RustVersion) -> bool {
         let version = version.to_string();
 
-        if self.doc.get("rust-version").and_then(Item::as_str) == Some(&version) {
+        if self.as_ref().string("rust-version") == Some(version.as_str()) {
             return false;
         }
 
-        self.doc.insert(
-            "rust-version",
-            Item::Value(Value::String(Formatted::new(version))),
-        );
-
+        self.doc.insert_string("rust-version", &version);
         true
     }
 }
