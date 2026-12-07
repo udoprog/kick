@@ -107,6 +107,39 @@ pub(crate) fn detect_root(root: &Path, current: &RelativePath) -> Option<Relativ
     (common == root_git).then(|| checkout.to_owned())
 }
 
+/// The main checkout of the linked git worktree at `dir`.
+///
+/// Returns `None` if `dir` is not the root of a linked worktree, or if it has
+/// no main checkout, such as a worktree of a bare repository.
+pub(crate) fn main_checkout(dir: &Path) -> Option<PathBuf> {
+    let content = fs::read_to_string(dir.join(".git")).ok()?;
+    let git_dir = linked_git_dir(dir, &content)?;
+
+    // NB: Only the git directory of a linked worktree has a `commondir`, that
+    // of a submodule does not.
+    let common = fs::read_to_string(git_dir.join("commondir")).ok()?;
+
+    // NB: Not canonicalized, since the result is compared to configured paths.
+    let common = std::path::absolute(git_dir.join(common.trim())).ok()?;
+    let common = crate::global::normalize(&common);
+
+    if common.file_name()? != ".git" || !common.is_dir() {
+        return None;
+    }
+
+    Some(common.parent()?.to_owned())
+}
+
+/// The git directory which the `content` of the `.git` file in `dir` links to.
+fn linked_git_dir(dir: &Path, content: &str) -> Option<PathBuf> {
+    let git_dir = content
+        .lines()
+        .find_map(|line| line.strip_prefix("gitdir:"))?;
+
+    // Relative gitdir paths are relative to the checkout.
+    Some(dir.join(git_dir.trim()))
+}
+
 /// Resolve the canonical git common directory of the checkout at `dir`, which
 /// for a worktree is the `.git` directory of its main checkout.
 fn common_dir(dir: &Path) -> CommonDir {
@@ -124,15 +157,9 @@ fn common_dir(dir: &Path) -> CommonDir {
         return CommonDir::Unknown;
     };
 
-    let Some(git_dir) = content
-        .lines()
-        .find_map(|line| line.strip_prefix("gitdir:"))
-    else {
+    let Some(git_dir) = linked_git_dir(dir, &content) else {
         return CommonDir::Unknown;
     };
-
-    // Relative gitdir paths are relative to the checkout.
-    let git_dir = dir.join(git_dir.trim());
 
     if !git_dir.try_exists().unwrap_or(true) {
         return CommonDir::Missing(git_dir);
@@ -201,7 +228,7 @@ pub(crate) mod tests {
 
     use relative_path::RelativePath;
 
-    use super::{Nested, broken_worktree_message, detect, detect_root};
+    use super::{Nested, broken_worktree_message, detect, detect_root, main_checkout};
 
     pub(crate) fn git(dir: &Path, args: &[&str]) {
         let status = Command::new("git")
@@ -348,6 +375,41 @@ pub(crate) mod tests {
         assert_eq!(check("vendor/clone"), None);
         assert_eq!(check("src"), None);
         assert_eq!(check(""), None);
+    }
+
+    #[test]
+    fn finds_main_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let main = root.join("main");
+
+        init(&main);
+        git(&main, &["worktree", "add", "-q", ".claude/worktrees/wt"]);
+        git(&main, &["worktree", "add", "-q", "../sibling"]);
+        git(&root, &["clone", "-q", "--bare", "main", "bare.git"]);
+        git(
+            &root.join("bare.git"),
+            &["worktree", "add", "-q", "../of-bare"],
+        );
+
+        let wt = main.join(".claude/worktrees/wt");
+        assert_eq!(main_checkout(&wt), Some(main.clone()));
+        assert_eq!(main_checkout(&root.join("sibling")), Some(main.clone()));
+
+        // A relative link, as with `worktree.useRelativePaths`.
+        fs::write(wt.join(".git"), "gitdir: ../../../.git/worktrees/wt\n").unwrap();
+        assert_eq!(main_checkout(&wt), Some(main.clone()));
+
+        // A submodule links to a git directory without a `commondir`.
+        let module = main.join("module");
+        fs::create_dir_all(&module).unwrap();
+        fs::create_dir_all(main.join(".git/modules/module")).unwrap();
+        fs::write(module.join(".git"), "gitdir: ../.git/modules/module\n").unwrap();
+        assert_eq!(main_checkout(&module), None);
+
+        assert_eq!(main_checkout(&main), None);
+        assert_eq!(main_checkout(&root.join("of-bare")), None);
+        assert_eq!(main_checkout(&root), None);
     }
 
     #[test]

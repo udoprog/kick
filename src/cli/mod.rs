@@ -3614,6 +3614,61 @@ license = \"private\"\n",
     }
 
     #[test]
+    fn global_repo_section_applies_to_worktrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let repo = base.join("home/repo");
+        let rune = repo.join("rune");
+
+        init(&rune);
+        git(&rune, &["worktree", "add", "-q", ".kanban/slots/slot-1"]);
+        git(&rune, &["worktree", "add", "-q", "../sibling"]);
+        git(&rune, &["worktree", "add", "-q", "../named"]);
+        git(&repo, &["clone", "-q", "rune", "clone"]);
+
+        let global = global_config(
+            &base,
+            "branch = \"trunk\"\nlicense = \"global\"\n\n\
+             [repo.\"~/repo/rune\"]\nbranch = \"rune\"\nlicense = \"rune\"\n\n\
+             [repo.\"~/repo/named\"]\nbranch = \"named\"\n",
+            false,
+        );
+
+        let templating = Templating::new().unwrap();
+        let defaults = crate::config::defaults();
+
+        let load = |root: &Path| {
+            let paths = Paths {
+                root,
+                current: None,
+                config: None,
+                cache: None,
+                redirect: None,
+                home: None,
+            };
+
+            let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+            assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+
+            let repo = &Repo::new([RepoSource::Git], Default::default(), None);
+            let branch = loaded.config.branch(repo).map(str::to_owned);
+            (branch, loaded.config.license(repo).to_owned())
+        };
+
+        let expected = |branch: &str, license: &str| (Some(branch.to_owned()), license.to_owned());
+
+        assert_eq!(load(&rune), expected("rune", "rune"));
+        assert_eq!(
+            load(&rune.join(".kanban/slots/slot-1")),
+            expected("rune", "rune")
+        );
+        assert_eq!(load(&repo.join("sibling")), expected("rune", "rune"));
+        // A section naming the worktree replaces those of its main checkout.
+        assert_eq!(load(&repo.join("named")), expected("named", "global"));
+        assert_eq!(load(&repo.join("clone")), expected("trunk", "global"));
+    }
+
+    #[test]
     fn global_repo_section_applies_under_project_config() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("project");
@@ -3630,7 +3685,7 @@ license = \"private\"\n",
         let global = global_config(
             dir.path(),
             &format!(
-                "branch = \"trunk\"\n\n\
+                "branch = \"trunk\"\nlicense = \"global\"\n\n\
                  [repo.\"{root}\"]\nbranch = \"root\"\nlicense = \"root\"\n\n\
                  [repo.\"{root}/x\"]\nurl = \"https://example.com/global\"\nbranch = \"x\"\nlicense = \"x\"\n",
                 root = root.display()

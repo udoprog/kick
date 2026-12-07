@@ -225,6 +225,18 @@ impl Global {
             .collect()
     }
 
+    /// Test if any `[repo."<key>"]` section resolves to `dir`, with or without
+    /// a url.
+    pub(crate) fn has_section_for(&self, dir: &Path) -> bool {
+        self.layers().any(|layer| {
+            repo_sections(&layer.path).keys().any(|key| {
+                layer
+                    .repo_path(dir, key)
+                    .is_ok_and(|path| path.normalize().as_str().is_empty())
+            })
+        })
+    }
+
     /// The path of the global configuration as it is shown to the user, with
     /// the home directory abbreviated to `~`.
     pub(crate) fn display_path(&self) -> String {
@@ -1048,23 +1060,28 @@ pub(crate) fn user_d_files(dir: &Path) -> Vec<PathBuf> {
 /// Errors reading or parsing the file are ignored here, they are reported when
 /// the configuration is loaded.
 pub(crate) fn declared_repos(path: &Path) -> Vec<String> {
-    let Ok(string) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-
-    let Ok(table) = toml::from_str::<toml::Table>(&string) else {
-        return Vec::new();
-    };
-
-    let Some(repos) = table.get("repo").and_then(|r| r.as_table()) else {
-        return Vec::new();
-    };
-
-    repos
-        .iter()
+    repo_sections(path)
+        .into_iter()
         .filter(|(_, v)| v.get("url").is_some_and(|u| u.is_str()))
-        .map(|(k, _)| k.clone())
+        .map(|(k, _)| k)
         .collect()
+}
+
+/// The `[repo."<key>"]` sections in the configuration file at `path`, empty if
+/// it can't be read.
+fn repo_sections(path: &Path) -> toml::Table {
+    let Ok(string) = fs::read_to_string(path) else {
+        return toml::Table::new();
+    };
+
+    let Ok(mut table) = toml::from_str::<toml::Table>(&string) else {
+        return toml::Table::new();
+    };
+
+    match table.remove("repo") {
+        Some(toml::Value::Table(repos)) => repos,
+        _ => toml::Table::new(),
+    }
 }
 
 /// A project registered in the global configuration.

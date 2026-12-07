@@ -110,6 +110,10 @@ the global configuration and below the project's own configuration. Its `url`
 is ignored, since the project decides where its repos live. Other global
 `[repo]` sections are ignored inside a project, which `kick inspect` reports.
 
+A linked git worktree uses the `[repo]` sections that match its main checkout,
+wherever the worktree is, unless a section names the worktree itself. A separate
+clone doesn't: add a section for it.
+
 Manage global repos with `kick config add`, `kick config ls`, `kick config rm`,
 and `kick config mv` (which updates a moved checkout's path). Pass
 `--config <path>` to `add` to write into a file under `user.d/`, or

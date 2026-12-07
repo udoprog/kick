@@ -32,6 +32,7 @@ use crate::systemd;
 use crate::templates::{Template, Templating};
 use crate::tilde::Tilde;
 use crate::version_groups::VersionGroup;
+use crate::worktree;
 
 /// Default job name.
 const DEFAULT_CI_NAME: &str = "CI";
@@ -3563,7 +3564,8 @@ fn load_base(
 ///
 /// Inside of a project, `loaded` maps the normalized paths of its repos to
 /// their keys, and only the sections which resolve to one of them are
-/// returned, keyed by it.
+/// returned, keyed by it. If the project is a linked git worktree which no
+/// section names, the sections of its main checkout are used for it.
 ///
 /// Later files are merged over earlier ones, also for a repo declared in more
 /// than one of them.
@@ -3608,6 +3610,10 @@ fn load_global(
         }
     };
 
+    let main_checkout = loaded
+        .and_then(|_| worktree::main_checkout(cx.paths.root))
+        .filter(|_| !global.has_section_for(cx.paths.root));
+
     for layer in global.layers() {
         let layer_repo_name = layer.repo.as_ref().map(|r| r.name.as_str());
 
@@ -3636,8 +3642,15 @@ fn load_global(
 
         // The key of the project repo a section resolves to, if any.
         let matches = |key: &str| {
-            let path = layer.repo_path(cx.paths.root, key).ok()?;
-            loaded?.get(&path.normalize()).cloned()
+            let loaded = loaded?;
+
+            [Some(cx.paths.root), main_checkout.as_deref()]
+                .into_iter()
+                .flatten()
+                .find_map(|root| {
+                    let path = layer.repo_path(root, key).ok()?;
+                    loaded.get(&path.normalize()).cloned()
+                })
         };
 
         if let Some(source) = cx.sources.borrow_mut().get_mut(index)
