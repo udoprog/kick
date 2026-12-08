@@ -96,6 +96,26 @@ kick run --set @dirty git status --short
 kick run --set @unreleased git log --oneline -3
 ```
 
+### Groups
+
+Any other `@<group>` selects the repos in that group. Put repos in groups with
+[`groups`](reference/config/toplevel.md#groups) in your `Kick.toml`:
+
+```toml
+[repo."repos/alpha"]
+groups = ["web"]
+```
+
+```sh
+kick check --set @web
+kick run --set '@rust - @web' cargo test
+```
+
+Repos with a `Cargo.toml` are in `@rust` automatically, unless you turn it off
+with [`auto_groups = false`](reference/config/toplevel.md#auto_groups).
+
+A name which is neither a built-in set nor a configured group is an error.
+
 ## Set expressions
 
 `--set` takes an expression, evaluated left to right:

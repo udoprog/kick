@@ -53,7 +53,7 @@ use crate::env::{Env, SecretString};
 use crate::git_cache::GitCache;
 use crate::glob::Fragment;
 use crate::model::{Repo, RepoSource, State, load_from_git};
-use crate::repo_sets::RepoSet;
+use crate::repo_sets::{RepoSet, SpecialSet, is_expression_char};
 use crate::tilde::Tilde;
 use crate::{GITHUB_TOKEN, KICK_TOML, PARALLELISM, VERSION};
 use crate::{
@@ -416,6 +416,10 @@ struct RepoOptions {
     /// @unreleased refers to repos that point to a revision which does not have
     /// a remote tag.
     ///
+    /// Any other @<group> refers to the repos in that group, as configured with
+    /// `groups`. Repos with a Cargo.toml are in @rust unless `auto_groups` is
+    /// disabled.
+    ///
     /// Specifying `--set` implies `--all`.
     #[arg(long)]
     set: Vec<SetOperations>,
@@ -440,11 +444,8 @@ impl RepoOptions {
 
 #[derive(Debug, Clone)]
 enum Set {
-    All,
-    Dirty,
-    Outdated,
-    Cached,
-    Unreleased,
+    Special(SpecialSet),
+    Group(String),
     Named(String),
 }
 
@@ -516,7 +517,7 @@ impl FromStr for SetOperations {
             p.skip(n);
             p.skip_whitespace();
 
-            while matches!(p.peek(), '@' | 'a'..='z' | 'A'..='Z' | '0'..='9' | '_') {
+            while p.peek() == '@' || is_expression_char(p.peek()) {
                 id.push(p.next());
             }
 
@@ -528,18 +529,9 @@ impl FromStr for SetOperations {
             }
 
             let set = if let Some(special) = id.strip_prefix('@') {
-                match special {
-                    "all" => Set::All,
-                    "dirty" => Set::Dirty,
-                    "outdated" => Set::Outdated,
-                    "cached" => Set::Cached,
-                    "unreleased" => Set::Unreleased,
-                    other => {
-                        return Err(anyhow!(
-                            "unknown special set name '@{}', expected '@all' or '@dirty'",
-                            other
-                        ));
-                    }
+                match SpecialSet::from_name(special) {
+                    Some(special) => Set::Special(special),
+                    None => Set::Group(special.to_owned()),
                 }
             } else {
                 Set::Named(id.to_string())
@@ -571,11 +563,8 @@ impl fmt::Display for SetOperations {
             }
 
             match set {
-                Set::All => f.write_str("@all")?,
-                Set::Dirty => f.write_str("@dirty")?,
-                Set::Outdated => f.write_str("@outdated")?,
-                Set::Cached => f.write_str("@cached")?,
-                Set::Unreleased => f.write_str("@unreleased")?,
+                Set::Special(special) => write!(f, "@{}", special.name())?,
+                Set::Group(group) => write!(f, "@{group}")?,
                 Set::Named(name) => f.write_str(name)?,
             }
         }
@@ -1549,33 +1538,66 @@ impl LoadedPaths<'_, '_> {
 /// Evaluate set expressions into the set of repo paths they select.
 ///
 /// If `strict` is set, referring to a named set which does not exist is an
-/// error instead of being treated as empty.
+/// error instead of being treated as empty. An unknown `@<group>` is always an
+/// error.
 fn evaluate_sets(
     ops: &[SetOperations],
+    config: &Config<'_>,
+    paths: Paths<'_>,
     repos: &[Repo],
     sets: &repo_sets::RepoSets,
     git_cache: &mut GitCache<'_, '_>,
     strict: bool,
 ) -> Result<HashSet<RelativePathBuf>> {
+    let groups = config.groups();
+
+    // NB: Checked up front since evaluating other sets might be slow.
+    for (_, s) in ops.iter().flat_map(|s| s.sets.iter()) {
+        if let Set::Group(group) = s
+            && !groups.contains(group.as_str())
+        {
+            let list = |names: &mut dyn Iterator<Item = &str>| {
+                names
+                    .map(|name| format!("`@{name}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+
+            bail!(
+                "Unknown set `@{group}`, expected a built-in set ({}) or a group ({})",
+                list(&mut SpecialSet::ALL.into_iter().map(SpecialSet::name)),
+                list(&mut groups.iter().copied()),
+            );
+        }
+    }
+
     let mut owned_work = Vec::new();
     let mut work = Vec::new();
     let mut set = HashSet::<RelativePathBuf>::new();
 
     for (op, s) in ops.iter().flat_map(|s| s.sets.iter()) {
         let work = match s {
-            Set::All => {
-                work.clear();
-
-                for repo in repos {
-                    work.push(repo.path());
+            Set::Special(special) => LoadedPaths::Borrowed(match special {
+                SpecialSet::All => {
+                    work.clear();
+                    work.extend(repos.iter().map(|repo| repo.path()));
+                    &work
                 }
-
+                SpecialSet::Dirty => git_cache.dirty_set()?,
+                SpecialSet::Cached => git_cache.cached_set()?,
+                SpecialSet::Outdated => git_cache.outdated_set()?,
+                SpecialSet::Unreleased => git_cache.unreleased_set()?,
+            }),
+            Set::Group(group) => {
+                work.clear();
+                work.extend(
+                    repos
+                        .iter()
+                        .filter(|repo| config.in_group(paths, repo, group))
+                        .map(|repo| repo.path()),
+                );
                 LoadedPaths::Borrowed(&work)
             }
-            Set::Dirty => LoadedPaths::Borrowed(git_cache.dirty_set()?),
-            Set::Cached => LoadedPaths::Borrowed(git_cache.cached_set()?),
-            Set::Outdated => LoadedPaths::Borrowed(git_cache.outdated_set()?),
-            Set::Unreleased => LoadedPaths::Borrowed(git_cache.unreleased_set()?),
             Set::Named(id) => {
                 owned_work.clear();
 
@@ -1709,6 +1731,8 @@ fn apply_repo_options(
     let set = if has_set {
         Some(evaluate_sets(
             &repo_opts.set,
+            config,
+            paths,
             repos,
             sets,
             &mut git_cache,
@@ -2470,9 +2494,30 @@ mod tests {
         )
         .unwrap();
 
+        std::fs::write(
+            dir.path().join("Kick.toml"),
+            r#"
+[repo."repos/a"]
+groups = ["web"]
+
+[repo."repos/b"]
+groups = ["web", "tools"]
+
+[repo."repos/c"]
+groups = ["tools"]
+"#,
+        )
+        .unwrap();
+
+        let templating = Templating::new().unwrap();
+        let defaults = config::defaults();
+        let config = config::load(paths, &templating, &defaults).unwrap();
+
         let mut eval = |expr: &str, strict: bool| {
             let ops = [expr.parse::<SetOperations>().unwrap()];
-            evaluate_sets(&ops, &repos, &sets, &mut cache, strict).map(|set| {
+            assert_eq!(ops[0].to_string(), expr);
+
+            evaluate_sets(&ops, &config, paths, &repos, &sets, &mut cache, strict).map(|set| {
                 let mut v = set.into_iter().map(|p| p.to_string()).collect::<Vec<_>>();
                 v.sort();
                 v
@@ -2486,6 +2531,107 @@ mod tests {
         assert!(eval("missing", true).is_err());
         assert!(eval("@all - missing", true).is_err());
         assert!(eval("missing", false).unwrap().is_empty());
+
+        assert_eq!(eval("@web", true).unwrap(), ["repos/a", "repos/b"]);
+        assert_eq!(eval("@all - @web", true).unwrap(), ["repos/c"]);
+        assert_eq!(eval("@web & @tools", true).unwrap(), ["repos/b"]);
+        assert_eq!(eval("@web ^ @tools", true).unwrap(), ["repos/a", "repos/c"]);
+        assert_eq!(
+            eval("core + @tools", true).unwrap(),
+            ["repos/a", "repos/b", "repos/c"]
+        );
+        assert!(eval("@rust", true).unwrap().is_empty());
+
+        for strict in [true, false] {
+            // NB: Evaluating `@dirty` would fail since there is no git command.
+            let error = eval("@dirty + @missing", strict).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Unknown set `@missing`, expected a built-in set (`@all`, `@dirty`, \
+                 `@outdated`, `@cached`, `@unreleased`) or a group (`@rust`, `@tools`, `@web`)"
+            );
+        }
+    }
+
+    #[test]
+    fn rust_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        let write = |path: &str, contents: &str| {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        };
+
+        write(
+            "Kick.toml",
+            r#"
+[repo."nested"]
+cargo_toml = "crates/nested/Cargo.toml"
+
+[repo."moved"]
+cargo_toml = "missing/Cargo.toml"
+
+[repo."off"]
+auto_groups = false
+
+[repo."explicit"]
+auto_groups = false
+groups = ["rust"]
+"#,
+        );
+
+        for path in ["plain", "nested/crates/nested", "moved", "off", "worktree"] {
+            write(&format!("{path}/Cargo.toml"), "");
+        }
+
+        let paths = Paths {
+            root,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+
+        let templating = Templating::new().unwrap();
+        let defaults = config::defaults();
+
+        let repos = test_repos(&["plain", "nested", "moved", "none", "off", "explicit"]);
+
+        let select = |paths: Paths<'_>| {
+            let config = config::load(paths, &templating, &defaults).unwrap();
+
+            repos
+                .iter()
+                .filter(|repo| config.in_group(paths, repo, "rust"))
+                .map(|repo| repo.path().to_string())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(select(paths), ["plain", "nested", "explicit"]);
+
+        let redirected = Paths {
+            redirect: Some(Redirect {
+                repo: RelativePath::new("none"),
+                worktree: RelativePath::new("worktree"),
+            }),
+            ..paths
+        };
+
+        assert_eq!(select(redirected), ["plain", "nested", "none", "explicit"]);
+
+        let config = fs::read_to_string(root.join("Kick.toml")).unwrap();
+        write("Kick.toml", &format!("auto_groups = false\n{config}"));
+        assert_eq!(select(paths), ["explicit"]);
+
+        // A repo can turn it back on.
+        write(
+            "Kick.toml",
+            &format!("auto_groups = false\n{config}\n[repo.\"plain\"]\nauto_groups = true\n"),
+        );
+        assert_eq!(select(paths), ["plain", "explicit"]);
     }
 
     /// Load the configuration the way `entry` does when running from

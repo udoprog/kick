@@ -17,10 +17,7 @@ pub(crate) const CARGO_TOML: &str = "Cargo.toml";
 pub(crate) fn open(cx: &Ctxt<'_>, repo: &RepoRef) -> Result<Option<Crates>> {
     tracing::trace!("Opening workspace");
 
-    let manifest_path = match cx.config.cargo_toml(repo) {
-        Some(cargo_toml) => repo.path().join(cargo_toml),
-        None => repo.path().join(CARGO_TOML),
-    };
+    let manifest_path = cx.config.manifest_path(repo);
 
     let primary_package = match cx.config.name(repo).or(repo.repo().map(|repo| repo.name)) {
         Some(name) => Some(Box::from(name)),

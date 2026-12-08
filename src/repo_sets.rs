@@ -16,6 +16,64 @@ const DATE_FORMAT: &str = "%y%m%d%H%M%S";
 /// Number of rolling timestamped snapshots retained per temporary set.
 const PRUNE: usize = 3;
 
+/// The group of repos which have a primary `Cargo.toml`.
+pub(crate) const RUST_GROUP: &str = "rust";
+
+/// A built-in set which is computed when it is used, like `@all`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpecialSet {
+    All,
+    Dirty,
+    Outdated,
+    Cached,
+    Unreleased,
+}
+
+impl SpecialSet {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::All,
+        Self::Dirty,
+        Self::Outdated,
+        Self::Cached,
+        Self::Unreleased,
+    ];
+
+    /// The name of the set, without its `@` prefix.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Dirty => "dirty",
+            Self::Outdated => "outdated",
+            Self::Cached => "cached",
+            Self::Unreleased => "unreleased",
+        }
+    }
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|set| set.name() == name)
+    }
+}
+
+/// Test if a character can be part of a name in a set expression.
+pub(crate) fn is_expression_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Validate the name of a group, which is used as `@<name>` in set expressions.
+pub(crate) fn validate_group_name(name: &str) -> Result<()> {
+    if name.is_empty() || !name.chars().all(is_expression_char) {
+        bail!(
+            "invalid group name `{name}`, expected a non-empty name containing a-z, A-Z, 0-9, or _"
+        );
+    }
+
+    if SpecialSet::from_name(name).is_some() {
+        bail!("group name `{name}` is reserved for the built-in set `@{name}`");
+    }
+
+    Ok(())
+}
+
 /// Distinguishes durable persistent sets from ephemeral temporary run sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum SetKind {

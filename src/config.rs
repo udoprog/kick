@@ -27,11 +27,13 @@ use crate::model::{Repo, RepoParams, RepoRef, RepoSource};
 use crate::overlay::Overlay;
 use crate::packaging::Mode;
 use crate::process;
+use crate::repo_sets::{self, RUST_GROUP};
 use crate::shell::Shell;
 use crate::systemd;
 use crate::templates::{Template, Templating};
 use crate::tilde::Tilde;
 use crate::version_groups::VersionGroup;
+use crate::workspace::CARGO_TOML;
 use crate::worktree;
 
 /// Default job name.
@@ -968,6 +970,10 @@ pub(crate) struct RepoConfig {
     pub(crate) urls: BTreeSet<Url>,
     /// Supported operating system.
     pub(crate) os: BTreeSet<Os>,
+    /// Groups the repo is part of, used as `@<group>` in set expressions.
+    pub(crate) groups: BTreeSet<String>,
+    /// Whether the repo is added to groups automatically.
+    pub(crate) auto_groups: Option<bool>,
     /// Name of the repo branch.
     pub(crate) branch: Option<String>,
     /// Filesystem workflows that have been found.
@@ -1031,6 +1037,8 @@ impl RepoConfig {
         self.name = other.name.or(self.name.take());
         self.alias = other.alias.or(self.alias.take());
         self.os.extend(other.os);
+        self.groups.extend(other.groups);
+        self.auto_groups = other.auto_groups.or(self.auto_groups);
         self.branch = other.branch.or(self.branch.take());
 
         for id in other.filesystem_workflows {
@@ -1548,6 +1556,38 @@ impl Config<'_> {
             .rev()
             .flat_map(|r| r.cargo_toml.as_deref())
             .next()
+    }
+
+    /// Get the path of the primary `Cargo.toml` of the given repo, relative to
+    /// the root.
+    pub(crate) fn manifest_path(&self, repo: &RepoRef) -> RelativePathBuf {
+        let cargo_toml = self.cargo_toml(repo);
+        repo.path()
+            .join(cargo_toml.unwrap_or(RelativePath::new(CARGO_TOML)))
+    }
+
+    /// Test if the given repo is in a group, either through `groups` or
+    /// automatically.
+    pub(crate) fn in_group(&self, paths: Paths<'_>, repo: &RepoRef, group: &str) -> bool {
+        if self.repos(repo).any(|r| r.groups.contains(group)) {
+            return true;
+        }
+
+        let auto_groups = self.repos(repo).rev().find_map(|r| r.auto_groups);
+
+        group == RUST_GROUP
+            && auto_groups.unwrap_or(true)
+            && paths.to_path(self.manifest_path(repo)).is_file()
+    }
+
+    /// Get the names of all groups, including automatic ones.
+    pub(crate) fn groups(&self) -> BTreeSet<&str> {
+        [&self.base]
+            .into_iter()
+            .chain(self.repos.values())
+            .flat_map(|r| r.groups.iter().map(String::as_str))
+            .chain([RUST_GROUP])
+            .collect()
     }
 
     /// Test if a named lint is enabled for the given repo.
@@ -2367,6 +2407,13 @@ impl<'a> Cx<'a> {
                 }
             });
 
+        let groups = self.in_array(table, "groups", None, |cx, item| {
+            let name = cx.string(item)?;
+            repo_sets::validate_group_name(&name).map_err(cx.map())?;
+            Ok(name)
+        });
+        let auto_groups = self.in_key(table, "auto_groups", Self::boolean);
+
         let branch = self.in_key(table, "branch", Self::string);
         let workflows = self.in_table(table, "workflows", |cx, id, value| {
             Ok((id, cx.workflow(value)?))
@@ -2482,6 +2529,8 @@ impl<'a> Cx<'a> {
             alias: alias?,
             urls: BTreeSet::from_iter(url?),
             os: os?,
+            groups: groups?,
+            auto_groups: auto_groups?,
             branch: branch?,
             filesystem_workflows: HashSet::new(),
             workflows: workflows?,
@@ -4939,6 +4988,74 @@ enabled = false
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(
             errors[0].contains("expected `+` and `-` in id"),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn groups_layer_with_repo() {
+        let defaults = toml::Table::new();
+
+        let errors = load_badges_config(
+            r#"
+groups = ["web"]
+auto_groups = false
+
+[repo."a"]
+groups = ["core", "web"]
+auto_groups = true
+
+[repo."b"]
+"#,
+            &defaults,
+            |config| {
+                let layers = |path: &str| {
+                    let layers = config.repos_at(RelativePath::new(path));
+                    let mut merged = super::RepoConfig::default();
+                    layers.cloned().for_each(|layer| merged.merge_with(layer));
+                    (Vec::from_iter(merged.groups), merged.auto_groups)
+                };
+
+                let names = |names: &[&str]| Vec::from_iter(names.iter().map(|n| n.to_string()));
+                assert_eq!(layers("a"), (names(&["core", "web"]), Some(true)));
+                assert_eq!(layers("b"), (names(&["web"]), Some(false)));
+                assert_eq!(Vec::from_iter(config.groups()), ["core", "rust", "web"]);
+            },
+        );
+
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn groups_validation() {
+        let defaults = toml::Table::new();
+        let load = |config: &str| load_badges_config(config, &defaults, |_| {});
+
+        assert!(load("groups = [\"rust\", \"A_1\"]").is_empty());
+
+        for (name, expected) in [
+            ("", "invalid group name ``"),
+            ("my-group", "invalid group name `my-group`"),
+            ("@web", "invalid group name `@web`"),
+            ("å", "invalid group name `å`"),
+            ("all", "reserved for the built-in set `@all`"),
+            ("dirty", "reserved for the built-in set `@dirty`"),
+            ("outdated", "reserved for the built-in set `@outdated`"),
+            ("cached", "reserved for the built-in set `@cached`"),
+            ("unreleased", "reserved for the built-in set `@unreleased`"),
+        ] {
+            for section in ["", "[repo.\"a\"]\n"] {
+                let errors = load(&format!("{section}groups = [\"ok\", \"{name}\"]"));
+                assert_eq!(errors.len(), 1, "{name}: {errors:?}");
+                assert!(errors[0].contains(expected), "{errors:?}");
+                assert!(errors[0].contains("groups[1]"), "{errors:?}");
+            }
+        }
+
+        let errors = load("auto_groups = \"no\"");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("auto_groups: expected boolean"),
             "{errors:?}"
         );
     }

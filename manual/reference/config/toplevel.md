@@ -357,6 +357,41 @@ os = ["linux", "windows"]
 
 <br>
 
+### `groups`
+
+The groups a repo is part of. A group is used as `@<group>` in [set
+expressions](../../sets.md#groups), such as `--set @web`.
+
+Groups add up: a repo is in those set at the top level and those in its own
+section. Names consist of the characters `a-z`, `A-Z`, `0-9` and `_`, and can't
+be one of the built-in [special sets](../../sets.md#special-sets), like `all`.
+
+#### Examples
+
+```toml
+[repo."repos/site"]
+groups = ["web", "core"]
+```
+
+<br>
+
+### `auto_groups`
+
+Whether a repo is added to groups automatically, which is the default. A repo
+whose primary `Cargo.toml` exists (see [`cargo_toml`](#cargo_toml)) is in the
+`rust` group.
+
+Setting it to `false` doesn't affect the groups listed in [`groups`](#groups).
+
+#### Examples
+
+```toml
+[repo."repos/site"]
+auto_groups = false
+```
+
+<br>
+
 ### `cargo_toml`
 
 The path to the primary `Cargo.toml` of the repo, relative to the repo, for a
