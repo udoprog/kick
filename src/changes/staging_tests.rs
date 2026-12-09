@@ -156,6 +156,7 @@ impl Project {
 
         let loaded = config::load_all_with(paths, templating, defaults, Some(global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let config = Box::leak(Box::new(loaded.config));
 
         let repos: &[Repo] = Box::leak(

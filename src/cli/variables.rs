@@ -91,6 +91,7 @@ mod tests {
 
         let loaded = config::load_all(paths, &templating, &defaults);
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
         let repo = Repo::new(
             [RepoSource::Git],

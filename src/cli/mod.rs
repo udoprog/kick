@@ -1394,7 +1394,8 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
 }
 
 /// Load configuration, failing on errors unless `inspecting`, in which case
-/// the files which were looked for and the errors are recorded in `report`.
+/// the files which were looked for, the errors and the warnings are recorded
+/// in `report`.
 fn load_config<'a>(
     paths: Paths<'a>,
     global: Option<&'a global::Global>,
@@ -1416,6 +1417,7 @@ fn load_config<'a>(
 
     report.sources = loaded.sources;
     report.errors = loaded.errors;
+    report.warnings = loaded.warnings;
     Ok(loaded.config)
 }
 
@@ -3098,6 +3100,7 @@ groups = ["rust"]
 
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let config = loaded.config;
 
         let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
@@ -3206,6 +3209,7 @@ license = \"private\"\n",
 
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let config = loaded.config;
 
         // Relative keys resolve against the configured `root` in `config.toml`.
@@ -3321,6 +3325,7 @@ license = \"private\"\n",
         };
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let config = loaded.config;
 
         let (repos, _) = collect_repos(&config, &home, None).unwrap();
@@ -3346,6 +3351,7 @@ license = \"private\"\n",
         let loaded =
             config::load_all_with(priv_paths, &templating, &defaults, Some(&global_in_project));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         assert_eq!(loaded.config.base.license.as_deref(), Some("private"));
         let priv_badges: Vec<_> = loaded
             .config
@@ -3370,6 +3376,7 @@ license = \"private\"\n",
             Some(&global_in_project),
         );
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         assert_eq!(loaded.config.base.license.as_deref(), Some("top"));
         let unlisted_badges: Vec<_> = loaded
             .config
@@ -3405,7 +3412,7 @@ license = \"private\"\n",
 
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
         let errors = loaded
-            .errors
+            .warnings
             .iter()
             .map(|e| e.to_string())
             .collect::<Vec<_>>();
@@ -3461,14 +3468,14 @@ license = \"private\"\n",
         };
 
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
-        // Without `root` in `config.toml`, relative repo keys are an error.
-        assert_eq!(loaded.errors.len(), 1, "{:?}", loaded.errors);
+        // Without `root` in `config.toml`, relative repo keys are a warning.
+        assert_eq!(loaded.warnings.len(), 1, "{:?}", loaded.warnings);
         assert!(
-            loaded.errors[0]
+            loaded.warnings[0]
                 .to_string()
                 .contains("requires `root` to be configured"),
             "{:?}",
-            loaded.errors
+            loaded.warnings
         );
 
         // With `root` configured, relative repo keys resolve against `root`,
@@ -3488,6 +3495,7 @@ license = \"private\"\n",
         );
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let config = loaded.config;
 
         let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
@@ -3565,6 +3573,7 @@ license = \"private\"\n",
 
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let config = loaded.config;
 
         let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
@@ -3639,6 +3648,7 @@ license = \"private\"\n",
 
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
         let (repos, _) = collect_repos(&loaded.config, &root, None).unwrap();
         assert_eq!(loaded.config.license(&repos[0]), "c");
@@ -3677,6 +3687,7 @@ license = \"private\"\n",
 
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
         // The global configuration is loaded last.
         let last = loaded.sources.last().unwrap();
@@ -3731,6 +3742,7 @@ license = \"private\"\n",
 
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
         let sections = loaded
             .sources
@@ -3795,6 +3807,7 @@ license = \"private\"\n",
 
             let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
             assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+            assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
             let repo = &Repo::new([RepoSource::Git], Default::default(), None);
             let branch = loaded.config.branch(repo).map(str::to_owned);
@@ -3853,6 +3866,7 @@ license = \"private\"\n",
 
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
         let last = loaded.sources.last().unwrap();
         assert!(last.global);
@@ -3931,6 +3945,7 @@ license = \"private\"\n",
 
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let config = loaded.config;
 
         // `~` expands to the home directory and environment variables are
@@ -3993,6 +4008,7 @@ license = \"private\"\n",
 
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let config = loaded.config;
 
         // NB: `~` is only expanded at the start of a value, so the fallback
@@ -4053,7 +4069,7 @@ license = \"private\"\n",
 
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
         let errors = loaded
-            .errors
+            .warnings
             .iter()
             .map(|e| e.to_string())
             .collect::<Vec<_>>();
@@ -4335,6 +4351,7 @@ license = \"private\"\n",
 
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let (repos, from_group) = collect_repos(&loaded.config, &home, None).unwrap();
         assert!(from_group);
 
@@ -4465,6 +4482,7 @@ license = \"private\"\n",
 
         let loaded = config::load_all(paths, &templating, &defaults);
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
         let name = |path: &str| {
             loaded

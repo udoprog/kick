@@ -128,9 +128,11 @@ Configuration, in load order:
 
 It ends with the effective `[build]`, `[install]` and `[deploy]`
 configuration, which [Installing and deploying](deploying.md) uses.
-`kick inspect --json` prints the same for scripts. It exits with an error when
-the configuration has errors which would make other commands refuse to run,
-such as a misspelled key.
+`kick inspect --json` prints the same for scripts. It lists problems with
+settings, such as a misspelled key, as warnings, and exits with an error when a
+configuration file can't be read or isn't valid TOML, which makes other commands
+refuse to run (see [Problems in the
+configuration](reference/config.md#problems-in-the-configuration)).
 
 To see the result of all the layers for a repo, use `kick cat`. It prints the
 repo's effective `name`, its merged configuration and the variables templates

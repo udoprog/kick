@@ -41,8 +41,11 @@ pub(crate) struct Opts {
 pub(crate) struct Collected {
     /// Every configuration file which was looked for, in load order.
     pub(crate) sources: Vec<ConfigSource>,
-    /// Errors raised while loading configuration.
+    /// Configuration files which could not be loaded, which makes other
+    /// commands refuse to run.
     pub(crate) errors: Vec<anyhow::Error>,
+    /// Problems with settings, which other commands warn about and ignore.
+    pub(crate) warnings: Vec<anyhow::Error>,
     /// The error which selecting repos raised, which makes other commands
     /// refuse to run.
     pub(crate) selection_error: Option<String>,
@@ -92,6 +95,7 @@ pub(crate) struct Report {
     config: Vec<SourceReport>,
     user_config: UserConfigReport,
     errors: Vec<String>,
+    warnings: Vec<String>,
     selection: SelectionReport,
     /// `config`, `global` or `git`.
     repos_from: &'static str,
@@ -120,6 +124,7 @@ struct SourceReport {
     keys: Vec<String>,
     repo_sections: Vec<RepoSectionReport>,
     errors: Vec<String>,
+    warnings: Vec<String>,
     /// The configuration repo under `repos.d/` a global source belongs to,
     /// `None` for the top-level global configuration and other sources.
     config_repo: Option<ConfigRepoReport>,
@@ -363,6 +368,7 @@ fn build(cx: &Inspect<'_>, opts: &Opts) -> Report {
         keys: defaults_keys(cx.config.defaults),
         repo_sections: Vec::new(),
         errors: Vec::new(),
+        warnings: Vec::new(),
         config_repo: None,
     });
 
@@ -392,6 +398,7 @@ fn build(cx: &Inspect<'_>, opts: &Opts) -> Report {
                 })
                 .collect(),
             errors: source.errors.clone(),
+            warnings: source.warnings.clone(),
             config_repo: source.config_repo.as_ref().map(ConfigRepoReport::new),
         });
     }
@@ -415,6 +422,13 @@ fn build(cx: &Inspect<'_>, opts: &Opts) -> Report {
     let errors = cx
         .collected
         .errors
+        .iter()
+        .map(|e| format!("{e:#}"))
+        .collect();
+
+    let warnings = cx
+        .collected
+        .warnings
         .iter()
         .map(|e| format!("{e:#}"))
         .collect();
@@ -490,6 +504,7 @@ fn build(cx: &Inspect<'_>, opts: &Opts) -> Report {
         config,
         user_config,
         errors,
+        warnings,
         selection,
         repos_from: match (cx.from_group, provides_repos) {
             (true, true) => "global",
@@ -1078,6 +1093,23 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
+/// Write a list of errors or warnings, indenting their continuation lines.
+fn write_problems(o: &mut impl Write, problems: &[String]) -> io::Result<()> {
+    for problem in problems {
+        let mut lines = problem.lines();
+
+        if let Some(first) = lines.next() {
+            writeln!(o, "  - {first}")?;
+        }
+
+        for line in lines {
+            writeln!(o, "    {line}")?;
+        }
+    }
+
+    Ok(())
+}
+
 fn write_text(o: &mut impl Write, r: &Report) -> io::Result<()> {
     writeln!(o, "Root: {}", r.root.tilde())?;
 
@@ -1140,6 +1172,10 @@ fn write_text(o: &mut impl Write, r: &Report) -> io::Result<()> {
 
         for error in &source.errors {
             writeln!(o, "       error: {error}")?;
+        }
+
+        for warning in &source.warnings {
+            writeln!(o, "       warning: {warning} (ignored)")?;
         }
     }
 
@@ -1204,17 +1240,18 @@ fn write_text(o: &mut impl Write, r: &Report) -> io::Result<()> {
             r.errors.len()
         )?;
 
-        for error in &r.errors {
-            let mut lines = error.lines();
+        write_problems(o, &r.errors)?;
+    }
 
-            if let Some(first) = lines.next() {
-                writeln!(o, "  - {first}")?;
-            }
+    if !r.warnings.is_empty() {
+        writeln!(o)?;
+        writeln!(
+            o,
+            "Warnings ({}), other commands ignore these settings:",
+            r.warnings.len()
+        )?;
 
-            for line in lines {
-                writeln!(o, "    {line}")?;
-            }
-        }
+        write_problems(o, &r.warnings)?;
     }
 
     writeln!(o)?;
@@ -1636,6 +1673,7 @@ mod tests {
                 exclusions: vec![None; repos.len()],
                 sources: loaded.sources,
                 errors: loaded.errors,
+                warnings: loaded.warnings,
                 selection_error: None,
             },
         };
@@ -1696,12 +1734,14 @@ mod tests {
                 exclusions: vec![None; repos.len()],
                 sources: loaded.sources,
                 errors: loaded.errors,
+                warnings: loaded.warnings,
                 selection_error: None,
             },
         };
 
         let report = build(&cx, &Opts::default());
         assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
 
         // Every global source is attributed to its layer, and the priority of
         // a repo orders it rather than being a key it sets.
@@ -1855,12 +1895,14 @@ mod tests {
                 exclusions: vec![None; repos.len()],
                 sources: loaded.sources,
                 errors: loaded.errors,
+                warnings: loaded.warnings,
                 selection_error: None,
             },
         };
 
         let report = build(&cx, &Opts::default());
         assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
 
         let sources = report
             .config
@@ -1947,6 +1989,7 @@ mod tests {
 
         let report = report(root, &Opts::default());
         assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
 
         let sources = report
             .config
@@ -2102,6 +2145,7 @@ mod tests {
 
         let report = report(root, &opts);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
 
         let app = report.repos.iter().find(|r| r.path == "repos/app").unwrap();
         let deploy = &app.effective.as_ref().unwrap().deploy;
@@ -2259,6 +2303,7 @@ mod tests {
         let defaults = config::defaults();
         let loaded = config::load_all(paths(root), &templating, &defaults);
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let repos = repos(&loaded.config);
         let repo_opts = RepoOptions::default();
         let config = &loaded.config;
@@ -2277,6 +2322,7 @@ mod tests {
                 exclusions: vec![None; repos.len()],
                 sources: Vec::new(),
                 errors: Vec::new(),
+                warnings: Vec::new(),
                 selection_error: None,
             },
         };
@@ -2396,11 +2442,12 @@ mod tests {
         let templating = Templating::new().unwrap();
         let defaults = config::defaults();
 
-        // Other commands fail to load the configuration.
-        assert!(config::load(paths(root), &templating, &defaults).is_err());
+        // Other commands load the configuration without the setting.
+        assert!(config::load(paths(root), &templating, &defaults).is_ok());
 
         let loaded = config::load_all(paths(root), &templating, &defaults);
-        assert_eq!(loaded.errors.len(), 1);
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert_eq!(loaded.warnings.len(), 1);
         assert!(
             loaded
                 .config
@@ -2411,18 +2458,22 @@ mod tests {
         let source = &loaded.sources[1];
         assert_eq!(source.config_path, "repos/app/Kick.toml");
         assert_eq!(source.state, SourceState::Loaded);
-        assert_eq!(source.errors.len(), 1);
-        assert!(source.errors[0].contains("expected string, got integer"));
+        assert!(source.errors.is_empty(), "{:?}", source.errors);
+        assert_eq!(source.warnings.len(), 1);
+        assert!(source.warnings[0].contains("expected string, got integer"));
 
         let report = report(root, &Opts::default());
-        assert_eq!(report.errors.len(), 1);
-        assert!(report.errors[0].contains("repos/app/Kick.toml"));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains("repos/app/Kick.toml"));
 
-        // Invalid TOML in the root.
+        // Invalid TOML in the root fails other commands.
         fs::write(root.join("Kick.toml"), "repo = [\n").unwrap();
+        assert!(config::load(paths(root), &templating, &defaults).is_err());
 
         let loaded = config::load_all(paths(root), &templating, &defaults);
         assert_eq!(loaded.errors.len(), 1);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         assert_eq!(loaded.sources.len(), 1);
         assert_eq!(loaded.sources[0].state, SourceState::Invalid);
         assert!(loaded.sources[0].errors[0].contains("TOML parse error"));

@@ -413,6 +413,7 @@ mod tests {
 
         let loaded = config::load_all_with(paths, &templating, &defaults, None);
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
         let git_command = Git::new("git".into());
         let (repos, _) =

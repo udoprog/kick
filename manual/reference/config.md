@@ -15,9 +15,32 @@ overridden on a per-repo basis. This is usually done through a `[repo."<path>"]`
 section.
 
 Run `kick inspect` to see the hierarchy kick loaded from the current directory:
-every `Kick.toml` in load order and what each one sets, load errors, the repos
-and whether they are selected, and the effective configuration of the selected
-repos. Use `kick inspect --json` for a machine-readable report.
+every `Kick.toml` in load order and what each one sets, load errors and
+warnings, the repos and whether they are selected, and the effective
+configuration of the selected repos. Use `kick inspect --json` for a
+machine-readable report.
+
+### Problems in the configuration
+
+A problem with a setting, such as an unsupported key, a value of the wrong type
+or format, a template file which can't be read, or an unknown badge or lint id,
+doesn't stop kick. Every command logs a warning naming the file and the key,
+ignores that setting as if it was not set, and loads the rest of the
+configuration as usual:
+
+```text
+WARN ~/hello/Kick.toml: .build: got unsupported key: binray (ignored)
+```
+
+Only the offending setting is ignored: one bad element of a list (such as one
+of `features`) or one bad `[repo."<path>"]` section is skipped, and the rest of
+the list or of the sections are kept. A setting which is a single value, such as
+a command given as a list of arguments, is ignored as a whole.
+
+A configuration file which can't be read or isn't valid TOML is still an error,
+and commands refuse to run until it is fixed, since everything it configures
+would otherwise be missing. `kick config edit` also refuses to save settings
+with problems, and keeps your edits in a temporary file.
 
 ## Global configuration
 
