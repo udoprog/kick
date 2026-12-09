@@ -136,7 +136,34 @@ right bump. Every bump of a `0.0.z` version is breaking for Cargo, so
 `--feature` and `--fix` refuse to bump one and change nothing, naming the
 crates; use `--breaking`, or `--patch` to bump it anyway. They combine with
 `--pre`, `--commit`, `--no-group` and crate names like the other bump flags,
-but not with `--major`, `--minor`, `--patch` or each other.
+and with each other for [different crates](#bump-crates-at-different-levels).
+
+### Bump crates at different levels
+
+Every level flag (`--major`, `--minor`, `--patch`, `--breaking`, `--feature`
+and `--fix`) takes the crates which get that level, so one run can bump some
+crates more than others:
+
+```sh
+kick version --fix hello --feature hello-cli hello-test --commit --dry-run
+```
+
+```text
+.: hello 0.1.0 -> 0.1.1
+.: hello-cli 1.3.0 -> 1.4.0
+.: hello-test 1.0.2 -> 1.1.0
+INFO kick::changes: Would make commit `Release hello-0.1.1, hello-cli-1.4.0, hello-test-1.1.0`
+```
+
+One level flag may be given without crates. It then applies to the crates
+given as arguments, like `kick version hello --patch`, or with none to every
+crate not named by another level flag, so `kick version --patch --minor
+hello-cli` bumps `hello-cli` by minor and everything else by patch. A crate
+can only have one level, and the crates of a
+[version group](#version-several-crates-together) are bumped together, so
+naming them under different levels is an error unless `--no-group` is given.
+`--exact <crate>=<version>` sets crates which have no level, and `--pre`
+applies to every bumped crate.
 
 ## Keep versions in documentation in step
 

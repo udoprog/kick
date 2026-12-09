@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -26,26 +26,34 @@ pub(crate) struct Opts {
     #[arg(long, alias = "override")]
     exact: Vec<String>,
     /// Perform a major version bump.
-    #[arg(long)]
-    major: bool,
-    /// Perform a minor version bump.
-    #[arg(long)]
-    minor: bool,
-    /// Perform a patch bump.
-    #[arg(long)]
-    patch: bool,
+    ///
+    /// The level flags, `--major`, `--minor`, `--patch`, `--breaking`,
+    /// `--feature` and `--fix`, each take the crates which get that level, so
+    /// `--patch foo --minor bar baz` bumps `foo` by patch and `bar` and `baz` by
+    /// minor in one run. One level flag may be given without crates, which
+    /// applies it to the crates given as arguments, or else to every
+    /// publishable crate not named by another level flag.
+    #[arg(long, num_args = 0.., value_name = "CRATE")]
+    major: Option<Vec<String>>,
+    /// Perform a minor version bump. Takes crates like `--major`.
+    #[arg(long, num_args = 0.., value_name = "CRATE")]
+    minor: Option<Vec<String>>,
+    /// Perform a patch bump. Takes crates like `--major`.
+    #[arg(long, num_args = 0.., value_name = "CRATE")]
+    patch: Option<Vec<String>>,
     /// Perform a breaking bump under Cargo's semver: major, or minor on
-    /// `0.y.z`, or patch on `0.0.z`.
-    #[arg(long, conflicts_with_all = ["major", "minor", "patch", "feature", "fix"])]
-    breaking: bool,
+    /// `0.y.z`, or patch on `0.0.z`. Takes crates like `--major`.
+    #[arg(long, num_args = 0.., value_name = "CRATE")]
+    breaking: Option<Vec<String>>,
     /// Perform a compatible feature bump under Cargo's semver: minor, or patch
-    /// on `0.y.z`. Fails on `0.0.z`, where every bump is breaking.
-    #[arg(long, conflicts_with_all = ["major", "minor", "patch", "fix"])]
-    feature: bool,
+    /// on `0.y.z`. Fails on `0.0.z`, where every bump is breaking. Takes crates
+    /// like `--major`.
+    #[arg(long, num_args = 0.., value_name = "CRATE")]
+    feature: Option<Vec<String>>,
     /// Perform a compatible fix bump under Cargo's semver: patch. Fails on
-    /// `0.0.z`, where every bump is breaking.
-    #[arg(long, conflicts_with_all = ["major", "minor", "patch"])]
-    fix: bool,
+    /// `0.0.z`, where every bump is breaking. Takes crates like `--major`.
+    #[arg(long, num_args = 0.., value_name = "CRATE")]
+    fix: Option<Vec<String>>,
     /// Set a prerelease string.
     #[arg(long)]
     pre: Option<String>,
@@ -89,7 +97,7 @@ pub(crate) struct Opts {
     version: Option<String>,
     /// Filter crate names to bump.
     ///
-    /// Crates in the same `[[version_group]]` as a selected crate are also
+    /// A level flag given without crates applies to these. Crates in the same `[[version_group]]` as a selected crate are also
     /// bumped to the same version unless `--no-group` is specified.
     crates: Vec<String>,
 }
@@ -101,38 +109,65 @@ impl Opts {
     }
 
     fn is_change(&self) -> bool {
-        self.major
-            || self.minor
-            || self.patch
-            || self.intent().is_some()
+        self.level_flags().any(|(_, crates)| crates.is_some())
             || self.pre.is_some()
             || !self.exact.is_empty()
     }
 
-    /// The positional part to bump, if any.
-    fn part(&self) -> Option<Part> {
-        if self.major {
-            Some(Part::Major)
-        } else if self.minor {
-            Some(Part::Minor)
-        } else if self.patch {
-            Some(Part::Patch)
-        } else {
-            None
-        }
+    /// Each level flag with the crates given to it, if it was given.
+    fn level_flags(&self) -> impl Iterator<Item = (Level, Option<&[String]>)> {
+        [
+            (Level::Part(Part::Major), &self.major),
+            (Level::Part(Part::Minor), &self.minor),
+            (Level::Part(Part::Patch), &self.patch),
+            (Level::Intent(Intent::Breaking), &self.breaking),
+            (Level::Intent(Intent::Feature), &self.feature),
+            (Level::Intent(Intent::Fix), &self.fix),
+        ]
+        .into_iter()
+        .map(|(level, crates)| (level, crates.as_deref()))
     }
 
-    /// The Cargo semver intent to bump for, if any.
-    fn intent(&self) -> Option<Intent> {
-        if self.breaking {
-            Some(Intent::Breaking)
-        } else if self.feature {
-            Some(Intent::Feature)
-        } else if self.fix {
-            Some(Intent::Fix)
-        } else {
-            None
+    /// The levels to bump at: the one given without crates, if any, and each
+    /// named crate with its level, in the order given.
+    fn levels(&self) -> Result<(Option<Level>, Vec<(String, Level)>)> {
+        let mut bare = None;
+        let mut named = Vec::new();
+
+        for (level, crates) in self.level_flags() {
+            match crates {
+                None => {}
+                Some([]) => {
+                    if let Some(other) = bare.replace(level) {
+                        bail!(
+                            "Only one level flag can be given without crates, but `{}` and `{}` both were",
+                            other.flag(),
+                            level.flag()
+                        );
+                    }
+                }
+                Some(crates) => {
+                    named.extend(crates.iter().map(|name| (name.clone(), level)));
+                }
+            }
         }
+
+        if bare.is_none() && !named.is_empty() && !self.crates.is_empty() {
+            let crates = self
+                .crates
+                .iter()
+                .map(|c| format!("`{c}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let them = if self.crates.len() == 1 { "it" } else { "them" };
+
+            bail!(
+                "No level given for {crates}: name {them} after a level flag, like `--patch {}`, or give one level flag without crates to apply to {them}",
+                self.crates.join(" ")
+            );
+        }
+
+        Ok((bare, named))
     }
 }
 
@@ -149,9 +184,11 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
         );
     }
 
+    let (level, levels) = opts.levels()?;
+
     let mut version_set = VersionSet {
-        part: opts.part(),
-        intent: opts.intent(),
+        level,
+        levels,
         pre: match &opts.pre {
             Some(pre) if !pre.is_empty() => {
                 Some(Prerelease::new(pre).with_context(|| pre.clone())?)
@@ -171,6 +208,12 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
         } else {
             version_set.any = Some(Version::parse(version)?);
         }
+    }
+
+    if version_set.any.is_some() && version_set.has_levels() {
+        bail!(
+            "`--exact <version>` cannot be combined with a level flag; use `--exact <crate>=<version>` for the crates to set"
+        );
     }
 
     let filter = opts
@@ -292,6 +335,15 @@ fn is_per_crate_release(
         return true;
     }
 
+    // With crates named by a level flag there is no one bump to compare
+    // against, so the release is per crate unless it changes every crate which
+    // has a version.
+    if !version_set.levels.is_empty() {
+        return candidates
+            .iter()
+            .any(|c| c.version.version().is_some() && !versions.contains_key(&c.name));
+    }
+
     if filter.is_empty() {
         return false;
     }
@@ -328,11 +380,11 @@ struct Plan {
 }
 
 /// Plan version changes for the given candidates.
-fn plan(
-    candidates: &[Candidate],
-    groups: &ResolvedGroups,
-    filter: &HashSet<&str>,
-    version_set: &VersionSet,
+fn plan<'a>(
+    candidates: &'a [Candidate],
+    groups: &'a ResolvedGroups,
+    filter: &HashSet<&'a str>,
+    version_set: &'a VersionSet,
 ) -> Result<Plan> {
     let by_name = candidates
         .iter()
@@ -349,16 +401,16 @@ fn plan(
             .is_some_and(|group| group.iter().any(|m| filter.contains(m.as_str())))
     };
 
+    let members = |name: &'a str| match groups.group_of(name) {
+        Some(group) => group.iter().map(String::as_str).collect::<Vec<_>>(),
+        None => vec![name],
+    };
+
     // Expand overrides to cover every member of a group.
     let mut overrides = HashMap::<&str, (&str, &Version)>::new();
 
     for (name, version) in &version_set.crates {
-        let members = match groups.group_of(name) {
-            Some(group) => group.iter().map(String::as_str).collect::<Vec<_>>(),
-            None => vec![name.as_str()],
-        };
-
-        for member in members {
+        for member in members(name) {
             if let Some((other, existing)) = overrides.insert(member, (name, version))
                 && existing != version
             {
@@ -369,20 +421,104 @@ fn plan(
         }
     }
 
+    // The level of each crate to bump, with the crate it was named through,
+    // expanded to cover every member of a group.
+    let mut levels = HashMap::<&str, (Level, &str)>::new();
+
+    let mut assign = |name: &'a str, level: Level| -> Result<()> {
+        for member in members(name) {
+            if let Some((existing, other)) = levels.insert(member, (level, name))
+                && existing != level
+            {
+                if other == name {
+                    bail!(
+                        "`{name}` is given both `{}` and `{}`",
+                        existing.flag(),
+                        level.flag()
+                    );
+                }
+
+                bail!(
+                    "Conflicting levels for version group containing `{member}`: `{}` for `{other}` and `{}` for `{name}`; use `--no-group` to bump them separately",
+                    existing.flag(),
+                    level.flag()
+                );
+            }
+        }
+
+        Ok(())
+    };
+
+    for (name, level) in &version_set.levels {
+        assign(name, *level)?;
+    }
+
+    if let Some(level) = version_set.level {
+        if filter.is_empty() {
+            // Every crate, or group, which isn't given a level or an exact
+            // version by name.
+            let rest = candidates
+                .iter()
+                .map(|c| c.name.as_str())
+                .filter(|name| {
+                    !members(name)
+                        .into_iter()
+                        .any(|m| levels.contains_key(m) || overrides.contains_key(m))
+                })
+                .collect::<Vec<_>>();
+
+            for name in rest {
+                levels.insert(name, (level, name));
+            }
+        } else {
+            let mut filter = filter.iter().copied().collect::<Vec<_>>();
+            filter.sort();
+
+            for name in filter {
+                assign(name, level)?;
+            }
+        }
+    }
+
+    let mut conflicts = overrides
+        .iter()
+        .filter_map(|(member, (name, version))| {
+            let (level, other) = levels.get(member)?;
+            Some(format!(
+                "`--exact {name}={version}` and `{} {other}`",
+                level.flag()
+            ))
+        })
+        .collect::<Vec<_>>();
+
+    if !conflicts.is_empty() {
+        conflicts.sort();
+        conflicts.dedup();
+        bail!(
+            "A crate cannot be given both an exact version and a level: {}",
+            conflicts.join(", ")
+        );
+    }
+
     let mut versions = HashMap::new();
-    // Bump bases which have no compatible bump for the requested intent.
-    let mut unstable = BTreeSet::new();
+    // Bump bases which have no compatible bump for their level, by flag.
+    let mut unstable = BTreeMap::<&str, BTreeSet<String>>::new();
 
     for candidate in candidates {
         let name = candidate.name.as_str();
-
-        if !is_selected(name) {
-            continue;
-        }
-
         let current = candidate.version.version();
+        let level = levels.get(name).map(|(level, _)| *level);
 
-        if version_set.is_bump() {
+        let bump = match level {
+            Some(..) => true,
+            None if !is_selected(name) => continue,
+            None if overrides.contains_key(name) => false,
+            // With level flags, only the crates given a level are bumped.
+            None if version_set.has_levels() => continue,
+            None => version_set.pre.is_some(),
+        };
+
+        if bump {
             let base = match groups.group_of(name) {
                 Some(group) => group
                     .iter()
@@ -395,19 +531,19 @@ fn plan(
                 continue;
             };
 
-            if let Some(intent) = version_set.intent
-                && intent.part(base).is_none()
+            if let Some(level) = level
+                && level.part(base).is_none()
             {
                 let what = match groups.entry_of(name) {
                     Some(entry) => format!("version group `{entry}` ({base})"),
                     None => format!("`{name}` ({base})"),
                 };
 
-                unstable.insert(what);
+                unstable.entry(level.flag()).or_default().insert(what);
                 continue;
             }
 
-            let to = version_set.bump(base)?;
+            let to = version_set.bump(level, base)?;
 
             tracing::trace!(
                 name,
@@ -445,13 +581,30 @@ fn plan(
         }
     }
 
-    if let Some(intent) = version_set.intent
-        && !unstable.is_empty()
-    {
-        let flag = intent.flag();
-        let what = unstable.into_iter().collect::<Vec<_>>().join(", ");
+    if !unstable.is_empty() {
+        let flags = unstable.keys().copied().collect::<Vec<_>>();
+
+        let what = if let [flag] = &flags[..] {
+            let what = unstable[flag].iter().cloned().collect::<Vec<_>>();
+            format!(
+                "`{flag}` has no compatible bump for a 0.0.z version: {}",
+                what.join(", ")
+            )
+        } else {
+            let what = unstable
+                .iter()
+                .flat_map(|(flag, what)| what.iter().map(move |w| format!("{w} with `{flag}`")))
+                .collect::<Vec<_>>();
+            let flags = flags.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>();
+            format!(
+                "{} have no compatible bump for a 0.0.z version: {}",
+                flags.join(" and "),
+                what.join(", ")
+            )
+        };
+
         bail!(
-            "`{flag}` has no compatible bump for a 0.0.z version: {what}. Every bump of a 0.0.z version is breaking for Cargo, so use `--breaking`, or `--patch` to bump the patch version explicitly"
+            "{what}. Every bump of a 0.0.z version is breaking for Cargo, so use `--breaking`, or `--patch` to bump the patch version explicitly"
         );
     }
 
@@ -993,30 +1146,64 @@ impl Intent {
     }
 }
 
+/// The level of a bump: a part of the version, or a kind of change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Level {
+    Part(Part),
+    Intent(Intent),
+}
+
+impl Level {
+    /// The part to bump on `from`, or `None` if there is no compatible bump.
+    fn part(self, from: &Version) -> Option<Part> {
+        match self {
+            Level::Part(part) => Some(part),
+            Level::Intent(intent) => intent.part(from),
+        }
+    }
+
+    /// The command line flag for this level.
+    fn flag(self) -> &'static str {
+        match self {
+            Level::Part(Part::Major) => "--major",
+            Level::Part(Part::Minor) => "--minor",
+            Level::Part(Part::Patch) => "--patch",
+            Level::Intent(intent) => intent.flag(),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct VersionSet {
+    /// The version set by `--exact <version>`.
     any: Option<Version>,
+    /// The versions set by `--exact <crate>=<version>`.
     crates: HashMap<String, Version>,
-    part: Option<Part>,
-    intent: Option<Intent>,
+    /// The level given without crates, which applies to the selected crates,
+    /// or with none selected to every crate without a level or exact version.
+    level: Option<Level>,
+    /// The crates named by a level flag, with their level.
+    levels: Vec<(String, Level)>,
     pre: Option<Prerelease>,
 }
 
 impl VersionSet {
-    fn is_bump(&self) -> bool {
-        self.part.is_some() || self.intent.is_some() || self.pre.is_some()
+    /// Test if any level flag is given.
+    fn has_levels(&self) -> bool {
+        self.level.is_some() || !self.levels.is_empty()
     }
 
-    /// Bump the given version.
-    fn bump(&self, from: &Version) -> Result<Version> {
-        let part = match self.intent {
-            Some(intent) => Some(intent.part(from).with_context(|| {
+    /// Bump the given version at `level`, or only set the prerelease without
+    /// one.
+    fn bump(&self, level: Option<Level>, from: &Version) -> Result<Version> {
+        let part = match level {
+            Some(level) => Some(level.part(from).with_context(|| {
                 format!(
                     "`{}` has no compatible bump for version {from}",
-                    intent.flag()
+                    level.flag()
                 )
             })?),
-            None => self.part,
+            None => None,
         };
 
         let mut to = from.clone();
@@ -1232,11 +1419,19 @@ mod tests {
     use semver::Version;
 
     use super::{
-        Candidate, Intent, Opts, Part, Plan, VersionChange, VersionSet, is_per_crate_release,
-        listing, modify_manifest_table, plan, release_packages, report, update_lock, verify,
+        Candidate, Intent, Level, Opts, Part, Plan, VersionChange, VersionSet,
+        is_per_crate_release, listing, modify_manifest_table, plan, release_packages, report,
+        update_lock, verify,
     };
     use crate::changes::ReleasePackage;
     use crate::version_groups::{PackageVersion, ResolvedGroups, VersionGroup};
+
+    impl VersionSet {
+        /// Bump at the level given without crates.
+        fn bump_level(&self, from: &Version) -> anyhow::Result<Version> {
+            self.bump(self.level, from)
+        }
+    }
 
     fn v(s: &str) -> Version {
         Version::parse(s).unwrap()
@@ -1297,14 +1492,14 @@ mod tests {
 
     fn patch() -> VersionSet {
         VersionSet {
-            part: Some(Part::Patch),
+            level: Some(Level::Part(Part::Patch)),
             ..VersionSet::default()
         }
     }
 
     fn intent(intent: Intent) -> VersionSet {
         VersionSet {
-            intent: Some(intent),
+            level: Some(Level::Intent(intent)),
             ..VersionSet::default()
         }
     }
@@ -2007,7 +2202,7 @@ a = "^2.0.0" # Target.
 
     fn bump(intent: Intent, from: &str) -> Option<String> {
         let set = super::tests::intent(intent);
-        set.bump(&v(from)).ok().map(|v| v.to_string())
+        set.bump_level(&v(from)).ok().map(|v| v.to_string())
     }
 
     #[test]
@@ -2036,13 +2231,16 @@ a = "^2.0.0" # Target.
     #[test]
     fn intent_bump_with_pre() {
         let set = VersionSet {
-            intent: Some(Intent::Feature),
+            level: Some(Level::Intent(Intent::Feature)),
             pre: Some(semver::Prerelease::new("alpha.1").unwrap()),
             ..VersionSet::default()
         };
 
-        assert_eq!(set.bump(&v("0.3.4")).unwrap(), v("0.3.5-alpha.1"));
-        assert_eq!(set.bump(&v("1.2.3-beta")).unwrap(), v("1.3.0-alpha.1"));
+        assert_eq!(set.bump_level(&v("0.3.4")).unwrap(), v("0.3.5-alpha.1"));
+        assert_eq!(
+            set.bump_level(&v("1.2.3-beta")).unwrap(),
+            v("1.3.0-alpha.1")
+        );
     }
 
     #[test]
@@ -2050,18 +2248,22 @@ a = "^2.0.0" # Target.
         let max = u64::MAX;
 
         let error = intent(Intent::Breaking)
-            .bump(&v(&format!("{max}.0.0")))
+            .bump_level(&v(&format!("{max}.0.0")))
             .unwrap_err();
         assert!(error.to_string().contains("overflows"), "{error}");
 
-        assert!(intent(Intent::Fix).bump(&v(&format!("1.0.{max}"))).is_err());
-        assert!(patch().bump(&v(&format!("1.0.{max}"))).is_err());
+        assert!(
+            intent(Intent::Fix)
+                .bump_level(&v(&format!("1.0.{max}")))
+                .is_err()
+        );
+        assert!(patch().bump_level(&v(&format!("1.0.{max}"))).is_err());
 
         let minor = VersionSet {
-            part: Some(Part::Minor),
+            level: Some(Level::Part(Part::Minor)),
             ..VersionSet::default()
         };
-        assert!(minor.bump(&v(&format!("1.{max}.0"))).is_err());
+        assert!(minor.bump_level(&v(&format!("1.{max}.0"))).is_err());
     }
 
     #[test]
@@ -2126,22 +2328,99 @@ a = "^2.0.0" # Target.
         assert_eq!(plan.versions["baz"], change("1.0.0", "1.0.1"));
     }
 
+    fn parse(args: &[&str]) -> anyhow::Result<Opts> {
+        Ok(Opts::try_parse_from(
+            std::iter::once("version").chain(args.iter().copied()),
+        )?)
+    }
+
+    fn levels(args: &[&str]) -> anyhow::Result<(Option<Level>, Vec<(String, Level)>)> {
+        parse(args)?.levels()
+    }
+
+    const PATCH: Level = Level::Part(Part::Patch);
+    const MINOR: Level = Level::Part(Part::Minor);
+    const MAJOR: Level = Level::Part(Part::Major);
+    const FEATURE: Level = Level::Intent(Intent::Feature);
+    const FIX: Level = Level::Intent(Intent::Fix);
+
+    fn named(levels: &[(&str, Level)]) -> Vec<(String, Level)> {
+        levels.iter().map(|(n, l)| ((*n).to_owned(), *l)).collect()
+    }
+
     #[test]
-    fn intent_flags_parse() {
-        let parse = |args: &[&str]| {
-            Opts::try_parse_from(std::iter::once("version").chain(args.iter().copied()))
-        };
+    fn levels_parse_named_crates() {
+        let (bare, named_levels) = levels(&["--patch", "a", "--minor", "b", "c"]).unwrap();
+        assert_eq!(bare, None);
+        assert_eq!(
+            named_levels,
+            named(&[("b", MINOR), ("c", MINOR), ("a", PATCH)])
+        );
 
-        let opts = parse(&["--breaking"]).unwrap();
-        assert_eq!(opts.intent(), Some(Intent::Breaking));
+        let opts = parse(&["--feature", "a", "--fix", "b", "--commit", "--dry-run"]).unwrap();
         assert!(opts.is_change());
-        let opts = parse(&["--feature", "--pre", "alpha", "--commit", "foo"]).unwrap();
-        assert_eq!(opts.intent(), Some(Intent::Feature));
-        let opts = parse(&["--fix", "--no-group", "--dry-run"]).unwrap();
-        assert_eq!(opts.intent(), Some(Intent::Fix));
-        assert_eq!(opts.part(), None);
+        assert!(opts.commit && opts.dry_run);
+        assert!(opts.crates.is_empty());
+        assert_eq!(
+            opts.levels().unwrap().1,
+            named(&[("a", FEATURE), ("b", FIX)])
+        );
+    }
 
-        let conflicts = [
+    #[test]
+    fn levels_parse_bare_and_named() {
+        let (bare, named_levels) = levels(&["--patch", "--minor", "b"]).unwrap();
+        assert_eq!(bare, Some(PATCH));
+        assert_eq!(named_levels, named(&[("b", MINOR)]));
+
+        // A bare level with crates given as arguments.
+        let opts = parse(&["a", "--patch", "--major", "b"]).unwrap();
+        assert_eq!(opts.crates, ["a"]);
+        assert_eq!(
+            opts.levels().unwrap(),
+            (Some(PATCH), named(&[("b", MAJOR)]))
+        );
+    }
+
+    #[test]
+    fn levels_parse_existing_forms() {
+        let opts = parse(&["--patch"]).unwrap();
+        assert!(opts.is_change());
+        assert_eq!(opts.levels().unwrap(), (Some(PATCH), Vec::new()));
+
+        // Crates after the flag are named by it.
+        let opts = parse(&["--patch", "a", "b"]).unwrap();
+        assert!(opts.crates.is_empty());
+        assert_eq!(
+            opts.levels().unwrap(),
+            (None, named(&[("a", PATCH), ("b", PATCH)]))
+        );
+
+        let opts = parse(&["a", "--patch"]).unwrap();
+        assert_eq!(opts.crates, ["a"]);
+        assert_eq!(opts.levels().unwrap(), (Some(PATCH), Vec::new()));
+
+        // Flags without values still end the crates of a level flag.
+        let opts = parse(&["--feature", "--pre", "alpha", "--commit", "foo"]).unwrap();
+        assert_eq!(opts.crates, ["foo"]);
+        assert_eq!(opts.pre.as_deref(), Some("alpha"));
+        assert_eq!(opts.levels().unwrap(), (Some(FEATURE), Vec::new()));
+
+        let opts = parse(&["--fix", "--no-group", "--dry-run"]).unwrap();
+        assert!(opts.no_group);
+        assert_eq!(opts.levels().unwrap(), (Some(FIX), Vec::new()));
+
+        let opts = parse(&["--pre", "alpha"]).unwrap();
+        assert!(opts.is_change());
+        assert_eq!(opts.levels().unwrap(), (None, Vec::new()));
+
+        let opts = parse(&["a"]).unwrap();
+        assert!(!opts.is_change());
+    }
+
+    #[test]
+    fn levels_parse_errors() {
+        let flags = [
             "--breaking",
             "--feature",
             "--fix",
@@ -2150,14 +2429,319 @@ a = "^2.0.0" # Target.
             "--patch",
         ];
 
-        for (i, a) in conflicts.iter().enumerate() {
-            for b in &conflicts[i + 1..] {
-                let intent = |f: &str| matches!(f, "--breaking" | "--feature" | "--fix");
+        for (i, a) in flags.iter().enumerate() {
+            for b in &flags[i + 1..] {
+                let error = levels(&[a, b]).unwrap_err().to_string();
+                assert!(error.contains("Only one level flag"), "{a} {b}: {error}");
+                assert!(error.contains(a) && error.contains(b), "{error}");
 
-                if intent(a) || intent(b) {
-                    assert!(parse(&[a, b]).is_err(), "{a} {b} should conflict");
-                }
+                // Each with crates is fine.
+                levels(&[a, "x", b, "y"]).unwrap();
             }
         }
+
+        // Crates given as arguments need a bare level.
+        let error = levels(&["a", "--patch", "b"]).unwrap_err().to_string();
+        assert!(error.contains("No level given for `a`"), "{error}");
+    }
+
+    fn set(bare: Option<Level>, levels: &[(&str, Level)]) -> VersionSet {
+        VersionSet {
+            level: bare,
+            levels: named(levels),
+            ..VersionSet::default()
+        }
+    }
+
+    #[test]
+    fn mixed_levels() {
+        let candidates = [
+            explicit("a", "1.2.3"),
+            explicit("b", "0.3.4"),
+            explicit("c", "1.0.0"),
+            explicit("d", "2.0.0"),
+        ];
+        let groups = ResolvedGroups::default();
+        let none = HashSet::new();
+
+        let set = set(None, &[("a", PATCH), ("b", MINOR), ("c", MINOR)]);
+        let plan = plan(&candidates, &groups, &none, &set).unwrap();
+        assert_eq!(plan.versions.len(), 3);
+        assert_eq!(plan.versions["a"], change("1.2.3", "1.2.4"));
+        assert_eq!(plan.versions["b"], change("0.3.4", "0.4.0"));
+        assert_eq!(plan.versions["c"], change("1.0.0", "1.1.0"));
+
+        assert!(is_per_crate_release(
+            &candidates,
+            &groups,
+            &none,
+            &set,
+            &plan.versions
+        ));
+        assert_eq!(
+            release_packages(&plan.versions, &groups),
+            [
+                package("a", "1.2.4"),
+                package("b", "0.4.0"),
+                package("c", "1.1.0"),
+            ]
+        );
+    }
+
+    #[test]
+    fn mixed_levels_with_intents_and_pre() {
+        let candidates = [explicit("a", "1.2.3"), explicit("b", "0.3.4")];
+        let groups = ResolvedGroups::default();
+
+        let set = VersionSet {
+            pre: Some(semver::Prerelease::new("rc.1").unwrap()),
+            ..set(
+                None,
+                &[("a", FEATURE), ("b", Level::Intent(Intent::Breaking))],
+            )
+        };
+
+        let plan = plan(&candidates, &groups, &HashSet::new(), &set).unwrap();
+        assert_eq!(plan.versions["a"], change("1.2.3", "1.3.0-rc.1"));
+        assert_eq!(plan.versions["b"], change("0.3.4", "0.4.0-rc.1"));
+    }
+
+    #[test]
+    fn bare_level_applies_to_the_rest() {
+        let candidates = [
+            explicit("a", "1.2.3"),
+            explicit("b", "0.3.4"),
+            explicit("c", "1.0.0"),
+        ];
+        let groups = ResolvedGroups::default();
+
+        let set = set(Some(PATCH), &[("b", MINOR)]);
+        let plan = plan(&candidates, &groups, &HashSet::new(), &set).unwrap();
+        assert_eq!(plan.versions.len(), 3);
+        assert_eq!(plan.versions["a"], change("1.2.3", "1.2.4"));
+        assert_eq!(plan.versions["b"], change("0.3.4", "0.4.0"));
+        assert_eq!(plan.versions["c"], change("1.0.0", "1.0.1"));
+
+        // With crates given as arguments, the bare level only applies to them.
+        let filter = HashSet::from(["a"]);
+        let plan = super::plan(&candidates, &groups, &filter, &set).unwrap();
+        assert_eq!(plan.versions.len(), 2);
+        assert_eq!(plan.versions["a"], change("1.2.3", "1.2.4"));
+        assert_eq!(plan.versions["b"], change("0.3.4", "0.4.0"));
+    }
+
+    #[test]
+    fn mixed_levels_release_per_crate_unless_all_change_to_one_version() {
+        let groups = ResolvedGroups::default();
+        let none = HashSet::new();
+        let set = set(None, &[("a", MINOR), ("b", PATCH)]);
+
+        // Every crate ends up at one version, which is the same release as
+        // bumping them all with one flag.
+        let candidates = [explicit("a", "1.0.0"), explicit("b", "1.0.5")];
+        let plan = plan(&candidates, &groups, &none, &set).unwrap();
+        assert_eq!(plan.versions["a"], change("1.0.0", "1.1.0"));
+        assert_eq!(plan.versions["b"], change("1.0.5", "1.0.6"));
+
+        let set = self::set(None, &[("a", MINOR), ("b", MINOR)]);
+        let plan = super::plan(&candidates, &groups, &none, &set).unwrap();
+        assert_eq!(plan.versions["b"], change("1.0.5", "1.1.0"));
+        assert!(!is_per_crate_release(
+            &candidates,
+            &groups,
+            &none,
+            &set,
+            &plan.versions
+        ));
+
+        // A crate left alone makes it per crate.
+        let candidates = [
+            explicit("a", "1.0.0"),
+            explicit("b", "1.0.5"),
+            explicit("c", "1.0.0"),
+        ];
+        let plan = super::plan(&candidates, &groups, &none, &set).unwrap();
+        assert_eq!(plan.versions.len(), 2);
+        assert!(is_per_crate_release(
+            &candidates,
+            &groups,
+            &none,
+            &set,
+            &plan.versions
+        ));
+        assert_eq!(
+            release_packages(&plan.versions, &groups),
+            [package("a", "1.1.0"), package("b", "1.1.0")]
+        );
+    }
+
+    #[test]
+    fn group_at_one_level() {
+        let candidates = [
+            explicit("foo", "1.0.0"),
+            explicit("foo-macros", "1.2.0"),
+            explicit("bar", "0.1.0"),
+        ];
+        let groups = groups(&candidates, &[&["foo", "foo-macros"]]);
+        let none = HashSet::new();
+
+        // Naming one member bumps the group from its highest version.
+        let set = set(None, &[("foo", MINOR), ("bar", PATCH)]);
+        let plan = plan(&candidates, &groups, &none, &set).unwrap();
+        assert_eq!(plan.versions.len(), 3);
+        assert_eq!(plan.versions["foo"], change("1.0.0", "1.3.0"));
+        assert_eq!(plan.versions["foo-macros"], change("1.2.0", "1.3.0"));
+        assert_eq!(plan.versions["bar"], change("0.1.0", "0.1.1"));
+
+        // Members named under the same level are fine.
+        let set = self::set(None, &[("foo", MINOR), ("foo-macros", MINOR)]);
+        let plan = super::plan(&candidates, &groups, &none, &set).unwrap();
+        assert_eq!(plan.versions.len(), 2);
+        assert_eq!(plan.versions["foo"].new, v("1.3.0"));
+
+        // A bare level leaves a group alone when one of its members is named.
+        let set = self::set(Some(PATCH), &[("foo-macros", MAJOR)]);
+        let plan = super::plan(&candidates, &groups, &none, &set).unwrap();
+        assert_eq!(plan.versions["foo"].new, v("2.0.0"));
+        assert_eq!(plan.versions["foo-macros"].new, v("2.0.0"));
+        assert_eq!(plan.versions["bar"].new, v("0.1.1"));
+    }
+
+    #[test]
+    fn group_members_at_different_levels() {
+        let candidates = [explicit("foo", "1.0.0"), explicit("foo-macros", "1.2.0")];
+        let groups = groups(&candidates, &[&["foo", "foo-macros"]]);
+        let none = HashSet::new();
+
+        let set = set(None, &[("foo", MINOR), ("foo-macros", PATCH)]);
+        let error = plan(&candidates, &groups, &none, &set)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("version group containing"), "{error}");
+        assert!(error.contains("`--minor` for `foo`"), "{error}");
+        assert!(error.contains("`--patch` for `foo-macros`"), "{error}");
+        assert!(error.contains("--no-group"), "{error}");
+
+        // Without groups they are bumped separately.
+        let plan = super::plan(&candidates, &ResolvedGroups::default(), &none, &set).unwrap();
+        assert_eq!(plan.versions["foo"].new, v("1.1.0"));
+        assert_eq!(plan.versions["foo-macros"].new, v("1.2.1"));
+
+        // A crate given as an argument conflicts with a group member named at
+        // another level.
+        let set = self::set(Some(PATCH), &[("foo-macros", MINOR)]);
+        let filter = HashSet::from(["foo"]);
+        let error = super::plan(&candidates, &groups, &filter, &set)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("version group containing"), "{error}");
+    }
+
+    #[test]
+    fn crate_under_two_levels() {
+        let candidates = [explicit("a", "1.0.0")];
+        let groups = ResolvedGroups::default();
+
+        let set = set(None, &[("a", PATCH), ("a", MINOR)]);
+        let error = plan(&candidates, &groups, &HashSet::new(), &set)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "`a` is given both `--patch` and `--minor`");
+
+        // A crate given as an argument and named by another level.
+        let set = self::set(Some(PATCH), &[("a", MINOR)]);
+        let filter = HashSet::from(["a"]);
+        let error = super::plan(&candidates, &groups, &filter, &set)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "`a` is given both `--minor` and `--patch`");
+
+        // The same level twice is fine.
+        let set = self::set(None, &[("a", PATCH), ("a", PATCH)]);
+        assert!(super::plan(&candidates, &groups, &HashSet::new(), &set).is_ok());
+    }
+
+    #[test]
+    fn exact_with_levels() {
+        let candidates = [
+            explicit("foo", "1.0.0"),
+            explicit("foo-macros", "1.2.0"),
+            explicit("bar", "0.1.0"),
+            explicit("baz", "0.2.0"),
+        ];
+        let groups = groups(&candidates, &[&["foo", "foo-macros"]]);
+        let none = HashSet::new();
+
+        // Exact versions for some crates, levels for others.
+        let mut set = set(None, &[("bar", MINOR)]);
+        set.crates.insert("foo".to_owned(), v("2.0.0"));
+        let plan = plan(&candidates, &groups, &none, &set).unwrap();
+        assert_eq!(plan.versions.len(), 3);
+        assert_eq!(plan.versions["foo"].new, v("2.0.0"));
+        assert_eq!(plan.versions["foo-macros"].new, v("2.0.0"));
+        assert_eq!(plan.versions["bar"].new, v("0.2.0"));
+
+        // A bare level skips crates with an exact version.
+        set.level = Some(PATCH);
+        let plan = super::plan(&candidates, &groups, &none, &set).unwrap();
+        assert_eq!(plan.versions.len(), 4);
+        assert_eq!(plan.versions["foo"].new, v("2.0.0"));
+        assert_eq!(plan.versions["baz"].new, v("0.2.1"));
+
+        // An exact version and a level for the same crate, or group.
+        for name in ["foo", "foo-macros"] {
+            let mut set = self::set(None, &[(name, MINOR)]);
+            set.crates.insert("foo".to_owned(), v("2.0.0"));
+            let error = super::plan(&candidates, &groups, &none, &set)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("both an exact version and a level"),
+                "{error}"
+            );
+            assert!(error.contains("`--exact foo=2.0.0`"), "{error}");
+            assert!(error.contains(&format!("`--minor {name}`")), "{error}");
+        }
+
+        // A crate given as an argument with a bare level.
+        let mut set = self::set(Some(PATCH), &[]);
+        set.crates.insert("bar".to_owned(), v("1.0.0"));
+        let filter = HashSet::from(["bar"]);
+        let error = super::plan(&candidates, &groups, &filter, &set).unwrap_err();
+        assert!(error.to_string().contains("`--patch bar`"), "{error}");
+    }
+
+    #[test]
+    fn mixed_intents_refuse_every_unstable_crate() {
+        let candidates = [
+            explicit("a", "0.0.1"),
+            explicit("b", "0.0.2"),
+            explicit("c", "1.0.0"),
+        ];
+        let groups = ResolvedGroups::default();
+
+        let set = set(None, &[("a", FEATURE), ("b", FIX), ("c", FIX)]);
+        let error = plan(&candidates, &groups, &HashSet::new(), &set)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(
+                "`--feature` and `--fix` have no compatible bump for a 0.0.z version: `a` (0.0.1) with `--feature`, `b` (0.0.2) with `--fix`."
+            ),
+            "{error}"
+        );
+        assert!(!error.contains("`c`"), "{error}");
+
+        // A single flag keeps the short form.
+        let set = self::set(Some(FIX), &[("c", MINOR)]);
+        let error = super::plan(&candidates, &groups, &HashSet::new(), &set)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(
+                "`--fix` has no compatible bump for a 0.0.z version: `a` (0.0.1), `b` (0.0.2)."
+            ),
+            "{error}"
+        );
     }
 }
