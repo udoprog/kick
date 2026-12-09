@@ -34,6 +34,18 @@ pub(crate) struct Opts {
     /// Perform a patch bump.
     #[arg(long)]
     patch: bool,
+    /// Perform a breaking bump under Cargo's semver: major, or minor on
+    /// `0.y.z`, or patch on `0.0.z`.
+    #[arg(long, conflicts_with_all = ["major", "minor", "patch", "feature", "fix"])]
+    breaking: bool,
+    /// Perform a compatible feature bump under Cargo's semver: minor, or patch
+    /// on `0.y.z`. Fails on `0.0.z`, where every bump is breaking.
+    #[arg(long, conflicts_with_all = ["major", "minor", "patch", "fix"])]
+    feature: bool,
+    /// Perform a compatible fix bump under Cargo's semver: patch. Fails on
+    /// `0.0.z`, where every bump is breaking.
+    #[arg(long, conflicts_with_all = ["major", "minor", "patch"])]
+    fix: bool,
     /// Set a prerelease string.
     #[arg(long)]
     pre: Option<String>,
@@ -89,25 +101,57 @@ impl Opts {
     }
 
     fn is_change(&self) -> bool {
-        self.major || self.minor || self.patch || self.pre.is_some() || !self.exact.is_empty()
+        self.major
+            || self.minor
+            || self.patch
+            || self.intent().is_some()
+            || self.pre.is_some()
+            || !self.exact.is_empty()
+    }
+
+    /// The positional part to bump, if any.
+    fn part(&self) -> Option<Part> {
+        if self.major {
+            Some(Part::Major)
+        } else if self.minor {
+            Some(Part::Minor)
+        } else if self.patch {
+            Some(Part::Patch)
+        } else {
+            None
+        }
+    }
+
+    /// The Cargo semver intent to bump for, if any.
+    fn intent(&self) -> Option<Intent> {
+        if self.breaking {
+            Some(Intent::Breaking)
+        } else if self.feature {
+            Some(Intent::Feature)
+        } else if self.fix {
+            Some(Intent::Fix)
+        } else {
+            None
+        }
     }
 }
 
 pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
     if opts.verify && (opts.is_change() || opts.commit || opts.dry_run) {
         bail!(
-            "`--verify` cannot be combined with `--major`, `--minor`, `--patch`, `--pre`, `--exact`, `--commit` or `--dry-run`"
+            "`--verify` cannot be combined with `--major`, `--minor`, `--patch`, `--breaking`, `--feature`, `--fix`, `--pre`, `--exact`, `--commit` or `--dry-run`"
         );
     }
 
     if opts.commit && !opts.is_change() {
-        bail!("`--commit` requires one of `--major`, `--minor`, `--patch`, `--pre` or `--exact`");
+        bail!(
+            "`--commit` requires one of `--major`, `--minor`, `--patch`, `--breaking`, `--feature`, `--fix`, `--pre` or `--exact`"
+        );
     }
 
     let mut version_set = VersionSet {
-        major: opts.major,
-        minor: opts.minor,
-        patch: opts.patch,
+        part: opts.part(),
+        intent: opts.intent(),
         pre: match &opts.pre {
             Some(pre) if !pre.is_empty() => {
                 Some(Prerelease::new(pre).with_context(|| pre.clone())?)
@@ -326,6 +370,8 @@ fn plan(
     }
 
     let mut versions = HashMap::new();
+    // Bump bases which have no compatible bump for the requested intent.
+    let mut unstable = BTreeSet::new();
 
     for candidate in candidates {
         let name = candidate.name.as_str();
@@ -349,7 +395,19 @@ fn plan(
                 continue;
             };
 
-            let to = version_set.bump(base);
+            if let Some(intent) = version_set.intent
+                && intent.part(base).is_none()
+            {
+                let what = match groups.entry_of(name) {
+                    Some(entry) => format!("version group `{entry}` ({base})"),
+                    None => format!("`{name}` ({base})"),
+                };
+
+                unstable.insert(what);
+                continue;
+            }
+
+            let to = version_set.bump(base)?;
 
             tracing::trace!(
                 name,
@@ -385,6 +443,16 @@ fn plan(
                 },
             );
         }
+    }
+
+    if let Some(intent) = version_set.intent
+        && !unstable.is_empty()
+    {
+        let flag = intent.flag();
+        let what = unstable.into_iter().collect::<Vec<_>>().join(", ");
+        bail!(
+            "`{flag}` has no compatible bump for a 0.0.z version: {what}. Every bump of a 0.0.z version is breaking for Cargo, so use `--breaking`, or `--patch` to bump the patch version explicitly"
+        );
     }
 
     // Crates which inherit their version from the workspace all share one
@@ -883,36 +951,94 @@ fn display_version(version: Option<&Version>) -> String {
     }
 }
 
+/// A part of a version to bump.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Major,
+    Minor,
+    Patch,
+}
+
+/// The kind of change a bump is for under Cargo's semver, where the leftmost
+/// non-zero part of a version is the breaking one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Intent {
+    Breaking,
+    Feature,
+    Fix,
+}
+
+impl Intent {
+    /// The part to bump on `from` for this intent, or `None` if there is no
+    /// compatible bump, which is the case for features and fixes on `0.0.z`.
+    fn part(self, from: &Version) -> Option<Part> {
+        match (self, from.major, from.minor) {
+            (Intent::Breaking, 0, 0) => Some(Part::Patch),
+            (Intent::Breaking, 0, _) => Some(Part::Minor),
+            (Intent::Breaking, _, _) => Some(Part::Major),
+            (Intent::Feature | Intent::Fix, 0, 0) => None,
+            (Intent::Feature, 0, _) => Some(Part::Patch),
+            (Intent::Feature, _, _) => Some(Part::Minor),
+            (Intent::Fix, _, _) => Some(Part::Patch),
+        }
+    }
+
+    /// The command line flag for this intent.
+    fn flag(self) -> &'static str {
+        match self {
+            Intent::Breaking => "--breaking",
+            Intent::Feature => "--feature",
+            Intent::Fix => "--fix",
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct VersionSet {
     any: Option<Version>,
     crates: HashMap<String, Version>,
-    major: bool,
-    minor: bool,
-    patch: bool,
+    part: Option<Part>,
+    intent: Option<Intent>,
     pre: Option<Prerelease>,
 }
 
 impl VersionSet {
     fn is_bump(&self) -> bool {
-        self.major || self.minor || self.patch || self.pre.is_some()
+        self.part.is_some() || self.intent.is_some() || self.pre.is_some()
     }
 
     /// Bump the given version.
-    fn bump(&self, from: &Version) -> Version {
+    fn bump(&self, from: &Version) -> Result<Version> {
+        let part = match self.intent {
+            Some(intent) => Some(intent.part(from).with_context(|| {
+                format!(
+                    "`{}` has no compatible bump for version {from}",
+                    intent.flag()
+                )
+            })?),
+            None => self.part,
+        };
+
         let mut to = from.clone();
 
-        if self.major {
-            to.major += 1;
-            to.minor = 0;
-            to.patch = 0;
-            to.pre = Prerelease::default();
-        } else if self.minor {
-            to.minor += 1;
-            to.patch = 0;
-            to.pre = Prerelease::default();
-        } else if self.patch {
-            to.patch += 1;
+        if let Some(part) = part {
+            let overflow = || format!("Bumping version {from} overflows");
+
+            match part {
+                Part::Major => {
+                    to.major = to.major.checked_add(1).with_context(overflow)?;
+                    to.minor = 0;
+                    to.patch = 0;
+                }
+                Part::Minor => {
+                    to.minor = to.minor.checked_add(1).with_context(overflow)?;
+                    to.patch = 0;
+                }
+                Part::Patch => {
+                    to.patch = to.patch.checked_add(1).with_context(overflow)?;
+                }
+            }
+
             to.pre = Prerelease::default();
         }
 
@@ -920,7 +1046,7 @@ impl VersionSet {
             to.pre = pre.clone();
         }
 
-        to
+        Ok(to)
     }
 }
 
@@ -1102,11 +1228,12 @@ fn modify_version_req(req: &str, o: &Version, n: &Version) -> Result<String> {
 mod tests {
     use std::collections::{BTreeSet, HashMap, HashSet};
 
+    use clap::Parser;
     use semver::Version;
 
     use super::{
-        Candidate, Plan, VersionChange, VersionSet, is_per_crate_release, listing,
-        modify_manifest_table, plan, release_packages, report, update_lock, verify,
+        Candidate, Intent, Opts, Part, Plan, VersionChange, VersionSet, is_per_crate_release,
+        listing, modify_manifest_table, plan, release_packages, report, update_lock, verify,
     };
     use crate::changes::ReleasePackage;
     use crate::version_groups::{PackageVersion, ResolvedGroups, VersionGroup};
@@ -1170,7 +1297,14 @@ mod tests {
 
     fn patch() -> VersionSet {
         VersionSet {
-            patch: true,
+            part: Some(Part::Patch),
+            ..VersionSet::default()
+        }
+    }
+
+    fn intent(intent: Intent) -> VersionSet {
+        VersionSet {
+            intent: Some(intent),
             ..VersionSet::default()
         }
     }
@@ -1869,5 +2003,161 @@ version = "1.2.0" # Table.
 a = "^2.0.0" # Target.
 "#
         );
+    }
+
+    fn bump(intent: Intent, from: &str) -> Option<String> {
+        let set = super::tests::intent(intent);
+        set.bump(&v(from)).ok().map(|v| v.to_string())
+    }
+
+    #[test]
+    fn intent_bumps() {
+        let cases = [
+            (Intent::Breaking, "1.2.3", Some("2.0.0")),
+            (Intent::Breaking, "0.3.4", Some("0.4.0")),
+            (Intent::Breaking, "0.0.4", Some("0.0.5")),
+            (Intent::Feature, "1.2.3", Some("1.3.0")),
+            (Intent::Feature, "0.3.4", Some("0.3.5")),
+            (Intent::Feature, "0.0.4", None),
+            (Intent::Fix, "1.2.3", Some("1.2.4")),
+            (Intent::Fix, "0.3.4", Some("0.3.5")),
+            (Intent::Fix, "0.0.4", None),
+        ];
+
+        for (intent, from, expected) in cases {
+            assert_eq!(
+                bump(intent, from).as_deref(),
+                expected,
+                "{intent:?} on {from}"
+            );
+        }
+    }
+
+    #[test]
+    fn intent_bump_with_pre() {
+        let set = VersionSet {
+            intent: Some(Intent::Feature),
+            pre: Some(semver::Prerelease::new("alpha.1").unwrap()),
+            ..VersionSet::default()
+        };
+
+        assert_eq!(set.bump(&v("0.3.4")).unwrap(), v("0.3.5-alpha.1"));
+        assert_eq!(set.bump(&v("1.2.3-beta")).unwrap(), v("1.3.0-alpha.1"));
+    }
+
+    #[test]
+    fn bump_overflow_errors() {
+        let max = u64::MAX;
+
+        let error = intent(Intent::Breaking)
+            .bump(&v(&format!("{max}.0.0")))
+            .unwrap_err();
+        assert!(error.to_string().contains("overflows"), "{error}");
+
+        assert!(intent(Intent::Fix).bump(&v(&format!("1.0.{max}"))).is_err());
+        assert!(patch().bump(&v(&format!("1.0.{max}"))).is_err());
+
+        let minor = VersionSet {
+            part: Some(Part::Minor),
+            ..VersionSet::default()
+        };
+        assert!(minor.bump(&v(&format!("1.{max}.0"))).is_err());
+    }
+
+    #[test]
+    fn intent_mixed_stable_and_unstable() {
+        let candidates = [explicit("foo", "1.2.3"), explicit("bar", "0.3.4")];
+        let groups = ResolvedGroups::default();
+        let filter = HashSet::new();
+
+        let feature = plan(&candidates, &groups, &filter, &intent(Intent::Feature)).unwrap();
+        assert_eq!(feature.versions.len(), 2);
+        assert_eq!(feature.versions["foo"], change("1.2.3", "1.3.0"));
+        assert_eq!(feature.versions["bar"], change("0.3.4", "0.3.5"));
+
+        let breaking = plan(&candidates, &groups, &filter, &intent(Intent::Breaking)).unwrap();
+        assert_eq!(breaking.versions["foo"], change("1.2.3", "2.0.0"));
+        assert_eq!(breaking.versions["bar"], change("0.3.4", "0.4.0"));
+    }
+
+    #[test]
+    fn intent_group_bumps_from_highest_version() {
+        let candidates = [
+            explicit("foo", "0.9.0"),
+            explicit("foo-macros", "1.2.0"),
+            explicit("bar", "0.1.0"),
+        ];
+        let groups = groups(&candidates, &[&["foo", "foo-macros"]]);
+        let filter = HashSet::new();
+
+        let plan = plan(&candidates, &groups, &filter, &intent(Intent::Feature)).unwrap();
+        assert_eq!(plan.versions.len(), 3);
+        assert_eq!(plan.versions["foo"], change("0.9.0", "1.3.0"));
+        assert_eq!(plan.versions["foo-macros"], change("1.2.0", "1.3.0"));
+        assert_eq!(plan.versions["bar"], change("0.1.0", "0.1.1"));
+    }
+
+    #[test]
+    fn intent_unstable_errors_naming_crates_and_groups() {
+        let candidates = [
+            explicit("foo", "0.0.1"),
+            explicit("foo-macros", "0.0.2"),
+            explicit("bar", "0.0.3"),
+            explicit("baz", "1.0.0"),
+        ];
+        let groups = named_groups(&candidates, &[(Some("foo"), &["foo", "foo-macros"])]);
+        let filter = HashSet::new();
+
+        for flag in [Intent::Feature, Intent::Fix] {
+            let error = plan(&candidates, &groups, &filter, &intent(flag)).unwrap_err();
+            let error = error.to_string();
+            assert!(error.contains(flag.flag()), "{error}");
+            assert!(error.contains("`bar` (0.0.3)"), "{error}");
+            assert!(error.contains("version group `foo` (0.0.2)"), "{error}");
+            assert!(!error.contains("baz"), "{error}");
+            assert!(error.contains("`--breaking`"), "{error}");
+            assert!(error.contains("`--patch`"), "{error}");
+        }
+
+        // Only selected crates are considered.
+        let filter = HashSet::from(["baz"]);
+        let plan = plan(&candidates, &groups, &filter, &intent(Intent::Fix)).unwrap();
+        assert_eq!(plan.versions.len(), 1);
+        assert_eq!(plan.versions["baz"], change("1.0.0", "1.0.1"));
+    }
+
+    #[test]
+    fn intent_flags_parse() {
+        let parse = |args: &[&str]| {
+            Opts::try_parse_from(std::iter::once("version").chain(args.iter().copied()))
+        };
+
+        let opts = parse(&["--breaking"]).unwrap();
+        assert_eq!(opts.intent(), Some(Intent::Breaking));
+        assert!(opts.is_change());
+        let opts = parse(&["--feature", "--pre", "alpha", "--commit", "foo"]).unwrap();
+        assert_eq!(opts.intent(), Some(Intent::Feature));
+        let opts = parse(&["--fix", "--no-group", "--dry-run"]).unwrap();
+        assert_eq!(opts.intent(), Some(Intent::Fix));
+        assert_eq!(opts.part(), None);
+
+        let conflicts = [
+            "--breaking",
+            "--feature",
+            "--fix",
+            "--major",
+            "--minor",
+            "--patch",
+        ];
+
+        for (i, a) in conflicts.iter().enumerate() {
+            for b in &conflicts[i + 1..] {
+                let intent = |f: &str| matches!(f, "--breaking" | "--feature" | "--fix");
+
+                if intent(a) || intent(b) {
+                    assert!(parse(&[a, b]).is_err(), "{a} {b} should conflict");
+                }
+            }
+        }
     }
 }

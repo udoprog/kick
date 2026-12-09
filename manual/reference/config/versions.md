@@ -52,9 +52,10 @@ listed in `crates`.
 When a crate in a group is selected with `kick version`, every crate in the
 group is changed to the same version:
 
-* When bumping (`--major`, `--minor`, `--patch` or `--pre`), the bump is based
-  on the highest current version among the members of the group, so a group
-  whose versions have drifted apart converges on one version.
+* When bumping (`--major`, `--minor`, `--patch`, `--breaking`, `--feature`,
+  `--fix` or `--pre`), the bump is based on the highest current version among
+  the members of the group, so a group whose versions have drifted apart
+  converges on one version.
 * An `--exact <crate>=<version>` for a crate in a group applies to the whole
   group, and so does a bare `--exact <version>` with named crates. Conflicting
   exact versions for members of the same group are an error.

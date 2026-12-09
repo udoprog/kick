@@ -26,10 +26,11 @@ repos/kick: foo-macros 0.1.0 (group: foo, foo-macros)
 
 ## Bump a version
 
-Pick the part to bump with `--major`, `--minor` or `--patch`, set a
-pre-release with `--pre <pre>`, or give an exact version with `--exact
-<version>`, which applies to every selected crate (all publishable crates when
-none are named). Use `--exact <crate>=<version>` for one crate. Try it with
+Pick the part to bump with `--major`, `--minor` or `--patch` (or the kind of
+change with [`--breaking`, `--feature` or
+`--fix`](#bump-by-the-kind-of-change)), set a pre-release with `--pre <pre>`,
+or give an exact version with `--exact <version>`, which applies to every
+selected crate (all publishable crates when none are named). Use `--exact <crate>=<version>` for one crate. Try it with
 `--dry-run` first:
 
 ```sh
@@ -105,6 +106,37 @@ After changing the versions, kick checks the repo the way
 such as a README generated from documentation which mentions it, is fixed in
 the same change. Skip that with `--no-check`. Crate names given as arguments,
 like `kick version --patch hello-macros`, only change those crates.
+
+### Bump by the kind of change
+
+`--major`, `--minor` and `--patch` always bump that part of the version. Under
+Cargo's semver, though, the leftmost non-zero part is the breaking one, so
+`--minor` on `0.3.0` makes `0.4.0`, a breaking release. To bump for the kind of
+change instead, use `--breaking`, `--feature` or `--fix`, which pick the part
+from each crate's current version:
+
+| flag | `X.Y.Z` (X ≥ 1) | `0.Y.Z` (Y ≥ 1) | `0.0.Z` |
+|---|---|---|---|
+| `--breaking` | `(X+1).0.0` | `0.(Y+1).0` | `0.0.(Z+1)` |
+| `--feature` | `X.(Y+1).0` | `0.Y.(Z+1)` | error |
+| `--fix` | `X.Y.(Z+1)` | `0.Y.(Z+1)` | error |
+
+```sh
+kick version --feature --commit --dry-run
+```
+
+```text
+.: hello 0.1.0 -> 0.1.1
+```
+
+Each crate is bumped from its own version, and a
+[version group](#version-several-crates-together) from the highest version
+among its crates, so a `1.x` and a `0.x` crate bumped together each get the
+right bump. Every bump of a `0.0.z` version is breaking for Cargo, so
+`--feature` and `--fix` refuse to bump one and change nothing, naming the
+crates; use `--breaking`, or `--patch` to bump it anyway. They combine with
+`--pre`, `--commit`, `--no-group` and crate names like the other bump flags,
+but not with `--major`, `--minor`, `--patch` or each other.
 
 ## Keep versions in documentation in step
 
