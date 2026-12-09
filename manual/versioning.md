@@ -27,8 +27,9 @@ repos/kick: foo-macros 0.1.0 (group: foo, foo-macros)
 ## Bump a version
 
 Pick the part to bump with `--major`, `--minor` or `--patch`, set a
-pre-release with `--pre <pre>`, or give an exact version with `--override
-<version>` (`--override <crate>=<version>` for one crate). Try it with
+pre-release with `--pre <pre>`, or give an exact version with `--exact
+<version>`, which applies to every selected crate (all publishable crates when
+none are named). Use `--exact <crate>=<version>` for one crate. Try it with
 `--dry-run` first:
 
 ```sh

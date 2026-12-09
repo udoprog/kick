@@ -17,9 +17,14 @@ use crate::version_groups::{self, PackageVersion, ResolvedGroups};
 
 #[derive(Default, Debug, Parser)]
 pub(crate) struct Opts {
-    /// Version overrides to use in [crate=]version form.
-    #[arg(long)]
-    r#override: Vec<String>,
+    /// Set an exact version, in [crate=]version form.
+    ///
+    /// `--exact <version>` sets every selected crate (all publishable crates
+    /// when none are named) to that version, while `--exact <crate>=<version>`
+    /// sets a single crate. Either way, a crate in a `[[version_group]]` pulls
+    /// in its whole group unless `--no-group` is given.
+    #[arg(long, alias = "override")]
+    exact: Vec<String>,
     /// Perform a major version bump.
     #[arg(long)]
     major: bool,
@@ -84,21 +89,19 @@ impl Opts {
     }
 
     fn is_change(&self) -> bool {
-        self.major || self.minor || self.patch || self.pre.is_some() || !self.r#override.is_empty()
+        self.major || self.minor || self.patch || self.pre.is_some() || !self.exact.is_empty()
     }
 }
 
 pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
     if opts.verify && (opts.is_change() || opts.commit || opts.dry_run) {
         bail!(
-            "`--verify` cannot be combined with `--major`, `--minor`, `--patch`, `--pre`, `--override`, `--commit` or `--dry-run`"
+            "`--verify` cannot be combined with `--major`, `--minor`, `--patch`, `--pre`, `--exact`, `--commit` or `--dry-run`"
         );
     }
 
     if opts.commit && !opts.is_change() {
-        bail!(
-            "`--commit` requires one of `--major`, `--minor`, `--patch`, `--pre` or `--override`"
-        );
+        bail!("`--commit` requires one of `--major`, `--minor`, `--patch`, `--pre` or `--exact`");
     }
 
     let mut version_set = VersionSet {
@@ -116,7 +119,7 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
     };
 
     // Parse explicit version upgrades.
-    for version in &opts.r#override {
+    for version in &opts.exact {
         if let Some((id, version)) = version.split_once('=') {
             version_set
                 .crates
@@ -1577,6 +1580,28 @@ mod tests {
         assert_eq!(plan.versions.len(), 2);
         assert_eq!(plan.versions["foo"].new, v("2.0.0"));
         assert_eq!(plan.versions["foo-macros"].new, v("2.0.0"));
+    }
+
+    #[test]
+    fn bare_exact_version_applies_to_group() {
+        let candidates = [
+            explicit("foo", "1.0.0"),
+            explicit("foo-macros", "1.2.0"),
+            explicit("bar", "0.1.0"),
+        ];
+        let groups = groups(&candidates, &[&["foo", "foo-macros"]]);
+
+        let set = VersionSet {
+            any: Some(v("2.0.0")),
+            ..VersionSet::default()
+        };
+        let filter = HashSet::from(["foo"]);
+
+        let plan = plan(&candidates, &groups, &filter, &set).unwrap();
+        assert_eq!(plan.versions.len(), 2);
+        assert_eq!(plan.versions["foo"].new, v("2.0.0"));
+        assert_eq!(plan.versions["foo-macros"].new, v("2.0.0"));
+        assert!(!plan.versions.contains_key("bar"));
     }
 
     #[test]

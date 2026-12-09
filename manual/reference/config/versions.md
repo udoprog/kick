@@ -55,8 +55,9 @@ group is changed to the same version:
 * When bumping (`--major`, `--minor`, `--patch` or `--pre`), the bump is based
   on the highest current version among the members of the group, so a group
   whose versions have drifted apart converges on one version.
-* An `--override <crate>=<version>` for a crate in a group applies to the whole
-  group. Conflicting overrides for members of the same group are an error.
+* An `--exact <crate>=<version>` for a crate in a group applies to the whole
+  group, and so does a bare `--exact <version>` with named crates. Conflicting
+  exact versions for members of the same group are an error.
 * Pass `--no-group` to ignore groups and only change the selected crates.
 
 Crates which inherit their version through `version.workspace = true` are
