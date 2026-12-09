@@ -97,8 +97,9 @@ pub(crate) struct Opts {
     version: Option<String>,
     /// Filter crate names to bump.
     ///
-    /// A level flag given without crates applies to these. Crates in the same `[[version_group]]` as a selected crate are also
-    /// bumped to the same version unless `--no-group` is specified.
+    /// A level flag given without crates applies to these. Crates in the same
+    /// `[[version_group]]` as a selected crate are also bumped to the same
+    /// version unless `--no-group` is specified.
     crates: Vec<String>,
 }
 
@@ -582,10 +583,8 @@ fn plan<'a>(
     }
 
     if !unstable.is_empty() {
-        let flags = unstable.keys().copied().collect::<Vec<_>>();
-
-        let what = if let [flag] = &flags[..] {
-            let what = unstable[flag].iter().cloned().collect::<Vec<_>>();
+        let what = if let (1, Some((flag, what))) = (unstable.len(), unstable.iter().next()) {
+            let what = what.iter().cloned().collect::<Vec<_>>();
             format!(
                 "`{flag}` has no compatible bump for a 0.0.z version: {}",
                 what.join(", ")
@@ -595,7 +594,10 @@ fn plan<'a>(
                 .iter()
                 .flat_map(|(flag, what)| what.iter().map(move |w| format!("{w} with `{flag}`")))
                 .collect::<Vec<_>>();
-            let flags = flags.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>();
+            let flags = unstable
+                .keys()
+                .map(|f| format!("`{f}`"))
+                .collect::<Vec<_>>();
             format!(
                 "{} have no compatible bump for a 0.0.z version: {}",
                 flags.join(" and "),
