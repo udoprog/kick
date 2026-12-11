@@ -1,3 +1,4 @@
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 
 use anyhow::Result;
@@ -9,13 +10,14 @@ use relative_path::{RelativePath, RelativePathBuf};
 use crate::cargo::Manifest;
 use crate::ctxt::Paths;
 use crate::system::Git;
+use crate::version_groups::{ResolvedGroups, VersionGroup};
 use crate::workspace::Crates;
 
 use crate::cli::index::{Index, write_for_test};
 
 use super::{
     CircularDev, ManifestBackup, check_clean_except, check_leftover_backup, copy_wasm,
-    is_already_exists, is_packaged, plan, strip_dev_dependencies, trug_build_args,
+    is_already_exists, is_packaged, plan, select, strip_dev_dependencies, trug_build_args,
     trug_module_wasm, unpublished, wasm_artifact,
 };
 
@@ -104,6 +106,118 @@ fn circular_dev_dependency() -> Result<()> {
         ]
     );
 
+    Ok(())
+}
+
+const GROUP_ROOT: &str = r#"
+[workspace]
+members = ["a", "b", "c", "d", "e"]
+"#;
+
+/// A crate named `name` with no dependencies.
+fn simple(name: &str, publish: bool) -> String {
+    let publish = if publish { "" } else { "publish = false\n" };
+    format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{publish}")
+}
+
+/// A workspace where `a`, `b` and `e` are in a version group, with `e` not
+/// publishable, and `c` and `d` are in no group.
+fn group_workspace() -> Result<(Crates, ResolvedGroups)> {
+    let a = simple("a", true);
+    let b = simple("b", true);
+    let c = simple("c", true);
+    let d = simple("d", true);
+    let e = simple("e", false);
+
+    let crates = workspace(&[
+        ("Cargo.toml", GROUP_ROOT),
+        ("a/Cargo.toml", &a),
+        ("b/Cargo.toml", &b),
+        ("c/Cargo.toml", &c),
+        ("d/Cargo.toml", &d),
+        ("e/Cargo.toml", &e),
+    ])?;
+
+    let known = BTreeSet::from(["a", "b", "c", "d", "e"]);
+    let releasable = BTreeSet::from(["a", "b", "c", "d"]);
+    let config = [VersionGroup {
+        name: None,
+        crates: vec![String::from("a"), String::from("b"), String::from("e")],
+    }];
+
+    let groups = ResolvedGroups::resolve(&config, &known, &releasable)?;
+    Ok((crates, groups))
+}
+
+/// The names of the crates selected for publishing, in order.
+fn selected(
+    crates: &Crates,
+    named: &[&str],
+    skip: &[&str],
+    groups: &ResolvedGroups,
+) -> Result<Vec<String>> {
+    let named = named.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let skip = skip.iter().map(|s| (*s).to_owned()).collect::<HashSet<_>>();
+
+    Ok(select(plan(crates)?, &named, &skip, groups)
+        .into_iter()
+        .map(|p| p.name.to_owned())
+        .collect())
+}
+
+#[test]
+fn named_group_member_publishes_group() -> Result<()> {
+    let (crates, groups) = group_workspace()?;
+
+    // The unpublishable `e` is not pulled in.
+    assert_eq!(selected(&crates, &["b"], &[], &groups)?, ["a", "b"]);
+    assert_eq!(
+        selected(&crates, &["a", "c"], &[], &groups)?,
+        ["a", "b", "c"]
+    );
+    assert_eq!(selected(&crates, &["e"], &[], &groups)?, ["a", "b"]);
+    Ok(())
+}
+
+#[test]
+fn skip_wins_over_group() -> Result<()> {
+    let (crates, groups) = group_workspace()?;
+
+    assert_eq!(selected(&crates, &["a"], &["b"], &groups)?, ["a"]);
+    assert_eq!(selected(&crates, &["a"], &["a"], &groups)?, ["b"]);
+    assert_eq!(selected(&crates, &[], &["a"], &groups)?, ["b", "c", "d"]);
+    Ok(())
+}
+
+#[test]
+fn no_group_only_publishes_named() -> Result<()> {
+    let (crates, _) = group_workspace()?;
+    let groups = ResolvedGroups::default();
+
+    assert_eq!(selected(&crates, &["a"], &[], &groups)?, ["a"]);
+    assert_eq!(selected(&crates, &[], &[], &groups)?, ["a", "b", "c", "d"]);
+    Ok(())
+}
+
+#[test]
+fn parse_no_group() {
+    use clap::Parser;
+
+    let opts = super::Opts::try_parse_from(["publish", "--no-group", "a"]).unwrap();
+    assert!(opts.no_group);
+    assert_eq!(opts.crates, ["a"]);
+
+    let opts = super::Opts::try_parse_from(["publish", "a"]).unwrap();
+    assert!(!opts.no_group);
+}
+
+#[test]
+fn crates_outside_group_unaffected() -> Result<()> {
+    let (crates, groups) = group_workspace()?;
+
+    assert_eq!(selected(&crates, &["c"], &[], &groups)?, ["c"]);
+    assert_eq!(selected(&crates, &["d", "c"], &[], &groups)?, ["c", "d"]);
+    assert_eq!(selected(&crates, &[], &[], &groups)?, ["a", "b", "c", "d"]);
     Ok(())
 }
 

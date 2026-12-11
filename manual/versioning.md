@@ -204,8 +204,9 @@ Bumping either one now bumps both, to the same version, based on the highest
 of their current versions. Give the group a `name` to release it under that
 name, as in `Release foo-suite-1.2.0` and the tag `foo-suite-1.2.0`, rather
 than as its first crate. `kick check` reports group members whose version
-has drifted from the others and proposes bringing them back in line. Pass
-`--no-group` to `kick version` to change only the crates you named.
+has drifted from the others and proposes bringing them back in line, and
+`kick publish foo` [publishes](#publish) both. Pass `--no-group` to
+`kick version` or `kick publish` to act on only the crates you named.
 
 Crates which inherit their version with `version.workspace = true` always move
 together, since changing their version means changing
@@ -226,6 +227,11 @@ kick publish --dry-run
 that each crate packages without publishing anything. Name crates to only
 publish those, `--skip <crate>` to leave one out, and pass anything else to
 `cargo publish` with `--option`, such as `--option=--locked`.
+
+Since the crates of a [version group](#version-several-crates-together) are
+released together, naming one of them publishes every publishable crate in its
+group and logs each crate it pulled in. `--skip <crate>` still leaves a member
+out, and `--no-group` publishes only the named crates.
 
 While planning, kick checks each crate's version against the crates.io index
 and skips versions that are already published (including yanked versions, which

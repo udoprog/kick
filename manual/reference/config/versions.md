@@ -61,6 +61,11 @@ group is changed to the same version:
   exact versions for members of the same group are an error.
 * Pass `--no-group` to ignore groups and only change the selected crates.
 
+Naming a crate in a group with `kick publish` publishes every publishable crate
+in the group, so they are released together. Crates whose version is already
+published are skipped as usual, `--skip <crate>` leaves a member out, and
+`--no-group` publishes only the named crates.
+
 Crates which inherit their version through `version.workspace = true` are
 changed by updating `[workspace.package] version`. Since every crate which
 inherits the workspace version shares it, they all change together.

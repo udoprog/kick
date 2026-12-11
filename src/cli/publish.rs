@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
@@ -23,7 +23,7 @@ use crate::process::Command;
 use crate::restore::restore_written;
 use crate::system::Git;
 use crate::tilde::Tilde;
-use crate::version_groups;
+use crate::version_groups::{self, ResolvedGroups};
 use crate::workspace::{CARGO_TOML, Crates};
 
 /// Directory, relative to the package being published, where the original
@@ -61,9 +61,14 @@ pub(crate) struct Opts {
     /// left alone and only --no-verify is passed instead.
     #[arg(long)]
     keep_circular_dev: bool,
-    /// Skip publishing a crate.
+    /// Skip publishing a crate, even when a crate in its `[[version_group]]`
+    /// is named.
     #[arg(long)]
     skip: Vec<String>,
+    /// Ignore `[[version_group]]` configuration, and only publish the named
+    /// crates rather than every crate in their version group.
+    #[arg(long)]
+    no_group: bool,
     /// Perform a dry run by passing --dry-run to cargo publish.
     #[arg(long)]
     dry_run: bool,
@@ -76,7 +81,9 @@ pub(crate) struct Opts {
     /// same layout.
     #[arg(long, value_name = "URL", default_value = CRATES_IO)]
     index: String,
-    /// List of crates to consider when publishing.
+    /// List of crates to consider when publishing. Naming a crate in a
+    /// `[[version_group]]` publishes every publishable crate in the group,
+    /// unless `--no-group` is passed.
     crates: Vec<String>,
 }
 
@@ -105,24 +112,30 @@ async fn publish(cx: &Ctxt<'_>, opts: &Opts, repo: &Repo, index: &Index) -> Resu
     let allow_dirty = opts.allow_dirty.iter().cloned().collect::<HashSet<_>>();
     let remove_dev = opts.remove_dev.iter().cloned().collect::<HashSet<_>>();
     let skip = opts.skip.iter().cloned().collect::<HashSet<_>>();
-    let filter = opts.crates.iter().cloned().collect::<HashSet<_>>();
 
-    let filter = |name: &str| {
-        if skip.contains(name) {
-            return false;
+    let groups = if opts.crates.is_empty() || opts.no_group {
+        ResolvedGroups::default()
+    } else {
+        let mut known = BTreeSet::new();
+        let mut releasable = BTreeSet::new();
+
+        for manifest in workspace.manifests() {
+            let Some(package) = manifest.as_package() else {
+                continue;
+            };
+
+            let name = package.name()?;
+            known.insert(name);
+
+            if package.is_publish() {
+                releasable.insert(name);
+            }
         }
 
-        if filter.is_empty() {
-            return true;
-        }
-
-        filter.contains(name)
+        ResolvedGroups::resolve(cx.config.version_groups(repo), &known, &releasable)?
     };
 
-    let planned = plan(workspace)?
-        .into_iter()
-        .filter(|planned| filter(planned.name))
-        .collect::<Vec<_>>();
+    let planned = select(plan(workspace)?, &opts.crates, &skip, &groups);
 
     for planned in unpublished(workspace, planned, index).await? {
         let name = planned.name;
@@ -175,6 +188,62 @@ async fn publish(cx: &Ctxt<'_>, opts: &Opts, repo: &Repo, index: &Index) -> Resu
     }
 
     Ok(())
+}
+
+/// Keep the planned crates which are selected for publishing.
+///
+/// With no `named` crates every planned crate is selected. Otherwise the named
+/// crates are, along with the other members of their version group in
+/// `groups`. Crates in `skip` are never selected.
+fn select<'a>(
+    planned: Vec<Planned<'a>>,
+    named: &[String],
+    skip: &HashSet<String>,
+    groups: &ResolvedGroups,
+) -> Vec<Planned<'a>> {
+    if named.is_empty() {
+        return planned
+            .into_iter()
+            .filter(|p| !skip.contains(p.name))
+            .collect();
+    }
+
+    let named_set = named.iter().map(String::as_str).collect::<HashSet<_>>();
+
+    // Crates pulled in by a group, with the named crate which pulled them in.
+    let mut pulled = HashMap::<&str, &str>::new();
+
+    for name in named {
+        for member in groups.group_of(name).into_iter().flatten() {
+            if !named_set.contains(member.as_str()) {
+                pulled.entry(member.as_str()).or_insert(name.as_str());
+            }
+        }
+    }
+
+    let mut output = Vec::with_capacity(planned.len());
+
+    for p in planned {
+        if skip.contains(p.name) {
+            continue;
+        }
+
+        if !named_set.contains(p.name) {
+            let Some(by) = pulled.get(p.name) else {
+                continue;
+            };
+
+            let group = groups.entry_of(p.name).unwrap_or(by);
+            tracing::info!(
+                "Publishing {} since it shares the version group `{group}` with {by}",
+                p.name
+            );
+        }
+
+        output.push(p);
+    }
+
+    output
 }
 
 /// Drop the planned crates whose current version is already on the index,
