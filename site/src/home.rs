@@ -198,7 +198,7 @@ pub fn Home() -> Html {
                         <code>{ "KICK_VERSION" }</code>
                         { " to a release tag such as 0.3.13 to pin a version. On Windows, download the zip archive from the " }
                         <a href={format!("{GITHUB}/releases")}>{ "releases page" }</a>
-                        { ". Once installed, " }<code>{ "kick update" }</code>{ " upgrades kick itself." }
+                        { ". Once installed, " }<code>{ "kick self-update" }</code>{ " upgrades kick itself." }
                     </p>
                     <p>{ "Or build it from source with cargo:" }</p>
                     <Cluster nowrap=true class={class::COMMAND}>

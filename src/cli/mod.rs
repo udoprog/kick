@@ -24,9 +24,9 @@ mod output;
 pub(crate) mod publish;
 mod rpm;
 mod run;
+mod self_update;
 mod set;
 mod sync;
-mod update;
 mod upgrade;
 mod variables;
 pub(crate) mod version;
@@ -34,6 +34,7 @@ mod with_repos;
 pub(crate) use self::with_repos::{ReportedError, WithRepos};
 
 use std::collections::{BTreeSet, HashSet};
+use std::ffi::OsString;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
@@ -160,7 +161,10 @@ enum Command {
     /// Synchronize repositories.
     Sync(SharedAction<self::sync::Opts>),
     /// Replace the running kick with the latest release.
-    Update(SharedOptions),
+    SelfUpdate(SharedOptions),
+    /// Removed, see `self-update` and `upgrade`.
+    #[command(hide = true, disable_help_flag = true)]
+    Update(RemovedAction),
     /// Perform a repository aware cargo upgrade. In particular this prevents
     /// packages which have been denylisted from being upgraded.
     ///
@@ -212,7 +216,8 @@ impl Command {
             Command::Run(c) => &c.shared,
             Command::Set(c) => &c.shared,
             Command::Sync(c) => &c.shared,
-            Command::Update(shared) => shared,
+            Command::SelfUpdate(shared) => shared,
+            Command::Update(c) => &c.shared,
             Command::Upgrade(c) => &c.shared,
             Command::Variables(c) => &c.shared,
             Command::Version(c) => &c.shared,
@@ -249,6 +254,7 @@ impl Command {
             Command::Run(c) => Some(&c.repo),
             Command::Set(c) => c.action.repo(),
             Command::Sync(c) => Some(&c.repo),
+            Command::SelfUpdate(..) => None,
             Command::Update(..) => None,
             Command::Upgrade(c) => Some(&c.repo),
             Command::Variables(c) => Some(&c.repo),
@@ -595,6 +601,17 @@ where
     shared: SharedOptions,
 }
 
+/// Accepts anything, so that every use of a removed command is told what
+/// replaced it.
+#[derive(Parser)]
+#[command(version = None)]
+struct RemovedAction {
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+    args: Vec<OsString>,
+    #[arg(skip)]
+    shared: SharedOptions,
+}
+
 #[derive(Parser)]
 #[command(version = None)]
 struct ConfigAction {
@@ -687,7 +704,18 @@ pub(crate) async fn main() -> Result<ExitCode> {
     entry(opts).await
 }
 
+fn update_removed() -> anyhow::Error {
+    anyhow!(
+        "`kick update` has been removed, use `kick self-update` to update kick itself \
+         or `kick upgrade` to upgrade dependencies"
+    )
+}
+
 async fn entry(opts: Opts) -> Result<ExitCode> {
+    if let Command::Update(..) = opts.action {
+        return Err(update_removed());
+    }
+
     let term = Arc::new(AtomicBool::new(false));
 
     let shared = opts.action.shared();
@@ -1228,9 +1256,12 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
         }
-        Command::Update(shared) => {
-            self::update::entry(&mut with_repos.cx, shared).await?;
+        Command::SelfUpdate(shared) => {
+            self::self_update::entry(&mut with_repos.cx, shared).await?;
             return Ok(ExitCode::SUCCESS);
+        }
+        Command::Update(..) => {
+            return Err(update_removed());
         }
         Command::Login(opts) => {
             self::login::entry(&mut with_repos.cx, &opts.action)?;
@@ -2453,6 +2484,43 @@ mod tests {
                 .unwrap();
         assert!(!run_no_tui.action.prefers_global_repos());
         assert!(run_no_tui.action.shared().no_tui);
+    }
+
+    #[test]
+    fn self_update_parses() {
+        use clap::Parser;
+
+        let opts = super::Opts::try_parse_from(["kick", "self-update"]).unwrap();
+        assert!(matches!(opts.action, super::Command::SelfUpdate(..)));
+    }
+
+    #[tokio::test]
+    async fn update_points_at_replacements() {
+        use clap::Parser;
+
+        for args in [
+            &["kick", "update"][..],
+            &["kick", "update", "--save", "serde"],
+            &["kick", "update", "--help"],
+        ] {
+            let opts = super::Opts::try_parse_from(args).unwrap();
+            let error = super::entry(opts).await.unwrap_err().to_string();
+            assert!(error.contains("`kick self-update`"), "{args:?}: {error}");
+            assert!(error.contains("`kick upgrade`"), "{args:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn update_is_hidden_from_help() {
+        use clap::CommandFactory;
+
+        let command = super::Opts::command();
+
+        for subcommand in command.get_subcommands() {
+            assert_eq!(subcommand.is_hide_set(), subcommand.get_name() == "update");
+        }
+
+        assert!(command.find_subcommand("self-update").is_some());
     }
 
     #[test]

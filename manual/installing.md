@@ -82,7 +82,7 @@ saved with `kick login`.
 kick updates itself:
 
 ```sh
-kick update
+kick self-update
 ```
 
 This replaces the running binary with the
