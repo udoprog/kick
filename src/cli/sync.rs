@@ -1,7 +1,7 @@
 use core::str::FromStr;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -237,18 +237,16 @@ fn sync_blocking(
             let branch = branch.as_deref().context("no branch configured")?;
             git.fetch(&path, "origin", branch)?;
             let rev = git.rev_parse(&path, "FETCH_HEAD")?;
-            let outcome = git.merge_fast_forward(&path, &rev)?;
+            let head = git.head_ref(&path)?;
 
-            if !outcome.success {
-                if !outcome.stdout.is_empty() {
-                    tracing::error!("stdout:\n{}", outcome.stdout.trim());
-                }
-
-                if !outcome.stderr.is_empty() {
-                    tracing::error!("stderr:\n{}", outcome.stderr.trim());
-                }
-
-                bail!("fast-forward merge failed");
+            if head
+                .as_deref()
+                .and_then(|head| head.strip_prefix("refs/heads/"))
+                == Some(branch)
+            {
+                fast_forward_checkout(&git, &path, &rev)?;
+            } else {
+                update_branch(&git, &path, branch, &rev, head.as_deref())?;
             }
 
             if let Some(push_url) = push_url.as_deref()
@@ -262,4 +260,209 @@ fn sync_blocking(
     }
 
     Ok(())
+}
+
+/// Fast-forward the checked out branch to `rev`.
+fn fast_forward_checkout(git: &Git, path: &Path, rev: &str) -> Result<()> {
+    let outcome = git.merge_fast_forward(path, rev)?;
+
+    if !outcome.success {
+        if !outcome.stdout.is_empty() {
+            tracing::error!("stdout:\n{}", outcome.stdout.trim());
+        }
+
+        if !outcome.stderr.is_empty() {
+            tracing::error!("stderr:\n{}", outcome.stderr.trim());
+        }
+
+        bail!("fast-forward merge failed");
+    }
+
+    Ok(())
+}
+
+/// Fast-forward `branch` while something else is checked out.
+fn update_branch(
+    git: &Git,
+    path: &Path,
+    branch: &str,
+    rev: &str,
+    head: Option<&str>,
+) -> Result<()> {
+    let checked_out = match head {
+        Some(head) => head.strip_prefix("refs/heads/").unwrap_or(head),
+        None => "detached HEAD",
+    };
+
+    // Like a merge, a branch which is only ahead has nothing to do.
+    if git.branch_contains(path, branch, rev)? {
+        tracing::info!(?branch, ?checked_out, "branch is already up to date");
+        return Ok(());
+    }
+
+    git.fetch_branch(path, "origin", branch).with_context(|| {
+        anyhow!("failed to fast-forward branch `{branch}`, which is not checked out here")
+    })?;
+
+    tracing::info!(
+        ?branch,
+        ?checked_out,
+        "updated branch without checking it out"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use relative_path::RelativePathBuf;
+    use tempfile::TempDir;
+
+    use super::sync_blocking;
+    use crate::system::Git;
+    use crate::worktree::tests::{git, init};
+
+    /// An `origin` which is one commit ahead of the `main` branch of a clone.
+    struct Fixture {
+        _dir: TempDir,
+        origin: PathBuf,
+        local: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let origin = dir.path().join("origin");
+            let local = dir.path().join("local");
+
+            init(&origin);
+            git(
+                dir.path(),
+                &["clone", "-q", origin.to_str().unwrap(), "local"],
+            );
+            commit(&origin, "upstream");
+
+            Self {
+                _dir: dir,
+                origin,
+                local,
+            }
+        }
+
+        fn sync(&self) -> anyhow::Result<()> {
+            sync_blocking(
+                self.local.clone(),
+                Git::new("git".into()),
+                Some(String::from("main")),
+                None,
+                None,
+                RelativePathBuf::from("local"),
+                None,
+            )
+        }
+    }
+
+    fn commit(dir: &Path, message: &str) {
+        git(dir, &["commit", "-q", "--allow-empty", "-m", message]);
+    }
+
+    fn rev(dir: &Path, rev: &str) -> String {
+        Git::new("git".into()).rev_parse(dir, rev).unwrap()
+    }
+
+    fn head(dir: &Path) -> Option<String> {
+        Git::new("git".into()).head_ref(dir).unwrap()
+    }
+
+    #[test]
+    fn fast_forwards_checked_out_branch() {
+        let f = Fixture::new();
+
+        f.sync().unwrap();
+
+        assert_eq!(head(&f.local).as_deref(), Some("refs/heads/main"));
+        assert_eq!(rev(&f.local, "HEAD"), rev(&f.origin, "main"));
+    }
+
+    #[test]
+    fn leaves_other_branch_checked_out() {
+        let f = Fixture::new();
+        git(&f.local, &["checkout", "-q", "-b", "feature"]);
+        let before = rev(&f.local, "HEAD");
+
+        f.sync().unwrap();
+
+        assert_eq!(head(&f.local).as_deref(), Some("refs/heads/feature"));
+        assert_eq!(rev(&f.local, "HEAD"), before);
+        assert_eq!(rev(&f.local, "main"), rev(&f.origin, "main"));
+    }
+
+    #[test]
+    fn leaves_detached_head() {
+        let f = Fixture::new();
+        git(&f.local, &["checkout", "-q", "--detach"]);
+        let before = rev(&f.local, "HEAD");
+
+        f.sync().unwrap();
+
+        assert_eq!(head(&f.local), None);
+        assert_eq!(rev(&f.local, "HEAD"), before);
+        assert_eq!(rev(&f.local, "main"), rev(&f.origin, "main"));
+    }
+
+    #[test]
+    fn creates_missing_branch() {
+        let f = Fixture::new();
+        git(&f.local, &["checkout", "-q", "-b", "feature"]);
+        git(&f.local, &["branch", "-q", "-D", "main"]);
+
+        f.sync().unwrap();
+
+        assert_eq!(head(&f.local).as_deref(), Some("refs/heads/feature"));
+        assert_eq!(rev(&f.local, "main"), rev(&f.origin, "main"));
+    }
+
+    #[test]
+    fn refuses_diverged_branch() {
+        let f = Fixture::new();
+        commit(&f.local, "local");
+        let before = rev(&f.local, "main");
+        git(&f.local, &["checkout", "-q", "-b", "feature"]);
+
+        let error = format!("{:#}", f.sync().unwrap_err());
+
+        assert!(
+            error.contains("failed to fast-forward branch `main`"),
+            "{error}"
+        );
+        assert!(error.contains("non-fast-forward"), "{error}");
+        assert_eq!(rev(&f.local, "main"), before);
+    }
+
+    #[test]
+    fn keeps_branch_which_is_ahead() {
+        let f = Fixture::new();
+        git(&f.local, &["pull", "-q"]);
+        commit(&f.local, "local");
+        let before = rev(&f.local, "main");
+        git(&f.local, &["checkout", "-q", "-b", "feature"]);
+
+        f.sync().unwrap();
+
+        assert_eq!(rev(&f.local, "main"), before);
+    }
+
+    #[test]
+    fn refuses_branch_checked_out_in_another_worktree() {
+        let f = Fixture::new();
+        let before = rev(&f.local, "main");
+        git(&f.local, &["checkout", "-q", "-b", "feature"]);
+        git(&f.local, &["worktree", "add", "-q", "../other", "main"]);
+
+        let error = format!("{:#}", f.sync().unwrap_err());
+
+        assert!(error.contains("checked out at"), "{error}");
+        assert_eq!(rev(&f.local, "main"), before);
+    }
 }

@@ -86,6 +86,57 @@ impl Git {
         })
     }
 
+    /// Get the full ref name `HEAD` points to, or `None` if it is detached.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn head_ref(&self, dir: impl AsRef<Path>) -> Result<Option<String>> {
+        self.output_line(dir.as_ref(), &["symbolic-ref", "--quiet", "HEAD"])
+    }
+
+    /// Test if the local `branch` exists and already contains `rev`.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn branch_contains(
+        &self,
+        dir: impl AsRef<Path>,
+        branch: &str,
+        rev: &str,
+    ) -> Result<bool> {
+        let dir = dir.as_ref();
+        let name = format!("refs/heads/{branch}");
+
+        if self
+            .output_line(dir, &["rev-parse", "--verify", "--quiet", &name])?
+            .is_none()
+        {
+            return Ok(false);
+        }
+
+        let args = ["merge-base", "--is-ancestor", rev, &name];
+        let output = self.run(dir, &args)?;
+
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(failed(&output)).with_context(|| running(dir, &args)),
+        }
+    }
+
+    /// Fast-forward the local `branch` to the one on `remote` without
+    /// touching the checkout, creating it if it is missing.
+    ///
+    /// Git refuses if this is not a fast-forward or if the branch is checked
+    /// out in any worktree.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn fetch_branch(
+        &self,
+        dir: impl AsRef<Path>,
+        remote: &str,
+        branch: &str,
+    ) -> Result<()> {
+        let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+        self.run_checked(dir.as_ref(), &["fetch", remote, &refspec])?;
+        Ok(())
+    }
+
     /// Make a commit.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
     pub(crate) fn add(

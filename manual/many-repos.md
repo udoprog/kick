@@ -262,6 +262,11 @@ fast-forwards to it, refusing repositories with uncommitted changes. Both need a
 for every repo. A repo with a different branch overrides it in its own
 `[repo."<path>"]` section.
 
+If a repository has another branch or a detached `HEAD` checked out, only its
+local `branch` is fast-forwarded (or created, if it is missing). What is checked
+out stays as it is. Syncing that repository fails if `branch` has diverged from
+the remote, or needs updating while it is checked out in another worktree.
+
 ## Run a command over every repo
 
 From the root, every kick command runs over every repo. `kick check` reports

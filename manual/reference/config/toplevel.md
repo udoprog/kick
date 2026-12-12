@@ -25,7 +25,8 @@ url = "https://github.com/udoprog/OxidizeBot"
 
 The branch of the repo, which `kick sync` fetches and fast-forwards to, and
 `kick sync --init` checks out. There is no default, so `kick sync` needs it to
-be set.
+be set. If something else is checked out, `kick sync` updates the local branch
+without switching to it.
 
 <br>
 
