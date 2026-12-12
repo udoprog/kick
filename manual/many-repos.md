@@ -302,6 +302,27 @@ exist yet, from its `url`, and checks out its `branch`. Repos you only
 kick sync --init
 ```
 
+A repo can also be declared for a directory which already holds files without
+being a git repository. Cloning into it replaces every file which is also in the
+repository, and git has no copy of the old one, so that has to be allowed.
+Without it, kick lists the directories with some of what is in them and the
+option to pass, and neither clones nor fetches anything:
+
+```text
+Error: Refusing to overwrite files in 1 directory which is not a repository:
+  repos/alpha: `README.md`, `notes.txt`, `src`
+Pass `--allow-dangerous overwrite-1-directories` to go ahead
+```
+
+```sh
+kick sync --init --allow-dangerous overwrite-1-directories
+```
+
+The phrase has to match exactly. Missing and empty directories don't count, nor
+do those which already are repositories. `kick execution continue`, which
+repeats the repos a sync failed for, asks in the same way and takes the same
+option, even if the first run was allowed to overwrite files.
+
 Run without `--init`, `kick sync` fetches each repository's `branch` and
 fast-forwards to it, refusing repositories with uncommitted changes. Both need a
 `branch` to be configured, which is why the example above sets `branch = "main"`

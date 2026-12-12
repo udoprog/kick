@@ -1283,11 +1283,17 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
         Command::Deps(opts) => {
             self::deps::entry(&mut with_repos, &opts.action).await?;
         }
-        Command::Execution(..) => {
+        Command::Execution(opts) => {
             let exec = continuing_execution
                 .as_mut()
                 .expect("non-continue execution subcommands return early");
-            self::execution::continue_execution(&mut with_repos, &execution_store, exec).await?;
+            self::execution::continue_execution(
+                &mut with_repos,
+                &execution_store,
+                exec,
+                opts.action.allow_dangerous(),
+            )
+            .await?;
         }
         Command::Install(opts) => {
             let mut action = opts.action.clone();

@@ -10,6 +10,7 @@ use clap::Parser;
 use relative_path::RelativePathBuf;
 
 use crate::cli::WithRepos;
+use crate::cli::dangerous::{Affected, Dangerous};
 use crate::ctxt::Ctxt;
 use crate::execution::{
     Execution, ExecutionItem, ExecutionSpec, ExecutionStore, ItemStatus, SyncSpec,
@@ -40,10 +41,15 @@ impl FromStr for Kind {
 pub(crate) struct Opts {
     /// If there is no repository present, initialize one with the given kind.
     ///
-    /// This is a destructive operation that will overwrite existing files
-    /// inside of any existing directories.
+    /// This overwrites files in a directory which exists without being a
+    /// repository, which has to be allowed with `--allow-dangerous`.
     #[clap(long, num_args = 0..=1, default_missing_value = "git")]
     init: Option<Kind>,
+    /// Allow `--init` to overwrite files in existing directories, by giving
+    /// the phrase which is asked for without this option, like
+    /// `overwrite-3-directories`.
+    #[arg(long, value_name = "WHAT")]
+    allow_dangerous: Option<String>,
 }
 
 pub(crate) async fn entry<'repo>(
@@ -60,9 +66,11 @@ pub(crate) async fn continue_plan<'repo>(
     spec: &SyncSpec,
     store: &ExecutionStore,
     execution: &mut Execution,
+    allow_dangerous: Option<&str>,
 ) -> Result<()> {
     let opts = Opts {
         init: spec.init_git.then_some(Kind::Git),
+        allow_dangerous: allow_dangerous.map(str::to_owned),
     };
     let global = execution.global;
     run_plan(with_repos, &opts, store, Some(execution), global).await
@@ -75,6 +83,8 @@ async fn run_plan<'repo>(
     existing: Option<&mut Execution>,
     global_repos: bool,
 ) -> Result<()> {
+    confirm(with_repos.cx(), opts)?;
+
     let repos_meta: Vec<(RelativePathBuf, String)> = with_repos
         .cx()
         .repos()
@@ -157,6 +167,103 @@ async fn run_plan<'repo>(
     Ok(())
 }
 
+/// Fail if this would overwrite files in a directory which isn't a repository
+/// without being allowed to.
+fn confirm(cx: &Ctxt<'_>, opts: &Opts) -> Result<()> {
+    if opts.init.is_none() {
+        return Ok(());
+    }
+
+    let mut affected = Vec::new();
+
+    for repo in cx.repos() {
+        let path = cx.to_path(repo.path());
+        let names = overwritable(&path).with_context(|| path.tilde().to_string())?;
+
+        if !names.is_empty() {
+            affected.push(Affected::repo(cx, repo, summarize(&names)));
+        }
+    }
+
+    let count = affected.len();
+
+    let action = if count == 1 {
+        String::from("overwrite files in 1 directory which is not a repository")
+    } else {
+        format!("overwrite files in {count} directories which are not repositories")
+    };
+
+    let dangerous = Dangerous {
+        action,
+        phrase: format!("overwrite-{count}-directories"),
+        threshold: 0,
+        affected,
+    };
+
+    dangerous.check(opts.allow_dangerous.as_deref())
+}
+
+/// The sorted names of what is in the directory `path`, if initializing a
+/// repository there could overwrite it.
+fn overwritable(path: &Path) -> Result<Vec<String>> {
+    match fs::metadata(path) {
+        Ok(m) if m.is_dir() => {}
+        // Nothing can be cloned into something else, so it's left alone.
+        Ok(..) => return Ok(Vec::new()),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(e.into()),
+    }
+
+    if find_kind(path)?.is_some() {
+        return Ok(Vec::new());
+    }
+
+    let mut names = Vec::new();
+
+    for entry in fs::read_dir(path)? {
+        names.push(entry?.file_name().to_string_lossy().into_owned());
+    }
+
+    names.sort();
+    Ok(names)
+}
+
+fn summarize(names: &[String]) -> Vec<String> {
+    const SHOWN: usize = 3;
+
+    let mut details = names
+        .iter()
+        .take(SHOWN)
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>();
+
+    let more = names.len().saturating_sub(SHOWN);
+
+    if more > 0 {
+        details.push(format!("{more} more"));
+    }
+
+    details
+}
+
+/// The kind of repository which is in `path`, if any.
+fn find_kind(path: &Path) -> Result<Option<Kind>> {
+    for &(dir, kind) in DIRS {
+        let path = path.join(dir);
+
+        if path
+            .try_exists()
+            .with_context(|| path.tilde().to_string())?
+        {
+            return Ok(Some(kind));
+        }
+    }
+
+    Ok(None)
+}
+
 async fn sync_async(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
     let path = cx.to_path(repo.path());
     let git = Git::new(cx.require_git()?.path.clone());
@@ -174,7 +281,7 @@ async fn sync_async(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
 }
 
 fn sync_blocking(
-    mut path: PathBuf,
+    path: PathBuf,
     git: Git,
     branch: Option<String>,
     url: Option<String>,
@@ -183,14 +290,8 @@ fn sync_blocking(
     init: Option<Kind>,
 ) -> Result<()> {
     let kind = 'kind: {
-        for (dir, kind) in DIRS {
-            path.push(dir);
-            let exists = path.exists();
-            path.pop();
-
-            if exists {
-                break 'kind kind;
-            }
+        if let Some(kind) = find_kind(&path)? {
+            break 'kind kind;
         }
 
         if let Some(kind) = init {
@@ -361,12 +462,25 @@ fn update_branch(
 mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
+    use anyhow::Result;
+    use clap::Parser;
     use relative_path::RelativePathBuf;
     use tempfile::TempDir;
 
-    use super::{Kind, sync_blocking};
-    use crate::system::Git;
+    use super::{Kind, Opts, sync_blocking};
+    use crate::cli::WithRepos;
+    use crate::config::{self, Distribution, Os};
+    use crate::ctxt::{Ctxt, Paths};
+    use crate::env::Env;
+    use crate::execution::{Execution, ExecutionStore, ItemStatus};
+    use crate::model::{Repo, RepoSource};
+    use crate::overlay::Overlay;
+    use crate::repo_sets::RepoSets;
+    use crate::system::{Git, System};
+    use crate::templates::Templating;
     use crate::worktree::tests::{git, init};
 
     /// An `origin` which is one commit ahead of the `main` branch of a clone.
@@ -643,5 +757,330 @@ mod tests {
 
         sync_init(&path, &origin).unwrap();
         assert_eq!(rev(&path, "HEAD"), rev(&origin, "main"));
+    }
+
+    /// A root where each repo is cloned from the same origin.
+    struct Root {
+        _dir: TempDir,
+        origin: PathBuf,
+        broken: PathBuf,
+        root: PathBuf,
+        store: ExecutionStore,
+    }
+
+    impl Root {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let (origin, broken) = origins(dir.path());
+            let root = dir.path().join("root");
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("Kick.toml"), "branch = \"main\"\n").unwrap();
+            let store = ExecutionStore::new(Some(dir.path()), dir.path());
+
+            Self {
+                _dir: dir,
+                origin,
+                broken,
+                root,
+                store,
+            }
+        }
+
+        fn repo_from(&self, name: &str, origin: &Path, source: RepoSource) -> Repo {
+            let url = format!("file://{}", origin.to_str().unwrap());
+            Repo::new([source], name.into(), Some(url.parse().unwrap()))
+        }
+
+        fn repo(&self, name: &str) -> Repo {
+            self.repo_from(name, &self.origin, RepoSource::Config(name.into()))
+        }
+
+        fn broken(&self, name: &str) -> Repo {
+            self.repo_from(name, &self.broken, RepoSource::Config(name.into()))
+        }
+
+        /// A directory which isn't a repository, with a file of its own and
+        /// one which is also in the origin.
+        fn fill(&self, name: &str) {
+            let path = self.root.join(name);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("README"), "mine").unwrap();
+            fs::write(path.join("notes"), "mine").unwrap();
+        }
+
+        fn readme(&self, name: &str) -> String {
+            fs::read_to_string(self.root.join(name).join("README")).unwrap()
+        }
+
+        fn is_untouched(&self, name: &str) -> bool {
+            self.readme(name) == "mine" && !self.root.join(name).join(".git").exists()
+        }
+
+        fn run(
+            &self,
+            repos: &[Repo],
+            f: impl AsyncFnOnce(&mut WithRepos<'_>) -> Result<()>,
+        ) -> Result<()> {
+            let templating = Templating::new().unwrap();
+            let defaults = config::defaults();
+
+            let paths = Paths {
+                root: &self.root,
+                current: None,
+                config: None,
+                cache: None,
+                redirect: None,
+                home: Some(&self.root),
+            };
+
+            let loaded = config::load_all_with(paths, &templating, &defaults, None);
+            assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+
+            let dir = tempfile::tempdir().unwrap();
+            let mut sets =
+                RepoSets::new(dir.path().join("sets"), dir.path().join("tmp-sets")).unwrap();
+
+            let mut system = System::default();
+            system.git.push(Git::new("git".into()));
+
+            let cx = Ctxt {
+                term: Arc::new(AtomicBool::new(false)),
+                system: &system,
+                git_credentials: &None,
+                os: Os::Linux,
+                dist: Distribution::Other,
+                paths,
+                config: &loaded.config,
+                repos,
+                rustc_version: None,
+                warnings: std::sync::Mutex::new(Vec::new()),
+                changes: std::sync::Mutex::new(Vec::new()),
+                sets: &mut sets,
+                env: &Env::new(),
+                overlay: Overlay::new(),
+            };
+
+            let mut with_repos = WithRepos::new(cx, 1);
+
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(f(&mut with_repos))
+        }
+
+        fn sync(&self, repos: &[Repo], args: &[&str]) -> Result<()> {
+            let opts = Opts::try_parse_from(["sync"].iter().chain(args)).unwrap();
+            self.run(repos, async |r| {
+                super::entry(r, &opts, &self.store, false).await
+            })
+        }
+
+        fn refused(&self, repos: &[Repo], args: &[&str]) -> String {
+            format!("{:#}", self.sync(repos, args).unwrap_err())
+        }
+
+        fn latest(&self) -> Execution {
+            self.store.load_latest().unwrap().unwrap()
+        }
+
+        fn stored(&self) -> Vec<u8> {
+            fs::read(self.store.path(&self.latest().id)).unwrap()
+        }
+
+        /// Continue the latest execution over `repos`.
+        fn resume(&self, repos: &[Repo], allow: Option<&str>) -> Result<()> {
+            let mut execution = self.latest();
+            let remaining = execution.remaining_repos();
+
+            for repo in repos {
+                if !remaining.iter().any(|path| path == repo.path()) {
+                    repo.disable();
+                }
+            }
+
+            self.run(repos, async |r| {
+                crate::cli::execution::continue_execution(r, &self.store, &mut execution, allow)
+                    .await
+            })
+        }
+    }
+
+    #[test]
+    fn init_into_missing_or_empty_directory_never_asks() {
+        let r = Root::new();
+        fs::create_dir_all(r.root.join("empty")).unwrap();
+
+        r.sync(&[r.repo("missing"), r.repo("empty")], &["--init"])
+            .unwrap();
+
+        assert_eq!(r.readme("missing"), "hello");
+        assert_eq!(r.readme("empty"), "hello");
+        assert!(!r.latest().has_remaining());
+
+        // They are repositories by now.
+        r.sync(&[r.repo("missing"), r.repo("empty")], &["--init"])
+            .unwrap();
+        assert!(!r.latest().has_remaining());
+    }
+
+    #[test]
+    fn sync_without_init_never_asks() {
+        let r = Root::new();
+        r.fill("full");
+
+        r.sync(&[r.repo("full")], &[]).unwrap();
+
+        assert_eq!(r.latest().counts(), (0, 1, 0));
+        assert!(r.is_untouched("full"));
+    }
+
+    #[test]
+    fn overwriting_needs_exact_phrase() {
+        let r = Root::new();
+        r.fill("full");
+
+        let repos = || [r.repo("missing"), r.repo("full")];
+
+        assert_eq!(
+            r.refused(&repos(), &["--init"]),
+            "Refusing to overwrite files in 1 directory which is not a repository:\n  \
+             ~/full: `README`, `notes`\n\
+             Pass `--allow-dangerous overwrite-1-directories` to go ahead"
+        );
+
+        for wrong in ["overwrite-2-directories", "overwrite", ""] {
+            let error = r.refused(&repos(), &["--init", "--allow-dangerous", wrong]);
+            assert!(error.contains("is not the phrase needed"), "{error}");
+        }
+
+        assert!(r.is_untouched("full"));
+        assert!(!r.root.join("missing").exists());
+        assert!(r.store.list_ids().unwrap().is_empty());
+
+        let allow = ["--init", "--allow-dangerous", "overwrite-1-directories"];
+        r.sync(&repos(), &allow).unwrap();
+
+        assert_eq!(r.readme("full"), "hello");
+        assert_eq!(r.readme("missing"), "hello");
+        assert_eq!(
+            fs::read_to_string(r.root.join("full/notes")).unwrap(),
+            "mine"
+        );
+    }
+
+    #[test]
+    fn refusal_lists_selected_directories() {
+        let r = Root::new();
+
+        for name in ["alpha", "beta", "gamma"] {
+            r.fill(name);
+        }
+
+        for name in ["a", "b"] {
+            fs::write(r.root.join("beta").join(name), "mine").unwrap();
+        }
+
+        let source = RepoSource::Discovered(String::from("~/src"));
+        let gamma = r.repo("gamma");
+        gamma.disable();
+
+        let repos = [
+            r.repo("alpha"),
+            r.repo_from("beta", &r.origin, source),
+            gamma,
+        ];
+
+        assert_eq!(
+            r.refused(&repos, &["--init"]),
+            "Refusing to overwrite files in 2 directories which are not repositories:\n  \
+             ~/alpha: `README`, `notes`\n  \
+             ~/beta (found through `discover`): `README`, `a`, `b`, 1 more\n\
+             Pass `--allow-dangerous overwrite-2-directories` to go ahead"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_directory_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let r = Root::new();
+        r.fill("full");
+        let path = r.root.join("full");
+
+        // Without the execute bit `.git` can't be looked up, and without the
+        // read bit the directory can't be listed.
+        for mode in [0o600, 0o300] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+
+            // Permissions don't apply to root.
+            let applies = fs::read_dir(&path).is_err() || path.join("README").metadata().is_err();
+            let result = r.sync(&[r.repo("missing"), r.repo("full")], &["--init"]);
+
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+
+            if applies {
+                let error = format!("{:#}", result.unwrap_err());
+                assert!(error.contains("Permission denied"), "{error}");
+            }
+
+            assert!(r.is_untouched("full"));
+            assert!(!r.root.join("missing").exists());
+        }
+    }
+
+    #[test]
+    fn continuing_needs_phrase_for_remaining_repos() {
+        let r = Root::new();
+
+        let broken = [r.repo("done"), r.broken("alpha"), r.broken("beta")];
+        r.sync(&broken, &["--init"]).unwrap();
+        assert_eq!(r.latest().counts(), (1, 2, 0));
+
+        // One which is complete isn't repeated, so it doesn't count.
+        fs::remove_dir_all(r.root.join("done")).unwrap();
+        r.fill("done");
+        r.fill("alpha");
+
+        let repos = || [r.repo("done"), r.repo("alpha"), r.repo("beta")];
+        let before = r.stored();
+
+        for allow in [None, Some("overwrite-2-directories")] {
+            let error = format!("{:#}", r.resume(&repos(), allow).unwrap_err());
+            assert!(error.contains("~/alpha: `README`, `notes`\n"), "{error}");
+            assert!(!error.contains("done"), "{error}");
+            assert!(
+                error.ends_with("Pass `--allow-dangerous overwrite-1-directories` to go ahead"),
+                "{error}"
+            );
+        }
+
+        assert_eq!(r.stored(), before);
+        assert!(r.is_untouched("alpha"));
+        assert!(!r.root.join("beta").exists());
+
+        r.resume(&repos(), Some("overwrite-1-directories")).unwrap();
+
+        assert_eq!(r.latest().counts(), (3, 0, 0));
+        assert_eq!(r.readme("alpha"), "hello");
+        assert_eq!(r.readme("beta"), "hello");
+        assert!(r.is_untouched("done"));
+    }
+
+    #[test]
+    fn phrase_is_not_stored_with_execution() {
+        let r = Root::new();
+        r.fill("full");
+
+        let allow = ["--init", "--allow-dangerous", "overwrite-1-directories"];
+        r.sync(&[r.broken("full")], &allow).unwrap();
+
+        let execution = r.latest();
+        assert_eq!(execution.items[0].status, ItemStatus::Failed);
+        assert!(!format!("{execution:?}").contains("overwrite-1"));
+
+        assert!(r.resume(&[r.repo("full")], None).is_err());
+        assert!(r.is_untouched("full"));
     }
 }

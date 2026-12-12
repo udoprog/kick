@@ -22,6 +22,11 @@ pub(crate) struct Opts {
         value_name = "ID"
     )]
     pub(crate) continue_id: Option<String>,
+    /// Allow a continued `kick sync --init` to overwrite files in existing
+    /// directories, by giving the phrase which is asked for without this
+    /// option, like `overwrite-3-directories`.
+    #[arg(long, value_name = "WHAT", requires = "continue_id")]
+    allow_dangerous: Option<String>,
     #[command(subcommand)]
     pub(crate) action: Option<Action>,
 }
@@ -34,11 +39,22 @@ impl Opts {
             return Some((!id.is_empty()).then_some(id.as_str()));
         }
 
-        if let Some(Action::Continue { id }) = &self.action {
+        if let Some(Action::Continue { id, .. }) = &self.action {
             return Some(id.as_deref());
         }
 
         None
+    }
+
+    /// The phrase given to allow something dangerous while continuing.
+    pub(crate) fn allow_dangerous(&self) -> Option<&str> {
+        match &self.action {
+            Some(Action::Continue {
+                allow_dangerous: Some(phrase),
+                ..
+            }) => Some(phrase),
+            _ => self.allow_dangerous.as_deref(),
+        }
     }
 }
 
@@ -61,6 +77,11 @@ pub(crate) enum Action {
     Continue {
         /// Execution ID (or unique prefix). Defaults to the most recent.
         id: Option<String>,
+        /// Allow a continued `kick sync --init` to overwrite files in existing
+        /// directories, by giving the phrase which is asked for without this
+        /// option, like `overwrite-3-directories`.
+        #[arg(long, value_name = "WHAT")]
+        allow_dangerous: Option<String>,
     },
     /// Garbage collect old executions and stale staged changes.
     Gc,
@@ -95,10 +116,14 @@ pub(crate) fn entry_store(
 }
 
 /// Resume an execution over its remaining (`Failed` / `Pending`) repos.
+///
+/// What was allowed when it was started isn't stored, so `allow_dangerous` has
+/// to allow it again.
 pub(crate) async fn continue_execution<'repo>(
     with_repos: &mut WithRepos<'repo>,
     store: &ExecutionStore,
     execution: &mut Execution,
+    allow_dangerous: Option<&str>,
 ) -> Result<()> {
     let spec = execution.spec.clone();
 
@@ -107,7 +132,14 @@ pub(crate) async fn continue_execution<'repo>(
             crate::cli::run::continue_plan(with_repos, run_spec, store, execution).await
         }
         ExecutionSpec::Sync(sync_spec) => {
-            crate::cli::sync::continue_plan(with_repos, sync_spec, store, execution).await
+            crate::cli::sync::continue_plan(
+                with_repos,
+                sync_spec,
+                store,
+                execution,
+                allow_dangerous,
+            )
+            .await
         }
         ExecutionSpec::GithubAction(action_spec) => {
             crate::cli::github_action::continue_plan(with_repos, action_spec, store, execution)
@@ -355,6 +387,22 @@ mod tests {
 
         let cont_sub = Opts::try_parse_from(["execution", "continue"]).unwrap();
         assert_eq!(cont_sub.continue_target(), Some(None));
+
+        let phrase = "overwrite-1-directories";
+
+        for args in [
+            &["--continue", "--allow-dangerous", phrase][..],
+            &["--allow-dangerous", phrase, "--continue"],
+            &["continue", "--allow-dangerous", phrase],
+        ] {
+            let opts = Opts::try_parse_from(["execution"].iter().chain(args)).unwrap();
+            assert_eq!(opts.continue_target(), Some(None));
+            assert_eq!(opts.allow_dangerous(), Some(phrase));
+        }
+
+        assert_eq!(cont_sub.allow_dangerous(), None);
+        assert!(Opts::try_parse_from(["execution", "--allow-dangerous", phrase]).is_err());
+        assert!(Opts::try_parse_from(["execution", "ls", "--allow-dangerous", phrase]).is_err());
 
         let gc = Opts::try_parse_from(["execution", "gc"]).unwrap();
         assert!(matches!(gc.action, Some(Action::Gc)));
