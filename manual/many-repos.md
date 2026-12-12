@@ -308,6 +308,10 @@ fast-forwards to it, refusing repositories with uncommitted changes. Both need a
 for every repo. A repo with a different branch overrides it in its own
 `[repo."<path>"]` section.
 
+Syncing a repository fails if fetching from its remote does. When `--init` fails,
+it removes the `.git` it created, so running it again starts over. It doesn't
+remove any files, including ones written by a checkout which failed partway.
+
 If a repository has another branch or a detached `HEAD` checked out, only its
 local `branch` is fast-forwarded (or created, if it is missing). What is checked
 out stays as it is. Syncing that repository fails if `branch` has diverged from

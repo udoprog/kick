@@ -1,6 +1,7 @@
 use core::str::FromStr;
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -193,27 +194,30 @@ fn sync_blocking(
         }
 
         if let Some(kind) = init {
-            if !path.is_dir() {
-                tracing::info!("creating directory at {}", path.tilde());
-                fs::create_dir_all(&path).with_context(|| path.tilde().to_string())?;
-            }
-
             match kind {
                 Kind::Git => {
                     let branch = branch.as_deref().context("no branch configured")?;
-
-                    git.init(&path)?;
                     let url = url
                         .as_deref()
                         .with_context(|| anyhow!("{repo_path}: no url configured"))?;
-                    git.remote_add(&path, "origin", url)?;
-                    git.fetch(&path, "origin", branch)?;
-                    git.force_checkout(&path, branch)?;
 
-                    if let Some(push_url) = push_url.as_deref()
-                        && git.remote_get_push_url(&path, "origin")? != push_url
-                    {
-                        git.remote_set_push_url(&path, "origin", push_url)?;
+                    let created = !path.is_dir();
+
+                    if created {
+                        tracing::info!("creating directory at {}", path.tilde());
+                        fs::create_dir_all(&path).with_context(|| path.tilde().to_string())?;
+                    }
+
+                    let had_git = path.join(".git").symlink_metadata().is_ok();
+
+                    if let Err(error) = init_git(&git, &path, branch, url, push_url.as_deref()) {
+                        // A half-initialized repository would be synced
+                        // instead of initialized the next time.
+                        if !had_git {
+                            remove_init(&path, created);
+                        }
+
+                        return Err(error);
                     }
 
                     tracing::info!("initialized git repository at {}", path.tilde());
@@ -249,10 +253,8 @@ fn sync_blocking(
                 update_branch(&git, &path, branch, &rev, head.as_deref())?;
             }
 
-            if let Some(push_url) = push_url.as_deref()
-                && git.remote_get_push_url(&path, "origin")? != push_url
-            {
-                git.remote_set_push_url(&path, "origin", push_url)?;
+            if let Some(push_url) = push_url.as_deref() {
+                set_push_url(&git, &path, push_url)?;
             }
 
             tracing::info!(?branch, ?rev, "synchronized repo");
@@ -260,6 +262,49 @@ fn sync_blocking(
     }
 
     Ok(())
+}
+
+/// Initialize a repository in `path` and check out `branch` from `url`.
+fn init_git(git: &Git, path: &Path, branch: &str, url: &str, push_url: Option<&str>) -> Result<()> {
+    git.init(path)?;
+    git.remote_add(path, "origin", url)?;
+    git.fetch(path, "origin", branch)?;
+    git.force_checkout(path, branch)?;
+
+    if let Some(push_url) = push_url {
+        set_push_url(git, path, push_url)?;
+    }
+
+    Ok(())
+}
+
+fn set_push_url(git: &Git, path: &Path, push_url: &str) -> Result<()> {
+    if git.remote_get_push_url(path, "origin")? != push_url {
+        git.remote_set_push_url(path, "origin", push_url)?;
+    }
+
+    Ok(())
+}
+
+/// Remove a repository which was just initialized in `path`, along with the
+/// directory itself if it was created for it and nothing else is in it.
+fn remove_init(path: &Path, created: bool) {
+    let git_dir = path.join(".git");
+
+    if let Err(error) = fs::remove_dir_all(&git_dir)
+        && error.kind() != ErrorKind::NotFound
+    {
+        tracing::warn!("failed to remove {}: {error}", git_dir.tilde());
+        return;
+    }
+
+    // NB: `remove_dir` refuses to remove a directory which is not empty.
+    if created
+        && let Err(error) = fs::remove_dir(path)
+        && error.kind() != ErrorKind::DirectoryNotEmpty
+    {
+        tracing::warn!("failed to remove {}: {error}", path.tilde());
+    }
 }
 
 /// Fast-forward the checked out branch to `rev`.
@@ -314,12 +359,13 @@ fn update_branch(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::{Path, PathBuf};
 
     use relative_path::RelativePathBuf;
     use tempfile::TempDir;
 
-    use super::sync_blocking;
+    use super::{Kind, sync_blocking};
     use crate::system::Git;
     use crate::worktree::tests::{git, init};
 
@@ -361,6 +407,29 @@ mod tests {
                 None,
             )
         }
+    }
+
+    fn sync_init(path: &Path, origin: &Path) -> anyhow::Result<()> {
+        sync_blocking(
+            path.to_owned(),
+            Git::new("git".into()),
+            Some(String::from("main")),
+            Some(origin.to_str().unwrap().to_owned()),
+            None,
+            RelativePathBuf::from("new"),
+            Some(Kind::Git),
+        )
+    }
+
+    /// An `origin` with a `main` branch, and one which is missing it.
+    fn origins(dir: &Path) -> (PathBuf, PathBuf) {
+        let origin = dir.join("origin");
+        let broken = dir.join("broken");
+        init(&origin);
+        git(&origin, &["branch", "-q", "-M", "main"]);
+        init(&broken);
+        git(&broken, &["branch", "-q", "-M", "other"]);
+        (origin, broken)
     }
 
     fn commit(dir: &Path, message: &str) {
@@ -464,5 +533,115 @@ mod tests {
 
         assert!(error.contains("checked out at"), "{error}");
         assert_eq!(rev(&f.local, "main"), before);
+    }
+
+    #[test]
+    fn fails_when_origin_is_gone() {
+        let f = Fixture::new();
+        f.sync().unwrap();
+        let before = rev(&f.local, "main");
+        fs::remove_dir_all(&f.origin).unwrap();
+
+        let error = format!("{:#}", f.sync().unwrap_err());
+
+        assert!(error.contains("git fetch origin main"), "{error}");
+        assert!(
+            error.contains("does not appear to be a git repository"),
+            "{error}"
+        );
+        assert_eq!(rev(&f.local, "main"), before);
+    }
+
+    #[test]
+    fn fails_when_branch_is_gone() {
+        let f = Fixture::new();
+        f.sync().unwrap();
+        git(&f.local, &["checkout", "-q", "-b", "feature"]);
+        git(&f.local, &["branch", "-q", "-f", "main", "HEAD~1"]);
+        let before = rev(&f.local, "main");
+        git(&f.origin, &["checkout", "-q", "-b", "other"]);
+        git(&f.origin, &["branch", "-q", "-D", "main"]);
+
+        let error = format!("{:#}", f.sync().unwrap_err());
+
+        assert!(error.contains("couldn't find remote ref main"), "{error}");
+        assert_eq!(rev(&f.local, "main"), before);
+    }
+
+    #[test]
+    fn failed_init_can_be_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, broken) = origins(dir.path());
+        let path = dir.path().join("new");
+
+        assert!(sync_init(&path, &broken).is_err());
+        assert!(!path.exists());
+
+        sync_init(&path, &origin).unwrap();
+        assert_eq!(rev(&path, "HEAD"), rev(&origin, "main"));
+        assert!(path.join("README").is_file());
+    }
+
+    #[test]
+    fn failed_init_keeps_existing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, broken) = origins(dir.path());
+        let empty = dir.path().join("empty");
+        let full = dir.path().join("full");
+        fs::create_dir_all(&empty).unwrap();
+        fs::create_dir_all(&full).unwrap();
+        fs::write(full.join("README"), "mine").unwrap();
+
+        assert!(sync_init(&empty, &broken).is_err());
+        assert!(sync_init(&full, &broken).is_err());
+
+        assert!(empty.is_dir());
+        assert!(!empty.join(".git").exists());
+        assert!(!full.join(".git").exists());
+        assert_eq!(fs::read_to_string(full.join("README")).unwrap(), "mine");
+    }
+
+    #[test]
+    fn init_without_url_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new");
+
+        let result = sync_blocking(
+            path.clone(),
+            Git::new("git".into()),
+            Some(String::from("main")),
+            None,
+            None,
+            RelativePathBuf::from("new"),
+            Some(Kind::Git),
+        );
+
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("no url configured"), "{error}");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn failed_checkout_removes_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, _) = origins(dir.path());
+        let path = dir.path().join("new");
+
+        // A file name which is too long to be checked out.
+        let long = "x".repeat(300);
+        let blob = rev(&origin, "HEAD:README");
+        let entry = format!("100644,{blob},{long}");
+        git(&origin, &["update-index", "--add", "--cacheinfo", &entry]);
+        git(&origin, &["commit", "-q", "-m", "long"]);
+
+        assert!(sync_init(&path, &origin).is_err());
+        assert!(!path.join(".git").exists());
+        assert!(path.join("README").is_file());
+
+        git(&origin, &["update-index", "--force-remove", &long]);
+        git(&origin, &["commit", "-q", "-m", "short"]);
+
+        sync_init(&path, &origin).unwrap();
+        assert_eq!(rev(&path, "HEAD"), rev(&origin, "main"));
     }
 }

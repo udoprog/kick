@@ -33,24 +33,9 @@ impl Git {
     }
 
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn fetch(
-        &self,
-        dir: impl AsRef<Path>,
-        remote: impl AsRef<str>,
-        revspec: impl AsRef<str>,
-    ) -> Result<bool> {
-        let output = Command::new(&self.path)
-            .args(["fetch", remote.as_ref(), revspec.as_ref()])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .current_dir(dir)
-            .output()?;
-
-        if !output.status.success() {
-            return Ok(true);
-        }
-
-        Ok(!output.stdout.is_empty())
+    pub(crate) fn fetch(&self, dir: impl AsRef<Path>, remote: &str, revspec: &str) -> Result<()> {
+        self.run_checked(dir.as_ref(), &["fetch", remote, revspec])?;
+        Ok(())
     }
 
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
