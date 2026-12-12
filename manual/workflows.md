@@ -169,6 +169,27 @@ It runs on the repo's default branch on GitHub, or the branch or tag given with
 `--ref <ref>`. A repo where the dispatch fails reports the error, and the
 others are still triggered.
 
+A dispatch reaches GitHub at once, so one which covers more than one repo has to
+be allowed. Without that, kick lists the repos and the option to pass, and
+triggers nothing:
+
+```text
+Error: Refusing to trigger a workflow in 2 repos on GitHub:
+  repos/alpha: example/alpha, `release.yml` on its default branch
+  repos/beta: example/beta, `release.yml` on its default branch
+Pass `--allow-dangerous trigger-2-repos` to go ahead
+```
+
+Repos [found through `discover`](many-repos.md#discover-a-whole-directory) are
+marked, and those which aren't on GitHub don't count. The phrase has to match
+exactly. Two other commands ask in the same way when they cover more than one
+repo:
+
+* `kick gh release`, which [creates a release](#using-kick-in-github-actions),
+  with a phrase like `release-2-repos`.
+* `kick gh workflows --disable`, which disables every workflow of a repo, with a
+  phrase like `disable-workflows-in-2-repos`. `--list` and `--enable` never ask.
+
 ## Using kick in GitHub Actions
 
 kick runs in CI too. The `udoprog/actions@kick` action installs it:
@@ -230,6 +251,10 @@ jobs:
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 ```
+
+A workflow like this releases the one repo it runs in. If `kick gh release`
+selects more than one repo it needs `--allow-dangerous`, as
+[above](#trigger-a-workflow-on-github).
 
 To use the resolved version in other steps, `kick define --github-action`
 writes it to the step's outputs:

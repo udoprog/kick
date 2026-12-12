@@ -45,6 +45,34 @@ pub(super) struct Opts {
     /// Get details from the GitHub action context.
     #[arg(long)]
     github_action: bool,
+    /// Allow releasing more than one repo, by giving the phrase which is asked
+    /// for without this option, like `release-3-repos`.
+    #[arg(long, value_name = "WHAT")]
+    allow_dangerous: Option<String>,
+}
+
+/// Fail if this would release more than one repo without being allowed to.
+fn confirm(cx: &Ctxt<'_>, opts: &Opts) -> Result<()> {
+    super::confirm(
+        cx,
+        opts.allow_dangerous.as_deref(),
+        "create or update releases",
+        |count| format!("release-{count}-repos"),
+        |repo| {
+            let mut details = vec![match opts.release.version(cx, repo) {
+                Ok(version) => format!("tag {}", version.tag()),
+                Err(..) => String::from("version can't be determined"),
+            }];
+
+            if opts.delete {
+                details.push(String::from("deletes its existing release"));
+            } else if opts.delete_assets {
+                details.push(String::from("deletes its existing assets"));
+            }
+
+            details
+        },
+    )
 }
 
 pub(super) async fn entry(
@@ -52,6 +80,8 @@ pub(super) async fn entry(
     with_repos: &mut WithRepos<'_>,
     client: &octokit::Client,
 ) -> Result<()> {
+    confirm(with_repos.cx(), opts)?;
+
     let sha_from_env = if opts.github_action {
         Some("GITHUB_SHA")
     } else {

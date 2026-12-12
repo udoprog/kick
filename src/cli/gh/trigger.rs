@@ -21,6 +21,28 @@ pub(super) struct Opts {
     /// multiple times.
     #[arg(short = 'f', long = "input", value_name = "key=value", value_parser = parse_input)]
     inputs: Vec<(String, String)>,
+    /// Allow triggering the workflow in more than one repo, by giving the
+    /// phrase which is asked for without this option, like
+    /// `trigger-3-repos`.
+    #[arg(long, value_name = "WHAT")]
+    allow_dangerous: Option<String>,
+}
+
+/// Fail if this would trigger the workflow in more than one repo without being
+/// allowed to.
+fn confirm(cx: &Ctxt<'_>, opts: &Opts, workflow: &str) -> Result<()> {
+    super::confirm(
+        cx,
+        opts.allow_dangerous.as_deref(),
+        "trigger a workflow",
+        |count| format!("trigger-{count}-repos"),
+        |_| {
+            vec![match &opts.r#ref {
+                Some(git_ref) => format!("`{workflow}` on `{git_ref}`"),
+                None => format!("`{workflow}` on its default branch"),
+            }]
+        },
+    )
 }
 
 /// Parse a `<key>=<value>` input.
@@ -55,6 +77,8 @@ pub(super) async fn entry(
     client: &octokit::Client,
 ) -> Result<()> {
     let workflow = workflow_name(&opts.workflow);
+    confirm(with_repos.cx(), opts, &workflow)?;
+
     let inputs = opts.inputs.iter().cloned().collect::<BTreeMap<_, _>>();
 
     with_repos

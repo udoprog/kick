@@ -9,6 +9,7 @@ use crate::tui::Progress;
 
 use anyhow::Result;
 use futures_util::stream::StreamExt;
+use relative_path::RelativePath;
 use tracing::Instrument;
 
 /// Marker error indicating that the failure has already been rendered cleanly
@@ -44,8 +45,9 @@ fn log_repo_error(error: &anyhow::Error) {
     }
 }
 
-fn repo_label(cx: &Ctxt<'_>, repo: &Repo) -> String {
-    let display = cx.display(repo.path()).to_string();
+/// How the repo at `path` is named to the user.
+pub(super) fn repo_label(cx: &Ctxt<'_>, path: &RelativePath) -> String {
+    let display = cx.display(path).to_string();
     if display.is_empty() {
         String::from(".")
     } else {
@@ -86,7 +88,7 @@ async fn with_repos_async<'repo, T>(
                     break;
                 };
 
-                let label = repo_label(cx, repo);
+                let label = repo_label(cx, repo.path());
                 let span = ::tracing::info_span!(
                     "repo",
                     sources = repo.sources().to_string(),
@@ -253,7 +255,7 @@ fn with_repos<'repo, T>(
                             break;
                         };
 
-                        let label = repo_label(cx, repo);
+                        let label = repo_label(cx, repo.path());
                         let span = tracing::info_span!(
                             "repo",
                             sources = repo.sources().to_string(),

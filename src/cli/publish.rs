@@ -19,6 +19,7 @@ use crate::changes::{AllowDirty, Change, NoVerify, RepoMatcher};
 use crate::cli::WithRepos;
 use crate::cli::dangerous::{Affected, Dangerous};
 use crate::cli::index::{CRATES_IO, Index};
+use crate::cli::with_repos::repo_label;
 use crate::ctxt::{Ctxt, Paths};
 use crate::model::Repo;
 use crate::process::Command;
@@ -269,15 +270,10 @@ fn dangerous(cx: &Ctxt<'_>, crates: &[(String, RelativePathBuf, bool)]) -> Dange
                 )
                 .collect();
 
-            let display = cx.display(path);
-
-            let name = if display.is_empty() {
-                String::from(".")
-            } else {
-                display.to_string()
-            };
-
-            Affected { name, details }
+            Affected {
+                name: repo_label(cx, path),
+                details,
+            }
         })
         .collect::<Vec<_>>();
 

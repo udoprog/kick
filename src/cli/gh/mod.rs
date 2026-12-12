@@ -4,14 +4,18 @@ mod status;
 mod trigger;
 mod workflows;
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::BTreeMap;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::cli::WithRepos;
+use crate::cli::dangerous::{Affected, Dangerous};
 use crate::ctxt::Ctxt;
-use crate::model::Repo;
+use crate::model::{Repo, RepoPath};
 
 #[derive(Debug, Parser)]
 pub(crate) struct Opts {
@@ -64,6 +68,42 @@ pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts)
     }
 
     Ok(())
+}
+
+/// Fail if doing `action` affects more than one repo, unless `allow` is the
+/// phrase for it.
+///
+/// Only selected repos on GitHub count, and `details` describes what would
+/// happen to each.
+fn confirm(
+    cx: &Ctxt<'_>,
+    allow: Option<&str>,
+    action: &str,
+    phrase: impl FnOnce(usize) -> String,
+    details: impl Fn(&Repo) -> Vec<String>,
+) -> Result<()> {
+    let describe = |repo: &Repo, path: RepoPath<'_>| {
+        let mut all = vec![path.to_string()];
+        all.extend(details(repo));
+        Affected::repo(cx, repo, all)
+    };
+
+    let affected = cx
+        .repos()
+        .filter_map(|repo| Some(describe(repo, repo.repo()?)))
+        .collect::<Vec<_>>();
+
+    let count = affected.len();
+    let s = if count == 1 { "" } else { "s" };
+
+    let dangerous = Dangerous {
+        action: format!("{action} in {count} repo{s} on GitHub"),
+        phrase: phrase(count),
+        threshold: 1,
+        affected,
+    };
+
+    dangerous.check(allow)
 }
 
 /// Every workflow of a repo, mapping its identifier to the file name the

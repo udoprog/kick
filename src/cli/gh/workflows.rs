@@ -19,6 +19,26 @@ pub(super) struct Opts {
     /// Disable github workflows.
     #[arg(long)]
     disable: bool,
+    /// Allow `--disable` in more than one repo, by giving the phrase which is
+    /// asked for without this option, like `disable-workflows-in-3-repos`.
+    #[arg(long, value_name = "WHAT")]
+    allow_dangerous: Option<String>,
+}
+
+/// Fail if this would disable the workflows of more than one repo without
+/// being allowed to.
+fn confirm(cx: &Ctxt<'_>, opts: &Opts) -> Result<()> {
+    if !opts.disable {
+        return Ok(());
+    }
+
+    super::confirm(
+        cx,
+        opts.allow_dangerous.as_deref(),
+        "disable every workflow",
+        |count| format!("disable-workflows-in-{count}-repos"),
+        |_| Vec::new(),
+    )
 }
 
 pub(super) async fn entry(
@@ -26,6 +46,8 @@ pub(super) async fn entry(
     with_repos: &mut WithRepos<'_>,
     client: &octokit::Client,
 ) -> Result<()> {
+    confirm(with_repos.cx(), opts)?;
+
     with_repos
         .run_async(
             "Github API (release)",

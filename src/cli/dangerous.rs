@@ -2,6 +2,10 @@ use std::fmt::Write;
 
 use anyhow::{Result, bail};
 
+use crate::cli::with_repos::repo_label;
+use crate::ctxt::Ctxt;
+use crate::model::{Repo, RepoSource};
+
 /// An action which needs `--allow-dangerous <phrase>` when it affects more
 /// than `threshold` things.
 ///
@@ -21,6 +25,22 @@ pub(crate) struct Dangerous {
 pub(crate) struct Affected {
     pub(crate) name: String,
     pub(crate) details: Vec<String>,
+}
+
+impl Affected {
+    /// A repo, whose name tells if it was found through `discover`.
+    pub(crate) fn repo(cx: &Ctxt<'_>, repo: &Repo, details: Vec<String>) -> Self {
+        let mut name = repo_label(cx, repo.path());
+
+        if repo
+            .source_list()
+            .any(|s| matches!(s, RepoSource::Discovered(..)))
+        {
+            name.push_str(" (found through `discover`)");
+        }
+
+        Self { name, details }
+    }
 }
 
 impl Dangerous {

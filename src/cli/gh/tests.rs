@@ -1,0 +1,246 @@
+use std::fs;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use anyhow::Result;
+use clap::Parser;
+
+use crate::cli::WithRepos;
+use crate::config::{self, Distribution, Os};
+use crate::ctxt::{Ctxt, Paths};
+use crate::env::Env;
+use crate::model::{Repo, RepoSource};
+use crate::octokit;
+use crate::overlay::Overlay;
+use crate::repo_sets::RepoSets;
+use crate::system::System;
+use crate::templates::Templating;
+
+use super::{Command, Opts};
+
+/// A repo whose crate has the version 0.1.0.
+fn repo(name: &str, url: Option<&str>) -> Repo {
+    let source = RepoSource::Config(name.into());
+    Repo::new([source], name.into(), url.map(|url| url.parse().unwrap()))
+}
+
+fn github(name: &str) -> Repo {
+    repo(name, Some(&format!("https://github.com/example/{name}")))
+}
+
+fn discovered(name: &str) -> Repo {
+    let url = format!("https://github.com/example/{name}");
+    let source = RepoSource::Discovered(String::from("~/src"));
+    Repo::new([source], name.into(), Some(url.parse().unwrap()))
+}
+
+/// Run `kick gh` with the given arguments as if it was interrupted, so that
+/// it stops ahead of the first repo and never contacts GitHub.
+fn gh(repos: &[Repo], args: &[&str]) -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+
+    for repo in repos {
+        let path = repo.path().to_path(&root);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(
+            path.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{}\"\nversion = \"0.1.0\"\n",
+                repo.path()
+            ),
+        )
+        .unwrap();
+    }
+
+    let templating = Templating::new().unwrap();
+    let defaults = config::defaults();
+
+    let paths = Paths {
+        root: &root,
+        current: None,
+        config: None,
+        cache: None,
+        redirect: None,
+        home: Some(&root),
+    };
+
+    let loaded = config::load_all_with(paths, &templating, &defaults, None);
+    assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+
+    let mut sets = RepoSets::new(dir.path().join("sets"), dir.path().join("tmp-sets")).unwrap();
+
+    let cx = Ctxt {
+        term: Arc::new(AtomicBool::new(true)),
+        system: &System::default(),
+        git_credentials: &None,
+        os: Os::Linux,
+        dist: Distribution::Other,
+        paths,
+        config: &loaded.config,
+        repos,
+        rustc_version: None,
+        warnings: std::sync::Mutex::new(Vec::new()),
+        changes: std::sync::Mutex::new(Vec::new()),
+        sets: &mut sets,
+        env: &Env::new(),
+        overlay: Overlay::new(),
+    };
+
+    assert!(cx.is_terminated());
+
+    let mut with_repos = WithRepos::new(cx, 1);
+    let client = octokit::Client::new(octokit::Auth::None).unwrap();
+    let opts = Opts::try_parse_from(["gh"].iter().chain(args)).unwrap();
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    runtime.block_on(async {
+        match &opts.command {
+            Command::Workflows(opts) => {
+                super::workflows::entry(opts, &mut with_repos, &client).await
+            }
+            Command::Trigger(opts) => super::trigger::entry(opts, &mut with_repos, &client).await,
+            Command::Release(opts) => super::release::entry(opts, &mut with_repos, &client).await,
+            _ => panic!("not a command which changes anything"),
+        }
+    })
+}
+
+fn error(repos: &[Repo], args: &[&str]) -> String {
+    gh(repos, args).unwrap_err().to_string()
+}
+
+fn allow<'a>(args: &[&'a str], phrase: &'a str) -> Vec<&'a str> {
+    [args, &["--allow-dangerous", phrase]].concat()
+}
+
+const COMMANDS: &[(&[&str], &str)] = &[
+    (&["release"], "release-2-repos"),
+    (&["trigger", "ci"], "trigger-2-repos"),
+    (&["workflows", "--disable"], "disable-workflows-in-2-repos"),
+];
+
+#[test]
+fn more_than_one_repo_needs_exact_phrase() {
+    let repos = [github("alpha"), github("beta")];
+
+    for &(args, phrase) in COMMANDS {
+        let pass = format!("Pass `--allow-dangerous {phrase}` to go ahead");
+
+        let error = self::error(&repos, args);
+        assert!(error.starts_with("Refusing to "), "{error}");
+        assert!(error.ends_with(&pass), "{error}");
+
+        for wrong in [phrase.replace('2', "3"), phrase.replace("-2-repos", "")] {
+            let error = self::error(&repos, &allow(args, &wrong));
+            assert!(error.contains("is not the phrase needed"), "{error}");
+            assert!(error.ends_with(&pass), "{error}");
+        }
+
+        gh(&repos, &allow(args, phrase)).unwrap();
+    }
+}
+
+#[test]
+fn one_repo_needs_no_phrase() {
+    for &(args, _) in COMMANDS {
+        gh(&[github("alpha")], args).unwrap();
+    }
+
+    let args = ["release", "--upload", "dist/*", "--github-action"];
+    gh(&[github("alpha")], &args).unwrap();
+}
+
+#[test]
+fn only_selected_repos_on_github_count() {
+    let disabled = github("gamma");
+    disabled.disable();
+
+    let mut repos = vec![
+        github("alpha"),
+        repo("local", None),
+        repo("other", Some("https://example.com/example/other")),
+        disabled,
+    ];
+
+    for &(args, _) in COMMANDS {
+        gh(&repos, args).unwrap();
+    }
+
+    repos.push(github("beta"));
+
+    for &(args, phrase) in COMMANDS {
+        let error = self::error(&repos, args);
+        assert!(error.contains(phrase), "{error}");
+
+        for name in ["local", "other", "gamma"] {
+            assert!(!error.contains(name), "{error}");
+        }
+    }
+}
+
+#[test]
+fn listing_and_enabling_workflows_never_ask() {
+    let repos = [github("alpha"), github("beta")];
+
+    for args in [
+        &["workflows"][..],
+        &["workflows", "--list"],
+        &["workflows", "--enable"],
+        &["workflows", "--list", "--enable"],
+    ] {
+        gh(&repos, args).unwrap();
+    }
+
+    for args in [
+        &["workflows", "--list", "--disable"][..],
+        &["workflows", "--enable", "--disable"],
+    ] {
+        assert!(gh(&repos, args).is_err());
+    }
+}
+
+#[test]
+fn refusal_lists_what_would_happen() {
+    let repos = [github("alpha"), discovered("beta")];
+
+    assert_eq!(
+        error(&repos, &["release"]),
+        "Refusing to create or update releases in 2 repos on GitHub:\n  \
+         ~/alpha: example/alpha, tag 0.1.0\n  \
+         ~/beta (found through `discover`): example/beta, tag 0.1.0\n\
+         Pass `--allow-dangerous release-2-repos` to go ahead"
+    );
+
+    let error = self::error(&repos, &["release", "--version", "v1.2.0", "--delete"]);
+    assert!(
+        error.contains("alpha: example/alpha, tag v1.2.0, deletes its existing release\n"),
+        "{error}"
+    );
+
+    assert_eq!(
+        self::error(&repos, &["trigger", "ci"]),
+        "Refusing to trigger a workflow in 2 repos on GitHub:\n  \
+         ~/alpha: example/alpha, `ci.yml` on its default branch\n  \
+         ~/beta (found through `discover`): example/beta, `ci.yml` on its default branch\n\
+         Pass `--allow-dangerous trigger-2-repos` to go ahead"
+    );
+
+    let error = self::error(&repos, &["trigger", "ci", "--ref", "next"]);
+    assert!(
+        error.contains("example/alpha, `ci.yml` on `next`\n"),
+        "{error}"
+    );
+
+    assert_eq!(
+        self::error(&repos, &["workflows", "--disable"]),
+        "Refusing to disable every workflow in 2 repos on GitHub:\n  \
+         ~/alpha: example/alpha\n  \
+         ~/beta (found through `discover`): example/beta\n\
+         Pass `--allow-dangerous disable-workflows-in-2-repos` to go ahead"
+    );
+}
