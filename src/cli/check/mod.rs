@@ -171,7 +171,7 @@ pub(crate) fn check_crates(
         None => None,
     };
 
-    let repo_url = repo.url().map(|url| url.to_string());
+    let repo_url = repo.web_url().map(|url| url.to_string());
 
     let update_params = UpdateParams {
         license: Some(cx.config.license(repo)),
@@ -363,12 +363,15 @@ where
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
+    use crate::changes::Change;
     use crate::config::{self, Distribution, Os};
     use crate::ctxt::{Ctxt, Paths};
     use crate::env::Env;
+    use crate::model::Repo;
     use crate::overlay::Overlay;
     use crate::repo_sets::RepoSets;
     use crate::system::{Git, System};
@@ -399,11 +402,125 @@ mod tests {
 
         git(dir.path(), &["init", "-q", root.to_str().unwrap()]);
 
+        with_repo(&root, |cx, repo| {
+            assert!(repo.url().is_none());
+
+            let crates = repo.workspace(cx).unwrap();
+            let primary = crates.primary_package().unwrap();
+            assert_eq!(primary.ensure_package().unwrap().name().unwrap(), "beta");
+
+            super::check(cx, repo, &mut Urls::default(), None).unwrap();
+        });
+    }
+
+    /// The `Cargo.toml` that checking a package with the given `origin` and
+    /// extra `[package]` lines leaves behind.
+    fn checked_manifest(origin: &str, package: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("name");
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "").unwrap();
+
+        let original = format!(
+            "[package]\nname = \"name\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{package}"
+        );
+        fs::write(root.join("Cargo.toml"), &original).unwrap();
+
+        git(dir.path(), &["init", "-q", root.to_str().unwrap()]);
+        git(&root, &["remote", "add", "origin", origin]);
+
+        fixed_manifest(&root).unwrap_or(original)
+    }
+
+    #[test]
+    fn package_repository_has_no_git_suffix() {
+        let expected = "repository = \"https://github.com/owner/name\"\n";
+
+        for origin in [
+            "git@github.com:owner/name.git",
+            "https://github.com/owner/name.git",
+            "https://github.com/owner/name",
+        ] {
+            for package in [
+                "",
+                expected,
+                "repository = \"https://github.com/owner/name.git\"\n",
+            ] {
+                let manifest = checked_manifest(origin, package);
+                assert!(
+                    manifest.contains(expected),
+                    "origin {origin:?}, package {package:?}:\n{manifest}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn package_repository_from_configured_url_has_no_git_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("name");
+
+        fs::create_dir_all(path.join("src")).unwrap();
+        fs::write(path.join("src/lib.rs"), "").unwrap();
+        fs::write(
+            path.join("Cargo.toml"),
+            "[package]\nname = \"name\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Kick.toml"),
+            "[repo.\"name\"]\nurl = \"https://github.com/owner/name.git\"\n",
+        )
+        .unwrap();
+
+        git(&root, &["init", "-q", path.to_str().unwrap()]);
+
+        let manifest = fixed_manifest(&root).unwrap();
+        assert!(
+            manifest.contains("repository = \"https://github.com/owner/name\"\n"),
+            "{manifest}"
+        );
+    }
+
+    #[test]
+    fn redundant_homepage_is_removed_with_git_suffix_in_origin() {
+        let manifest = checked_manifest(
+            "git@github.com:owner/name.git",
+            "homepage = \"https://github.com/owner/name\"\n",
+        );
+        assert!(!manifest.contains("homepage"), "{manifest}");
+    }
+
+    /// Check the single repo loaded from `root`, returning its `Cargo.toml` if
+    /// the check changes it.
+    fn fixed_manifest(root: &Path) -> Option<String> {
+        let mut fixed = None;
+
+        with_repo(root, |cx, repo| {
+            super::check(cx, repo, &mut Urls::default(), None).unwrap();
+
+            for change in cx.changes.lock().unwrap().iter() {
+                if let Change::CargoTomlIssues {
+                    cargo: Some(cargo), ..
+                } = &change.change
+                {
+                    fixed = Some(cargo.to_toml_string());
+                }
+            }
+        });
+
+        fixed
+    }
+
+    /// Call `f` with the single repo loaded from `root`.
+    fn with_repo(root: &Path, f: impl FnOnce(&Ctxt<'_>, &Repo)) {
         let templating = Templating::new().unwrap();
         let defaults = config::defaults();
 
         let paths = Paths {
-            root: &root,
+            root,
             current: None,
             config: None,
             cache: None,
@@ -417,10 +534,10 @@ mod tests {
 
         let git_command = Git::new("git".into());
         let (repos, _) =
-            crate::cli::collect_repos(&loaded.config, &root, Some(&git_command)).unwrap();
+            crate::cli::collect_repos(&loaded.config, root, Some(&git_command)).unwrap();
         assert_eq!(repos.len(), 1);
-        assert!(repos[0].url().is_none());
 
+        let dir = tempfile::tempdir().unwrap();
         let mut sets = RepoSets::new(dir.path().join("sets"), dir.path().join("tmp-sets")).unwrap();
         let system = System::default();
         let env = Env::new();
@@ -442,11 +559,6 @@ mod tests {
             overlay: Overlay::new(),
         };
 
-        let repo = &repos[0];
-        let crates = repo.workspace(&cx).unwrap();
-        let primary = crates.primary_package().unwrap();
-        assert_eq!(primary.ensure_package().unwrap().name().unwrap(), "beta");
-
-        super::check(&cx, repo, &mut Urls::default(), None).unwrap();
+        f(&cx, &repos[0]);
     }
 }

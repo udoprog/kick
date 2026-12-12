@@ -15,6 +15,7 @@ use url::Url;
 use crate::cargo::RustVersion;
 use crate::ctxt::Ctxt;
 use crate::system::Git;
+use crate::system::git::strip_git_suffix;
 use crate::tilde::Tilde;
 use crate::workspace::Crates;
 
@@ -147,6 +148,15 @@ impl RepoRef {
         self.url.as_ref()
     }
 
+    /// URL of the repo without the `.git` suffix which remotes commonly have.
+    ///
+    /// Fetching should use [`RepoRef::url`], since some hosts need the suffix.
+    pub(crate) fn web_url(&self) -> Option<Url> {
+        let mut url = self.url.clone()?;
+        strip_git_suffix(&mut url);
+        Some(url)
+    }
+
     pub(crate) fn push_url(&self) -> Option<String> {
         match self.url.as_ref()?.host_str() {
             Some("github.com") => self.github_push_url(),
@@ -155,7 +165,7 @@ impl RepoRef {
     }
 
     fn github_push_url(&self) -> Option<String> {
-        let url = self.url.as_ref()?;
+        let url = self.web_url()?;
 
         if !matches!(url.scheme(), "https" | "http") {
             return None;
@@ -552,6 +562,54 @@ mod tests {
         let r = RepoRef::for_test(".", url);
         let path = r.repo().unwrap();
         assert_eq!((path.owner, path.name), ("owner", "name"));
+    }
+
+    #[test]
+    fn web_url_strips_git_suffix() {
+        for (url, expected) in [
+            (
+                "https://github.com/owner/name",
+                "https://github.com/owner/name",
+            ),
+            (
+                "https://github.com/owner/name.git",
+                "https://github.com/owner/name",
+            ),
+            (
+                "https://github.com/owner/name.git/",
+                "https://github.com/owner/name",
+            ),
+            (
+                "https://example.com/group/sub/name.git",
+                "https://example.com/group/sub/name",
+            ),
+            (
+                "https://github.com/owner/name.github.io",
+                "https://github.com/owner/name.github.io",
+            ),
+        ] {
+            let r = repo(".", url);
+            assert_eq!(r.web_url().unwrap().as_str(), expected, "url {url:?}");
+            assert_eq!(r.url().unwrap().as_str(), url);
+        }
+
+        assert!(RepoRef::for_test(".", None).web_url().is_none());
+    }
+
+    #[test]
+    fn push_url_has_one_git_suffix() {
+        for url in [
+            "https://github.com/owner/name",
+            "https://github.com/owner/name/",
+            "https://github.com/owner/name.git",
+            "https://github.com/owner/name.git/",
+        ] {
+            assert_eq!(
+                repo(".", url).push_url().as_deref(),
+                Some("git@github.com:owner/name.git"),
+                "url {url:?}"
+            );
+        }
     }
 
     #[test]

@@ -1067,6 +1067,15 @@ pub(crate) fn parse_url(string: &str) -> Result<Url> {
     )
 }
 
+/// Strip the `.git` suffix which remotes commonly have from the path of `url`.
+pub(crate) fn strip_git_suffix(url: &mut Url) {
+    let path = url.path().trim_end_matches('/').strip_suffix(".git");
+
+    if let Some(path) = path.map(str::to_owned) {
+        url.set_path(&path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Git, Upstream, parse_upstream, parse_url};

@@ -24,6 +24,7 @@ use termcolor::{Color, ColorSpec, WriteColor};
 use crate::config;
 use crate::global::{self, Global, Location, Project, Projects, REPOS_D, USER_D};
 use crate::system::Git;
+use crate::system::git::strip_git_suffix;
 use crate::tilde::Tilde;
 use crate::tui;
 
@@ -1301,12 +1302,18 @@ fn checkout_root(dir: &Path) -> PathBuf {
 fn detect_url(git: Option<&Git>, dir: &Path) -> Result<String> {
     let git = git.context("No url specified with --url, and git is not available to detect one")?;
 
-    let url = git.get_url(dir, "origin").with_context(|| {
+    let mut url = git.get_url(dir, "origin").with_context(|| {
         format!(
             "Detecting the url of the `origin` remote in {}, specify one with --url",
             dir.tilde()
         )
     })?;
+
+    // The registered url is also used for fetching, and other hosts might need
+    // the suffix.
+    if url.domain() == Some("github.com") {
+        strip_git_suffix(&mut url);
+    }
 
     Ok(url.to_string())
 }
@@ -1581,6 +1588,55 @@ mod tests {
             "user.d/work.toml"
         );
         assert_eq!(output(dir, &["status", "--porcelain"]), "A  notes.txt");
+    }
+
+    #[test]
+    fn add_strips_git_suffix_from_detected_github_url() {
+        for (origin, url, expected) in [
+            (
+                "git@github.com:owner/a.git",
+                None,
+                "https://github.com/owner/a",
+            ),
+            (
+                "https://github.com/owner/a.git",
+                None,
+                "https://github.com/owner/a",
+            ),
+            (
+                "git@example.com:owner/a.git",
+                None,
+                "https://example.com/owner/a.git",
+            ),
+            (
+                "git@github.com:owner/a.git",
+                Some("https://github.com/owner/a.git"),
+                "https://github.com/owner/a.git",
+            ),
+        ] {
+            let f = Fixture::new();
+            let g = Git::new("git".into());
+            let dir = f.home.join("a");
+
+            git(&f.home, &["init", "-q", dir.to_str().unwrap()]);
+            git(&dir, &["remote", "add", "origin", origin]);
+
+            f.run(
+                Some(&g),
+                Action::Add {
+                    path: Some(PathBuf::from("~/a")),
+                    url: url.map(str::to_owned),
+                    config: None,
+                },
+            )
+            .unwrap();
+
+            assert_eq!(
+                read(&f.config),
+                format!("[repo.\"~/a\"]\nurl = \"{expected}\"\n"),
+                "origin {origin:?}, url {url:?}"
+            );
+        }
     }
 
     #[test]

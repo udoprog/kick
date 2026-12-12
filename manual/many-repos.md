@@ -43,7 +43,7 @@ what you used in the earlier chapters.
 If you'd rather keep your checkouts wherever they are, register them in your
 [global configuration](configuration.md#your-own-defaults-the-global-configuration)
 instead. `kick config add` does it for you from inside a checkout, taking the
-url from its `origin` remote:
+url from its `origin` remote (without the `.git` suffix if it's on GitHub):
 
 ```sh
 cd ~/src/alpha
