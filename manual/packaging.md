@@ -47,6 +47,10 @@ INFO kick::packaging: Adding regular file ./desktop/tool.desktop to usr/share/ap
 INFO kick::cli::output: Writing ./dist/tool-0.1.0-x86_64-linux.tar.gz
 ```
 
+A relative `--output` is relative to each repo, not to the directory you run kick
+from. An absolute one is used as given, so all selected repos write to the same
+directory. This applies to every packaging command.
+
 The archive is named `{project}-{release}-{arch}-{os}`. The release defaults to
 the crate's version unless you pass `--version` or set `KICK_VERSION`, which
 accept any [wobbly version](reference/wobbly-versions.md) (such as `--version
