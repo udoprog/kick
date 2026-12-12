@@ -565,6 +565,7 @@ fn repo_sources(repo: &Repo, sources: &[ConfigSource]) -> Vec<String> {
         match source {
             RepoSource::Git => out.push(String::from("the git checkout at the root")),
             RepoSource::Config(path) => out.push(format!("{KICK_TOML} [repo.\"{path}\"]")),
+            RepoSource::Discovered(entry) => out.push(format!("global discover = [\"{entry}\"]")),
             RepoSource::Global(key) => {
                 let files = sources
                     .iter()

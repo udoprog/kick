@@ -105,6 +105,9 @@ pub(crate) enum RepoSource {
     /// Module declared in the global configuration under the given
     /// `[repo."<key>"]` key.
     Global(String),
+    /// Module discovered through the given `discover` entry in the global
+    /// configuration.
+    Discovered(String),
 }
 
 impl fmt::Display for RepoSource {
@@ -113,6 +116,7 @@ impl fmt::Display for RepoSource {
             RepoSource::Git => write!(f, "git repo"),
             RepoSource::Config(path) => write!(f, "{path}"),
             RepoSource::Global(key) => write!(f, "{key} (global)"),
+            RepoSource::Discovered(entry) => write!(f, "discovered in {entry} (global)"),
         }
     }
 }
@@ -301,6 +305,21 @@ impl Repo {
                     url: url.into(),
                 },
                 state: AtomicU8::new(State::Pending as u8),
+                crates: OnceLock::new(),
+            }),
+        }
+    }
+
+    /// The same module with the given url, whose workspace is not opened yet.
+    pub(crate) fn with_url(&self, url: Url) -> Self {
+        Self {
+            inner: Arc::new(RepoInner {
+                sources: self.inner.sources.clone(),
+                symbolic: RepoRef {
+                    path: self.inner.symbolic.path.clone(),
+                    url: Some(url),
+                },
+                state: AtomicU8::new(self.state() as u8),
                 crates: OnceLock::new(),
             }),
         }

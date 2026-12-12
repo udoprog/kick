@@ -130,6 +130,18 @@ pub(crate) fn main_checkout(dir: &Path) -> Option<PathBuf> {
     Some(common.parent()?.to_owned())
 }
 
+/// Test if `dir` is the root of a linked git worktree, including one of a bare
+/// repository and one whose git directory no longer exists.
+pub(crate) fn is_linked(dir: &Path) -> bool {
+    let Ok(content) = fs::read_to_string(dir.join(".git")) else {
+        return false;
+    };
+
+    // NB: The git directory of a submodule has no `commondir`.
+    linked_git_dir(dir, &content)
+        .is_some_and(|git_dir| git_dir.join("commondir").is_file() || !git_dir.exists())
+}
+
 /// The git directory which the `content` of the `.git` file in `dir` links to.
 fn linked_git_dir(dir: &Path, content: &str) -> Option<PathBuf> {
     let git_dir = content
@@ -228,7 +240,7 @@ pub(crate) mod tests {
 
     use relative_path::RelativePath;
 
-    use super::{Nested, broken_worktree_message, detect, detect_root, main_checkout};
+    use super::{Nested, broken_worktree_message, detect, detect_root, is_linked, main_checkout};
 
     pub(crate) fn git(dir: &Path, args: &[&str]) {
         let status = Command::new("git")
@@ -406,6 +418,17 @@ pub(crate) mod tests {
         fs::create_dir_all(main.join(".git/modules/module")).unwrap();
         fs::write(module.join(".git"), "gitdir: ../.git/modules/module\n").unwrap();
         assert_eq!(main_checkout(&module), None);
+
+        assert!(is_linked(&wt));
+        assert!(is_linked(&root.join("sibling")));
+        assert!(is_linked(&root.join("of-bare")));
+        assert!(!is_linked(&module));
+        assert!(!is_linked(&main));
+        assert!(!is_linked(&root));
+
+        // Its main checkout is gone.
+        fs::write(wt.join(".git"), "gitdir: /missing/.git/worktrees/wt\n").unwrap();
+        assert!(is_linked(&wt));
 
         assert_eq!(main_checkout(&main), None);
         assert_eq!(main_checkout(&root.join("of-bare")), None);

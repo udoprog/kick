@@ -988,7 +988,7 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
         tracing::debug!("Os: {os}, Dist: {dist}");
     }
 
-    let (repos, from_group) = match collect_repos(&config, &root, system.git.first()) {
+    let (mut repos, from_group) = match collect_repos(&config, &root, system.git.first()) {
         Ok(collected) => collected,
         Err(error) if inspecting => {
             report.selection_error = Some(format!("{error:#}"));
@@ -1087,6 +1087,10 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
             }
             Err(error) => return Err(error),
         }
+    }
+
+    if repo_opts.is_some() || continuing_execution.is_some() {
+        load_discovered_urls(&mut repos, &root, system.git.first());
     }
 
     if let Command::Inspect(inspect) = &opts.action {
@@ -2260,9 +2264,9 @@ fn repo_containing<'r>(dir: &Path, root: &Path, repos: &'r [Repo]) -> Option<&'r
 }
 
 /// Test if a command run from inside of the project at `root` should act on
-/// the repos declared in the `global` configuration instead.
+/// the repos declared or discovered in the `global` configuration instead.
 ///
-/// This is the case if the global configuration declares repos and either
+/// This is the case if the global configuration has any such repos and either
 /// `--all` or `--set` is passed, or a `-p`/`--path` argument names a directory
 /// outside of the project which is inside of one of the global repos.
 fn selects_global_repos(
@@ -2413,11 +2417,48 @@ fn find_root(
     (current_dir.to_owned(), Some(RelativePathBuf::new()), false)
 }
 
+/// Set the url of each selected repo which was discovered without one from its
+/// `origin` remote, if it has one.
+fn load_discovered_urls(repos: &mut [Repo], root: &Path, git: Option<&system::Git>) {
+    let Some(git) = git else {
+        return;
+    };
+
+    for repo in repos {
+        if repo.is_disabled()
+            || repo.url().is_some()
+            || !repo
+                .source_list()
+                .any(|s| matches!(s, RepoSource::Discovered(..)))
+        {
+            continue;
+        }
+
+        let dir = repo.path().to_path(root);
+
+        // NB: git would otherwise use a checkout which the directory is in.
+        if !dir.join(".git").exists() {
+            continue;
+        }
+
+        match git.remote_url(&dir, "origin") {
+            Ok(Some(url)) => *repo = repo.with_url(url),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!("{}: ignoring its `origin` remote: {error:#}", dir.tilde());
+            }
+        }
+    }
+}
+
 /// Collect the repos kick acts on.
 ///
-/// Repos are only ever those declared in configuration with
-/// `[repo."<path>"]`. Without any, the project root itself is the repo. The
-/// returned flag is `true` if the repos came from configuration.
+/// Repos are only ever those declared in configuration with `[repo."<path>"]`
+/// or discovered through the global configuration. Without any, the project
+/// root itself is the repo. The returned flag is `true` if the repos came from
+/// configuration.
+///
+/// A discovered repo might not have a url, see [`load_discovered_urls`].
 pub(crate) fn collect_repos(
     config: &Config<'_>,
     root: &Path,
@@ -2426,18 +2467,28 @@ pub(crate) fn collect_repos(
     let mut repos = Vec::new();
 
     for (path, config) in config.repos.iter() {
-        let Some(url) = config.urls.iter().next() else {
-            continue;
-        };
+        let url = config.urls.iter().next();
 
-        let source = config
+        let global = config
             .sources
             .iter()
-            .find(|s| matches!(s, RepoSource::Global(..)))
-            .cloned()
-            .unwrap_or_else(|| RepoSource::Config(path.clone()));
+            .find(|s| matches!(s, RepoSource::Global(..)));
 
-        repos.push(Repo::new([source], path.to_owned(), url.clone()));
+        let discovered = config
+            .sources
+            .iter()
+            .find(|s| matches!(s, RepoSource::Discovered(..)));
+
+        let source = match (url, discovered) {
+            (Some(..), _) => global
+                .or(discovered)
+                .cloned()
+                .unwrap_or_else(|| RepoSource::Config(path.clone())),
+            (None, Some(discovered)) => discovered.clone(),
+            (None, None) => continue,
+        };
+
+        repos.push(Repo::new([source], path.to_owned(), url.cloned()));
     }
 
     tracing::trace!(
@@ -4676,6 +4727,451 @@ license = \"private\"\n",
             Some(&opts),
             &global
         ));
+    }
+
+    /// Write configuration files relative to the global configuration
+    /// directory and return a [`Global`] for them.
+    fn discover_config(
+        base: &Path,
+        files: &[(&str, &str)],
+        provides_repos: bool,
+    ) -> crate::global::Global {
+        let kick = base.join("config/kick");
+
+        for (path, contents) in files {
+            let path = kick.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+
+        crate::global::Global::new(&kick.join("Kick.toml"), &base.join("home"), provides_repos)
+    }
+
+    /// Create projects with an empty `Kick.toml`.
+    fn projects(dir: &Path, names: &[&str]) {
+        for name in names {
+            fs::create_dir_all(dir.join(name)).unwrap();
+            fs::write(dir.join(name).join("Kick.toml"), "").unwrap();
+        }
+    }
+
+    /// The path, license and source of each repo, outside of any project.
+    fn discovered_repos(home: &Path, global: &crate::global::Global) -> Vec<[String; 3]> {
+        let templating = Templating::new().unwrap();
+        let defaults = crate::config::defaults();
+
+        let loaded = config::load_all_with(root_paths(home), &templating, &defaults, Some(global));
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+
+        let (repos, _) = collect_repos(&loaded.config, home, None).unwrap();
+
+        repos
+            .iter()
+            .map(|repo| {
+                [
+                    repo.path().to_string(),
+                    loaded.config.license(repo).to_owned(),
+                    repo.sources().to_string(),
+                ]
+            })
+            .collect()
+    }
+
+    /// The license of the project at `root`, loaded from inside of it.
+    fn license_inside(root: &Path, global: &crate::global::Global) -> String {
+        let templating = Templating::new().unwrap();
+        let defaults = crate::config::defaults();
+
+        let loaded = config::load_all_with(root_paths(root), &templating, &defaults, Some(global));
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+
+        let repo = Repo::new([RepoSource::Git], ".".into(), None);
+        loaded.config.license(&repo).to_owned()
+    }
+
+    fn root_paths(root: &Path) -> Paths<'_> {
+        Paths {
+            root,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        }
+    }
+
+    const DISCOVERED: &str = "discovered in ~/repo (global)";
+
+    #[test]
+    fn discovers_direct_children_with_kick_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let repo = home.join("repo");
+
+        // Not a git checkout, which is fine.
+        projects(&repo, &["plain", ".hidden", "group/nested"]);
+        fs::create_dir_all(repo.join("no-kick-toml")).unwrap();
+        fs::write(repo.join("Kick.toml.bak"), "").unwrap();
+
+        init(&repo.join("main"));
+        fs::write(repo.join("main/Kick.toml"), "").unwrap();
+        git(&repo.join("main"), &["worktree", "add", "-q", "../linked"]);
+        fs::write(repo.join("linked/Kick.toml"), "").unwrap();
+
+        // `~/missing` is not an error.
+        let global = discover_config(
+            &base,
+            &[(
+                "repos.d/a/Kick.toml",
+                "license = \"a\"\ndiscover = [\"~/missing\", \"~/repo\"]\n",
+            )],
+            true,
+        );
+
+        assert_eq!(
+            discovered_repos(&home, &global),
+            [
+                ["repo/main", "a", DISCOVERED],
+                ["repo/plain", "a", DISCOVERED]
+            ]
+        );
+    }
+
+    #[test]
+    fn discovers_from_every_global_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let home = base.join("home");
+
+        for parent in ["top", "user", "repo", "repo-user"] {
+            projects(&home.join(parent), &["p"]);
+        }
+
+        // Relative entries resolve against the directory of the file.
+        projects(&base.join("rel"), &["p"]);
+
+        let global = discover_config(
+            &base,
+            &[
+                ("Kick.toml", "license = \"top\"\ndiscover = [\"~/top\"]\n"),
+                ("user.d/u.toml", "discover = [\"~/user\"]\n"),
+                (
+                    "repos.d/a/Kick.toml",
+                    "license = \"a\"\ndiscover = [\"~/repo\"]\n",
+                ),
+                (
+                    "repos.d/a/user.d/u.toml",
+                    "discover = [\"~/repo-user\", \"../../../../../rel\"]\n",
+                ),
+            ],
+            true,
+        );
+
+        let repos = discovered_repos(&home, &global)
+            .into_iter()
+            .map(|[path, license, _]| (path, license))
+            .collect::<Vec<_>>();
+
+        let repos = repos
+            .iter()
+            .map(|(path, license)| (path.as_str(), license.as_str()))
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            repos,
+            [
+                ("../rel/p", "a"),
+                ("repo/p", "a"),
+                ("repo-user/p", "a"),
+                ("top/p", "top"),
+                ("user/p", "top"),
+            ]
+        );
+    }
+
+    #[test]
+    fn discover_skips_configuration_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+
+        let global = discover_config(
+            &base,
+            &[
+                ("Kick.toml", "discover = [\"..\", \"repos.d\"]\n"),
+                ("repos.d/a/Kick.toml", ""),
+            ],
+            true,
+        );
+
+        assert_eq!(global.discovered, []);
+        assert!(!global.declares_repos());
+    }
+
+    #[test]
+    fn discover_is_validated() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let home = base.join("home");
+        projects(&home.join("repo"), &["p"]);
+
+        let templating = Templating::new().unwrap();
+        let defaults = crate::config::defaults();
+
+        let warnings = |root: &Path, global: &crate::global::Global| {
+            config::load_all_with(root_paths(root), &templating, &defaults, Some(global))
+                .warnings
+                .iter()
+                .map(|w| w.to_string())
+                .collect::<Vec<_>>()
+        };
+
+        // One bad entry does not affect the others.
+        let global = discover_config(
+            &base,
+            &[("Kick.toml", "discover = [1, \"~/repo\"]\n")],
+            true,
+        );
+        let found = warnings(&home, &global);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("expected string"), "{found:?}");
+        assert_eq!(global.discovered.len(), 1);
+
+        // It is not a setting of a project.
+        let project = base.join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("Kick.toml"), "discover = [\"..\"]\n").unwrap();
+        let global = discover_config(&base, &[("Kick.toml", "")], false);
+        let found = warnings(&project, &global);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("unsupported key: discover"), "{found:?}");
+    }
+
+    #[test]
+    fn section_takes_precedence_over_discover() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let home = base.join("home");
+        projects(&home.join("repo"), &["listed", "no-url", "top", "unlisted"]);
+
+        // `b` has the highest priority, but only claims what no section names.
+        let files = [
+            (
+                "Kick.toml",
+                "license = \"top\"\n[repo.\"~/repo/top\"]\nbranch = \"main\"\n",
+            ),
+            (
+                "repos.d/a/Kick.toml",
+                "license = \"a\"\n\
+                 [repo.\"~/repo/listed\"]\nurl = \"https://example.com/listed\"\n\
+                 [repo.\"~/repo/no-url\"]\nbranch = \"main\"\n",
+            ),
+            (
+                "repos.d/b/Kick.toml",
+                "priority = 10\nlicense = \"b\"\ndiscover = [\"~/repo\"]\n",
+            ),
+        ];
+
+        let global = discover_config(&base, &files, true);
+
+        assert_eq!(
+            discovered_repos(&home, &global),
+            [
+                ["repo/listed", "a", "~/repo/listed (global)"],
+                ["repo/no-url", "a", DISCOVERED],
+                ["repo/top", "top", DISCOVERED],
+                ["repo/unlisted", "b", DISCOVERED],
+            ]
+        );
+
+        let global = discover_config(&base, &files, false);
+        let license = |name: &str| license_inside(&home.join("repo").join(name), &global);
+        assert_eq!(license("listed"), "a");
+        assert_eq!(license("no-url"), "a");
+        assert_eq!(license("top"), "top");
+        assert_eq!(license("unlisted"), "b");
+    }
+
+    #[test]
+    fn last_discover_claims_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let home = base.join("home");
+        projects(&home.join("repo"), &["p"]);
+
+        let files = [
+            (
+                "repos.d/a/Kick.toml",
+                "priority = 10\nlicense = \"a\"\ndiscover = [\"~/repo\"]\n",
+            ),
+            (
+                "repos.d/b/Kick.toml",
+                "license = \"b\"\nauthors = [\"b\"]\ndiscover = [\"~/repo\"]\n",
+            ),
+        ];
+
+        let global = discover_config(&base, &files, true);
+        assert_eq!(
+            discovered_repos(&home, &global),
+            [["repo/p", "a", DISCOVERED]]
+        );
+
+        // The settings of `b` are not merged in.
+        let templating = Templating::new().unwrap();
+        let defaults = crate::config::defaults();
+        let loaded =
+            config::load_all_with(root_paths(&home), &templating, &defaults, Some(&global));
+        let repo = Repo::new([RepoSource::Git], "repo/p".into(), None);
+        assert_eq!(loaded.config.authors(&repo), Vec::<String>::new());
+    }
+
+    #[test]
+    fn discovered_repos_are_selected_like_declared_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let outside = base.join("outside");
+        let project = home.join("project");
+        fs::create_dir_all(&outside).unwrap();
+        projects(&home, &["project"]);
+
+        let files = [("repos.d/a/Kick.toml", "discover = [\"~/repo\"]\n")];
+
+        let find = |global: &crate::global::Global| {
+            let (_, _, global_repos) = super::find_root(&outside, Some(&home), Some(global));
+            global_repos
+        };
+
+        let all = RepoOptions {
+            all: true,
+            ..RepoOptions::default()
+        };
+
+        let by_path = RepoOptions {
+            repos: vec![String::from("~/repo/p")],
+            ..RepoOptions::default()
+        };
+
+        let by_name = RepoOptions {
+            names: names(&["p"]),
+            ..RepoOptions::default()
+        };
+
+        // Nothing is discovered, so there are no global repos.
+        let global = discover_config(&base, &files, true);
+        assert!(!find(&global));
+        assert!(!selects_global_repos(
+            &project,
+            &project,
+            Some(&all),
+            &global
+        ));
+
+        projects(&home.join("repo"), &["p"]);
+        let global = discover_config(&base, &files, true);
+        assert!(find(&global));
+
+        for opts in [&all, &by_path, &by_name] {
+            assert!(
+                selects_global_repos(&project, &project, Some(opts), &global),
+                "{opts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn discovered_defaults_apply_inside_project_and_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let repo = base.join("home/repo");
+        let main = repo.join("main");
+        let linked = base.join("elsewhere");
+
+        projects(&repo, &["own"]);
+        fs::write(repo.join("own/Kick.toml"), "license = \"own\"\n").unwrap();
+        init(&main);
+        fs::write(main.join("Kick.toml"), "").unwrap();
+        git(&main, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+
+        let global = discover_config(
+            &base,
+            &[(
+                "repos.d/a/Kick.toml",
+                "license = \"a\"\ndiscover = [\"~/repo\"]\n",
+            )],
+            false,
+        );
+
+        assert_eq!(license_inside(&main, &global), "a");
+        assert_eq!(license_inside(&linked, &global), "a");
+        // The project's own configuration takes precedence.
+        assert_eq!(license_inside(&repo.join("own"), &global), "own");
+        // A project which is not discovered is unaffected.
+        assert_ne!(license_inside(&base, &global), "a");
+    }
+
+    #[test]
+    fn discovered_urls_are_read_from_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let repo = home.join("repo");
+
+        // The directories are inside of a checkout, whose remote isn't theirs.
+        init(&base);
+        git(
+            &base,
+            &["remote", "add", "origin", "https://example.com/base"],
+        );
+        projects(&repo, &["plain"]);
+
+        for name in ["no-origin", "origin", "unselected"] {
+            init(&repo.join(name));
+            fs::write(repo.join(name).join("Kick.toml"), "").unwrap();
+        }
+
+        for name in ["origin", "unselected"] {
+            git(
+                &repo.join(name),
+                &["remote", "add", "origin", "https://example.com/origin"],
+            );
+        }
+
+        let global = discover_config(&base, &[("Kick.toml", "discover = [\"~/repo\"]\n")], true);
+
+        let templating = Templating::new().unwrap();
+        let defaults = crate::config::defaults();
+        let loaded =
+            config::load_all_with(root_paths(&home), &templating, &defaults, Some(&global));
+
+        let (mut repos, _) = collect_repos(&loaded.config, &home, None).unwrap();
+        assert!(repos.iter().all(|r| r.url().is_none()));
+
+        repos
+            .iter()
+            .find(|r| r.path() == "repo/unselected")
+            .unwrap()
+            .disable();
+
+        let system = crate::system::detect().unwrap();
+        super::load_discovered_urls(&mut repos, &home, system.git.first());
+
+        let urls = repos
+            .iter()
+            .map(|r| (r.path().as_str(), r.url().map(|u| u.as_str())))
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            urls,
+            [
+                ("repo/no-origin", None),
+                ("repo/origin", Some("https://example.com/origin")),
+                ("repo/plain", None),
+                ("repo/unselected", None),
+            ]
+        );
     }
 
     #[test]

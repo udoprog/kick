@@ -3581,6 +3581,18 @@ fn load_base(
             Ok(())
         };
 
+        // The projects are found when the global configuration is discovered,
+        // the entries are only validated here.
+        let discover = if cx.global.is_some() {
+            cx.in_array::<_, Vec<_>>(table, global::DISCOVER, None, |cx, value| {
+                let value = cx.string(value)?;
+                cx.interpolate_path(&value)
+            })
+            .map(|_| ())
+        } else {
+            Ok(())
+        };
+
         let base = cx.repo_table(table);
 
         let repos = cx.in_table(table, "repo", |cx, id, value| {
@@ -3590,6 +3602,7 @@ fn load_base(
         });
 
         priority?;
+        discover?;
         Ok((base?, repos?))
     })
 }
@@ -3602,6 +3615,9 @@ fn load_base(
 /// their keys, and only the sections which resolve to one of them are
 /// returned, keyed by it. If the project is a linked git worktree which no
 /// section names, the sections of its main checkout are used for it.
+///
+/// A discovered project which no section names is treated as if the file which
+/// discovered it had an empty section for it.
 ///
 /// Later files are merged over earlier ones, also for a repo declared in more
 /// than one of them.
@@ -3650,6 +3666,21 @@ fn load_global(
         .and_then(|_| worktree::main_checkout(cx.paths.root))
         .filter(|_| !global.has_section_for(cx.paths.root));
 
+    let root = cx.paths.root;
+
+    // The key of the project repo which the directory is, if any.
+    let project_repo = |dir: &Path| {
+        let loaded = loaded?;
+
+        [Some(root), main_checkout.as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(|root| {
+                let path = global::relative_to(root, dir);
+                loaded.get(&path.normalize()).cloned()
+            })
+    };
+
     for layer in global.layers() {
         let layer_repo_name = layer.repo.as_ref().map(|r| r.name.as_str());
 
@@ -3677,17 +3708,7 @@ fn load_global(
         cx.config_path = old_config_path;
 
         // The key of the project repo a section resolves to, if any.
-        let matches = |key: &str| {
-            let loaded = loaded?;
-
-            [Some(cx.paths.root), main_checkout.as_deref()]
-                .into_iter()
-                .flatten()
-                .find_map(|root| {
-                    let path = layer.repo_path(root, key).ok()?;
-                    loaded.get(&path.normalize()).cloned()
-                })
-        };
+        let matches = |key: &str| project_repo(&layer.resolve_repo(key).ok()?);
 
         if let Some(source) = cx.sources.borrow_mut().get_mut(index)
             && loaded.is_some()
@@ -3745,9 +3766,32 @@ fn load_global(
 
             target_repos.insert(path, config);
         }
+
+        for discovered in &global.discovered {
+            if discovered.has_section || discovered.file != layer.path {
+                continue;
+            }
+
+            if loaded.is_none() {
+                let path = global::relative_to(root, &discovered.dir);
+                let source = RepoSource::Discovered(discovered.entry.clone());
+                target_repos.entry(path).or_default().sources.insert(source);
+            } else if let Some(path) = project_repo(&discovered.dir) {
+                target_repos.entry(path).or_default();
+            }
+        }
     }
 
     flush_repo(&mut current_repo, &mut repos);
+
+    // A section without a url doesn't make a repo, but being discovered does.
+    if loaded.is_none() {
+        for discovered in global.discovered.iter().filter(|d| d.has_section) {
+            let path = global::relative_to(root, &discovered.dir);
+            let source = RepoSource::Discovered(discovered.entry.clone());
+            repos.entry(path).or_default().sources.insert(source);
+        }
+    }
 
     (base, repos)
 }

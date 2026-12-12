@@ -24,11 +24,17 @@
 //! project `Kick.toml`. Environment variables are interpolated in them as
 //! described in [`crate::interpolate`].
 //!
+//! A top-level `discover` list in any of these files names directories whose
+//! direct children are projects if they hold a `Kick.toml`. A discovered
+//! project is treated as if it was declared in the file which found it, unless
+//! a `[repo."<path>"]` section names it. Hidden directories, linked git
+//! worktrees and the configuration directories themselves are never discovered.
+//!
 //! Inside of a project, a `[repo."<path>"]` section applies to the project
 //! root or the repo of the project it resolves to, over the rest of the global
 //! configuration and under the project's own. Other sections are ignored.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -40,6 +46,7 @@ use relative_path::RelativePathBuf;
 
 use crate::interpolate;
 use crate::tilde::Tilde;
+use crate::worktree;
 
 /// The directory next to the global `Kick.toml` holding further global
 /// configuration files.
@@ -52,6 +59,24 @@ pub(crate) const REPOS_D: &str = "repos.d";
 /// The top-level key in the `Kick.toml` of a configuration repo under
 /// `repos.d/` which orders it among the other repos.
 pub(crate) const PRIORITY: &str = "priority";
+
+/// The top-level key listing directories to discover projects in.
+pub(crate) const DISCOVER: &str = "discover";
+
+/// A project found through [`DISCOVER`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Discovered {
+    /// The directory of the project. If a `[repo."<key>"]` section names it,
+    /// this is spelled as the section resolves.
+    pub(crate) dir: PathBuf,
+    /// The entry which found the project, as written.
+    pub(crate) entry: String,
+    /// The configuration file holding the entry.
+    pub(crate) file: PathBuf,
+    /// Whether a `[repo."<key>"]` section names the project, with or without a
+    /// url. The section then decides which configuration applies to it.
+    pub(crate) has_section: bool,
+}
 
 /// A configuration repo under `repos.d/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +130,9 @@ pub(crate) struct Global {
     pub(crate) root: Option<PathBuf>,
     /// The path of the top-level machine-local `config.toml`.
     pub(crate) config_toml_path: PathBuf,
+    /// The projects found through [`DISCOVER`] in any of the files, each only
+    /// once. Empty in a single [`layer`][Self::layer].
+    pub(crate) discovered: Vec<Discovered>,
 }
 
 impl Global {
@@ -118,7 +146,7 @@ impl Global {
         let root = read_sync_root(dir, home);
         let config_toml_path = dir.join(CONFIG_TOML);
 
-        Self {
+        let mut global = Self {
             path: path.to_owned(),
             home: home.to_owned(),
             provides_repos,
@@ -127,7 +155,74 @@ impl Global {
             repo: None,
             root,
             config_toml_path,
+            discovered: Vec::new(),
+        };
+
+        global.discovered = global.discover();
+        global
+    }
+
+    /// Find the projects in the directories named by [`DISCOVER`].
+    ///
+    /// Directories are told apart by their canonical path. One found by more
+    /// than one file belongs to the last of them in load order.
+    fn discover(&self) -> Vec<Discovered> {
+        let mut found = BTreeMap::new();
+
+        for layer in self.layers() {
+            let mut in_layer = BTreeMap::new();
+
+            for entry in discover_entries(&layer.path) {
+                // NB: Errors are reported when the configuration is loaded.
+                let Ok(parent) = resolve_config(&self.home, layer.dir(), &entry, interpolate::env)
+                else {
+                    continue;
+                };
+
+                for dir in project_dirs(&parent) {
+                    let Ok(canonical) = dir.canonicalize() else {
+                        continue;
+                    };
+
+                    in_layer.entry(canonical).or_insert_with(|| Discovered {
+                        dir,
+                        entry: entry.clone(),
+                        file: layer.path.clone(),
+                        has_section: false,
+                    });
+                }
+            }
+
+            found.extend(in_layer);
         }
+
+        if found.is_empty() {
+            return Vec::new();
+        }
+
+        // The configuration directories hold a `Kick.toml` too.
+        for dir in self.files().filter_map(Path::parent) {
+            if let Ok(dir) = dir.canonicalize() {
+                found.remove(&dir);
+            }
+        }
+
+        for layer in self.layers() {
+            for key in repo_sections(&layer.path).keys() {
+                let Ok(dir) = layer.resolve_repo(key) else {
+                    continue;
+                };
+
+                if let Ok(canonical) = dir.canonicalize()
+                    && let Some(discovered) = found.get_mut(&canonical)
+                {
+                    discovered.dir = dir;
+                    discovered.has_section = true;
+                }
+            }
+        }
+
+        found.into_values().collect()
     }
 
     /// Every global configuration file in load order, from least to most
@@ -152,6 +247,7 @@ impl Global {
             repo: self.repo_of(path).cloned(),
             root: self.root.clone(),
             config_toml_path: self.config_toml_path.clone(),
+            discovered: Vec::new(),
         }
     }
 
@@ -208,13 +304,14 @@ impl Global {
         components.as_path() == Path::new(KICK_TOML) || in_user_d(&repo, &path)
     }
 
-    /// Test if any global configuration file declares a repo kick can act on.
+    /// Test if any global configuration file declares or discovers a repo kick
+    /// can act on.
     pub(crate) fn declares_repos(&self) -> bool {
-        self.files().any(|path| !declared_repos(path).is_empty())
+        !self.discovered.is_empty() || self.files().any(|path| !declared_repos(path).is_empty())
     }
 
-    /// The resolved directories of the repos declared in every global
-    /// configuration file which declare a `url`.
+    /// The directories of the repos which the global configuration files
+    /// declare with a `url`, or discover.
     pub(crate) fn repo_dirs(&self) -> Vec<PathBuf> {
         self.layers()
             .flat_map(|layer| {
@@ -222,6 +319,7 @@ impl Global {
                     .into_iter()
                     .filter_map(move |key| layer.resolve_repo(&key).ok())
             })
+            .chain(self.discovered.iter().map(|d| d.dir.clone()))
             .collect()
     }
 
@@ -1070,18 +1168,79 @@ pub(crate) fn declared_repos(path: &Path) -> Vec<String> {
 /// The `[repo."<key>"]` sections in the configuration file at `path`, empty if
 /// it can't be read.
 fn repo_sections(path: &Path) -> toml::Table {
-    let Ok(string) = fs::read_to_string(path) else {
-        return toml::Table::new();
-    };
-
-    let Ok(mut table) = toml::from_str::<toml::Table>(&string) else {
-        return toml::Table::new();
-    };
-
-    match table.remove("repo") {
+    match read_table(path).remove("repo") {
         Some(toml::Value::Table(repos)) => repos,
         _ => toml::Table::new(),
     }
+}
+
+/// The [`DISCOVER`] entries in the configuration file at `path`, empty if it
+/// can't be read.
+fn discover_entries(path: &Path) -> Vec<String> {
+    let Some(toml::Value::Array(entries)) = read_table(path).remove(DISCOVER) else {
+        return Vec::new();
+    };
+
+    entries
+        .into_iter()
+        .filter_map(|entry| match entry {
+            toml::Value::String(entry) => Some(entry),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The contents of the configuration file at `path`, empty if it can't be read
+/// or parsed.
+fn read_table(path: &Path) -> toml::Table {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|string| toml::from_str(&string).ok())
+        .unwrap_or_default()
+}
+
+/// The direct children of `dir` which hold a `Kick.toml`, sorted by name with
+/// symbolic links last.
+///
+/// Hidden directories and linked git worktrees are skipped. A missing `dir` is
+/// not an error, since the configuration may be shared between machines.
+fn project_dirs(dir: &Path) -> Vec<PathBuf> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            if e.kind() != io::ErrorKind::NotFound {
+                tracing::warn!("Discovering projects in {}: {e}", dir.tilde());
+            }
+
+            return Vec::new();
+        }
+    };
+
+    let mut out = Vec::new();
+
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                tracing::warn!("Discovering projects in {}: {e}", dir.tilde());
+                continue;
+            }
+        };
+
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+
+        let path = entry.path();
+
+        if path.join(KICK_TOML).is_file() && !worktree::is_linked(&path) {
+            let symlink = entry.file_type().is_ok_and(|t| t.is_symlink());
+            out.push((symlink, path));
+        }
+    }
+
+    out.sort();
+    out.into_iter().map(|(_, path)| path).collect()
 }
 
 /// A project registered in the global configuration.

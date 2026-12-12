@@ -47,9 +47,10 @@ with problems, and keeps your edits in a temporary file.
 A user-global `Kick.toml` in kick's user configuration directory
 (`~/.config/kick/Kick.toml` on Linux) is loaded after the project hierarchy as
 the least specific layer, so project and repo configuration takes precedence
-over it. Path-valued settings and `[repo."<path>"]` keys in it may be absolute,
-start with `~/`, or be relative to the directory holding the global
-`Kick.toml` (`~/.config/kick` on Linux), just like in a project `Kick.toml`.
+over it. Path-valued settings in it may be absolute, start with `~/`, or be
+relative to the directory holding the global `Kick.toml` (`~/.config/kick` on
+Linux), just like in a project `Kick.toml`. So may `[repo."<path>"]` keys, except
+that relative ones are relative to the `root` set with `kick config root`.
 Environment variables are interpolated in them (see [Paths and environment
 variables](#paths-and-environment-variables)).
 
@@ -93,6 +94,11 @@ ones before it, and all of them under the project configuration:
 3. Each repo under `repos.d/` by ascending `priority`, then by name: its
    `Kick.toml`, then the files under its `user.d/`.
 
+The top-level settings of the first two apply to every project. Those of a repo
+under `repos.d/` only apply to the projects listed in that repo, which are the
+ones it has a `[repo."<path>"]` section for, or finds through
+[`discover`](config/toplevel.md#discover).
+
 The `[repo."<path>"]` sections of every layer are merged into one set of global
 repos, a later layer winning per key:
 
@@ -121,7 +127,8 @@ declares. With `-V`, every command prints the same for each file as it loads
 it.
 
 Outside any project (no `Kick.toml` or git checkout in the current directory or
-its parents), kick acts on the repos declared in the global configuration.
+its parents), kick acts on the repos declared in the global configuration, and
+those it finds through [`discover`](config/toplevel.md#discover).
 Inside a project, kick acts on the project's repos instead—unless you pass
 `--all`, pass a `-p`/`--path` pointing inside a global repo outside the
 project, or pass a `-n`/`--repo-name` that matches a global repo instead of a
@@ -134,8 +141,9 @@ is ignored, since the project decides where its repos live. Other global
 `[repo]` sections are ignored inside a project, which `kick inspect` reports.
 
 A linked git worktree uses the `[repo]` sections that match its main checkout,
-wherever the worktree is, unless a section names the worktree itself. A separate
-clone doesn't: add a section for it.
+wherever the worktree is, unless a section names the worktree itself. The same
+goes for a main checkout found through `discover`. A separate clone doesn't: add
+a section for it, or keep it in a directory listed in `discover`.
 
 Manage global repos with `kick config add`, `kick config ls`, `kick config rm`,
 and `kick config mv` (which updates a moved checkout's path). Pass
@@ -180,10 +188,10 @@ exclude = [
 
 ## Paths and environment variables
 
-Path-valued settings, such as `[repo."<path>"]` keys, template paths (`lib`,
-`readme`, workflow and systemd unit `template`s), `cargo_toml`, `[[version]]`
-paths and `[package]` and `[deploy]` file sources, are interpolated when the
-configuration is loaded:
+Path-valued settings, such as `[repo."<path>"]` keys, `discover` entries,
+template paths (`lib`, `readme`, workflow and systemd unit `template`s),
+`cargo_toml`, `[[version]]` paths and `[package]` and `[deploy]` file sources,
+are interpolated when the configuration is loaded:
 
 * A leading `~` (the whole value, or `~/` at its start) expands to your home
   directory. `~user` is not supported, and a `~` anywhere else, or one that
@@ -217,9 +225,11 @@ Other paths, like `cargo_toml`, must remain relative to the repo once
 interpolated.
 
 The global configuration follows the same rules: relative template paths and
-`[repo."<path>"]` keys resolve against the directory holding the global
-`Kick.toml` (or the `user.d/` file setting them). The `dest` of a `[deploy]`
-file is a path on the remote host, so it is not interpolated locally.
+`discover` entries resolve against the directory holding the global
+`Kick.toml` (or the `user.d/` file setting them), and relative
+`[repo."<path>"]` keys against the `root` set with `kick config root`. The
+`dest` of a `[deploy]` file is a path on the remote host, so it is not
+interpolated locally.
 
 Values are interpolated when they are loaded, not when they are written:
 `kick config add` stores keys as `~/...`, and keys you write by hand are kept

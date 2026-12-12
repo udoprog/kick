@@ -420,6 +420,50 @@ exclude = ["libsqlite3-sys"]
 
 <br>
 
+### `discover`
+
+A list of directories to find projects in, so that each doesn't need a
+`[repo."<path>"]` section of its own. Every directory directly inside one of
+them which holds a `Kick.toml` is a project:
+
+* It is treated as listed in the configuration repo whose `discover` found it,
+  so the top-level settings of that repo apply to it, both from inside the
+  project and from elsewhere.
+* It is one of the [global repos](../config.md#global-configuration), so `--all`
+  includes it, also for commands which push, publish or deploy. Only list
+  directories whose projects are all yours to act on.
+
+Deeper directories, hidden directories, linked git worktrees and kick's own
+configuration directories are skipped. A project doesn't have to be a git
+checkout. Its [`url`](#url) is that of its `origin` remote, if it has one.
+
+A project with a `[repo."<path>"]` section anywhere in the global configuration
+belongs to where the section is, whatever discovers it. One found by more than
+one `discover` belongs to the last of them in load order, so the configuration
+repo with the highest [`priority`](#priority) wins, and the settings of the
+others don't apply.
+
+Paths may start with `~/`, use environment variables, or be relative to the
+directory holding the file. A directory which doesn't exist is ignored. Only
+projects on the current machine are found, so a project `kick sync --init`
+should clone elsewhere still needs a section.
+
+It is only read from the top level of the global configuration files, including
+those under `user.d/` and `repos.d/`. A project `Kick.toml` or a
+`[repo."<path>"]` section rejects it as an unsupported key.
+
+<br>
+
+#### Examples
+
+```toml
+# ~/.config/kick/repos.d/default/Kick.toml
+license = "MIT OR Apache-2.0"
+discover = ["~/repo"]
+```
+
+<br>
+
 ### `priority`
 
 Orders a configuration repo under
