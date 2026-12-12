@@ -748,7 +748,10 @@ fn collect_job_cargos(
                         cargo.msrv = is_msrv;
                         cargo.in_matrix = has_matrix;
                         cargo.single_command_run = single_command_run;
-                        cargo.single_literal_run = single_literal_run;
+                        // Never edit a command unless it's known where the
+                        // arguments to cargo end.
+                        cargo.single_literal_run =
+                            single_literal_run && split_redirects(&command).is_some();
 
                         if !cargo.msrv && cargo.is_lib_build() {
                             if !has_matrix
@@ -1751,6 +1754,7 @@ fn has_manual_deny_warnings(args: &[Option<String>]) -> bool {
 /// `--deny warnings`, `--deny=warnings`) passed after `--`, dropping a trailing
 /// `--` when no other arguments remain after it.
 fn remove_manual_deny_warnings(cmd: &str) -> Option<String> {
+    let (cmd, rest) = split_redirects(cmd)?;
     let mut before = Vec::new();
     let mut after = Vec::new();
     let mut it = split_args(cmd).into_iter();
@@ -1801,29 +1805,115 @@ fn remove_manual_deny_warnings(cmd: &str) -> Option<String> {
         before.extend(after);
     }
 
-    Some(before.join(" "))
+    Some(format!("{}{rest}", before.join(" ")))
+}
+
+/// Split a command ahead of its first unquoted pipe, redirect, `&`, or comment,
+/// into the arguments of the program being run and the rest of the command,
+/// which includes the whitespace separating the two.
+///
+/// Returns `None` if it can't be determined where the arguments end, due to
+/// unbalanced quotes or a subshell.
+fn split_redirects(cmd: &str) -> Option<(&str, &str)> {
+    let mut it = cmd.char_indices();
+    let mut quote = None;
+    let mut word = None;
+    let mut end = cmd.len();
+
+    while let Some((i, c)) = it.next() {
+        let tail = cmd.get(i..)?;
+
+        // Expressions are expanded before the shell sees them.
+        if tail.starts_with("${{") {
+            let (_, after) = tail.split_once("}}")?;
+
+            while it.as_str().len() > after.len() {
+                it.next()?;
+            }
+
+            word.get_or_insert(i);
+            continue;
+        }
+
+        match (quote, c) {
+            (Some(q), c) if c == q => {
+                quote = None;
+            }
+            (Some('\''), _) => {}
+            (_, '\\') => {
+                it.next();
+                word.get_or_insert(i);
+            }
+            (_, '`') => return None,
+            (Some(_), '$') if tail.starts_with("$(") => return None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                word.get_or_insert(i);
+            }
+            (None, '(' | ')') => return None,
+            (None, '<' | '>') => {
+                // A file descriptor like `2>` belongs to the redirect.
+                end = word
+                    .filter(|&w| {
+                        cmd.get(w..i)
+                            .is_some_and(|fd| fd.bytes().all(|b| b.is_ascii_digit()))
+                    })
+                    .unwrap_or(i);
+                break;
+            }
+            (None, '|' | '&') => {
+                end = i;
+                break;
+            }
+            (None, '#') if word.is_none() => {
+                end = i;
+                break;
+            }
+            (None, c) if c.is_whitespace() => {
+                word = None;
+            }
+            (None, _) => {
+                word.get_or_insert(i);
+            }
+        }
+    }
+
+    if quote.is_some() {
+        return None;
+    }
+
+    cmd.split_at_checked(cmd.get(..end)?.trim_end().len())
 }
 
 /// Add `flag` to the arguments of cargo, unless it's already one of them.
 fn insert_cargo_flag(cmd: &str, flag: &str) -> String {
+    let Some((cmd, rest)) = split_redirects(cmd) else {
+        return cmd.to_owned();
+    };
+
     let present = split_args(cmd)
         .into_iter()
         .take_while(|arg| *arg != "--")
         .any(|arg| arg.trim_matches(['"', '\'']) == flag);
 
     if present {
-        cmd.to_owned()
+        format!("{cmd}{rest}")
     } else if let Some((before, after)) = cmd.split_once(" -- ") {
-        format!("{before} {flag} -- {after}")
+        format!("{before} {flag} -- {after}{rest}")
     } else if let Some(before) = cmd.strip_suffix(" --") {
-        format!("{before} {flag} --")
+        format!("{before} {flag} --{rest}")
     } else {
-        format!("{cmd} {flag}")
+        format!("{cmd} {flag}{rest}")
     }
 }
 
 /// Replace every target selection with a single `--lib`.
 fn replace_targets_with_lib(cmd: &str) -> String {
+    let Some((cmd, rest)) = split_redirects(cmd) else {
+        return cmd.to_owned();
+    };
+
     let mut out = Vec::new();
     let mut it = split_args(cmd).into_iter();
 
@@ -1847,10 +1937,15 @@ fn replace_targets_with_lib(cmd: &str) -> String {
         }
     }
 
-    insert_cargo_flag(&out.join(" "), "--lib")
+    let args = insert_cargo_flag(&out.join(" "), "--lib");
+    format!("{args}{rest}")
 }
 
 fn replace_feature_flags_with_all(cmd: &str) -> String {
+    let Some((cmd, rest)) = split_redirects(cmd) else {
+        return cmd.to_owned();
+    };
+
     let mut out = Vec::new();
     let mut it = split_args(cmd).into_iter();
     let mut after_sep = false;
@@ -1877,10 +1972,12 @@ fn replace_feature_flags_with_all(cmd: &str) -> String {
         }
     }
 
-    insert_cargo_flag(&out.join(" "), "--all-features")
+    let args = insert_cargo_flag(&out.join(" "), "--all-features");
+    format!("{args}{rest}")
 }
 
 fn remove_missing_features_from_cmd(cmd: &str, missing: &HashSet<&str>) -> Option<String> {
+    let (cmd, rest) = split_redirects(cmd)?;
     let mut out: Vec<String> = Vec::new();
     let mut it = split_args(cmd).into_iter();
     let mut after_sep = false;
@@ -1940,10 +2037,11 @@ fn remove_missing_features_from_cmd(cmd: &str, missing: &HashSet<&str>) -> Optio
         }
     }
 
-    changed.then(|| out.join(" "))
+    changed.then(|| format!("{}{rest}", out.join(" ")))
 }
 
 fn extract_matrix_feature_var(cmd: &str) -> Option<&str> {
+    let (cmd, _) = split_redirects(cmd)?;
     let mut it = split_args(cmd).into_iter();
 
     while let Some(arg) = it.next() {
@@ -2085,13 +2183,15 @@ fn split_args(command: &str) -> Vec<&str> {
     args
 }
 
-/// Split a run command into arguments and evaluate any GitHub expressions in
-/// them using the step's environment, like its matrix.
+/// Split the arguments of a run command, up to any pipe or redirect, and
+/// evaluate any GitHub expressions in them using the step's environment, like
+/// its matrix.
 ///
 /// An argument with an expression which cannot be evaluated to a non-empty
 /// value is `None`, since nothing can be said about its value.
 fn evaluate_args(eval: &Eval, command: &str) -> Vec<Option<String>> {
     let mut out = Vec::new();
+    let command = split_redirects(command).map_or(command, |(args, _)| args);
 
     for arg in split_args(command) {
         let (quoted, inner) = if let Some(inner) = arg
@@ -2295,8 +2395,9 @@ mod tests {
     use super::{
         Cargo, FeatureCheckOptions, FeatureComboReport, RunIdentity, check_env_deny_warnings,
         check_feature_combos, evaluate_args, flags_deny_warnings, has_manual_deny_warnings,
-        identify_command, insert_cargo_flag, remove_manual_deny_warnings, split_args,
-        split_commands, stage_msrv_edits, stage_non_lib_combo_edits,
+        identify_command, insert_cargo_flag, remove_manual_deny_warnings,
+        replace_feature_flags_with_all, replace_targets_with_lib, split_args, split_commands,
+        split_redirects, stage_msrv_edits, stage_non_lib_combo_edits,
     };
 
     fn parse_cargos(commands: &[&str], features: &HashSet<String>) -> Vec<Cargo> {
@@ -3289,7 +3390,7 @@ mod tests {
                 cargo.run_id = Some(run.id());
                 cargo.msrv = msrv;
                 cargo.single_command_run = true;
-                cargo.single_literal_run = !raw.contains("${{");
+                cargo.single_literal_run = !raw.contains("${{") && split_redirects(raw).is_some();
                 cargos.push(cargo);
             }
         }
@@ -3414,5 +3515,98 @@ mod tests {
             insert_cargo_flag("cargo clippy -- --lib", "--lib"),
             "cargo clippy --lib -- --lib"
         );
+    }
+
+    #[test]
+    fn cargo_arguments_end_at_pipes_and_redirects() {
+        for (command, args, rest) in [
+            ("cargo test", "cargo test", ""),
+            (
+                "cargo test 2>&1 | tee test.log",
+                "cargo test",
+                " 2>&1 | tee test.log",
+            ),
+            ("cargo test >log", "cargo test", " >log"),
+            ("cargo test>>log", "cargo test", ">>log"),
+            ("cargo test &>log", "cargo test", " &>log"),
+            ("cargo test |& tee log", "cargo test", " |& tee log"),
+            ("cargo test <input", "cargo test", " <input"),
+            ("cargo test || true", "cargo test", " || true"),
+            ("cargo test # all of them", "cargo test", " # all of them"),
+            ("cargo test -j2>log", "cargo test -j2", ">log"),
+            (
+                "cargo test -- --skip 'a|b' \">c\" d\\|e",
+                "cargo test -- --skip 'a|b' \">c\" d\\|e",
+                "",
+            ),
+            (
+                "cargo test ${{ matrix.a || '>' }} | tee log",
+                "cargo test ${{ matrix.a || '>' }}",
+                " | tee log",
+            ),
+        ] {
+            assert_eq!(split_redirects(command), Some((args, rest)), "{command}");
+        }
+    }
+
+    #[test]
+    fn flags_are_inserted_ahead_of_pipes_and_redirects() {
+        for (command, expected) in [
+            (
+                "cargo test 2>&1 | tee test.log",
+                "cargo test --all-features 2>&1 | tee test.log",
+            ),
+            ("cargo test >log", "cargo test --all-features >log"),
+            (
+                "cargo test -- --nocapture | tee log",
+                "cargo test --all-features -- --nocapture | tee log",
+            ),
+            (
+                "cargo test | grep --all-features",
+                "cargo test --all-features | grep --all-features",
+            ),
+            (
+                "cargo test -- --skip 'a|b'",
+                "cargo test --all-features -- --skip 'a|b'",
+            ),
+        ] {
+            assert_eq!(insert_cargo_flag(command, "--all-features"), expected);
+        }
+
+        assert_eq!(
+            replace_targets_with_lib("cargo build --all-targets | grep --tests x"),
+            "cargo build --lib | grep --tests x"
+        );
+        assert_eq!(
+            replace_feature_flags_with_all("cargo test --features std | cut -F 1"),
+            "cargo test --all-features | cut -F 1"
+        );
+        assert_eq!(
+            remove_manual_deny_warnings("cargo clippy -- -D warnings 2>&1 | tee log"),
+            Some("cargo clippy 2>&1 | tee log".into())
+        );
+        assert_eq!(
+            remove_manual_deny_warnings("cargo clippy | grep -- -Dwarnings"),
+            None
+        );
+
+        let cargos = parse_cargos(&["cargo build | grep --lib"], &features());
+        assert!(cargos.iter().all(|c| !c.lib));
+    }
+
+    #[test]
+    fn commands_with_unknown_argument_ends_are_not_edited() {
+        for command in [
+            "cargo build \"--all-targets | tee log",
+            "cargo build -p $(cat name) --all-targets",
+            "cargo build -p \"$(cat \"a|b\")\" --all-targets",
+            "cargo build -p `cat name` --all-targets",
+        ] {
+            assert_eq!(split_redirects(command), None, "{command}");
+
+            let (updated, fixed) = fix_job(&[command], &features(), true);
+            assert_eq!(updated, job(&[command]));
+            assert!(fixed.is_empty(), "{command}");
+        }
     }
 }
