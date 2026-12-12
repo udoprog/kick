@@ -1281,93 +1281,13 @@ fn verify_feature_combos(
 
     if !features.is_empty() && opts.non_lib_feature_combos && opts.non_lib_feature_combos_fix {
         let mut edits = ci.edits.for_lint(lints::CI_NON_LIB_FEATURE_COMBOS_FIX);
-        for cargo in cargos {
-            if cargo.msrv
-                || !cargo.is_non_lib_target()
-                || !cargo.has_feature_combo_flags()
-                || !cargo.single_literal_run
-            {
-                continue;
-            }
-
-            match cargo.kind {
-                CargoKind::Build | CargoKind::Check => {
-                    if let Some(run_id) = cargo.run_id {
-                        if edited_ids.insert(run_id) {
-                            let current = rewritten_runs
-                                .get(&run_id)
-                                .map(String::as_str)
-                                .unwrap_or(&cargo.raw);
-                            let rewritten = insert_cargo_flag(current, "--lib");
-                            edits.set(
-                                run_id,
-                                format_args!("add `--lib` to `{}`", cargo.raw),
-                                rewritten.as_str(),
-                            );
-                            rewritten_runs.insert(run_id, rewritten);
-                        }
-                        fixed_combos.insert(cargo.raw.clone());
-                    }
-                }
-                CargoKind::Test => {
-                    let job_has_all_features_test = cargos.iter().any(|other| {
-                        other.job_id == cargo.job_id
-                            && other.kind == CargoKind::Test
-                            && matches!(other.features, CargoFeatures::AllFeatures)
-                    });
-
-                    if job_has_all_features_test {
-                        if let (Some(steps_id), Some(step_id)) = (cargo.steps_id, cargo.step_id) {
-                            if edited_ids.insert(step_id) {
-                                edits.remove_item(
-                                    steps_id,
-                                    step_id,
-                                    format_args!(
-                                        "remove redundant test feature-combo step `{}`",
-                                        cargo.raw
-                                    ),
-                                );
-                            }
-                            fixed_combos.insert(cargo.raw.clone());
-                        }
-                    } else if let Some(run_id) = cargo.run_id {
-                        if edited_ids.insert(run_id) {
-                            let current = rewritten_runs
-                                .get(&run_id)
-                                .map(String::as_str)
-                                .unwrap_or(&cargo.raw);
-                            let rewritten = replace_feature_flags_with_all(current);
-                            edits.set(
-                                run_id,
-                                format_args!("use `--all-features` in `{}`", cargo.raw),
-                                rewritten.as_str(),
-                            );
-                            rewritten_runs.insert(run_id, rewritten);
-                        }
-                        fixed_combos.insert(cargo.raw.clone());
-                    }
-                }
-                CargoKind::Clippy => {
-                    if let Some(run_id) = cargo.run_id {
-                        if edited_ids.insert(run_id) {
-                            let current = rewritten_runs
-                                .get(&run_id)
-                                .map(String::as_str)
-                                .unwrap_or(&cargo.raw);
-                            let rewritten = replace_feature_flags_with_all(current);
-                            edits.set(
-                                run_id,
-                                format_args!("use `--all-features` in `{}`", cargo.raw),
-                                rewritten.as_str(),
-                            );
-                            rewritten_runs.insert(run_id, rewritten);
-                        }
-                        fixed_combos.insert(cargo.raw.clone());
-                    }
-                }
-                CargoKind::Doc | CargoKind::Rustc | CargoKind::Rustdoc | CargoKind::None => {}
-            }
-        }
+        stage_non_lib_combo_edits(
+            cargos,
+            &mut edits,
+            edited_ids,
+            rewritten_runs,
+            &mut fixed_combos,
+        );
     }
 
     for (command, is_test) in report.non_lib_feature_combos {
@@ -1429,6 +1349,102 @@ fn verify_feature_combos(
     }
 }
 
+fn stage_non_lib_combo_edits(
+    cargos: &[Cargo],
+    edits: &mut edits::LintEdits<'_>,
+    edited_ids: &mut HashSet<yaml::Id>,
+    rewritten_runs: &mut HashMap<yaml::Id, String>,
+    fixed_combos: &mut HashSet<String>,
+) {
+    for cargo in cargos {
+        if cargo.msrv
+            || !cargo.is_non_lib_target()
+            || !cargo.has_feature_combo_flags()
+            || !cargo.single_literal_run
+        {
+            continue;
+        }
+
+        match cargo.kind {
+            CargoKind::Build | CargoKind::Check => {
+                if let Some(run_id) = cargo.run_id {
+                    if edited_ids.insert(run_id) {
+                        let current = rewritten_runs
+                            .get(&run_id)
+                            .map(String::as_str)
+                            .unwrap_or(&cargo.raw);
+                        let rewritten = replace_targets_with_lib(current);
+                        edits.set(
+                            run_id,
+                            format_args!("use `--lib` in `{}`", cargo.raw),
+                            rewritten.as_str(),
+                        );
+                        rewritten_runs.insert(run_id, rewritten);
+                    }
+                    fixed_combos.insert(cargo.raw.clone());
+                }
+            }
+            CargoKind::Test => {
+                let job_has_all_features_test = cargos.iter().any(|other| {
+                    other.job_id == cargo.job_id
+                        && other.kind == CargoKind::Test
+                        && matches!(other.features, CargoFeatures::AllFeatures)
+                });
+
+                if job_has_all_features_test {
+                    if let (Some(steps_id), Some(step_id)) = (cargo.steps_id, cargo.step_id) {
+                        if edited_ids.insert(step_id) {
+                            edits.remove_item(
+                                steps_id,
+                                step_id,
+                                format_args!(
+                                    "remove redundant test feature-combo step `{}`",
+                                    cargo.raw
+                                ),
+                            );
+                        }
+                        fixed_combos.insert(cargo.raw.clone());
+                    }
+                } else if let Some(run_id) = cargo.run_id {
+                    if edited_ids.insert(run_id) {
+                        let current = rewritten_runs
+                            .get(&run_id)
+                            .map(String::as_str)
+                            .unwrap_or(&cargo.raw);
+                        let rewritten = replace_feature_flags_with_all(current);
+                        edits.set(
+                            run_id,
+                            format_args!("use `--all-features` in `{}`", cargo.raw),
+                            rewritten.as_str(),
+                        );
+                        rewritten_runs.insert(run_id, rewritten);
+                    }
+                    fixed_combos.insert(cargo.raw.clone());
+                }
+            }
+            CargoKind::Clippy => {
+                if let Some(run_id) = cargo.run_id {
+                    if edited_ids.insert(run_id) {
+                        let current = rewritten_runs
+                            .get(&run_id)
+                            .map(String::as_str)
+                            .unwrap_or(&cargo.raw);
+                        let rewritten = replace_feature_flags_with_all(current);
+                        edits.set(
+                            run_id,
+                            format_args!("use `--all-features` in `{}`", cargo.raw),
+                            rewritten.as_str(),
+                        );
+                        rewritten_runs.insert(run_id, rewritten);
+                    }
+                    fixed_combos.insert(cargo.raw.clone());
+                }
+            }
+            CargoKind::Doc | CargoKind::Rustc | CargoKind::Rustdoc | CargoKind::None => {}
+        }
+    }
+}
+
 fn normalized_cargo_tokens(cmd: &str) -> Vec<String> {
     let mut tokens: Vec<String> = cmd.split_whitespace().map(str::to_owned).collect();
     tokens.sort();
@@ -1480,7 +1496,7 @@ fn stage_msrv_edits(
             .unwrap_or_else(|| cargo.raw.clone());
 
         if needs_lib {
-            rewritten = insert_cargo_flag(&rewritten, "--lib");
+            rewritten = replace_targets_with_lib(&rewritten);
         }
 
         if needs_all {
@@ -1788,14 +1804,50 @@ fn remove_manual_deny_warnings(cmd: &str) -> Option<String> {
     Some(before.join(" "))
 }
 
+/// Add `flag` to the arguments of cargo, unless it's already one of them.
 fn insert_cargo_flag(cmd: &str, flag: &str) -> String {
-    if let Some((before, after)) = cmd.split_once(" -- ") {
+    let present = split_args(cmd)
+        .into_iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg.trim_matches(['"', '\'']) == flag);
+
+    if present {
+        cmd.to_owned()
+    } else if let Some((before, after)) = cmd.split_once(" -- ") {
         format!("{before} {flag} -- {after}")
     } else if let Some(before) = cmd.strip_suffix(" --") {
         format!("{before} {flag} --")
     } else {
         format!("{cmd} {flag}")
     }
+}
+
+/// Replace every target selection with a single `--lib`.
+fn replace_targets_with_lib(cmd: &str) -> String {
+    let mut out = Vec::new();
+    let mut it = split_args(cmd).into_iter();
+
+    while let Some(arg) = it.next() {
+        match arg.trim_matches(['"', '\'']) {
+            "--" => {
+                out.push(arg);
+                out.extend(it);
+                break;
+            }
+            "--lib" | "--all-targets" | "--bins" | "--examples" | "--tests" | "--benches" => {}
+            "--bin" | "--example" | "--test" | "--bench" => {
+                it.next();
+            }
+            selector
+                if selector.starts_with("--bin=")
+                    || selector.starts_with("--example=")
+                    || selector.starts_with("--test=")
+                    || selector.starts_with("--bench=") => {}
+            _ => out.push(arg),
+        }
+    }
+
+    insert_cargo_flag(&out.join(" "), "--lib")
 }
 
 fn replace_feature_flags_with_all(cmd: &str) -> String {
@@ -2244,7 +2296,7 @@ mod tests {
         Cargo, FeatureCheckOptions, FeatureComboReport, RunIdentity, check_env_deny_warnings,
         check_feature_combos, evaluate_args, flags_deny_warnings, has_manual_deny_warnings,
         identify_command, insert_cargo_flag, remove_manual_deny_warnings, split_args,
-        split_commands, stage_msrv_edits,
+        split_commands, stage_msrv_edits, stage_non_lib_combo_edits,
     };
 
     fn parse_cargos(commands: &[&str], features: &HashSet<String>) -> Vec<Cargo> {
@@ -3206,6 +3258,161 @@ mod tests {
         assert_eq!(
             updated.to_string(),
             "jobs:\n  msrv:\n    runs-on: ubuntu-latest\n    steps:\n    - run: cargo build -p foo --lib --all-features\n    - run: cargo build -p bar --lib --all-features\n"
+        );
+    }
+
+    /// Stage a fix for a job made up of the given `run` steps, returning the
+    /// resulting workflow and the commands which were considered fixed.
+    fn fix_job(runs: &[&str], features: &HashSet<String>, msrv: bool) -> (String, HashSet<String>) {
+        let mut source = String::from("jobs:\n  test:\n    steps:\n");
+
+        for run in runs {
+            source.push_str(&format!("    - run: {run}\n"));
+        }
+
+        let doc = nondestructive::yaml::from_slice(&source).unwrap();
+        let jobs = doc.as_ref().as_mapping().unwrap().get("jobs").unwrap();
+        let job = jobs.as_mapping().unwrap().get("test").unwrap();
+        let steps = job.as_mapping().unwrap().get("steps").unwrap();
+        let steps = steps.as_sequence().unwrap();
+        let mut cargos = Vec::new();
+
+        for step in steps.iter() {
+            let run = step.as_mapping().unwrap().get("run").unwrap();
+            let raw = run.as_str().unwrap();
+            let args = evaluate_args(Eval::empty(), raw);
+
+            if let RunIdentity::Cargo(mut cargo) = identify_command(raw, &args, features) {
+                cargo.job_id = "test".into();
+                cargo.steps_id = Some(steps.id());
+                cargo.step_id = Some(step.id());
+                cargo.run_id = Some(run.id());
+                cargo.msrv = msrv;
+                cargo.single_command_run = true;
+                cargo.single_literal_run = !raw.contains("${{");
+                cargos.push(cargo);
+            }
+        }
+
+        let mut edits = edits::Edits::default();
+        let mut edited_ids = HashSet::new();
+        let mut rewritten_runs = HashMap::new();
+        let mut fixed = HashSet::new();
+
+        if msrv {
+            stage_msrv_edits(
+                features,
+                &cargos,
+                &mut edits.for_lint(lints::CI_FEATURE_COMBOS),
+                &mut edited_ids,
+                &mut rewritten_runs,
+                &mut fixed,
+            );
+        } else {
+            stage_non_lib_combo_edits(
+                &cargos,
+                &mut edits.for_lint(lints::CI_NON_LIB_FEATURE_COMBOS_FIX),
+                &mut edited_ids,
+                &mut rewritten_runs,
+                &mut fixed,
+            );
+        }
+
+        let updated = edited_workflow(Path::new("ci.yml"), &doc, &edits).unwrap();
+        (updated.to_string(), fixed)
+    }
+
+    fn job(runs: &[&str]) -> String {
+        let mut out = String::from("jobs:\n  test:\n    steps:\n");
+
+        for run in runs {
+            out.push_str(&format!("    - run: {run}\n"));
+        }
+
+        out
+    }
+
+    #[test]
+    fn msrv_edits_replace_target_selections_with_lib() {
+        let commands = [
+            "cargo build --all-targets",
+            "cargo build --all-targets --lib",
+            "cargo build --bins --lib",
+            "cargo build --lib --bin foo --example=bar --test baz --benches",
+            "cargo build '--all-targets' \"--lib\"",
+        ];
+
+        for (features, expected) in [
+            (HashSet::new(), "cargo build --lib"),
+            (features(), "cargo build --lib --all-features"),
+        ] {
+            for command in commands {
+                let (updated, fixed) = fix_job(&[command], &features, true);
+                assert_eq!(updated, job(&[expected]), "{command}");
+                assert!(fixed.contains(command), "{command}");
+
+                let cargos = parse_cargos(&[expected], &features);
+                assert!(cargos.iter().all(|c| c.lib), "{expected}");
+
+                let (updated, fixed) = fix_job(&[expected], &features, true);
+                assert_eq!(updated, job(&[expected]));
+                assert!(fixed.is_empty());
+            }
+        }
+
+        let (updated, _) = fix_job(
+            &["cargo build -p foo --release --all-targets -- --tests"],
+            &HashSet::new(),
+            true,
+        );
+        assert_eq!(
+            updated,
+            job(&["cargo build -p foo --release --lib -- --tests"])
+        );
+
+        let (updated, _) = fix_job(
+            &["cargo build --lib", "cargo build --all-targets --lib"],
+            &HashSet::new(),
+            true,
+        );
+        assert_eq!(updated, job(&["cargo build --lib"]));
+    }
+
+    #[test]
+    fn msrv_edits_leave_target_selections_from_expressions() {
+        let command = "cargo build ${{ matrix.targets }}";
+        let (updated, fixed) = fix_job(&[command], &HashSet::new(), true);
+        assert_eq!(updated, job(&[command]));
+        assert!(fixed.is_empty());
+    }
+
+    #[test]
+    fn non_lib_combo_edits_replace_target_selections_with_lib() {
+        for command in [
+            "cargo check --all-targets --features std",
+            "cargo check --all-targets --lib --features std",
+            "cargo check --bins --lib --features std",
+        ] {
+            let (updated, fixed) = fix_job(&[command], &features(), false);
+            let expected = "cargo check --features std --lib";
+            assert_eq!(updated, job(&[expected]), "{command}");
+            assert!(fixed.contains(command), "{command}");
+
+            let (updated, fixed) = fix_job(&[expected], &features(), false);
+            assert_eq!(updated, job(&[expected]));
+            assert!(fixed.is_empty());
+        }
+    }
+
+    #[test]
+    fn inserted_flags_are_not_repeated() {
+        assert_eq!(
+            insert_cargo_flag("cargo build --lib", "--lib"),
+            "cargo build --lib"
+        );
+        assert_eq!(
+            insert_cargo_flag("cargo clippy -- --lib", "--lib"),
+            "cargo clippy --lib -- --lib"
         );
     }
 }

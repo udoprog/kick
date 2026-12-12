@@ -188,10 +188,11 @@ tests and other targets should run with `--all-features` instead. Enable
         default_enabled: false,
         summary: "Rewrite or remove non-`--lib` commands that use feature combinations.",
         docs: "\
-Opt-in auto-fix for `ci-non-lib-feature-combos`. Adds `--lib` to non-`--lib`
-`cargo build` / `cargo check` commands that specify feature combinations, and
-removes redundant `cargo test` feature-combo steps (or switches them to
-`--all-features` when no `--all-features` test step exists in the job).
+Opt-in auto-fix for `ci-non-lib-feature-combos`. Replaces the target selection
+of non-`--lib` `cargo build` / `cargo check` commands that specify feature
+combinations (such as `--all-targets`) with `--lib`, and removes redundant
+`cargo test` feature-combo steps (or switches them to `--all-features` when no
+`--all-features` test step exists in the job).
 
 Disabled by default because the intended replacement can be ambiguous.",
         vars: &[],
