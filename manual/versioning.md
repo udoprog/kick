@@ -228,6 +228,36 @@ that each crate packages without publishing anything. Name crates to only
 publish those, `--skip <crate>` to leave one out, and pass anything else to
 `cargo publish` with `--option`, such as `--option=--locked`.
 
+Without `--dry-run` the publishes are [staged](fixing.md#staged-changes), and
+made with `kick changes --save`, or straight away with `--save`.
+
+A publish can't be undone, so kick refuses to make one which covers more than
+one repo unless you say so. It stops before saving or publishing anything, and
+lists what it was about to publish and the option to pass:
+
+```sh
+kick publish --all --save
+```
+
+```text
+Error: Refusing to publish crates from 2 repos, which can't be undone:
+  repos/hello: hello 0.2.0, hello-macros 0.2.0
+  repos/world: world 1.0.3
+Pass `--allow-dangerous publish-2-repos` to go ahead
+```
+
+```sh
+kick publish --all --save --allow-dangerous publish-2-repos
+```
+
+`kick changes --save` takes the same option for publishes which were staged.
+Only repos with a crate left to publish count, not those where every version
+is already published, and one repo needs no option however many crates it has.
+The phrase has to match exactly, so one for another number of repos is refused
+and you get to see what changed. `--dry-run`, and staging without `--save`,
+don't need it and tell you the phrase to use. It can only be given on the
+command line, not in `Kick.toml` or the environment.
+
 Since the crates of a [version group](#version-several-crates-together) are
 released together, naming one of them publishes every publishable crate in its
 group and logs each crate it pulled in. `--skip <crate>` still leaves a member

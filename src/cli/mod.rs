@@ -4,6 +4,7 @@ pub(crate) mod changes;
 pub(crate) mod check;
 mod compress;
 mod config;
+mod dangerous;
 mod deb;
 mod define;
 mod deploy;
@@ -11,7 +12,7 @@ mod deps;
 mod execution;
 mod gh;
 mod github_action;
-mod index;
+pub(crate) mod index;
 mod init;
 mod inspect;
 mod install;
@@ -1369,7 +1370,19 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
     }
 
     let save = shared.save && !read_only;
+
+    let allow_dangerous = match &opts.action {
+        Command::Publish(opts) => opts.action.allow_dangerous.as_deref(),
+        Command::Changes(opts) => opts.action.allow_dangerous.as_deref(),
+        _ => None,
+    };
+
+    let would_need = self::publish::confirm(&cx, save, allow_dangerous)?;
     let failed = crate::changes::apply_changes(&mut o, &cx, save, shared.partial)?;
+
+    if let Some(phrase) = would_need {
+        tracing::info!("Publishing this for real needs `--allow-dangerous {phrase}`");
+    }
 
     if read_only {
         // Shown changes are not recorded.

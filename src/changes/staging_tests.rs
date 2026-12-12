@@ -88,6 +88,36 @@ impl Project {
         Self { dir, home, global }
     }
 
+    /// Register the repo `name`, a workspace with the given crates which
+    /// inherit the version 0.3.0.
+    fn add_workspace(&self, name: &str, crates: &[&str]) {
+        let path = self.dir.path().join("config/kick/Kick.toml");
+        let mut config = fs::read_to_string(&path).unwrap();
+        config.push_str(&format!(
+            "[repo.\"~/{name}\"]\nurl = \"https://github.com/example/{name}\"\n"
+        ));
+        fs::write(&path, config).unwrap();
+
+        let root = self.home.join(name);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            format!(
+                "[workspace]\nmembers = {crates:?}\n\n[workspace.package]\nversion = \"0.3.0\"\n"
+            ),
+        )
+        .unwrap();
+
+        for name in crates {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(
+                root.join(name).join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion.workspace = true\n"),
+            )
+            .unwrap();
+        }
+    }
+
     fn path(&self, path: &str) -> PathBuf {
         self.home.join("proj").join(path)
     }
@@ -1035,4 +1065,154 @@ fn bad_workflow_edits_report_feature_and_note() {
         1,
         "{output}"
     );
+}
+
+/// Stage what `kick publish` does with the given arguments against the index
+/// in `index`.
+fn publish<'a>(project: &'a Project, index: &Path, args: &[&str]) -> Ctxt<'a> {
+    let index = index.to_str().unwrap();
+    let args = ["publish", "--index", index]
+        .into_iter()
+        .chain(args.iter().copied());
+    let opts = crate::cli::publish::Opts::parse_from(args);
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let ((), cx) = project.with_cx(|r| runtime.block_on(crate::cli::publish::entry(r, &opts)));
+    cx
+}
+
+fn confirm(cx: &Ctxt<'_>, save: bool, allow: Option<&str>) -> Result<Option<String>> {
+    crate::cli::publish::confirm(cx, save, allow)
+}
+
+#[test]
+fn publish_from_one_repo_needs_no_phrase() {
+    let project = Project::new();
+    project.add_workspace("ws", &["a", "b", "c"]);
+    let index = tempfile::tempdir().unwrap();
+
+    let cx = publish(&project, index.path(), &["a", "b", "c"]);
+    assert_eq!(cx.changes().len(), 3);
+    assert_eq!(confirm(&cx, false, None).unwrap(), None);
+    assert_eq!(confirm(&cx, true, None).unwrap(), None);
+    assert_eq!(confirm(&cx, true, Some("publish-1-repos")).unwrap(), None);
+    assert!(confirm(&cx, true, Some("publish-3-repos")).is_err());
+}
+
+#[test]
+fn publish_from_two_repos_needs_phrase() {
+    let project = Project::new();
+    project.add_workspace("ws", &["a", "b"]);
+    let index = tempfile::tempdir().unwrap();
+
+    let cx = publish(&project, index.path(), &[]);
+
+    let error = confirm(&cx, true, None).unwrap_err().to_string();
+    assert!(error.contains("2 repos"), "{error}");
+    assert!(error.contains("proj: proj 0.1.0\n"), "{error}");
+    assert!(error.contains("ws: a 0.3.0, b 0.3.0\n"), "{error}");
+    assert!(
+        error.contains("`--allow-dangerous publish-2-repos`"),
+        "{error}"
+    );
+
+    for wrong in ["publish-1-repos", "publish-3-repos", "publish"] {
+        let error = confirm(&cx, true, Some(wrong)).unwrap_err().to_string();
+        assert!(error.contains("ws: a 0.3.0, b 0.3.0\n"), "{error}");
+        assert!(
+            error.contains("`--allow-dangerous publish-2-repos`"),
+            "{error}"
+        );
+    }
+
+    assert_eq!(confirm(&cx, true, Some("publish-2-repos")).unwrap(), None);
+
+    // Nothing is published without saving, whatever the phrase.
+    for allow in [None, Some("publish-3-repos")] {
+        assert_eq!(
+            confirm(&cx, false, allow).unwrap().as_deref(),
+            Some("publish-2-repos")
+        );
+    }
+}
+
+#[test]
+fn already_published_crates_do_not_count_as_repos() {
+    let project = Project::new();
+    project.add_workspace("ws", &["a", "b"]);
+    let index = tempfile::tempdir().unwrap();
+    crate::cli::index::write_for_test(index.path(), "proj", &[("0.1.0", false)]);
+
+    let cx = publish(&project, index.path(), &[]);
+    assert_eq!(cx.changes().len(), 2);
+    assert_eq!(confirm(&cx, true, None).unwrap(), None);
+    assert!(confirm(&cx, true, Some("publish-2-repos")).is_err());
+}
+
+#[test]
+fn publish_dry_run_needs_no_phrase() {
+    let project = Project::new();
+    project.add_workspace("ws", &["a"]);
+    let index = tempfile::tempdir().unwrap();
+
+    let cx = publish(&project, index.path(), &["--dry-run"]);
+
+    for save in [false, true] {
+        assert_eq!(
+            confirm(&cx, save, None).unwrap().as_deref(),
+            Some("publish-2-repos")
+        );
+    }
+}
+
+#[test]
+fn staged_publishes_need_phrase() {
+    let project = Project::new();
+    project.add_workspace("ws", &["a", "b"]);
+    let index = tempfile::tempdir().unwrap();
+    let file = project.changes_file(false);
+
+    let cx = publish(&project, index.path(), &[]);
+    file.save(&cx.changes(), &cx.overlay.expected()).unwrap();
+
+    let ((), cx) = project.with_cx(|r| crate::cli::changes::entry(&r.cx, &file));
+
+    let error = confirm(&cx, true, None).unwrap_err().to_string();
+    assert!(error.contains("ws: a 0.3.0, b 0.3.0\n"), "{error}");
+    assert_eq!(confirm(&cx, true, Some("publish-2-repos")).unwrap(), None);
+
+    // What has already been published doesn't count.
+    for change in cx.changes_mut().iter_mut() {
+        if let super::Change::Publish { name, .. } = &change.change {
+            change.written = name == "proj";
+        }
+    }
+
+    assert_eq!(confirm(&cx, true, None).unwrap(), None);
+}
+
+#[test]
+fn staged_publishes_in_unknown_repos_are_counted() {
+    let project = Project::new();
+    project.add_workspace("ws", &["a"]);
+    let index = tempfile::tempdir().unwrap();
+    let file = project.changes_file(false);
+
+    let cx = publish(&project, index.path(), &[]);
+    file.save(&cx.changes(), &cx.overlay.expected()).unwrap();
+
+    // Both repos are gone from the configuration.
+    let config = project.dir.path().join("config/kick/Kick.toml");
+    fs::write(&config, "[repo.\"~/other\"]\n").unwrap();
+
+    let ((), cx) = project.with_cx(|r| crate::cli::changes::entry(&r.cx, &file));
+
+    let error = confirm(&cx, true, None).unwrap_err().to_string();
+    assert!(error.contains("proj: proj\n"), "{error}");
+    assert!(error.contains("ws/a: a\n"), "{error}");
+    assert!(error.contains("publish-2-repos"), "{error}");
 }

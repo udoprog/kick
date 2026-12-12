@@ -18,6 +18,11 @@ pub(crate) struct Opts {
     /// List affected repositories instead of showing diffs.
     #[arg(long, conflicts_with = "files")]
     pub(crate) repos: bool,
+    /// Allow staged publishes from more than one repo to be applied with
+    /// --save, by giving the phrase which is asked for without this option,
+    /// like `publish-3-repos`.
+    #[arg(long, value_name = "WHAT")]
+    pub(crate) allow_dangerous: Option<String>,
 }
 
 impl Opts {

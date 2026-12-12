@@ -354,12 +354,12 @@ pub(crate) fn save_changes_v2(
 
 /// Matches normalized filesystem paths to their owning repository index in
 /// `cx.repos()`, using longest-prefix matching.
-struct RepoMatcher {
+pub(crate) struct RepoMatcher {
     dirs: Vec<(usize, PathBuf)>,
 }
 
 impl RepoMatcher {
-    fn new(cx: &Ctxt<'_>) -> Self {
+    pub(crate) fn new(cx: &Ctxt<'_>) -> Self {
         let dirs = cx
             .repos()
             .enumerate()
@@ -387,7 +387,7 @@ impl RepoMatcher {
             .map(|(idx, _)| *idx)
     }
 
-    fn match_rel(&self, cx: &Ctxt<'_>, path: &RelativePath) -> Option<usize> {
+    pub(crate) fn match_rel(&self, cx: &Ctxt<'_>, path: &RelativePath) -> Option<usize> {
         self.match_path(&overlay::key(&cx.to_path(path)))
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
@@ -10,12 +10,14 @@ use clap::Parser;
 use musli::{Decode, Encode};
 
 use relative_path::{RelativePath, RelativePathBuf};
+use semver::Version;
 
 use crate::cargo::{
     BUILD_DEPENDENCIES, DEPENDENCIES, DEV_DEPENDENCIES, Dependency, Manifest, Package,
 };
-use crate::changes::{AllowDirty, Change, NoVerify};
+use crate::changes::{AllowDirty, Change, NoVerify, RepoMatcher};
 use crate::cli::WithRepos;
+use crate::cli::dangerous::{Affected, Dangerous};
 use crate::cli::index::{CRATES_IO, Index};
 use crate::ctxt::{Ctxt, Paths};
 use crate::model::Repo;
@@ -72,6 +74,11 @@ pub(crate) struct Opts {
     /// Perform a dry run by passing --dry-run to cargo publish.
     #[arg(long)]
     dry_run: bool,
+    /// Allow publishing from more than one repo with --save, by giving the
+    /// phrase which is asked for without this option, like
+    /// `publish-3-repos`.
+    #[arg(long, value_name = "WHAT")]
+    pub(crate) allow_dangerous: Option<String>,
     /// Options passed to cargo publish.
     #[arg(long = "option", short = 'O')]
     cargo_options: Vec<OsString>,
@@ -188,6 +195,112 @@ async fn publish(cx: &Ctxt<'_>, opts: &Opts, repo: &Repo, index: &Index) -> Resu
     }
 
     Ok(())
+}
+
+/// Fail if saving would publish crates from more than one repo, unless
+/// `allow` is the phrase for it.
+///
+/// If nothing would be published for real, this returns the phrase which is
+/// needed to do so, if any.
+pub(crate) fn confirm(cx: &Ctxt<'_>, save: bool, allow: Option<&str>) -> Result<Option<String>> {
+    let mut crates = Vec::new();
+
+    for change in cx.changes().iter().filter(|c| !c.written) {
+        if let Change::Publish {
+            name,
+            manifest_dir,
+            dry_run,
+            ..
+        } = &change.change
+        {
+            crates.push((name.clone(), manifest_dir.clone(), *dry_run));
+        }
+    }
+
+    let publishes = save && crates.iter().any(|(_, _, dry_run)| !dry_run);
+
+    if publishes {
+        crates.retain(|(_, _, dry_run)| !dry_run);
+    }
+
+    let dangerous = dangerous(cx, &crates);
+
+    if publishes {
+        dangerous.check(allow)?;
+        return Ok(None);
+    }
+
+    Ok(dangerous.required().map(str::to_owned))
+}
+
+/// Describe publishing the given crates, grouped by the repo they are in.
+///
+/// A staged crate whose repo is no longer configured counts as a repo of its
+/// own.
+fn dangerous(cx: &Ctxt<'_>, crates: &[(String, RelativePathBuf, bool)]) -> Dangerous {
+    let matcher = RepoMatcher::new(cx);
+    let repos = cx.repos().collect::<Vec<_>>();
+    let mut groups = BTreeMap::<_, (Option<&Repo>, Vec<_>)>::new();
+
+    for (name, dir, _) in crates {
+        let index = matcher.match_rel(cx, dir);
+        let repo = index.and_then(|index| repos.get(index).copied());
+        let path = repo.map_or(dir.as_relative_path(), |repo| repo.path());
+
+        groups
+            .entry((index, path))
+            .or_insert_with(|| (repo, Vec::new()))
+            .1
+            .push((name, dir));
+    }
+
+    let affected = groups
+        .into_iter()
+        .map(|((_, path), (repo, crates))| {
+            let workspace = repo.and_then(|repo| repo.try_workspace(cx).ok().flatten());
+
+            let details = crates
+                .into_iter()
+                .map(
+                    |(name, dir)| match workspace.and_then(|w| crate_version(w, dir)) {
+                        Some(version) => format!("{name} {version}"),
+                        None => name.clone(),
+                    },
+                )
+                .collect();
+
+            let display = cx.display(path);
+
+            let name = if display.is_empty() {
+                String::from(".")
+            } else {
+                display.to_string()
+            };
+
+            Affected { name, details }
+        })
+        .collect::<Vec<_>>();
+
+    let count = affected.len();
+    let s = if count == 1 { "" } else { "s" };
+
+    Dangerous {
+        action: format!("publish crates from {count} repo{s}, which can't be undone"),
+        phrase: format!("publish-{count}-repos"),
+        threshold: 1,
+        affected,
+    }
+}
+
+/// The version of the crate in `dir`, if it can be determined.
+fn crate_version(workspace: &Crates, dir: &RelativePath) -> Option<Version> {
+    let manifest = workspace.packages().find(|m| m.dir() == dir)?;
+    let inherited = version_groups::workspace_version(workspace).ok().flatten();
+
+    version_groups::package_version(manifest.as_package()?, inherited.as_ref())
+        .ok()?
+        .version()
+        .cloned()
 }
 
 /// Keep the planned crates which are selected for publishing.
