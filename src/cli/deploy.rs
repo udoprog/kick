@@ -6,12 +6,16 @@ use std::io::{IsTerminal as _, Write as _};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Mutex;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser};
+use relative_path::RelativePath;
 use termcolor::WriteColor;
 
 use crate::cli::WithRepos;
+use crate::cli::dangerous::{Affected, Dangerous};
+use crate::cli::with_repos::repo_label;
 use crate::config::{Build, ConfigCommand, Deploy, DeployKind, Section, SystemdScope};
 use crate::ctxt::Ctxt;
 use crate::glob::Glob;
@@ -189,6 +193,13 @@ pub(crate) struct Opts {
     /// Do not check that the remote host can be accessed before deploying.
     #[arg(long)]
     no_check: bool,
+    /// Allow deploying more than one repo over ssh, by giving the phrase which
+    /// is asked for without this option, like `deploy-3-repos`.
+    ///
+    /// A single repo never needs it, whatever its hosts, and neither does
+    /// `--dry-run`.
+    #[arg(long, value_name = "WHAT")]
+    allow_dangerous: Option<String>,
 }
 
 impl Opts {
@@ -230,14 +241,88 @@ fn details<'a>(
 }
 
 pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
+    // NB: Every repo is planned before any of them is deployed, since how many
+    // there are decides whether to go ahead at all.
+    let plans = plan_repos(with_repos.cx(), opts);
+    let would_need = confirm(with_repos.cx(), &plans, opts)?;
+    let plans = Mutex::new(plans);
+
     with_repos.run("deploy", format_args!("deploy: {opts:?}"), |cx, repo| {
+        let planned = plans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(repo.path())
+            .context("Missing deployment plan")??;
+
         let mut buf = crate::tui::stdout_buffer();
-        let result = deploy(&mut buf, cx, opts, repo, Section::Deploy);
+        let result = deploy(&mut buf, cx, opts, repo, &planned);
         crate::tui::write_output(buf.as_slice(), &[]);
         result
     })?;
 
+    if let Some(phrase) = would_need {
+        tracing::info!("Deploying this for real needs `--allow-dangerous {phrase}`");
+    }
+
     Ok(())
+}
+
+/// The plan of each repo, or why it can't be deployed.
+type Plans<'repo> = HashMap<&'repo RelativePath, Result<Planned>>;
+
+/// Plan the deployment of every selected repo, asking for profiles as needed.
+fn plan_repos<'repo>(cx: &Ctxt<'repo>, opts: &Opts) -> Plans<'repo> {
+    cx.repos()
+        .map(|repo| {
+            let span = tracing::info_span!(
+                "repo",
+                sources = repo.sources().to_string(),
+                path = repo_label(cx, repo.path())
+            );
+
+            let planned = span.in_scope(|| Planned::new(cx, opts, repo, Section::Deploy));
+            (repo.path(), planned)
+        })
+        .collect()
+}
+
+/// Fail if more than one repo would be deployed over ssh, unless the phrase
+/// for it has been given.
+///
+/// A dry run is always let through, and returns the phrase which is needed to
+/// deploy for real, if any.
+fn confirm(cx: &Ctxt<'_>, plans: &Plans<'_>, opts: &Opts) -> Result<Option<String>> {
+    let affected = cx
+        .repos()
+        .filter_map(|repo| {
+            let Planned { plan, targets } = plans.get(repo.path())?.as_ref().ok()?;
+
+            if plan.kind != DeployKind::Ssh {
+                return None;
+            }
+
+            let profile = plan.selected.iter().map(|name| format!("profile `{name}`"));
+            let hosts = targets.iter().map(|target| target.ssh.clone());
+            Some(Affected::repo(cx, repo, profile.chain(hosts).collect()))
+        })
+        .collect::<Vec<_>>();
+
+    let count = affected.len();
+    let s = if count == 1 { "" } else { "s" };
+
+    let dangerous = Dangerous {
+        action: format!("deploy {count} repo{s} over ssh"),
+        phrase: format!("deploy-{count}-repos"),
+        threshold: 1,
+        affected,
+    };
+
+    if opts.dry_run {
+        return Ok(dangerous.required().map(str::to_owned));
+    }
+
+    dangerous.check(opts.allow_dangerous.as_deref())?;
+    Ok(None)
 }
 
 /// Which profile a deployment uses.
@@ -332,11 +417,11 @@ pub(crate) fn choose_profile<'a>(
 }
 
 /// Ask the user which of the given profiles to deploy.
-fn ask_profile<'a>(names: &[&'a str]) -> Result<&'a str> {
+fn ask_profile<'a>(label: &str, names: &[&'a str]) -> Result<&'a str> {
     let stdin = std::io::stdin();
     let mut stderr = std::io::stderr();
 
-    writeln!(stderr, "Multiple profiles are defined:")?;
+    writeln!(stderr, "Multiple profiles are defined in {label}:")?;
 
     for (index, name) in names.iter().enumerate() {
         writeln!(stderr, "  {}) {name}", index + 1)?;
@@ -422,45 +507,64 @@ fn warn_ignored_for_local(layer: &Deploy, opts: &Opts, what: &str) {
     }
 }
 
-/// Run an install or a deployment, depending on the section which configures
-/// it.
+/// An install or a deployment which is ready to run, along with the hosts it
+/// goes to.
+pub(crate) struct Planned {
+    plan: Plan,
+    targets: Vec<Target>,
+}
+
+impl Planned {
+    /// Resolve an install or a deployment, depending on the section which
+    /// configures it.
+    ///
+    /// This might ask for the profile to use, but runs nothing and contacts no
+    /// host.
+    pub(crate) fn new(cx: &Ctxt<'_>, opts: &Opts, repo: &Repo, section: Section) -> Result<Self> {
+        let base = match section {
+            Section::Install => cx.config.install(repo),
+            Section::Deploy => cx.config.deploy(repo),
+        };
+
+        let selected = select_profile(cx, repo, &base, section, opts)?;
+
+        let config = match &selected {
+            Some(name) => base
+                .with_profile(name)
+                .with_context(|| anyhow!("Missing profile `{name}`"))?,
+            None => base.clone(),
+        };
+
+        let plan = Plan::new(
+            section,
+            &base,
+            config,
+            selected,
+            &cx.config.build(repo),
+            opts,
+        );
+
+        let targets = targets(&plan, &base, opts)?;
+        check_systemd(&plan, opts)?;
+        Ok(Self { plan, targets })
+    }
+}
+
+/// Run a planned install or deployment.
 #[tracing::instrument(skip_all)]
 pub(crate) fn deploy(
     o: &mut dyn WriteColor,
     cx: &Ctxt<'_>,
     opts: &Opts,
     repo: &Repo,
-    section: Section,
+    planned: &Planned,
 ) -> Result<()> {
-    let base = match section {
-        Section::Install => cx.config.install(repo),
-        Section::Deploy => cx.config.deploy(repo),
-    };
+    let Planned { plan, targets } = planned;
 
-    let selected = select_profile(&base, section, opts)?;
-
-    let config = match &selected {
-        Some(name) => base
-            .with_profile(name)
-            .with_context(|| anyhow!("Missing profile `{name}`"))?,
-        None => base.clone(),
-    };
-
-    let plan = Plan::new(
-        section,
-        &base,
-        config,
-        selected,
-        &cx.config.build(repo),
-        opts,
-    );
-
-    let targets = targets(&plan, &base, opts)?;
-    check_systemd(&plan, opts)?;
     // NB: Closes any connections the access check leaves open when dropped,
     // whether the deployment succeeds or not.
-    let mut ssh = Ssh::new(&plan, opts)?;
-    let homes = check_access(o, opts, &plan, &targets, &mut ssh)?;
+    let mut ssh = Ssh::new(plan, opts)?;
+    let homes = check_access(o, opts, plan, targets, &mut ssh)?;
 
     let binary = match &plan.binary {
         Some(binary) => Some(binary.clone()),
@@ -472,20 +576,20 @@ pub(crate) fn deploy(
     let manifest_dir = manifest_dir(cx, repo);
 
     if !opts.no_build {
-        build_project(o, opts, &plan, &root, &manifest_dir)?;
+        build_project(o, opts, plan, &root, &manifest_dir)?;
     }
 
     // NB: The binary which is installed, if kick installs it rather than the
     // configured commands.
     let installed = match (&binary, plan.custom) {
         (Some(binary), false) => Some((
-            built_binary(opts, &plan, &manifest_dir, binary)?,
+            built_binary(opts, plan, &manifest_dir, binary)?,
             binary.as_str(),
         )),
         _ => None,
     };
 
-    let files = collect_files(cx, repo, &plan, &root, installed.as_ref())?;
+    let files = collect_files(cx, repo, plan, &root, installed.as_ref())?;
 
     let unit_name = plan.unit_name(binary.as_deref());
     let socket_name = plan.socket_name(unit_name.as_deref());
@@ -531,7 +635,7 @@ pub(crate) fn deploy(
         let units = match (&unit_name, &binary) {
             (Some(name), Some(binary)) => {
                 let units = render_units(
-                    &plan,
+                    plan,
                     opts,
                     &globals,
                     target,
@@ -557,7 +661,7 @@ pub(crate) fn deploy(
                 }
 
                 if let Some(file_name) = &sysusers_file {
-                    let conf = render_sysusers(&plan, &units, file_name)?;
+                    let conf = render_sysusers(plan, &units, file_name)?;
                     let path = dir.join(&conf.file_name);
 
                     std::fs::write(&path, &conf.contents)
@@ -593,13 +697,13 @@ pub(crate) fn deploy(
             continue;
         }
 
-        let script = host_script(&plan, opts, &host)?;
+        let script = host_script(plan, opts, &host)?;
 
         if opts.details() {
-            print_details(o, &plan, binary.as_deref(), &host, &script)?;
+            print_details(o, plan, binary.as_deref(), &host, &script)?;
         }
 
-        run_script(o, opts, &plan, &ssh, index, &host, &root, &script)?;
+        run_script(o, opts, plan, &ssh, index, &host, &root, &script)?;
     }
 
     Ok(())
@@ -607,14 +711,26 @@ pub(crate) fn deploy(
 
 /// Pick the profile to deploy, asking the user if needs be and they are there
 /// to be asked.
-fn select_profile(base: &Deploy, section: Section, opts: &Opts) -> Result<Option<String>> {
-    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+fn select_profile(
+    cx: &Ctxt<'_>,
+    repo: &Repo,
+    base: &Deploy,
+    section: Section,
+    opts: &Opts,
+) -> Result<Option<String>> {
+    // NB: Being interrupted while asking about one repo shouldn't go on to ask
+    // about the next.
+    let interactive =
+        !cx.is_terminated() && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
 
     Ok(
         match choose_profile(base, section, opts.to.as_deref(), interactive)? {
             Choice::Base => None,
             Choice::Profile(name) => Some(name.to_owned()),
-            Choice::Ask(names) => Some(ask_profile(&names)?.to_owned()),
+            Choice::Ask(names) => {
+                let label = repo_label(cx, repo.path());
+                Some(ask_profile(&label, &names)?.to_owned())
+            }
         },
     )
 }
@@ -4525,6 +4641,252 @@ kick: failed while checking that kanban is active (exit 1)
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(output.status.success());
             assert!(stdout.contains(&format!("{dest}: unchanged")), "{stdout}");
+        }
+    }
+
+    /// Runs the command over configured repos, none of which are deployed for
+    /// real.
+    mod many {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        use anyhow::Result;
+        use clap::Parser;
+
+        use crate::cli::{WithRepos, install};
+        use crate::config::{self, Distribution, Os};
+        use crate::ctxt::{Ctxt, Paths};
+        use crate::env::Env;
+        use crate::model::{Repo, RepoSource, State};
+        use crate::overlay::Overlay;
+        use crate::repo_sets::RepoSets;
+        use crate::system::System;
+        use crate::templates::Templating;
+
+        use super::super::{Opts, confirm, entry, plan_repos};
+
+        const CONFIG: &str = r#"
+[repo.alpha.deploy]
+host = ["moore", "root@hilbert"]
+user = "integration"
+
+[repo.beta.deploy.profiles.server]
+host = "dahl"
+
+[repo.local.deploy]
+kind = "local"
+
+[repo.hostless.deploy]
+user = "integration"
+
+[repo.ambiguous.deploy]
+host = "moore"
+profiles = { a = {}, b = {} }
+
+[repo.refused.deploy]
+host = "moore"
+systemd = { scope = "user", sysusers = {} }
+"#;
+
+        fn repo(name: &str) -> Repo {
+            Repo::new([RepoSource::Config(name.into())], name.into(), None)
+        }
+
+        fn repos(names: &[&str]) -> Vec<Repo> {
+            names.iter().map(|name| repo(name)).collect()
+        }
+
+        fn opts(args: &[&str]) -> Opts {
+            Opts::try_parse_from(["deploy"].iter().chain(args)).unwrap()
+        }
+
+        /// Unless `live`, this is as if kick was interrupted, so that it stops
+        /// ahead of the first repo.
+        fn with_repos<T>(
+            repos: &[Repo],
+            config: &str,
+            live: bool,
+            f: impl FnOnce(&mut WithRepos<'_>) -> T,
+        ) -> T {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root");
+
+            for repo in repos {
+                std::fs::create_dir_all(repo.path().to_path(&root)).unwrap();
+            }
+
+            std::fs::write(root.join("Kick.toml"), config).unwrap();
+
+            let templating = Templating::new().unwrap();
+            let defaults = config::defaults();
+
+            let paths = Paths {
+                root: &root,
+                current: None,
+                config: None,
+                cache: None,
+                redirect: None,
+                home: Some(&root),
+            };
+
+            let loaded = config::load_all_with(paths, &templating, &defaults, None);
+            assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+            assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+
+            let mut sets =
+                RepoSets::new(dir.path().join("sets"), dir.path().join("tmp-sets")).unwrap();
+
+            let cx = Ctxt {
+                term: Arc::new(AtomicBool::new(!live)),
+                system: &System::default(),
+                git_credentials: &None,
+                os: Os::Linux,
+                dist: Distribution::Other,
+                paths,
+                config: &loaded.config,
+                repos,
+                rustc_version: None,
+                warnings: std::sync::Mutex::new(Vec::new()),
+                changes: std::sync::Mutex::new(Vec::new()),
+                sets: &mut sets,
+                env: &Env::new(),
+                overlay: Overlay::new(),
+            };
+
+            f(&mut WithRepos::new(cx, 1))
+        }
+
+        fn deploy(repos: &[Repo], args: &[&str]) -> Result<()> {
+            with_repos(repos, CONFIG, false, |repos| entry(repos, &opts(args)))
+        }
+
+        /// The phrase a dry run says is needed.
+        fn would_need(repos: &[Repo], args: &[&str]) -> Option<String> {
+            let opts = opts(&[args, &["--dry-run"]].concat());
+
+            with_repos(repos, CONFIG, false, |repos| {
+                let plans = plan_repos(repos.cx(), &opts);
+                confirm(repos.cx(), &plans, &opts).unwrap()
+            })
+        }
+
+        #[test]
+        fn more_than_one_repo_needs_exact_phrase() {
+            let discovered = Repo::new(
+                [RepoSource::Discovered(String::from("~/src"))],
+                "beta".into(),
+                None,
+            );
+
+            let repos = [repo("alpha"), discovered];
+
+            assert_eq!(
+                deploy(&repos, &[]).unwrap_err().to_string(),
+                "Refusing to deploy 2 repos over ssh:\n  \
+                 ~/alpha: integration@moore, root@hilbert\n  \
+                 ~/beta (found through `discover`): profile `server`, dahl\n\
+                 Pass `--allow-dangerous deploy-2-repos` to go ahead"
+            );
+
+            for wrong in ["deploy-3-repos", "deploy", ""] {
+                let error = deploy(&repos, &["--allow-dangerous", wrong]).unwrap_err();
+                let error = error.to_string();
+                assert!(error.contains("is not the phrase needed"), "{error}");
+                assert!(
+                    error.contains("`--allow-dangerous deploy-2-repos`"),
+                    "{error}"
+                );
+            }
+
+            deploy(&repos, &["--allow-dangerous", "deploy-2-repos"]).unwrap();
+        }
+
+        #[test]
+        fn one_repo_needs_no_phrase() {
+            deploy(&repos(&["alpha"]), &[]).unwrap();
+            deploy(&repos(&["beta"]), &["--host", "a", "--host", "b"]).unwrap();
+            assert_eq!(would_need(&repos(&["alpha"]), &[]), None);
+        }
+
+        #[test]
+        fn only_plannable_ssh_repos_count() {
+            let disabled = repo("beta");
+            disabled.disable();
+
+            let mut repos = repos(&["alpha", "local", "hostless", "ambiguous", "refused"]);
+            repos.push(disabled);
+            deploy(&repos, &[]).unwrap();
+
+            repos.push(repo("beta"));
+            let error = deploy(&repos, &[]).unwrap_err().to_string();
+            assert!(
+                error.contains("`--allow-dangerous deploy-2-repos`"),
+                "{error}"
+            );
+
+            for name in ["local", "hostless", "ambiguous", "refused"] {
+                assert!(!error.contains(name), "{error}");
+            }
+
+            // A host on the command line makes another repo deployable.
+            let error = deploy(&repos, &["--host", "moore"]).unwrap_err();
+            let error = error.to_string();
+            assert!(
+                error.contains("`--allow-dangerous deploy-3-repos`"),
+                "{error}"
+            );
+            assert!(error.contains("hostless: integration@moore\n"), "{error}");
+        }
+
+        #[test]
+        fn unplannable_repos_fail() {
+            let repos = repos(&["hostless", "ambiguous", "refused"]);
+
+            // NB: An unknown profile, since `ambiguous` would otherwise ask for
+            // one when the tests run in a terminal.
+            with_repos(&repos, CONFIG, true, |repos| {
+                entry(repos, &opts(&["--to", "missing"])).unwrap();
+            });
+
+            for repo in &repos {
+                assert!(matches!(repo.state(), State::Error), "{repo:?}");
+            }
+        }
+
+        #[test]
+        fn dry_run_tells_the_phrase() {
+            let repos = repos(&["alpha", "beta", "local"]);
+            let phrase = Some(String::from("deploy-2-repos"));
+
+            assert_eq!(would_need(&repos, &[]), phrase);
+            assert_eq!(would_need(&repos, &["--allow-dangerous", "x"]), phrase);
+            deploy(&repos, &["--dry-run"]).unwrap();
+        }
+
+        /// The first thing a deployment without an access check does is to run
+        /// the `pre_build` commands.
+        #[test]
+        fn refusal_runs_nothing() {
+            let config = "[build]\npre_build = [\"touch built\"]\n\
+                 [deploy]\nhost = \"kick.invalid\"\n\
+                 [repo.alpha]\n[repo.beta]\n";
+
+            with_repos(&repos(&["alpha", "beta"]), config, true, |repos| {
+                assert!(entry(repos, &opts(&["--no-check"])).is_err());
+
+                for repo in repos.cx().repos() {
+                    let built = repos.cx().to_path(repo.path()).join("built");
+                    assert!(!built.exists());
+                }
+            });
+        }
+
+        #[test]
+        fn install_never_asks() {
+            let repos = repos(&["alpha", "beta"]);
+            let opts = install::Opts::default();
+            with_repos(&repos, CONFIG, false, |repos| install::entry(repos, &opts)).unwrap();
+            assert!(install::Opts::try_parse_from(["install", "--allow-dangerous", "x"]).is_err());
         }
     }
 

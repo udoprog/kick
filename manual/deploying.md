@@ -139,6 +139,36 @@ Deploy again without changing anything, and nothing is installed or restarted.
 Since nothing is installed unless the upload succeeded, a failed deployment
 leaves the running service alone.
 
+## Deploy several projects
+
+Run over [more than one repo](many-repos.md), `kick deploy` deploys each of
+them. Outside a project that is every repo in your global configuration, so a
+deployment of more than one repo over ssh has to be allowed. Without that, kick
+lists the repos with the profile and hosts each would use and the option to
+pass, before building anything or contacting a host:
+
+```sh
+kick deploy --all
+```
+
+```text
+Error: Refusing to deploy 2 repos over ssh:
+  repos/tool: integration@moore
+  repos/web: profile `server`, moore, dahl
+Pass `--allow-dangerous deploy-2-repos` to go ahead
+```
+
+```sh
+kick deploy --all --allow-dangerous deploy-2-repos
+```
+
+One repo needs no option however many hosts it has.
+[Local deployments](reference/config/deploy.md#local-deployments) don't count,
+and neither do repos which can't be deployed, such as those without a host. The
+phrase has to match exactly, so one for another number of repos is refused and
+you get to see what changed. `--dry-run` doesn't need it and tells you the
+phrase to use, and `kick install` never asks.
+
 ## Write it down
 
 Once a deployment stops fitting on one line, it goes in

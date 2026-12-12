@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::Parser;
 
 use crate::cli::WithRepos;
-use crate::cli::deploy::{self, Common};
+use crate::cli::deploy::{self, Common, Planned};
 use crate::config::Section;
 use crate::tui;
 
@@ -18,8 +18,9 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
     let opts = deploy::Opts::local(opts.common.clone());
 
     with_repos.run("install", format_args!("install: {opts:?}"), |cx, repo| {
+        let planned = Planned::new(cx, &opts, repo, Section::Install)?;
         let mut buf = tui::stdout_buffer();
-        let result = deploy::deploy(&mut buf, cx, &opts, repo, Section::Install);
+        let result = deploy::deploy(&mut buf, cx, &opts, repo, &planned);
         tui::write_output(buf.as_slice(), &[]);
         result
     })?;
