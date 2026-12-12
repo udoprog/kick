@@ -123,8 +123,8 @@ url = "https://example.com/army"
 repo and priority of the files under `repos.d/`. `kick inspect` reports the
 global layers under `User configuration`, and names the repo and priority of
 each global file it loaded, along with the `[repo."<path>"]` sections it
-declares. With `-V`, every command prints the same for each file as it loads
-it.
+declares and the projects its [`discover`](config/toplevel.md#discover) finds.
+With `-V`, every command prints the same for each file as it loads it.
 
 Outside any project (no `Kick.toml` or git checkout in the current directory or
 its parents), kick acts on the repos declared in the global configuration, and

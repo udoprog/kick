@@ -73,6 +73,50 @@ kick config edit ~/src/beta                        # edit its settings in $VISUA
 kick config rm ~/src/beta
 ```
 
+#### Discover a whole directory
+
+If you keep your checkouts side by side in one directory, list that directory
+instead of registering each of them:
+
+```toml
+# ~/.config/kick/Kick.toml
+discover = ["~/src"]
+```
+
+Every directory directly inside `~/src` which holds a `Kick.toml` is now a
+global repo, with the url of its `origin` remote. A new checkout is picked up
+as soon as it has a `Kick.toml`, and one you move or delete leaves nothing to
+clean up. See the [`discover` reference](reference/config/toplevel.md#discover)
+for what is skipped.
+
+Two things to keep in mind:
+
+* Everything discovered is part of `--all`, also for commands which push,
+  publish or deploy. Only list directories whose projects are all yours to act
+  on.
+* `kick sync --init` can only clone what is registered, since there is nothing
+  to discover before a project is checked out. Register the projects you want
+  to [clone on another machine](#clone-whats-missing).
+
+You can use both. Run `kick config add` in a discovered project to register it
+too, which also gives it a place for settings of its own.
+
+`kick config ls` lists discovered projects after the registered ones, with the
+entry which found them:
+
+```text
+~/src/alpha
+  url: https://github.com/example/alpha
+  discovered by: `discover = ["~/src"]` in ~/.config/kick/Kick.toml
+~/src/beta
+  discovered by: `discover = ["~/src"]` in ~/.config/kick/Kick.toml
+```
+
+The other `kick config` subcommands change a section, so for a project like
+`~/src/beta`, which has none, they tell you what discovered it instead.
+
+#### Several configuration repositories
+
 If you split your global configuration over several repositories under
 `repos.d/<name>/` next to the global `Kick.toml`, `--id <name>` picks the one a
 command acts on, and `--id .` picks the top-level configuration (the global
@@ -168,9 +212,10 @@ the global ones.
 Say you keep `~/.config/kick` in a public repository, and want somewhere for
 the projects and settings you can't publish. Put each in a configuration repo
 of its own under `repos.d/`. Top-level settings in a `repos.d/<name>/Kick.toml`
-only apply to the repositories listed in that configuration repo, so you can
-for example enable `crates-io` and `docs-rs` badges in `public` without them
-applying to repositories in `private`. If a repository is listed in more than
+only apply to the repositories listed in that configuration repo, or found by
+its [`discover`](#discover-a-whole-directory), so you can for example enable
+`crates-io` and `docs-rs` badges in `public` without them applying to
+repositories in `private`. If a repository is listed in more than
 one configuration repo, the one with the higher
 [priority](reference/config.md#global-configuration) wins:
 
@@ -250,7 +295,8 @@ configuration before migrating.
 ## Clone what's missing
 
 On a new machine, `kick sync --init` clones every declared repo which doesn't
-exist yet, from its `url`, and checks out its `branch`:
+exist yet, from its `url`, and checks out its `branch`. Repos you only
+[discover](#discover-a-whole-directory) aren't declared, so they are not cloned:
 
 ```sh
 kick sync --init
@@ -315,7 +361,8 @@ all of them. To narrow the selection:
   [`name`](reference/config/toplevel.md#name), otherwise its directory name. A
   name matching zero repos or more than one is an error.
 * `--all` runs over every repo even when invoked inside one. Inside a project,
-  it selects the repos in your global configuration if any are declared.
+  it selects the repos in your global configuration, declared or discovered, if
+  there are any.
 
 `-p` and `-n` can be repeated and combined, selecting every repo either one
 matches:

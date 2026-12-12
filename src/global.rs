@@ -78,6 +78,17 @@ pub(crate) struct Discovered {
     pub(crate) has_section: bool,
 }
 
+impl Discovered {
+    /// Describe the entry which found the project and the file holding it.
+    pub(crate) fn describe(&self, home: &Path) -> String {
+        format!(
+            "`{DISCOVER} = [\"{}\"]` in {}",
+            self.entry,
+            display(home, &self.file)
+        )
+    }
+}
+
 /// A configuration repo under `repos.d/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConfigRepo {
@@ -321,6 +332,12 @@ impl Global {
             })
             .chain(self.discovered.iter().map(|d| d.dir.clone()))
             .collect()
+    }
+
+    /// The project discovered at `dir`, if any.
+    pub(crate) fn discovered_at(&self, dir: &Path) -> Option<&Discovered> {
+        let dir = normalize(dir);
+        self.discovered.iter().find(|d| same_path(&d.dir, &dir))
     }
 
     /// Test if any `[repo."<key>"]` section resolves to `dir`, with or without

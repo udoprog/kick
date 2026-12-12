@@ -1761,6 +1761,9 @@ pub(crate) struct ConfigSource {
     pub(crate) keys: Vec<String>,
     /// The `[repo."<path>"]` sections the file declares.
     pub(crate) repos: Vec<SourceRepo>,
+    /// The projects which the `discover` entries of the file find. Inside of a
+    /// project, only the ones which are repos of it.
+    pub(crate) discovered: Vec<SourceDiscovered>,
     /// Errors raised while loading the file, which is the case when it cannot
     /// be read or is not valid TOML. These fail commands.
     pub(crate) errors: Vec<String>,
@@ -1790,8 +1793,24 @@ pub(crate) struct SourceRepo {
     pub(crate) ignored: bool,
 }
 
+/// A project found by a global configuration file through `discover`.
+#[derive(Debug, Clone)]
+pub(crate) struct SourceDiscovered {
+    /// The entry which found the project, as written.
+    pub(crate) entry: String,
+    /// The directory of the project.
+    pub(crate) dir: PathBuf,
+    /// The path of the project relative to the root, or the key of the project
+    /// repo it is.
+    pub(crate) path: RelativePathBuf,
+    /// Whether a `[repo."<key>"]` section names the project, which then decides
+    /// which configuration applies to it.
+    pub(crate) has_section: bool,
+}
+
 /// Describe the configuration files which were looked for, in load order, one
-/// per line, followed by the `[repo."<path>"]` sections each declares.
+/// per line, followed by the `[repo."<path>"]` sections each declares and the
+/// projects it discovers.
 pub(crate) fn describe_sources(sources: &[ConfigSource]) -> String {
     use std::fmt::Write;
 
@@ -1820,6 +1839,21 @@ pub(crate) fn describe_sources(sources: &[ConfigSource]) -> String {
         for repo in &source.repos {
             let applied = if repo.ignored { "ignored" } else { "applied" };
             _ = writeln!(out, "config:   [repo.\"{}\"] {applied}", repo.key);
+        }
+
+        for discovered in &source.discovered {
+            let section = if discovered.has_section {
+                " (has a [repo] section)"
+            } else {
+                ""
+            };
+
+            _ = writeln!(
+                out,
+                "config:   discover = [\"{}\"] found {}{section}",
+                discovered.entry,
+                discovered.dir.tilde()
+            );
         }
     }
 
@@ -1956,6 +1990,7 @@ impl<'a> Cx<'a> {
             state: SourceState::Invalid,
             keys: Vec::new(),
             repos: Vec::new(),
+            discovered: Vec::new(),
             errors: Vec::new(),
             warnings: Vec::new(),
             global: self.global.is_some(),
@@ -3768,16 +3803,36 @@ fn load_global(
         }
 
         for discovered in &global.discovered {
-            if discovered.has_section || discovered.file != layer.path {
+            if discovered.file != layer.path {
                 continue;
             }
 
-            if loaded.is_none() {
-                let path = global::relative_to(root, &discovered.dir);
-                let source = RepoSource::Discovered(discovered.entry.clone());
-                target_repos.entry(path).or_default().sources.insert(source);
+            let path = if loaded.is_none() {
+                global::relative_to(root, &discovered.dir)
             } else if let Some(path) = project_repo(&discovered.dir) {
-                target_repos.entry(path).or_default();
+                path
+            } else {
+                continue;
+            };
+
+            if let Some(source) = cx.sources.borrow_mut().get_mut(index) {
+                source.discovered.push(SourceDiscovered {
+                    entry: discovered.entry.clone(),
+                    dir: discovered.dir.clone(),
+                    path: path.clone(),
+                    has_section: discovered.has_section,
+                });
+            }
+
+            if discovered.has_section {
+                continue;
+            }
+
+            let config = target_repos.entry(path).or_default();
+
+            if loaded.is_none() {
+                let source = RepoSource::Discovered(discovered.entry.clone());
+                config.sources.insert(source);
             }
         }
     }
@@ -3898,7 +3953,7 @@ mod tests {
 
     #[test]
     fn describe_sources_marks_state_and_repos() {
-        use super::{ConfigSource, SourceRepo, SourceState, describe_sources};
+        use super::{ConfigSource, SourceDiscovered, SourceRepo, SourceState, describe_sources};
 
         let source = |state, global, repos| ConfigSource {
             dir: Default::default(),
@@ -3907,6 +3962,7 @@ mod tests {
             state,
             keys: Vec::new(),
             repos,
+            discovered: Vec::new(),
             errors: Vec::new(),
             warnings: Vec::new(),
             global,
@@ -3928,6 +3984,15 @@ mod tests {
             user_d: Vec::new(),
         });
 
+        let discovered = |name: &str, has_section| SourceDiscovered {
+            entry: "~/repo".into(),
+            dir: format!("/x/repo/{name}").into(),
+            path: name.into(),
+            has_section,
+        };
+
+        in_repo.discovered = vec![discovered("c", false), discovered("d", true)];
+
         let out = describe_sources(&[
             source(SourceState::Missing, false, Vec::new()),
             source(
@@ -3940,7 +4005,7 @@ mod tests {
 
         assert_eq!(
             out,
-            "config: /x/Kick.toml (missing)\nconfig: global /x/Kick.toml (loaded)\nconfig:   [repo.\"a\"] applied\nconfig:   [repo.\"b\"] ignored\nconfig: global /x/Kick.toml (loaded, repos.d/private, priority 10)\n"
+            "config: /x/Kick.toml (missing)\nconfig: global /x/Kick.toml (loaded)\nconfig:   [repo.\"a\"] applied\nconfig:   [repo.\"b\"] ignored\nconfig: global /x/Kick.toml (loaded, repos.d/private, priority 10)\nconfig:   discover = [\"~/repo\"] found /x/repo/c\nconfig:   discover = [\"~/repo\"] found /x/repo/d (has a [repo] section)\n"
         );
     }
 

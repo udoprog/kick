@@ -123,6 +123,9 @@ struct SourceReport {
     state: &'static str,
     keys: Vec<String>,
     repo_sections: Vec<RepoSectionReport>,
+    /// The projects which the `discover` entries of a global source find.
+    /// Inside of a project, only the ones which are repos of it.
+    discovered: Vec<DiscoveredReport>,
     errors: Vec<String>,
     warnings: Vec<String>,
     /// The configuration repo under `repos.d/` a global source belongs to,
@@ -156,6 +159,16 @@ struct RepoSectionReport {
     /// global configuration inside of a project which matches none of its
     /// repos.
     ignored: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct DiscoveredReport {
+    /// The `discover` entry which found the project, as written.
+    entry: String,
+    path: PathBuf,
+    /// Whether a `[repo."<path>"]` section names the project, which then
+    /// decides which configuration applies to it.
+    has_section: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -367,6 +380,7 @@ fn build(cx: &Inspect<'_>, opts: &Opts) -> Report {
         state: "built-in",
         keys: defaults_keys(cx.config.defaults),
         repo_sections: Vec::new(),
+        discovered: Vec::new(),
         errors: Vec::new(),
         warnings: Vec::new(),
         config_repo: None,
@@ -395,6 +409,15 @@ fn build(cx: &Inspect<'_>, opts: &Opts) -> Report {
                     },
                     keys: repo.keys.clone(),
                     ignored: repo.ignored,
+                })
+                .collect(),
+            discovered: source
+                .discovered
+                .iter()
+                .map(|d| DiscoveredReport {
+                    entry: d.entry.clone(),
+                    path: absolute(&d.dir),
+                    has_section: d.has_section,
                 })
                 .collect(),
             errors: source.errors.clone(),
@@ -565,7 +588,18 @@ fn repo_sources(repo: &Repo, sources: &[ConfigSource]) -> Vec<String> {
         match source {
             RepoSource::Git => out.push(String::from("the git checkout at the root")),
             RepoSource::Config(path) => out.push(format!("{KICK_TOML} [repo.\"{path}\"]")),
-            RepoSource::Discovered(entry) => out.push(format!("global discover = [\"{entry}\"]")),
+            RepoSource::Discovered(entry) => {
+                let file = sources
+                    .iter()
+                    .find(|s| {
+                        s.discovered
+                            .iter()
+                            .any(|d| d.entry == *entry && d.path.normalize() == path)
+                    })
+                    .map_or(KICK_TOML, |s| s.config_path.as_str());
+
+                out.push(format!("global {file} discover = [\"{entry}\"]"));
+            }
             RepoSource::Global(key) => {
                 let files = sources
                     .iter()
@@ -622,9 +656,13 @@ fn layers(
                     s.config_repo
                         .as_ref()
                         .is_some_and(|r| r.name == config_repo.name)
-                        && s.repos
+                        && (s
+                            .repos
                             .iter()
                             .any(|r| !r.ignored && r.path.normalize() == path)
+                            || s.discovered
+                                .iter()
+                                .any(|d| !d.has_section && d.path.normalize() == path))
                 }),
             };
 
@@ -1171,6 +1209,21 @@ fn write_text(o: &mut impl Write, r: &Report) -> io::Result<()> {
             )?;
         }
 
+        for discovered in &source.discovered {
+            let section = if discovered.has_section {
+                " (has a [repo] section)"
+            } else {
+                ""
+            };
+
+            writeln!(
+                o,
+                "       discover = [\"{}\"] found {}{section}",
+                discovered.entry,
+                discovered.path.tilde()
+            )?;
+        }
+
         for error in &source.errors {
             writeln!(o, "       error: {error}")?;
         }
@@ -1297,7 +1350,7 @@ fn write_text(o: &mut impl Write, r: &Report) -> io::Result<()> {
     let from = match (r.repos_from, &r.global) {
         ("config", _) => format!("from [repo] sections in {KICK_TOML}"),
         ("global", Some(global)) => format!(
-            "outside of a project, so from [repo] sections in the global {}, {USER_D}/ and {REPOS_D}/",
+            "outside of a project, so from [repo] sections and `discover` in the global {}, {USER_D}/ and {REPOS_D}/",
             global.tilde()
         ),
         _ => String::from("no [repo] sections, so the git checkout at the root"),
@@ -1330,7 +1383,12 @@ fn write_text(o: &mut impl Write, r: &Report) -> io::Result<()> {
         }
 
         writeln!(o, "      from: {}", repo.sources.join(", "))?;
-        writeln!(o, "      url: {}", repo.urls.join(", "))?;
+
+        // NB: The url of a discovered repo is only looked up if it is selected.
+        if !repo.urls.is_empty() {
+            writeln!(o, "      url: {}", repo.urls.join(", "))?;
+        }
+
         // NB: Layers are only shown for selected repos to keep the output
         // readable with many repos, the JSON output has all of them.
         if !repo.selected {
@@ -1618,7 +1676,7 @@ mod tests {
 
     use relative_path::{RelativePath, RelativePathBuf};
 
-    use super::super::{Exclusion, PathFilter, RepoOptions, filter_repos};
+    use super::super::{Exclusion, PathFilter, RepoOptions, collect_repos, filter_repos};
     use super::{Collected, Inspect, Opts, Report, build};
     use crate::config::{self, Os, SourceState};
     use crate::ctxt::Paths;
@@ -1850,6 +1908,97 @@ mod tests {
             text.contains("  3. repos.d/private (priority 10): "),
             "{text}"
         );
+    }
+
+    /// The report with the `global` configuration, as text with the temporary
+    /// directory `base` stripped from it.
+    fn global_text(base: &Path, root: &Path, global: &Global) -> String {
+        let templating = Templating::new().unwrap();
+        let defaults = config::defaults();
+        let loaded = config::load_all_with(paths(root), &templating, &defaults, Some(global));
+        let (repos, from_group) = collect_repos(&loaded.config, root, None).unwrap();
+
+        let cx = Inspect {
+            paths: paths(root),
+            worktree: None,
+            config: &loaded.config,
+            global: Some(global),
+            repos: &repos,
+            from_group,
+            in_repo_path: false,
+            repo_opts: &RepoOptions::default(),
+            os: &Os::Linux,
+            collected: Collected {
+                exclusions: vec![None; repos.len()],
+                sources: loaded.sources,
+                errors: loaded.errors,
+                warnings: loaded.warnings,
+                selection_error: None,
+            },
+        };
+
+        let mut text = Vec::new();
+        super::write_text(&mut text, &build(&cx, &Opts::default())).unwrap();
+
+        String::from_utf8(text)
+            .unwrap()
+            .replace(&format!("{}/", base.display()), "")
+    }
+
+    #[test]
+    fn discovered_repos_name_their_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let kick = home.join(".config/kick");
+
+        let write = |path: &Path, contents: &str| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        };
+
+        write(
+            &kick.join("repos.d/a/Kick.toml"),
+            "license = \"a\"\ndiscover = [\"~/repo\"]\n",
+        );
+        write(
+            &kick.join("repos.d/b/Kick.toml"),
+            "license = \"b\"\n\n[repo.\"~/repo/section\"]\nbranch = \"main\"\n",
+        );
+        write(&home.join("repo/plain/Kick.toml"), "");
+        write(
+            &home.join("repo/project/Kick.toml"),
+            "[repo.\".\"]\nurl = \"https://example.com/project\"\n",
+        );
+        write(&home.join("repo/section/Kick.toml"), "");
+
+        let global = Global::new(&kick.join("Kick.toml"), &home, true);
+        let text = global_text(&base, &home, &global);
+
+        for expected in [
+            "       discover = [\"~/repo\"] found home/repo/plain\n",
+            "       discover = [\"~/repo\"] found home/repo/section (has a [repo] section)\n",
+            "from [repo] sections and `discover` in the global",
+            "  + repo/plain\n      selected\n      name: plain\n      from: global ~/.config/kick/repos.d/a/Kick.toml discover = [\"~/repo\"]\n      layers,",
+            // The section decides which configuration applies.
+            "        ~/.config/kick/repos.d/b/Kick.toml [repo.\"~/repo/section\"]: branch\n",
+        ] {
+            assert!(text.contains(expected), "{expected}\n{text}");
+        }
+
+        let layers = |repo: &str| {
+            let (_, rest) = text.split_once(&format!("  + {repo}\n")).unwrap();
+            let rest = rest.split("\n  + ").next().unwrap();
+            ["a", "b"].map(|id| rest.contains(&format!("repos.d/{id}/Kick.toml: ")))
+        };
+
+        assert_eq!(layers("repo/plain"), [true, false], "{text}");
+        assert_eq!(layers("repo/section"), [false, true], "{text}");
+
+        // Inside of a project only the project itself is of interest.
+        let global = Global::new(&kick.join("Kick.toml"), &home, false);
+        let text = global_text(&base, &home.join("repo/plain"), &global);
+        assert!(!text.contains("found home/repo/section"), "{text}");
     }
 
     #[test]

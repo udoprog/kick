@@ -12,7 +12,7 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -44,7 +44,8 @@ pub(crate) struct Opts {
 #[derive(Debug, Subcommand)]
 enum Action {
     /// List the projects registered in every global configuration file, or
-    /// in those of the repo given with `--id`.
+    /// in those of the repo given with `--id`, and the ones their `discover`
+    /// settings find.
     #[command(alias = "list")]
     Ls,
     /// Register a project directory in the global configuration.
@@ -252,49 +253,7 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
 
     match &opts.action {
         Action::Ls => {
-            let mut list = Vec::new();
-
-            for &path in &files {
-                let projects = Projects::open_global(path, &global)?;
-                list.extend(projects.list().into_iter().map(|p| (path, p)));
-            }
-
-            if list.is_empty() {
-                println!("No projects registered in {}", searched(&global, scope));
-                println!("Register one with `kick config add <path>`");
-                return Ok(());
-            }
-
-            for (file, project) in list {
-                match &project.path {
-                    Ok(path) => {
-                        let exists = if path.is_dir() { "" } else { " (missing)" };
-
-                        println!("{}{exists}", project.key);
-
-                        if project.key != global::display(cx.home, path) {
-                            println!("  path: {}", path.tilde());
-                        }
-                    }
-                    Err(error) => {
-                        println!("{} (error)", project.key);
-                        println!("  error: {error}");
-                    }
-                }
-
-                match &project.url {
-                    Some(url) => println!("  url: {url}"),
-                    None => println!("  url: none, kick ignores projects without a url"),
-                }
-
-                if let Some(repo) = global.location_of(file).and_then(|l| l.repo()) {
-                    println!("  repo: {}", repo.name);
-                }
-
-                if file != cx.config {
-                    println!("  config: {}", global::display(cx.home, file));
-                }
-            }
+            ls(cx, &global, scope, &files, &mut io::stdout().lock())?;
         }
         Action::Add { path, url, config } => {
             let dir = match path {
@@ -446,6 +405,86 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
     Ok(())
 }
 
+/// List the projects registered in `files`, followed by the ones which are only
+/// discovered by them.
+fn ls(
+    cx: &Cx<'_>,
+    global: &Global,
+    scope: Option<Location<'_>>,
+    files: &[&Path],
+    o: &mut impl Write,
+) -> Result<()> {
+    let mut list = Vec::new();
+
+    for &path in files {
+        let projects = Projects::open_global(path, global)?;
+        list.extend(projects.list().into_iter().map(|p| (path, p)));
+    }
+
+    let discovered = global
+        .discovered
+        .iter()
+        .filter(|d| !d.has_section && files.contains(&d.file.as_path()))
+        .collect::<Vec<_>>();
+
+    if list.is_empty() && discovered.is_empty() {
+        writeln!(o, "No projects registered in {}", searched(global, scope))?;
+        writeln!(o, "Register one with `kick config add <path>`")?;
+        return Ok(());
+    }
+
+    for (file, project) in list {
+        let mut found = None;
+
+        match &project.path {
+            Ok(path) => {
+                let exists = if path.is_dir() { "" } else { " (missing)" };
+
+                writeln!(o, "{}{exists}", project.key)?;
+
+                if project.key != global::display(cx.home, path) {
+                    writeln!(o, "  path: {}", path.tilde())?;
+                }
+
+                found = global.discovered_at(path);
+            }
+            Err(error) => {
+                writeln!(o, "{} (error)", project.key)?;
+                writeln!(o, "  error: {error}")?;
+            }
+        }
+
+        match (&project.url, found) {
+            (Some(url), _) => writeln!(o, "  url: {url}")?,
+            (None, Some(..)) => writeln!(o, "  url: none, the one of `origin` is used")?,
+            (None, None) => writeln!(o, "  url: none, kick ignores projects without a url")?,
+        }
+
+        if let Some(found) = found {
+            writeln!(o, "  discovered by: {}", found.describe(cx.home))?;
+        }
+
+        if let Some(repo) = global.location_of(file).and_then(|l| l.repo()) {
+            writeln!(o, "  repo: {}", repo.name)?;
+        }
+
+        if file != cx.config {
+            writeln!(o, "  config: {}", global::display(cx.home, file))?;
+        }
+    }
+
+    for project in discovered {
+        writeln!(o, "{}", global::display(cx.home, &project.dir))?;
+        writeln!(o, "  discovered by: {}", project.describe(cx.home))?;
+
+        if let Some(repo) = global.location_of(&project.file).and_then(|l| l.repo()) {
+            writeln!(o, "  repo: {}", repo.name)?;
+        }
+    }
+
+    Ok(())
+}
+
 /// Describe the locations searched for projects: the one in `scope`, or every
 /// location.
 fn searched(global: &Global, scope: Option<Location<'_>>) -> String {
@@ -507,6 +546,11 @@ fn declaring(
 ) -> Result<(Projects, Project)> {
     if let Some(config) = config {
         let projects = Projects::open_global(&config_file(cx, global, scope, config)?, global)?;
+
+        if projects.find(raw, dir).is_none() {
+            refuse_discovered(cx, global, dir)?;
+        }
+
         let project = projects.get(raw, dir)?;
         return Ok((projects, project));
     }
@@ -536,12 +580,32 @@ fn declaring(
 
     match found.pop() {
         Some(found) => Ok(found),
-        None => bail!(
-            "No project registered at {} in {}, register it with `kick config add`",
-            dir.tilde(),
-            searched(global, scope)
-        ),
+        None => {
+            refuse_discovered(cx, global, dir)?;
+
+            bail!(
+                "No project registered at {} in {}, register it with `kick config add`",
+                dir.tilde(),
+                searched(global, scope)
+            )
+        }
     }
+}
+
+/// Fail if the project at `dir` is only known by being discovered, so there is
+/// no section of it to change.
+fn refuse_discovered(cx: &Cx<'_>, global: &Global, dir: &Path) -> Result<()> {
+    if let Some(discovered) = global.discovered_at(dir)
+        && !discovered.has_section
+    {
+        bail!(
+            "{} is discovered by {}, and has no [repo] section to change, add one with `kick config add`",
+            dir.tilde(),
+            discovered.describe(cx.home)
+        );
+    }
+
+    Ok(())
 }
 
 /// Edit the settings of `project` in an editor, saving them to the global
@@ -566,6 +630,11 @@ fn edit(cx: &Cx<'_>, global: &Global, mut projects: Projects, project: Project) 
         println!("No changes made to {}", project.key);
         return Ok(());
     }
+
+    let discovered = project
+        .path
+        .as_ref()
+        .is_ok_and(|path| global.discovered_at(path).is_some());
 
     let global = global.layer(projects.path());
 
@@ -594,10 +663,11 @@ fn edit(cx: &Cx<'_>, global: &Global, mut projects: Projects, project: Project) 
         global::display(cx.home, projects.path())
     );
 
-    if !projects
-        .list()
-        .iter()
-        .any(|p| p.key == project.key && p.url.is_some())
+    if !discovered
+        && !projects
+            .list()
+            .iter()
+            .any(|p| p.key == project.key && p.url.is_some())
     {
         println!(
             "Note: {} has no url, kick ignores projects without a url",
@@ -1247,6 +1317,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{Action, Cx, Opts, entry, repos};
+    use crate::global::Global;
     use crate::system::Git;
     use crate::worktree::tests::git;
 
@@ -1675,6 +1746,104 @@ mod tests {
             error.to_string().contains("No project registered"),
             "{error}"
         );
+        assert_eq!(read(&f.config), kick);
+    }
+
+    #[test]
+    fn lists_discovered_projects() {
+        let f = Fixture::new();
+
+        for name in ["plain", "section", "url"] {
+            let dir = f.home.join("repo").join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("Kick.toml"), "").unwrap();
+        }
+
+        fs::write(
+            &f.config,
+            "[repo.\"~/repo/section\"]\nbranch = \"main\"\n\n[repo.\"~/repo/url\"]\nurl = \"https://example.com/url\"\n",
+        )
+        .unwrap();
+        let a = f.repo("a", "discover = [\"~/repo\"]\n");
+
+        let cx = Cx {
+            config: &f.config,
+            home: &f.home,
+            current_dir: &f.home,
+            git: None,
+        };
+
+        let global = Global::new(&f.config, &f.home, false);
+
+        let ls = |id: Option<&str>| {
+            let scope = id.map(|id| global.location(id).unwrap());
+
+            let files = match scope {
+                Some(scope) => scope.files(),
+                None => global.files().collect(),
+            };
+
+            let mut out = Vec::new();
+            super::ls(&cx, &global, scope, &files, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+
+        let by = format!(
+            "  discovered by: `discover = [\"~/repo\"]` in {}\n",
+            a.display()
+        );
+        let registered = format!(
+            "~/repo/section\n  url: none, the one of `origin` is used\n{by}~/repo/url\n  url: https://example.com/url\n{by}"
+        );
+        let discovered = format!("~/repo/plain\n{by}  repo: a\n");
+
+        assert_eq!(ls(None), format!("{registered}{discovered}"));
+        assert_eq!(ls(Some(".")), registered);
+        assert_eq!(ls(Some("a")), discovered);
+    }
+
+    #[test]
+    fn refuses_to_change_discovered_project() {
+        let f = Fixture::new();
+        let dir = f.home.join("repo/plain");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Kick.toml"), "").unwrap();
+        let kick = "discover = [\"~/repo\"]\n";
+        fs::write(&f.config, kick).unwrap();
+        f.repo("a", "");
+
+        let path = || Some(String::from("~/repo/plain"));
+
+        let actions = [
+            remove("~/repo/plain"),
+            Action::Rm {
+                path: String::from("~/repo/plain"),
+                config: Some(f.config.clone()),
+            },
+            mv("~/repo/plain", "~/repo/other"),
+            Action::Edit {
+                path: path(),
+                config: None,
+            },
+            Action::Transfer {
+                old_id: String::from("."),
+                new_id: String::from("a"),
+                path: path(),
+                from_config: None,
+                to_config: None,
+            },
+        ];
+
+        let expected = format!(
+            "is discovered by `discover = [\"~/repo\"]` in {}, and has no [repo] section",
+            f.config.display()
+        );
+
+        for action in actions {
+            let error = f.run(None, action).unwrap_err().to_string();
+            assert!(error.contains(&expected), "{error}");
+        }
+
         assert_eq!(read(&f.config), kick);
     }
 
