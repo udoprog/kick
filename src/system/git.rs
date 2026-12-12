@@ -11,7 +11,7 @@ use bstr::ByteSlice;
 use reqwest::Url;
 
 use crate::env::SecretString;
-use crate::process::{Command, OsArg};
+use crate::process::Command;
 use crate::tilde::Tilde;
 
 /// The outcome of a merge operation.
@@ -122,42 +122,6 @@ impl Git {
         Ok(())
     }
 
-    /// Make a commit.
-    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn add(
-        &self,
-        dir: impl AsRef<Path>,
-        args: impl IntoIterator<Item: Into<OsArg>>,
-    ) -> Result<()> {
-        let status = Command::new(&self.path)
-            .arg("add")
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .current_dir(dir)
-            .status()?;
-
-        ensure!(status.success(), status);
-        Ok(())
-    }
-
-    /// Make a commit.
-    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn commit(&self, dir: impl AsRef<Path>, message: impl fmt::Display) -> Result<()> {
-        let status = Command::new(&self.path)
-            .args(["commit", "-m"])
-            .arg(message.to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .current_dir(dir)
-            .status()?;
-
-        ensure!(status.success(), status);
-        Ok(())
-    }
-
     /// Make a tag.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
     pub(crate) fn tag(&self, dir: impl AsRef<Path>, tag: impl fmt::Display) -> Result<()> {
@@ -260,23 +224,38 @@ impl Git {
         args.extend(exclude.iter().map(String::as_str));
 
         let output = self.run_checked(dir, &args)?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(parse_status(&String::from_utf8_lossy(&output.stdout)))
+    }
 
-        let mut paths = Vec::new();
-        let mut entries = stdout.split('\0').filter(|e| !e.is_empty());
+    /// Tracked paths with staged or unstaged changes anywhere in the
+    /// repository `dir` is in, relative to its root. A rename is both the path
+    /// it is from and the one it is to.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn modified_paths(&self, dir: impl AsRef<Path>) -> Result<Vec<String>> {
+        let args = [
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=no",
+            "--no-renames",
+        ];
 
-        while let Some(entry) = entries.next() {
-            let (status, path) = entry.split_at_checked(3).unwrap_or(("", entry));
+        let output = self.run_checked(dir.as_ref(), &args)?;
+        Ok(parse_status(&String::from_utf8_lossy(&output.stdout)))
+    }
 
-            // Renames and copies are followed by the path they came from.
-            if status.starts_with(['R', 'C']) {
-                _ = entries.next();
-            }
+    /// The root of the checkout `dir` is in.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn toplevel(&self, dir: impl AsRef<Path>) -> Result<PathBuf> {
+        let dir = dir.as_ref();
+        let args = ["rev-parse", "--show-toplevel"];
+        let output = self.run_checked(dir, &args)?;
 
-            paths.push(path.to_owned());
-        }
+        let path = str::from_utf8(&output.stdout)
+            .context("Output is not valid UTF-8")
+            .with_context(|| running(dir, &args))?;
 
-        Ok(paths)
+        Ok(PathBuf::from(path.trim_end_matches(['\r', '\n'])))
     }
 
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
@@ -554,6 +533,27 @@ impl Git {
             &["commit", "--quiet", "-m", message, "--only", "--", path],
         )?;
         Ok(true)
+    }
+
+    /// Commit the tracked `paths`, relative to the root of the repository, as
+    /// they are in the working tree, leaving anything else which is staged
+    /// alone.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn commit_only(
+        &self,
+        dir: impl AsRef<Path>,
+        message: &str,
+        paths: &[String],
+    ) -> Result<()> {
+        let paths = paths
+            .iter()
+            .map(|path| format!(":(top,literal){path}"))
+            .collect::<Vec<_>>();
+
+        let mut args = vec!["commit", "--quiet", "-m", message, "--only", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        self.run_checked(dir.as_ref(), &args)?;
+        Ok(())
     }
 
     /// Get the current branch, the remote and the branch on it which it
@@ -970,6 +970,25 @@ fn parse_upstream(output: &str) -> Option<Upstream> {
         local: head.to_owned(),
         remote: upstream.to_owned(),
     })
+}
+
+/// Parse the paths from the output of `git status --porcelain=v1 -z`.
+fn parse_status(output: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut entries = output.split('\0').filter(|e| !e.is_empty());
+
+    while let Some(entry) = entries.next() {
+        let (status, path) = entry.split_at_checked(3).unwrap_or(("", entry));
+
+        // Renames and copies are followed by the path they came from.
+        if status.starts_with(['R', 'C']) {
+            _ = entries.next();
+        }
+
+        paths.push(path.to_owned());
+    }
+
+    paths
 }
 
 /// Describe running git with the given arguments in `dir`.

@@ -67,6 +67,22 @@ INFO kick::changes: Tagging `0.2.0`
 
 Nothing is pushed. Look the commit over and push it, and the tag, yourself.
 
+The commit has only the files kick wrote: those with the new versions, and
+those it fixed when checking the repo, described below. If other tracked files
+are modified or already staged, kick lists them in a warning, also with
+`--dry-run`, and leaves them as they are:
+
+```text
+WARN kick::changes: .: Leaving modified files which kick did not write out of the commit: notes.txt
+```
+
+A file kick writes is committed whole, so if you had other edits in, say,
+`Cargo.toml`, they become part of the release commit.
+
+If the files are saved but the commit fails, because of a commit hook for
+example, fix the cause and run `kick changes --save` to make the commit from
+the files which were already saved.
+
 When you name only some of the crates, the release commit names every crate
 whose version changes and tags each of them as `<crate>-<version>` rather than
 with the bare version, so releases of different crates in one repo don't share

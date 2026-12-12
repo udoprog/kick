@@ -16,8 +16,9 @@ use crate::global::Global;
 use crate::model::Repo;
 use crate::overlay::Overlay;
 use crate::repo_sets::RepoSets;
-use crate::system::System;
+use crate::system::{Git, System};
 use crate::templates::Templating;
+use crate::worktree::tests::git;
 
 const LIB_RS: &str = "\
 //! A crate.
@@ -204,9 +205,15 @@ impl Project {
             .unwrap(),
         ));
 
+        let mut system = System::default();
+
+        if self.path(".git").exists() {
+            system.git.push(Git::new("git".into()));
+        }
+
         let cx = Ctxt {
             term: Arc::new(AtomicBool::new(false)),
-            system: Box::leak(Box::new(System::default())),
+            system: Box::leak(Box::new(system)),
             git_credentials: &None,
             os: Os::Linux,
             dist: Distribution::Other,
@@ -1215,4 +1222,253 @@ fn staged_publishes_in_unknown_repos_are_counted() {
     assert!(error.contains("proj: proj\n"), "{error}");
     assert!(error.contains("ws/a: a\n"), "{error}");
     assert!(error.contains("publish-2-repos"), "{error}");
+}
+
+/// Commit the project to a git repo of its own, along with the files
+/// `notes.txt` and `other.txt`.
+fn init_git(project: &Project) {
+    fs::write(project.path("notes.txt"), "notes\n").unwrap();
+    fs::write(project.path("other.txt"), "other\n").unwrap();
+
+    let proj = project.path("");
+    git(&proj, &["init", "-q"]);
+
+    for (key, value) in [
+        ("user.name", "test"),
+        ("user.email", "test@example.com"),
+        ("commit.gpgsign", "false"),
+        ("tag.gpgsign", "false"),
+        ("core.hooksPath", ".git/hooks"),
+    ] {
+        git(&proj, &["config", key, value]);
+    }
+
+    git(&proj, &["add", "."]);
+    git(&proj, &["commit", "-q", "-m", "initial"]);
+}
+
+/// The lines git prints in the project.
+fn git_lines(project: &Project, args: &[&str]) -> Vec<String> {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(project.path(""))
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "git {args:?}");
+
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The message of the last commit and the files in it.
+fn last_commit(project: &Project) -> (String, Vec<String>) {
+    let mut lines = git_lines(project, &["log", "-1", "--name-only", "--format=%s"]);
+    let message = lines.remove(0);
+    lines.retain(|line| !line.is_empty());
+    (message, lines)
+}
+
+/// Apply the changes, returning what was logged and how many failed.
+fn apply_logged(cx: &Ctxt<'_>, save: bool, partial: bool) -> (String, usize) {
+    let log = tempfile::NamedTempFile::new().unwrap();
+
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(Arc::new(log.reopen().unwrap()))
+        .finish();
+
+    let (_, failed) = tracing::subscriber::with_default(subscriber, || apply(cx, save, partial));
+
+    (fs::read_to_string(log.path()).unwrap(), failed)
+}
+
+const RELEASE: &[&str] = &["--minor", "--no-check", "--commit"];
+
+#[test]
+fn release_commit_leaves_out_unrelated_changes() {
+    let project = Project::new();
+    init_git(&project);
+
+    fs::write(project.path("notes.txt"), "edited\n").unwrap();
+    fs::write(project.path("other.txt"), "staged\n").unwrap();
+    git(&project.path(""), &["add", "other.txt"]);
+    fs::write(project.path("untracked.txt"), "untracked\n").unwrap();
+
+    let ((), cx) = project.with_cx(|r| crate::cli::version::entry(r, &version(RELEASE)));
+
+    let warning = "which kick did not write out of the commit: notes.txt, other.txt\n";
+
+    let (log, failed) = apply_logged(&cx, false, false);
+    assert_eq!(failed, 0, "{log}");
+    assert!(log.contains(warning), "{log}");
+    assert!(log.contains("Would make commit `Release 0.2.0`"), "{log}");
+    assert_eq!(last_commit(&project).0, "initial");
+
+    let (log, failed) = apply_logged(&cx, true, false);
+    assert_eq!(failed, 0, "{log}");
+    assert!(log.contains(warning), "{log}");
+
+    let (message, files) = last_commit(&project);
+    assert_eq!(message, "Release 0.2.0");
+    assert_eq!(files, ["Cargo.toml", "src/lib.rs"]);
+    assert_eq!(git_lines(&project, &["tag", "--points-at"]), ["0.2.0"]);
+
+    // What was left out is as it was, staged or not.
+    assert_eq!(
+        git_lines(&project, &["status", "--porcelain"]),
+        [" M notes.txt", "M  other.txt", "?? untracked.txt"]
+    );
+}
+
+/// Other edits in a file kick writes are part of the commit.
+#[test]
+fn release_commit_has_whole_files() {
+    let project = Project::new();
+    init_git(&project);
+
+    let lib = format!("{LIB_RS}\npub fn other() {{}}\n");
+    fs::write(project.path("src/lib.rs"), lib).unwrap();
+
+    let ((), cx) = project.with_cx(|r| crate::cli::version::entry(r, &version(RELEASE)));
+    let (log, failed) = apply_logged(&cx, true, false);
+    assert_eq!(failed, 0, "{log}");
+    assert!(!log.contains("out of the commit"), "{log}");
+    assert_eq!(last_commit(&project).1, ["Cargo.toml", "src/lib.rs"]);
+    assert!(git_lines(&project, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn release_commit_has_fixes_from_check() {
+    let project = Project::new();
+    init_git(&project);
+    fs::write(project.path("notes.txt"), "edited\n").unwrap();
+
+    let ((), cx) =
+        project.with_cx(|r| crate::cli::version::entry(r, &version(&["--minor", "--commit"])));
+    let (log, failed) = apply_logged(&cx, true, false);
+    assert_eq!(failed, 0, "{log}");
+
+    let (_, files) = last_commit(&project);
+    assert_eq!(files, ["Cargo.toml", "README.md", "src/lib.rs"]);
+}
+
+#[test]
+fn release_commit_of_workspace_has_lock() {
+    let project = Project::new();
+    add_sub_crate(&project, "0.1.0");
+    let lock = format!("{LOCK}\n[[package]]\nname = \"sub\"\nversion = \"0.1.0\"\n");
+    fs::write(project.path("Cargo.lock"), lock).unwrap();
+    init_git(&project);
+    fs::write(project.path("sub/src/lib.rs"), "// edited\n").unwrap();
+
+    let ((), cx) = project.with_cx(|r| crate::cli::version::entry(r, &version(RELEASE)));
+    let (log, failed) = apply_logged(&cx, true, false);
+    assert_eq!(failed, 0, "{log}");
+    assert!(log.contains("out of the commit: sub/src/lib.rs\n"), "{log}");
+
+    let (_, files) = last_commit(&project);
+    assert_eq!(
+        files,
+        ["Cargo.lock", "Cargo.toml", "src/lib.rs", "sub/Cargo.toml"]
+    );
+}
+
+/// The files saved by an attempt whose commit failed are in the commit once
+/// it is made from the staged changes.
+#[cfg(unix)]
+#[test]
+fn release_commit_is_retried_with_saved_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = Project::new();
+    init_git(&project);
+    fs::write(project.path("notes.txt"), "edited\n").unwrap();
+
+    let hook = project.path(".git/hooks/pre-commit");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, "#!/bin/sh\necho refused by hook >&2\nexit 1\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let changes_file = project.changes_file(false);
+
+    let ((), cx) = project.with_cx(|r| crate::cli::version::entry(r, &version(RELEASE)));
+    let (log, failed) = apply_logged(&cx, true, false);
+    assert_eq!(failed, 1, "{log}");
+    assert!(log.contains("refused by hook"), "{log}");
+    assert!(project.read("Cargo.toml").contains("version = \"0.2.0\""));
+    assert_eq!(last_commit(&project).0, "initial");
+    changes_file
+        .save(&cx.changes(), &cx.overlay.expected())
+        .unwrap();
+    drop(cx);
+
+    fs::remove_file(&hook).unwrap();
+
+    let ((), cx) = project.with_cx(|r| crate::cli::changes::entry(&r.cx, &changes_file));
+    let (log, failed) = apply_logged(&cx, true, false);
+    assert_eq!(failed, 0, "{log}");
+    assert!(log.contains("out of the commit: notes.txt\n"), "{log}");
+
+    let (message, files) = last_commit(&project);
+    assert_eq!(message, "Release 0.2.0");
+    assert_eq!(files, ["Cargo.toml", "src/lib.rs"]);
+}
+
+/// A file which `--partial` does not save since it was edited after its change
+/// was staged is not committed.
+#[test]
+fn release_commit_leaves_out_unsaved_files() {
+    let project = Project::new();
+    init_git(&project);
+
+    let ((), cx) = project.with_cx(|r| crate::cli::version::entry(r, &version(RELEASE)));
+    fs::write(project.path("src/lib.rs"), "// edited\n").unwrap();
+
+    let (log, failed) = apply_logged(&cx, true, true);
+    assert_eq!(failed, 1, "{log}");
+    assert!(log.contains("out of the commit: src/lib.rs\n"), "{log}");
+    assert_eq!(last_commit(&project).1, ["Cargo.toml"]);
+}
+
+/// Files are written through symbolic links, so what one points to is
+/// committed.
+#[cfg(unix)]
+#[test]
+fn release_commit_follows_symbolic_links() {
+    let project = Project::new();
+    fs::rename(project.path("src/lib.rs"), project.path("actual.rs")).unwrap();
+    std::os::unix::fs::symlink("../actual.rs", project.path("src/lib.rs")).unwrap();
+    init_git(&project);
+
+    let ((), cx) = project.with_cx(|r| crate::cli::version::entry(r, &version(RELEASE)));
+    let (log, failed) = apply_logged(&cx, true, false);
+    assert_eq!(failed, 0, "{log}");
+    assert_eq!(last_commit(&project).1, ["Cargo.toml", "actual.rs"]);
+}
+
+/// Without any file written by kick there is nothing to commit, rather than
+/// everything else.
+#[test]
+fn release_commit_without_written_files_fails() {
+    let project = Project::new();
+    init_git(&project);
+    fs::write(project.path("notes.txt"), "edited\n").unwrap();
+
+    let ((), cx) = project.with_cx(|r| {
+        r.cx.change(super::Change::ReleaseCommit {
+            path: "proj".into(),
+            version: semver::Version::new(0, 2, 0),
+            packages: Vec::new(),
+        })
+    });
+
+    let (log, failed) = apply_logged(&cx, true, false);
+    assert_eq!(failed, 1, "{log}");
+    assert!(log.contains("kick wrote no changes to commit"), "{log}");
+    assert_eq!(last_commit(&project).0, "initial");
+    assert!(git_lines(&project, &["tag"]).is_empty());
 }

@@ -60,6 +60,9 @@ pub(crate) struct Opts {
     /// Make a commit with the new version with the message `Release
     /// <version>`, and tag it `<version>`.
     ///
+    /// Only the files which kick writes are committed, other modified files
+    /// are left as they are with a warning.
+    ///
     /// When only some of the crates are named, or the changed crates end up
     /// with different versions, the message names every crate whose version changes, like
     /// `Release foo-1.2.0, bar-0.3.0`, and each of them is tagged

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
@@ -29,6 +30,7 @@ use crate::file::{File, LineColumn};
 use crate::model::RepoRef;
 use crate::overlay::{self, Expected, PendingWrite};
 use crate::process::Command;
+use crate::system::Git;
 use crate::tilde::Tilde;
 
 const ENCODING: Encoding = Encoding::new();
@@ -976,7 +978,7 @@ where
 
         let mut change_lints: Vec<&str> = Vec::new();
         for change in &repo_changes {
-            apply(o, cx, change, save)?;
+            apply(o, cx, change, &[], save)?;
             change.collect_lints(&mut change_lints);
         }
 
@@ -1045,7 +1047,7 @@ where
             .pending()
             .into_iter()
             .flat_map(|w| w.changes)
-            .collect::<std::collections::BTreeSet<_>>();
+            .collect::<BTreeSet<_>>();
 
         for (index, change) in changes.iter_mut().enumerate() {
             if change.written || change.change.is_action() {
@@ -1071,7 +1073,26 @@ where
             failed += actions;
         }
     } else {
-        failed += apply_all(&mut changes, save, |change| apply(o, cx, change, save));
+        // NB: This includes the files of changes saved by an earlier attempt
+        // after which an action failed. Those which could not be saved now are
+        // still pending.
+        let files = changes
+            .iter()
+            .flat_map(|c| c.change.files(cx))
+            .filter(|path| !save || !cx.overlay.is_pending(path))
+            .collect::<Vec<_>>();
+
+        failed += apply_all(&mut changes, save, |change| {
+            let repo = matcher.match_path(&change.repo_path(cx));
+
+            let files = files
+                .iter()
+                .filter(|path| matcher.match_path(path) == repo)
+                .cloned()
+                .collect::<Vec<_>>();
+
+            apply(o, cx, change, &files, save)
+        });
     }
 
     Ok(failed)
@@ -1313,7 +1334,10 @@ fn ensure_blank_line_before_top_level_key(text: &mut String, key: &str) -> bool 
 ///
 /// The files changes write are saved by [`apply_changes`], so for those this
 /// only reports what they are about.
-pub(crate) fn apply<W>(o: &mut W, cx: &Ctxt<'_>, change: &Change, save: bool) -> Result<()>
+///
+/// The `files` are those written by the staged changes to the same repo, which
+/// is what a release commit is made of.
+fn apply<W>(o: &mut W, cx: &Ctxt<'_>, change: &Change, files: &[PathBuf], save: bool) -> Result<()>
 where
     W: ?Sized + WriteColor,
 {
@@ -1420,19 +1444,41 @@ where
         } => {
             let message = release_message(version, packages);
             let tags = release_tags(version, packages);
+            let dir = cx.display(path);
+            let path = cx.to_path(path);
 
             if save {
                 let git = cx.require_git()?;
-                let path = cx.to_path(path);
+                let release = ReleaseFiles::find(git, &path, files)?;
+                release.warn_left_out(&dir);
+
+                if release.commit.is_empty() {
+                    bail!(
+                        "{dir}: not making commit `{message}` since kick wrote no changes to commit"
+                    );
+                }
+
                 tracing::info!("Making commit `{message}`");
-                git.add(&path, ["-u"])?;
-                git.commit(&path, &message)?;
+                git.commit_only(&path, &message, &release.commit)?;
 
                 for tag in tags {
                     tracing::info!("Tagging `{tag}`");
                     git.tag(&path, tag)?;
                 }
             } else {
+                let release = cx
+                    .require_git()
+                    .and_then(|git| ReleaseFiles::find(git, &path, files));
+
+                match release {
+                    Ok(release) => release.warn_left_out(&dir),
+                    Err(error) => {
+                        tracing::warn!(
+                            "{dir}: Could not tell what would be left out of the commit: {error:#}"
+                        );
+                    }
+                }
+
                 tracing::info!("Would make commit `{message}`");
 
                 for tag in tags {
@@ -2030,6 +2076,50 @@ fn release_tag(package: &ReleasePackage) -> String {
     format!("{}-{}", package.name, package.version)
 }
 
+/// The modified tracked files of a repo a release commit is made in, relative
+/// to the root of its checkout.
+#[derive(Debug, PartialEq, Eq)]
+struct ReleaseFiles {
+    /// The files which are committed.
+    commit: Vec<String>,
+    /// The files which are not, since kick did not write them.
+    left_out: Vec<String>,
+}
+
+impl ReleaseFiles {
+    /// Tell the `files` written by kick from everything else which is
+    /// modified or staged in the checkout `dir` is in.
+    fn find(git: &Git, dir: &Path, files: &[PathBuf]) -> Result<Self> {
+        let root = canonicalize(&git.toplevel(dir)?);
+
+        let files = files
+            .iter()
+            .filter_map(|path| {
+                // NB: Files are written through symbolic links, so it is what
+                // they point to which is modified.
+                let path = canonicalize(path);
+                RelativePathBuf::from_path(path.strip_prefix(&root).ok()?).ok()
+            })
+            .collect::<BTreeSet<_>>();
+
+        let (commit, left_out) = git
+            .modified_paths(dir)?
+            .into_iter()
+            .partition(|path| files.contains(RelativePath::new(path)));
+
+        Ok(Self { commit, left_out })
+    }
+
+    fn warn_left_out(&self, dir: &impl fmt::Display) {
+        if !self.left_out.is_empty() {
+            tracing::warn!(
+                "{dir}: Leaving modified files which kick did not write out of the commit: {}",
+                self.left_out.join(", ")
+            );
+        }
+    }
+}
+
 /// A file with the content an upgrade gave it.
 #[derive(Clone, Encode, Decode)]
 pub(crate) struct UpgradedFile {
@@ -2061,6 +2151,31 @@ impl Change {
             Change::SavePackage { manifest } => overlay::key(&cx.to_path(manifest.path())),
             Change::Replace { replaced } => overlay::key(replaced.path()),
             Change::Publish { manifest_dir, .. } => overlay::key(&cx.to_path(manifest_dir)),
+        }
+    }
+
+    /// The normalized paths of the files this change writes, whether or not it
+    /// has been written.
+    fn files(&self, cx: &Ctxt<'_>) -> Vec<PathBuf> {
+        let file = |path: &RelativePath| vec![overlay::key(&cx.to_path(path))];
+
+        match self {
+            Change::BadWorkflow { edits, .. } if edits.is_empty() => Vec::new(),
+            Change::CargoTomlIssues { cargo: None, .. } => Vec::new(),
+            Change::MissingWorkflow { path, .. }
+            | Change::BadWorkflow { path, .. }
+            | Change::UpdateLib { path, .. }
+            | Change::UpdateReadme { path, .. }
+            | Change::CargoTomlIssues { path, .. }
+            | Change::UpdateLock { path, .. } => file(path),
+            Change::SavePackage { manifest } => file(manifest.path()),
+            Change::Replace { replaced } => vec![overlay::key(replaced.path())],
+            Change::Upgrade { files, .. } => files.iter().flat_map(|f| file(&f.path)).collect(),
+            // NB: Which manifests these write can't be told once they are
+            // written. They are never staged along with a release commit, which
+            // is all this is used for.
+            Change::SetRustVersion { .. } | Change::RemoveRustVersion { .. } => Vec::new(),
+            Change::ReleaseCommit { .. } | Change::Publish { .. } => Vec::new(),
         }
     }
 
