@@ -6,6 +6,8 @@
 
 use std::time::{Duration, Instant};
 
+use unicode_width::UnicodeWidthStr;
+
 use super::line::{Line, Style, format_bytes, format_duration, shorten_start};
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -15,6 +17,10 @@ const BAR_WIDTH: usize = 20;
 
 /// Narrowest progress bar which still says something.
 const MIN_BAR_WIDTH: usize = 5;
+
+/// The label of a command is not cut off further than this to make room for how
+/// far it has come.
+const MIN_LABEL_WIDTH: usize = 8;
 
 const TIME_WIDTH: usize = 6;
 
@@ -441,7 +447,8 @@ impl Display {
         let mut separate = false;
 
         if !names.is_empty() {
-            line.push(Style::Plain, names.join(" › "));
+            let room = width.saturating_sub(line.width());
+            line.push(Style::Plain, shorten_path(&names, room));
             separate = true;
         }
 
@@ -474,7 +481,6 @@ impl Display {
 
         line.push(Style::Active, spinner);
         push_time(&mut line, now.saturating_duration_since(self.started));
-        line.push(Style::Bold, &self.label);
 
         let mut counts = Line::default();
 
@@ -489,6 +495,20 @@ impl Display {
 
             counts.push(Style::Failure, format!("{} failed", self.failed));
         }
+
+        let mut label = Line::default();
+        label.push(Style::Bold, &self.label);
+
+        if counts.width() > 0 {
+            let room = width
+                .saturating_sub(line.width())
+                .saturating_sub(counts.width())
+                .saturating_sub(2);
+
+            label.truncate(room.max(MIN_LABEL_WIDTH));
+        }
+
+        line.append(label);
 
         if self.total > 1 {
             let room = width
@@ -518,6 +538,28 @@ impl Display {
 
         line
     }
+}
+
+/// The names of nested steps in up to `max` columns if possible, leaving out the
+/// start of what the last one is part of.
+fn shorten_path(names: &[&str], max: usize) -> String {
+    let path = names.join(" › ");
+
+    let Some((last, outer)) = names.split_last() else {
+        return path;
+    };
+
+    if path.width() <= max || outer.is_empty() {
+        return path;
+    }
+
+    let room = max.saturating_sub(last.width()).saturating_sub(3);
+
+    if room < 2 {
+        return (*last).to_owned();
+    }
+
+    format!("{} › {last}", shorten_start(&outer.join(" › "), room))
 }
 
 fn finished(ok: bool, took: Duration) -> Line {

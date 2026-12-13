@@ -165,7 +165,7 @@ enum Shown {
 pub(crate) struct Command {
     pub(crate) command: OsArg,
     pub(crate) args: Vec<OsArg>,
-    current_dir: Option<PathBuf>,
+    pub(crate) current_dir: Option<PathBuf>,
     stdin: Option<Stdio>,
     stdout: Option<Stdio>,
     stderr: Option<Stdio>,

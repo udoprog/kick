@@ -32,6 +32,8 @@ use super::{
     build_steps,
 };
 
+mod live;
+
 /// Commands which end with the given exit codes after printing something, in
 /// the order they are run.
 #[derive(Default)]
@@ -145,6 +147,29 @@ fn run(
     configure: impl Fn(&mut SessionConfig<'_, '_>),
     batch: impl Fn(&SessionConfig<'_, '_>) -> Batch,
 ) -> (String, String) {
+    let run = run_repos(verbose, repos, 1, host.clone(), configure, batch, || {});
+    let (recorded, shown) = block_on(tui::capture_async(verbose, run));
+    (shown, recorded)
+}
+
+fn block_on<T>(f: impl Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(f)
+}
+
+/// Run over up to `parallelism` repos at once, returning what is recorded.
+/// Calls `reported` as each of several repos is done.
+async fn run_repos(
+    verbose: u8,
+    repos: &[&str],
+    parallelism: usize,
+    host: Arc<dyn Host>,
+    configure: impl Fn(&mut SessionConfig<'_, '_>),
+    batch: impl Fn(&SessionConfig<'_, '_>) -> Batch,
+    reported: impl Fn(),
+) -> String {
     let root = Path::new("/nonexistent");
     let templating = Templating::new().unwrap();
     let defaults = config::defaults();
@@ -195,7 +220,7 @@ fn run(
     };
 
     let alone = repos.len() == 1;
-    let mut with_repos = WithRepos::new(cx, 1);
+    let mut with_repos = WithRepos::new(cx, parallelism);
     let mut recorded = Vec::new();
 
     let body = async |cx: &Ctxt<'_>, repo: &Repo| {
@@ -216,29 +241,24 @@ fn run(
 
     let mut report = |(record, result): (Record, Result<()>)| {
         recorded.extend(record.into_bytes());
+        reported();
         result
     };
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
+    tui::lines_to_stdout();
 
-    let (result, shown) = runtime.block_on(tui::capture_async(verbose, async {
-        tui::lines_to_stdout();
-
-        if alone {
-            with_repos
-                .run_direct_async("run", "", async |cx, repo| report(body(cx, repo).await))
-                .await
-        } else {
-            with_repos
-                .run_async("run", "", async |cx, repo| Ok(body(cx, repo).await), report)
-                .await
-        }
-    }));
+    let result = if alone {
+        with_repos
+            .run_direct_async("run", "", async |cx, repo| report(body(cx, repo).await))
+            .await
+    } else {
+        with_repos
+            .run_async("run", "", async |cx, repo| Ok(body(cx, repo).await), report)
+            .await
+    };
 
     result.unwrap();
-    (shown, String::from_utf8(recorded).unwrap())
+    String::from_utf8(recorded).unwrap()
 }
 
 fn command(args: &'static [&'static str]) -> impl Fn(&SessionConfig<'_, '_>) -> Batch {

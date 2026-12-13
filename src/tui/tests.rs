@@ -517,6 +517,42 @@ fn narrow_terminals() {
 }
 
 #[test]
+fn what_tells_most_is_kept_if_narrow() {
+    let start = Instant::now();
+    let label = "cargo clippy --workspace --all-features --all-targets -- -D …";
+    let mut display = Display::new(1, String::from(label), 12, start);
+    let task = display.start_task("repos/a", start);
+    let job = display.start_step(task, "ci / test (os=ubuntu-latest)", start);
+    display.start_step(job, "cargo test", start);
+    let failed = display.start_task("repos/b", start);
+    display.finish_task(failed, false, false, start);
+
+    assert_eq!(
+        plain(&display.render(start, 0, 79, 8)),
+        [
+            "▸   0.0s  repos/a  ci / test (os=ubuntu-latest) › cargo test",
+            "⠋   0.0s  cargo clippy --workspace --all-features --all-targe…  1/12 · 1 failed",
+        ]
+    );
+
+    assert_eq!(
+        plain(&display.render(start, 0, 40, 8)),
+        [
+            "▸   0.0s  repos/a  …latest) › cargo test",
+            "⠋   0.0s  cargo clippy…  1/12 · 1 failed",
+        ]
+    );
+
+    assert_eq!(
+        plain(&display.render(start, 0, 30, 8)),
+        [
+            "▸   0.0s  repos/a  cargo test",
+            "⠋   0.0s  cargo c…  1/12 · 1 …",
+        ]
+    );
+}
+
+#[test]
 fn more_active_than_fits() {
     let now = Instant::now();
     let mut display = Display::new(1, String::from("Checking @outdated"), 10, now);
