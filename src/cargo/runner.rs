@@ -37,6 +37,7 @@ const CARGO_STATUS_VERBS: &[&str] = &[
     "Locking",
     "Packaged",
     "Packaging",
+    "Published",
     "Removing",
     "Replaced",
     "Running",

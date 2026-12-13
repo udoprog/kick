@@ -48,6 +48,8 @@ use std::time::{Duration, Instant};
 use termcolor::{Buffer, ColorChoice};
 
 use self::display::{CommandEvent, Count, Node};
+#[allow(unused_imports)]
+pub(crate) use self::line::format_bytes;
 use self::screen::{Lines, Mode, Screen, Settings};
 
 mod display;
@@ -55,6 +57,10 @@ mod line;
 mod screen;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use self::tests::{capture, capture_async};
 
 /// How often what is running is drawn anew.
 const TICK_INTERVAL: Duration = Duration::from_millis(80);
@@ -70,6 +76,16 @@ static SCREEN: LazyLock<Arc<Screen>> = LazyLock::new(|| {
         io::stderr(),
     )
 });
+
+/// The screen used by the current thread.
+fn screen() -> Arc<Screen> {
+    #[cfg(test)]
+    if let Some(screen) = self::tests::captured() {
+        return screen;
+    }
+
+    current().map_or_else(|| SCREEN.clone(), |node| node.screen)
+}
 
 /// Whether colors are allowed, regardless of what is written to.
 static COLORED: AtomicBool = AtomicBool::new(true);
@@ -111,13 +127,13 @@ fn is_env_truthy(value: &str) -> bool {
 
 /// Whether what is running is drawn on the terminal.
 pub(crate) fn is_enabled() -> bool {
-    SCREEN.mode() == Mode::Live
+    screen().mode() == Mode::Live
 }
 
 /// Whether anything is being drawn right now, in which case anything written
 /// straight to the terminal interleaves with it.
 pub(crate) fn is_active() -> bool {
-    SCREEN.is_active()
+    screen().is_active()
 }
 
 /// Whether the current thread takes part in a task.
@@ -128,7 +144,7 @@ pub(crate) fn in_task() -> bool {
 /// Draw nothing while `f` runs, so that it can prompt and write straight to the
 /// terminal.
 pub(crate) fn suspend<T>(f: impl FnOnce() -> T) -> T {
-    suspend_screen(&SCREEN, f)
+    suspend_screen(&screen(), f)
 }
 
 fn suspend_screen<T>(screen: &Screen, f: impl FnOnce() -> T) -> T {
@@ -178,15 +194,22 @@ pub(crate) fn stdout_buffer() -> Buffer {
 /// Write to stdout and stderr without interleaving with what is drawn, ending
 /// both with a newline.
 pub(crate) fn write_output(stdout: &[u8], stderr: &[u8]) {
+    #[cfg(test)]
+    if self::tests::captured().is_some() {
+        write_stderr(&end_line(stdout));
+        write_stderr(&end_line(stderr));
+        return;
+    }
+
     if !stdout.is_empty() || !stderr.is_empty() {
-        SCREEN.write(&end_line(stdout), &end_line(stderr));
+        screen().write(&end_line(stdout), &end_line(stderr));
     }
 }
 
 /// Write to stderr without interleaving with what is drawn.
 pub(crate) fn write_stderr(bytes: &[u8]) {
     if !bytes.is_empty() {
-        SCREEN.write(&[], bytes);
+        screen().write(&[], bytes);
     }
 }
 
@@ -326,9 +349,13 @@ where
 /// The same goes for `tokio::task::spawn_blocking`.
 pub(crate) fn inherit<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
     let node = current();
+    #[cfg(test)]
+    let captured = self::tests::captured();
 
     move || {
         let _current = enter(node);
+        #[cfg(test)]
+        let _captured = self::tests::enter_captured(captured);
         f()
     }
 }
@@ -513,14 +540,16 @@ impl CommandLog {
     /// Show that a command starts, if `--verbose` is given `level` times.
     pub(crate) fn start(level: u8, host: Option<&str>, command: impl FnOnce() -> String) -> Self {
         let node = current();
-        let screen = node.as_ref().map_or(&*SCREEN, |node| &node.screen);
+        let screen = node
+            .as_ref()
+            .map_or_else(screen, |node| node.screen.clone());
 
         if screen.verbose() < level {
             return Self::default();
         }
 
         let inner = CommandLogInner {
-            screen: screen.clone(),
+            screen,
             node: node.as_ref().map(|node| (node.display, node.node)),
             host: host.map(str::to_owned),
             started: Instant::now(),
@@ -675,7 +704,7 @@ pub(crate) struct Progress {
 impl Progress {
     /// Start showing a command called `label`, which has `total` tasks.
     pub(crate) fn new(label: impl Into<String>, total: usize) -> Self {
-        Self::with_screen(&SCREEN, label, total)
+        Self::with_screen(&screen(), label, total)
     }
 
     fn with_screen(screen: &Arc<Screen>, label: impl Into<String>, total: usize) -> Self {

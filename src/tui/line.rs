@@ -242,7 +242,10 @@ pub(super) fn format_duration(d: Duration) -> String {
     }
 }
 
-pub(super) fn format_bytes(bytes: u64) -> String {
+/// Format a number of bytes like [`set_byte_progress`] does, such as `12.3 MB`.
+///
+/// [`set_byte_progress`]: super::set_byte_progress
+pub(crate) fn format_bytes(bytes: u64) -> String {
     const UNITS: &[&str] = &["kB", "MB", "GB", "TB"];
 
     if bytes < 1000 {

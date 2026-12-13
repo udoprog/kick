@@ -1,5 +1,7 @@
+use std::cell::RefCell;
 use std::future;
 use std::io::{self, Write};
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -37,6 +39,112 @@ fn screen(mode: Mode, verbose: u8) -> (Arc<Screen>, Buf) {
     };
 
     (Screen::new(settings, buf.clone()), buf)
+}
+
+thread_local! {
+    static CAPTURED: RefCell<Option<Arc<Screen>>> = const { RefCell::new(None) };
+}
+
+/// The screen which takes the place of the terminal on this thread.
+pub(super) fn captured() -> Option<Arc<Screen>> {
+    CAPTURED.with(|cell| cell.borrow().clone())
+}
+
+pub(super) struct CapturedGuard(Option<Arc<Screen>>);
+
+impl Drop for CapturedGuard {
+    fn drop(&mut self) {
+        CAPTURED.with(|cell| *cell.borrow_mut() = self.0.take());
+    }
+}
+
+pub(super) fn enter_captured(screen: Option<Arc<Screen>>) -> CapturedGuard {
+    CapturedGuard(CAPTURED.with(|cell| cell.replace(screen)))
+}
+
+/// Run `f` as if without a terminal and with `--verbose` given `verbose` times,
+/// returning what it shows: the lines of tasks, steps and commands, and
+/// anything written with [`write_output`] and [`write_stderr`].
+///
+/// This goes for the current thread, for those which enter a task started while
+/// `f` runs, and for what is wrapped with [`inherit`].
+///
+/// [`write_output`]: super::write_output
+/// [`write_stderr`]: super::write_stderr
+pub(crate) fn capture<T>(verbose: u8, f: impl FnOnce() -> T) -> (T, String) {
+    let (screen, out) = screen(Mode::Lines, verbose);
+
+    let result = {
+        let _captured = enter_captured(Some(screen));
+        f()
+    };
+
+    (result, out.text())
+}
+
+/// Like [`capture`], for a future.
+pub(crate) async fn capture_async<T>(verbose: u8, f: impl Future<Output = T>) -> (T, String) {
+    let (screen, out) = screen(Mode::Lines, verbose);
+    let mut f = pin!(f);
+
+    let result = future::poll_fn(|cx| {
+        let _captured = enter_captured(Some(screen.clone()));
+        f.as_mut().poll(cx)
+    })
+    .await;
+
+    (result, out.text())
+}
+
+#[test]
+fn captures_what_is_shown() {
+    let ((), text) = capture(1, || {
+        let progress = Progress::new("publish", 1);
+        let task = progress.start_task(".");
+
+        // Threads which enter the task are captured along with it.
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let _current = task.enter();
+                CommandLog::start(1, None, || String::from("cargo publish")).finish_code(0);
+                super::write_stderr(b"log\n");
+            });
+        });
+
+        thread::scope(|scope| {
+            scope.spawn(inherit(|| super::write_output(b"out", b"err")));
+        });
+
+        task.finish_ok();
+    });
+
+    assert_eq!(
+        text,
+        "          $ cargo publish\n\
+         \x20         └ exit code 0 in 0.0s\n\
+         log\n\
+         out\n\
+         err\n\
+         ✓   0.0s  publish\n"
+    );
+
+    assert!(captured().is_none());
+}
+
+#[tokio::test]
+async fn captures_what_a_future_shows() {
+    let (result, text) = capture_async(
+        0,
+        super::task_async("fetch", async {
+            tokio::task::yield_now().await;
+            set_result(format!("got {}", super::format_bytes(12_300_000)));
+            Ok::<_, ()>(1)
+        }),
+    )
+    .await;
+
+    assert_eq!(result, Ok(1));
+    assert_eq!(text, "✓   0.0s  fetch · got 12.3 MB\n");
 }
 
 #[test]
