@@ -197,9 +197,19 @@ fn actions() -> ActionRunners {
         (
             "me/writes@v1",
             composite(vec![
-                step(None, "write in action"),
+                Step {
+                    id: Some(RStr::new("inner").as_rc()),
+                    ..step(None, "write in action")
+                },
                 step(None, "echo in action ${{ env.A }}"),
             ]),
+        ),
+        (
+            "me/nested@v1",
+            composite(vec![Step {
+                id: Some(RStr::new("nested").as_rc()),
+                ..uses("me/writes@v1", None)
+            }]),
         ),
         (
             "me/old@v1",
@@ -223,6 +233,7 @@ fn actions() -> ActionRunners {
             "me/hash@v1",
             composite(vec![step(None, "echo ${{ inputs.hash }}")]),
         ),
+        ("me/unknown@v1", composite(vec![step(None, "echo unknown")])),
         (
             "me/outer@v1",
             composite(vec![uses("me/composite@v1", Some("true"))]),
@@ -238,11 +249,19 @@ fn actions() -> ActionRunners {
             defaults.insert(String::from("hash"), UNKNOWN.to_owned());
         }
 
-        let mut outputs = BTreeMap::new();
+        let outputs = match name {
+            "me/old@v1" | "me/unknown@v1" => &[("hash", UNKNOWN)][..],
+            "me/writes@v1" => &[
+                ("a", "${{ steps.inner.outputs.a }}"),
+                ("b", "${{ inputs.who }} ${{ env.A }}"),
+            ],
+            "me/nested@v1" => &[("a", "nested ${{ steps.nested.outputs.a }}")],
+            _ => &[],
+        };
 
-        if name == "me/old@v1" {
-            outputs.insert(String::from("hash"), UNKNOWN.to_owned());
-        }
+        let outputs = outputs.iter();
+        let outputs = outputs.map(|&(k, v)| (k.to_owned(), v.to_owned()));
+        let outputs = outputs.collect();
 
         let dir = Rc::<Path>::from(Path::new("/nonexistent"));
         let runner = ActionRunner::new(kind, defaults, outputs, dir.clone(), dir);
@@ -1107,6 +1126,92 @@ jobs:
     let writes = [("write it", FileKind::Output, "a=b\n")];
     let (scripts, _) = run_with_writes(SOURCE, &writes, |_| {});
     assert_eq!(scripts, ["write it", "echo b"]);
+}
+
+#[test]
+fn outputs_of_a_composite_action_reach_later_steps() {
+    const SOURCE: &str = "
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: me/writes@v1
+    - uses: me/writes@v1
+      id: first
+      with: {who: you}
+    - uses: me/nested@v1
+      id: second
+    - uses: me/writes@v1
+      id: skipped
+      if: false
+    - run: echo '${{ steps.first.outputs.a }}, ${{ steps.first.outputs.b }}'
+    - run: echo '${{ steps.second.outputs.a }}'
+    - run: echo '${{ steps.skipped.outputs.* }}${{ steps.skipped.outputs.b }}'
+    - run: echo '${{ steps.inner.outputs.a }}${{ steps.nested.outputs.a }}'
+";
+
+    let writes = [
+        ("write in action", FileKind::Output, "a=from action\n"),
+        ("echo in action ", FileKind::Env, "A=b\n"),
+    ];
+
+    let (scripts, _) = run_with_writes(SOURCE, &writes, |_| {});
+
+    assert_eq!(
+        scripts[scripts.len() - 4..],
+        [
+            "echo 'from action, you b'",
+            "echo 'nested from action'",
+            "echo ''",
+            "echo ''",
+        ]
+    );
+}
+
+#[test]
+fn outputs_which_cannot_be_evaluated_fail_if_they_can_be_used() {
+    let with_id = |id: Option<&str>, condition: Option<&str>| Step {
+        id: id.map(|id| RStr::new(id).as_rc()),
+        ..uses("me/unknown@v1", condition)
+    };
+
+    for (id, condition, fails) in [
+        (Some("id"), None, true),
+        (Some("id"), Some("false"), false),
+        (None, None, false),
+    ] {
+        let host = Fake::new(&[(0, ""); 2]);
+        let steps = || vec![with_id(id, condition), step(None, "echo next")];
+        run(0, &["."], &host, |_| {}, job(steps));
+
+        let errors = host.errors.lock().unwrap();
+        assert_eq!(errors.len(), usize::from(fails), "{errors:?}");
+
+        if let Some(error) = errors.first() {
+            assert!(error.starts_with("Output `hash` of step `id`: "), "{error}");
+        }
+    }
+}
+
+#[test]
+fn secrets_in_the_outputs_of_an_action_are_redacted() {
+    const SOURCE: &str = "
+env: {A: '${{ github.token }}'}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: me/writes@v1
+      id: first
+    - run: login ${{ steps.first.outputs.b }}
+";
+
+    let host = Fake::new(&[(0, ""); 3]);
+    let (shown, recorded) = run(2, &["nonexistent"], &host, |_| {}, workflow(SOURCE));
+    assert!(shown.contains("login nobody ***"), "{shown}");
+    assert!(!shown.contains("hunter2"), "{shown}");
+    assert!(!recorded.contains("hunter2"), "{recorded}");
+    assert_eq!(host.ran.lock().unwrap()[4], "login nobody hunter2");
 }
 
 #[test]

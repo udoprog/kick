@@ -20,7 +20,7 @@ use super::{
 pub(super) struct ActionRunner {
     kind: ActionKind,
     defaults: BTreeMap<String, String>,
-    outputs: BTreeMap<String, String>,
+    outputs: Rc<BTreeMap<String, String>>,
     action_path: Rc<Path>,
     repo_dir: Rc<Path>,
 }
@@ -36,7 +36,7 @@ impl ActionRunner {
         Self {
             kind,
             defaults,
-            outputs,
+            outputs: Rc::new(outputs),
             action_path,
             repo_dir,
         }
@@ -57,9 +57,17 @@ impl ActionRunner {
         self.defaults.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
 
-    /// Get output variables.
-    pub(super) fn outputs(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.outputs.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    /// Get the expressions of the outputs, unless the action has none or is
+    /// skipped.
+    pub(super) fn outputs(&self, c: &ActionConfig<'_>, env: &Env) -> Option<ScheduleOutputs> {
+        if self.outputs.is_empty() || c.skipped().is_some() {
+            return None;
+        }
+
+        Some(ScheduleOutputs {
+            env: env.clone(),
+            outputs: self.outputs.clone(),
+        })
     }
 }
 
@@ -168,12 +176,7 @@ impl ActionRunners {
                     )));
                 }
 
-                let outputs = action
-                    .outputs()
-                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                    .collect::<BTreeMap<_, _>>();
-
-                let mut group = ScheduleGroup::new(
+                let group = ScheduleGroup::new(
                     Some(c.action_name().as_rc()),
                     c.id().cloned(),
                     Rc::from([Schedule::NodeAction(ScheduleNodeAction::new(
@@ -185,14 +188,7 @@ impl ActionRunners {
                     ))]),
                 );
 
-                if !outputs.is_empty() && c.skipped().is_none() {
-                    group = group.with_outputs(ScheduleOutputs {
-                        env,
-                        outputs: Rc::new(outputs),
-                    });
-                }
-
-                Schedule::Group(group)
+                Schedule::Group(group.with_outputs(action.outputs(c, &env)))
             }
             ActionKind::Composite { steps } => build_steps(
                 batch,

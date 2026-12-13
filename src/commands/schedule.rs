@@ -41,8 +41,8 @@ impl ScheduleGroup {
     }
 
     /// Modify outputs of the group.
-    pub(super) fn with_outputs(mut self, outputs: ScheduleOutputs) -> Self {
-        self.outputs = Some(outputs);
+    pub(super) fn with_outputs(mut self, outputs: Option<ScheduleOutputs>) -> Self {
+        self.outputs = outputs;
         self
     }
 }
@@ -128,11 +128,12 @@ pub(super) fn build_steps(
         }
     }
 
-    Ok(Schedule::Group(ScheduleGroup::new(
-        name.map(RStr::as_rc),
-        id.cloned(),
-        group.into(),
-    )))
+    let outputs = runner
+        .zip(c)
+        .and_then(|(runner, c)| runner.outputs(c, &env));
+
+    let group = ScheduleGroup::new(name.map(RStr::as_rc), id.cloned(), group.into());
+    Ok(Schedule::Group(group.with_outputs(outputs)))
 }
 
 #[derive(Clone)]

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::rc::Rc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::config::Os;
 use crate::rstr::{RStr, RString};
@@ -138,19 +138,21 @@ impl Scheduler {
 
             let e = self.stack.pop().context("Missing stack entry")?;
 
-            if let Some(o) = e.outputs {
+            // Without an id there is nothing which can refer to the outputs.
+            if let (Some(o), Some(id)) = (e.outputs, e.id) {
                 let raw_env = BTreeMap::new();
                 let env = o.env.with_written(&self.env);
                 let (env, _) = env.extend_with(&e.tree, &raw_env);
 
-                let id = e.id.context("Missing id to store outputs")?;
                 let id = id.to_exposed();
                 let eval = Eval::new(&env.tree);
 
                 let mut values = BTreeMap::new();
 
                 for (key, value) in o.outputs.as_ref() {
-                    values.insert(key.clone(), eval.eval(&value)?.into_owned());
+                    let value = eval.eval(value);
+                    let value = value.with_context(|| anyhow!("Output `{key}` of step `{id}`"))?;
+                    values.insert(key.clone(), value.into_owned());
                 }
 
                 let tree = self.tree_mut().context("Missing scheduler tree")?;
