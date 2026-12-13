@@ -34,7 +34,7 @@ pub(crate) async fn entry<'repo>(
     opts: &Opts,
     store: &ExecutionStore,
     global_repos: bool,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     run_plan(with_repos, opts, store, None, global_repos).await
 }
 
@@ -43,7 +43,7 @@ pub(crate) async fn continue_plan<'repo>(
     spec: &GithubActionSpec,
     store: &ExecutionStore,
     execution: &mut Execution,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     let opts = Opts {
         batch_opts: BatchOptions::from_spec(&spec.batch)?,
         id: spec.id.clone(),
@@ -59,7 +59,7 @@ async fn run_plan<'repo>(
     store: &ExecutionStore,
     existing: Option<&mut Execution>,
     global_repos: bool,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     let repos_meta: Vec<(RelativePathBuf, String)> = with_repos
         .cx()
         .repos()
@@ -105,7 +105,7 @@ async fn run_plan<'repo>(
     let what = format!("action {}", opts.id);
     let hint = format!("for: {opts:?}");
 
-    let mut report = |(repo, record, duration_ms, result): Outcome| -> anyhow::Result<()> {
+    let mut report = |(repo, record, duration_ms, result): Outcome| -> Result<()> {
         if let Some(exec) = execution.as_deref_mut() {
             let (status, error) = match &result {
                 Ok(()) => (ItemStatus::Succeeded, None),
@@ -122,7 +122,7 @@ async fn run_plan<'repo>(
             );
         }
 
-        Ok(result?)
+        result
     };
 
     let alone = opts.batch_opts.is_interactive() || repo_count <= 1;

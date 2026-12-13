@@ -46,14 +46,14 @@ pub(super) async fn entry(
     opts: &Opts,
     with_repos: &mut WithRepos<'_>,
     client: &octokit::Client,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     confirm(with_repos.cx(), opts)?;
 
     with_repos
         .run_async(
             "gh workflows",
             format_args!("Github API (workflows): {opts:?}"),
-            async |cx, repo| Ok(run(cx, repo, opts, client).await?),
+            async |cx, repo| run(cx, repo, opts, client).await,
             |_| Ok(()),
         )
         .await?;

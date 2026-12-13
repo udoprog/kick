@@ -96,17 +96,14 @@ pub(crate) struct Opts {
     crates: Vec<String>,
 }
 
-pub(crate) async fn entry<'repo>(
-    with_repos: &mut WithRepos<'repo>,
-    opts: &Opts,
-) -> anyhow::Result<()> {
+pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
     let index = Index::open(&opts.index)?.without_missing_warning();
 
     with_repos
         .run_async(
             "planning publish",
             format_args!("publish: {opts:?}"),
-            async |cx, repo| Ok(publish(cx, opts, repo, &index).await?),
+            async |cx, repo| publish(cx, opts, repo, &index).await,
             |()| Ok(()),
         )
         .await?;

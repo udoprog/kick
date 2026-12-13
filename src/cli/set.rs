@@ -1,10 +1,9 @@
-use crate::error::Message;
-use anyhow::Result;
 use clap::{Parser, Subcommand};
 use relative_path::RelativePathBuf;
 
 use super::{RepoOptions, Set, SetOp, SetOperations, evaluate_sets};
 use crate::ctxt::Ctxt;
+use crate::error::{Error, Message, Result};
 use crate::git_cache::GitCache;
 use crate::repo_sets::{SetKind, validate_name};
 use crate::tilde::Tilde;
@@ -156,10 +155,9 @@ pub(crate) fn entry(cx: &mut Ctxt<'_>, opts: &Opts, parallelism: usize) -> Resul
                 validate_name(name)?;
 
                 let Some((_, set)) = cx.sets.load_with_kind(name)? else {
-                    return Err(crate::error::Error::from(Message::SetNotFound {
+                    return Err(Error::new(Message::SetNotFound {
                         name: name.to_owned(),
-                    })
-                    .into());
+                    }));
                 };
 
                 for repo in set.iter() {

@@ -1268,4 +1268,46 @@ pub(crate) enum Message {
     ConfigRepoCannotRemoveTopLevel { repos_d: &'static str },
     #[message("{dir} {reason}", dir = .dir.tilde())]
     ConfigRepoNotSafeToRemove { dir: PathBuf, reason: String },
+
+    // --- CLI top-level & selection ---
+    #[message("Serializing TOML")]
+    SerializingToml,
+    #[message("expected a set operation like +, -, or ^ but found '{found}'")]
+    SetOpExpected { found: char },
+    #[message("expected a non-empty set name containing a-z, A-Z, 0-9, or _ but found {remaining:?}")]
+    SetNameExpected { remaining: String },
+    #[message("Invalid log filter `{filter}`")]
+    InvalidLogFilter { filter: String },
+    #[message("Failed to initialize logging: {detail}")]
+    InitLogging { detail: String },
+    #[message("`kick update` has been removed")]
+    UpdateCommandRemoved,
+    #[message("Installing Ctrl-C handler")]
+    InstallingCtrlcHandler,
+    #[message("Could not determine the user configuration directory")]
+    MissingConfigDir,
+    #[message("Could not determine the home and user configuration directories")]
+    MissingHomeAndConfigDir,
+    #[message("Getting current directory")]
+    GettingCurrentDir,
+    #[message("Loading kick configuration")]
+    LoadingKickConfig,
+    #[message("Converting {} to a relative path", .0.tilde())]
+    RelativePathFromPath(PathBuf),
+    #[message("{message}")]
+    NestedCheckout { message: String },
+    #[message("{message}")]
+    BrokenWorktree { message: String },
+    #[message("Unknown set `@{group}`, expected a built-in set ({builtin}) or a group ({groups})")]
+    UnknownSet {
+        group: String,
+        builtin: String,
+        groups: String,
+    },
+    #[message("{message}")]
+    UnregisteredCheckout { message: String },
+    #[message("{message}")]
+    UnmatchedPathFilters { message: String },
+    #[message("{message}")]
+    InvalidRepoNames { message: String },
 }

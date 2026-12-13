@@ -43,7 +43,6 @@ use std::str::{Chars, FromStr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 use directories::{BaseDirs, ProjectDirs};
 use relative_path::{RelativePath, RelativePathBuf};
@@ -52,6 +51,7 @@ use termcolor::StandardStream;
 use crate::config::{Config, Distribution, Os};
 use crate::ctxt::Paths;
 use crate::env::{Env, SecretString};
+use crate::error::{Context, Error, Message, Result};
 use crate::git_cache::GitCache;
 use crate::glob::Fragment;
 use crate::model::{Repo, RepoSource, State, load_from_git};
@@ -467,7 +467,7 @@ struct SetOperations {
 }
 
 impl FromStr for SetOperations {
-    type Err = anyhow::Error;
+    type Err = Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         struct Parser<I>(I);
@@ -518,9 +518,7 @@ impl FromStr for SetOperations {
                 _ if first => (0, SetOp::Add),
                 '\0' => break,
                 c => {
-                    return Err(anyhow!(
-                        "expected a set operation like +, -, or ^ but found '{c}'",
-                    ));
+                    return Err(Error::new(Message::SetOpExpected { found: c }));
                 }
             };
 
@@ -534,10 +532,9 @@ impl FromStr for SetOperations {
             }
 
             if id.is_empty() {
-                return Err(anyhow!(
-                    "expected a non-empty set name containing a-z, A-Z, 0-9, or _ but found {:?}",
-                    p.remaining()
-                ));
+                return Err(Error::new(Message::SetNameExpected {
+                    remaining: p.remaining().to_owned(),
+                }));
             }
 
             let set = if let Some(special) = id.strip_prefix('@') {
@@ -699,7 +696,11 @@ pub(crate) async fn main() -> Result<ExitCode> {
         let var = format!("{var},{default_directive}");
         filter.parse_lossy(var)
     } else {
-        filter.parse(default_directive)?
+        filter
+            .parse(default_directive)
+            .with_context(|| Message::InvalidLogFilter {
+                filter: default_directive.to_owned(),
+            })?
     };
 
     tracing_subscriber::fmt()
@@ -707,16 +708,15 @@ pub(crate) async fn main() -> Result<ExitCode> {
         .with_ansi(tui::is_stderr_colored())
         .with_env_filter(filter)
         .try_init()
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        .map_err(|e| Error::new(Message::InitLogging {
+            detail: e.to_string(),
+        }))?;
 
     entry(opts).await
 }
 
-fn update_removed() -> anyhow::Error {
-    anyhow!(
-        "`kick update` has been removed, use `kick self-update` to update kick itself \
-         or `kick upgrade` to upgrade dependencies"
-    )
+fn update_removed() -> Error {
+    Error::new(Message::UpdateCommandRemoved)
 }
 
 /// Whether the Ctrl-C handler was installed.
@@ -749,7 +749,7 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
             }
         });
 
-        if !is_handler_installed(result)? {
+        if !is_handler_installed(result).context(Message::InstallingCtrlcHandler)? {
             tracing::debug!("Ctrl-C is already handled or ignored, leaving it as it is");
         }
     }
@@ -768,7 +768,7 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
 
     if let Command::Init(init) = &opts.action {
         let Some(project_dirs) = &project_dirs else {
-            bail!("Could not determine the user configuration directory");
+            return Err(Error::new(Message::MissingConfigDir));
         };
 
         let system = system::detect()?;
@@ -789,10 +789,10 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
 
     if let Command::Config(config) = &opts.action {
         let (Some(home), Some(global_path)) = (&home, &global_path) else {
-            bail!("Could not determine the home and user configuration directories");
+            return Err(Error::new(Message::MissingHomeAndConfigDir));
         };
 
-        let current_dir = std::env::current_dir().context("Getting current directory")?;
+        let current_dir = std::env::current_dir().context(Message::GettingCurrentDir)?;
         let system = system::detect()?;
 
         let cx = self::config::Cx {
@@ -806,7 +806,7 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    let current_dir = std::env::current_dir().context("Getting current directory")?;
+    let current_dir = std::env::current_dir().context(Message::GettingCurrentDir)?;
 
     let state_base = project_dirs
         .as_ref()
@@ -860,11 +860,19 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
     } else {
         match &shared.root {
             Some(root) => {
-                let root = root.canonicalize()?;
-                let current = std::env::current_dir()?.canonicalize()?;
+                let root = root
+                    .canonicalize()
+                    .with_context(|| Message::CanonicalizingPath(root.clone()))?;
+                let current = std::env::current_dir()
+                    .context(Message::GettingCurrentDir)?
+                    .canonicalize()
+                    .with_context(|| Message::CanonicalizingPath(current_dir.clone()))?;
 
                 let current_path = if let Ok(prefix) = current.strip_prefix(&root) {
-                    Some(RelativePathBuf::from_path(prefix)?)
+                    Some(
+                        RelativePathBuf::from_path(prefix)
+                            .with_context(|| Message::RelativePathFromPath(prefix.to_owned()))?,
+                    )
                 } else {
                     None
                 };
@@ -941,8 +949,8 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
         let issues = fs::test_secure(&p);
 
         for issue in issues {
-            if let Err(e) = issue.fix(&p).with_context(|| p.tilde().to_string()) {
-                tracing::error!("{}: {issue}: {e}", p.tilde());
+            if let Err(e) = issue.fix(&p).with_context(|| Message::Path(p.clone())) {
+                tracing::error!("{}: {issue}: {}", p.tilde(), e.display_chain());
             }
         }
     }
@@ -1014,7 +1022,7 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
     let (mut repos, from_group) = match collect_repos(&config, &root, system.git.first()) {
         Ok(collected) => collected,
         Err(error) if inspecting => {
-            report.selection_error = Some(format!("{error:#}"));
+            report.selection_error = Some(error.display_chain().to_string());
             (Vec::new(), false)
         }
         Err(error) => return Err(error),
@@ -1132,7 +1140,7 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
             collected: report,
         };
 
-        return Ok(self::inspect::entry(&cx, &inspect.action)?);
+        return self::inspect::entry(&cx, &inspect.action);
     }
 
     if let Some((repo, checkout)) = &worktree
@@ -1331,10 +1339,10 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
             unreachable!("config is handled before configuration is loaded")
         }
         Command::Lint(..) => {
-            bail!("lint is handled before configuration is loaded")
+            unreachable!("lint is handled before configuration is loaded")
         }
         Command::Init(..) => {
-            bail!("init is handled before configuration is loaded")
+            unreachable!("init is handled before configuration is loaded")
         }
         Command::Run(opts) => {
             let mut action = opts.action.clone();
@@ -1497,7 +1505,7 @@ fn load_config<'a>(
     }
 
     if !inspecting {
-        return crate::config::finish_load(loaded).context("Loading kick configuration");
+        return crate::config::finish_load(loaded).context(Message::LoadingKickConfig);
     }
 
     report.sources = loaded.sources;
@@ -1559,15 +1567,14 @@ fn nested_worktree(
         Some(worktree::Nested::Other { repo, checkout }) if !explicit => {
             let root = canonical_root(paths.root);
 
-            bail!(
-                "{}",
-                worktree::nested_checkout_message(
+            Err(Error::new(Message::NestedCheckout {
+                message: worktree::nested_checkout_message(
                     &root,
                     &canonical(paths.root, &checkout),
                     &repo,
-                    &canonical(paths.root, &repo)
-                )
-            )
+                    &canonical(paths.root, &repo),
+                ),
+            }))
         }
         Some(worktree::Nested::Broken {
             repo,
@@ -1576,16 +1583,15 @@ fn nested_worktree(
         }) if !explicit => {
             let root = canonical_root(paths.root);
 
-            bail!(
-                "{}",
-                worktree::broken_worktree_message(
+            Err(Error::new(Message::BrokenWorktree {
+                message: worktree::broken_worktree_message(
                     &root,
                     &canonical(paths.root, &checkout),
                     &gitdir,
                     &repo,
-                    &canonical(paths.root, &repo)
-                )
-            )
+                    &canonical(paths.root, &repo),
+                ),
+            }))
         }
         _ => Ok(None),
     }
@@ -1650,11 +1656,11 @@ fn evaluate_sets(
                     .join(", ")
             };
 
-            bail!(
-                "Unknown set `@{group}`, expected a built-in set ({}) or a group ({})",
-                list(&mut SpecialSet::ALL.into_iter().map(SpecialSet::name)),
-                list(&mut groups.iter().copied()),
-            );
+            return Err(Error::new(Message::UnknownSet {
+                group: group.clone(),
+                builtin: list(&mut SpecialSet::ALL.into_iter().map(SpecialSet::name)),
+                groups: list(&mut groups.iter().copied()),
+            }));
         }
     }
 
@@ -1690,7 +1696,9 @@ fn evaluate_sets(
 
                 match sets.load(id)? {
                     Some(s) => owned_work.extend(s.into_iter()),
-                    None if strict => bail!("Set `{id}` not found"),
+                    None if strict => {
+                        return Err(Error::new(Message::SetNotFound { name: id.clone() }));
+                    }
                     None => {}
                 }
 
@@ -1778,10 +1786,14 @@ fn apply_repo_options(
             .first()
             .and_then(|git| git.get_url(&dir, "origin").ok());
 
-        bail!(
-            "{}",
-            unregistered_checkout_message(root, &dir, checkout, url.as_ref().map(|u| u.as_str()))
-        );
+        return Err(Error::new(Message::UnregisteredCheckout {
+            message: unregistered_checkout_message(
+                root,
+                &dir,
+                checkout,
+                url.as_ref().map(|u| u.as_str()),
+            ),
+        }));
     }
 
     let mut filters = repo_opts
@@ -1799,7 +1811,7 @@ fn apply_repo_options(
         &filters,
         repos.iter().map(|repo| repo.path()),
     ) {
-        bail!("{message}");
+        return Err(Error::new(Message::UnmatchedPathFilters { message }));
     }
 
     if !repo_opts.names.is_empty() {
@@ -1808,8 +1820,8 @@ fn apply_repo_options(
             .filter_map(|repo| Some((config.selection_name(paths.root, repo.path())?, repo.path())))
             .collect::<Vec<_>>();
 
-        let selected =
-            select_by_name(&repo_opts.names, &named).map_err(|message| anyhow!("{message}"))?;
+        let selected = select_by_name(&repo_opts.names, &named)
+            .map_err(|message| Error::new(Message::InvalidRepoNames { message }))?;
         filters.extend(selected.into_iter().map(PathFilter::Repo));
     }
 
@@ -2606,9 +2618,11 @@ mod tests {
             &["kick", "update", "--help"],
         ] {
             let opts = super::Opts::try_parse_from(args).unwrap();
-            let error = super::entry(opts).await.unwrap_err().to_string();
-            assert!(error.contains("`kick self-update`"), "{args:?}: {error}");
-            assert!(error.contains("`kick upgrade`"), "{args:?}: {error}");
+            let err = super::entry(opts).await.unwrap_err();
+            assert!(err.to_string().contains("`kick update` has been removed"));
+            let hints = err.hints().join("\n");
+            assert!(hints.contains("`kick self-update`"), "{args:?}: {hints}");
+            assert!(hints.contains("`kick upgrade`"), "{args:?}: {hints}");
         }
     }
 
@@ -3147,17 +3161,17 @@ groups = ["rust"]
     }
 
     #[test]
-    fn detects_unregistered_git_checkouts() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
+    fn detects_unregistered_git_checkouts() {
+        let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
 
         // A worktree has a `.git` file, a regular clone a `.git` directory.
-        fs::create_dir_all(root.join("worktree/src/nested"))?;
-        fs::write(root.join("worktree/.git"), "gitdir: /elsewhere\n")?;
-        fs::create_dir_all(root.join("clone/.git"))?;
-        fs::create_dir_all(root.join("plain/sub"))?;
+        fs::create_dir_all(root.join("worktree/src/nested")).unwrap();
+        fs::write(root.join("worktree/.git"), "gitdir: /elsewhere\n").unwrap();
+        fs::create_dir_all(root.join("clone/.git")).unwrap();
+        fs::create_dir_all(root.join("plain/sub")).unwrap();
         // A `.git` in root itself must not count.
-        fs::create_dir_all(root.join(".git"))?;
+        fs::create_dir_all(root.join(".git")).unwrap();
 
         let check = |p: &str| {
             unregistered_git_checkout(root, RelativePath::new(p)).map(|p| p.as_str().to_owned())
@@ -3169,7 +3183,6 @@ groups = ["rust"]
         assert_eq!(check("plain/sub"), None);
         assert_eq!(check("plain"), None);
         assert_eq!(check(""), None);
-        Ok(())
     }
 
     /// Write the global configuration and return a [`Global`] for it.

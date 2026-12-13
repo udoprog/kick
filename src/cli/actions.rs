@@ -1,10 +1,10 @@
 use std::io::{self, Write};
 
-use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::actions::latest;
 use crate::cli::WithRepos;
+use crate::error::{Context, Message, Result};
 
 #[derive(Debug, Parser)]
 pub(crate) struct Opts {
@@ -41,33 +41,37 @@ fn latest(with_repos: &mut WithRepos<'_>, opts: &LatestOpts) -> Result<()> {
 
     let mut o = io::stdout().lock();
 
-    for (name, used) in &versions.tally.actions {
-        let used = used
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join(", ");
+    let mut write = || -> io::Result<()> {
+        for (name, used) in &versions.tally.actions {
+            let used = used
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
 
-        write!(o, "{name}:")?;
+            write!(o, "{name}:")?;
 
-        match versions.entries.get(name) {
-            Some(entry) => {
-                let major = entry.latest.major.as_deref().unwrap_or("-");
-                let semver = entry.latest.semver.as_deref().unwrap_or("-");
-                let at = entry.fetched_at.format("%Y-%m-%d %H:%M UTC");
-                write!(o, " major {major}, semver {semver} (as of {at})")?;
+            match versions.entries.get(name) {
+                Some(entry) => {
+                    let major = entry.latest.major.as_deref().unwrap_or("-");
+                    let semver = entry.latest.semver.as_deref().unwrap_or("-");
+                    let at = entry.fetched_at.format("%Y-%m-%d %H:%M UTC");
+                    write!(o, " major {major}, semver {semver} (as of {at})")?;
+                }
+                None => {
+                    write!(o, " unknown")?;
+                }
             }
-            None => {
-                write!(o, " unknown")?;
+
+            if let Some(error) = versions.failed.get(name) {
+                write!(o, ", lookup failed: {error}")?;
             }
+
+            writeln!(o, ", used at {used}")?;
         }
 
-        if let Some(error) = versions.failed.get(name) {
-            write!(o, ", lookup failed: {error}")?;
-        }
+        Ok(())
+    };
 
-        writeln!(o, ", used at {used}")?;
-    }
-
-    Ok(())
+    write().context(Message::WritingOutput)
 }

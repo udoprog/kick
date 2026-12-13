@@ -19,7 +19,6 @@ categories = ["command-line-utilities"]
 exclude = ["/site"]
 
 [dependencies]
-anyhow = "1.0.70"
 async-stream = "0.3.5"
 base64 = "0.23.0"
 because = "0.1.2"

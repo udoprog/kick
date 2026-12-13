@@ -27,9 +27,9 @@ pub(crate) fn entry<'repo>(
     with_repos: &mut WithRepos<'repo>,
     opts: &Opts,
     verbose: bool,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     with_repos.run("build .msi", format_args!("msi: {opts:?}"), |cx, repo| {
-        Ok(msi(cx, repo, opts, verbose)?)
+        msi(cx, repo, opts, verbose)
     })?;
 
     Ok(())

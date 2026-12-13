@@ -67,11 +67,11 @@ pub(crate) fn entry<'repo>(
     ty: Kind,
     opts: &Opts,
     verbose: bool,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     with_repos.run(
         format!("compress {}", ty.extension()),
         format_args!("compress: {opts:?}"),
-        |cx, repo| Ok(compress(cx, ty, opts, repo, verbose)?),
+        |cx, repo| compress(cx, ty, opts, repo, verbose),
     )?;
 
     Ok(())

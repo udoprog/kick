@@ -5,12 +5,12 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::Result;
 use clap::Parser;
 
 use crate::cli::WithRepos;
 use crate::cli::variables::variables;
 use crate::config::Config;
+use crate::error::{Context, Message, Result};
 use crate::model::RepoRef;
 use crate::tui;
 
@@ -24,7 +24,7 @@ pub(crate) fn entry(with_repos: &mut WithRepos<'_>, _: &Opts) -> Result<()> {
         tui::set_step("rendering config");
         let variables = variables(cx, repo)?;
         let document = document(cx.config, cx.paths.root, repo, variables);
-        let document = toml::to_string(&document)?;
+        let document = toml::to_string(&document).context(Message::SerializingToml)?;
 
         let mut out = String::new();
 

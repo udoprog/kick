@@ -1,11 +1,11 @@
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::Path;
 
-use anyhow::Result;
 use clap::{Parser, Subcommand};
 use termcolor::{Color, ColorSpec, StandardStream, WriteColor};
 
 use crate::cli::WithRepos;
+use crate::error::{Context, Message, Result};
 use crate::execution::{Execution, ExecutionSpec, ExecutionStore, ItemStatus, gc_all};
 use crate::tilde::Tilde;
 use crate::tui;
@@ -159,52 +159,56 @@ fn list_executions(store: &ExecutionStore) -> Result<()> {
     let mut o = StandardStream::stdout(tui::color_choice());
     let id_width = summaries.iter().map(|s| s.id.len()).max().unwrap_or(0);
 
-    for summary in summaries {
-        let mut bold = ColorSpec::new();
-        bold.set_bold(true);
+    let write = || -> io::Result<()> {
+        for summary in summaries {
+            let mut bold = ColorSpec::new();
+            bold.set_bold(true);
 
-        let mut dim = ColorSpec::new();
-        dim.set_dimmed(true);
+            let mut dim = ColorSpec::new();
+            dim.set_dimmed(true);
 
-        let mut green = ColorSpec::new();
-        green.set_fg(Some(Color::Green));
+            let mut green = ColorSpec::new();
+            green.set_fg(Some(Color::Green));
 
-        let mut red = ColorSpec::new();
-        red.set_fg(Some(Color::Red)).set_bold(true);
+            let mut red = ColorSpec::new();
+            red.set_fg(Some(Color::Red)).set_bold(true);
 
-        let mut yellow = ColorSpec::new();
-        yellow.set_fg(Some(Color::Yellow));
+            let mut yellow = ColorSpec::new();
+            yellow.set_fg(Some(Color::Yellow));
 
-        o.set_color(&bold)?;
-        write!(o, "{:<id_width$}", summary.id)?;
-        o.reset()?;
-
-        o.set_color(&dim)?;
-        write!(o, "  {}  ", summary.created_local())?;
-        o.reset()?;
-
-        o.set_color(&green)?;
-        write!(o, "{}/{} ok", summary.succeeded, summary.total)?;
-        o.reset()?;
-
-        if summary.failed > 0 {
-            write!(o, ", ")?;
-            o.set_color(&red)?;
-            write!(o, "{} failed", summary.failed)?;
+            o.set_color(&bold)?;
+            write!(o, "{:<id_width$}", summary.id)?;
             o.reset()?;
+
+            o.set_color(&dim)?;
+            write!(o, "  {}  ", summary.created_local())?;
+            o.reset()?;
+
+            o.set_color(&green)?;
+            write!(o, "{}/{} ok", summary.succeeded, summary.total)?;
+            o.reset()?;
+
+            if summary.failed > 0 {
+                write!(o, ", ")?;
+                o.set_color(&red)?;
+                write!(o, "{} failed", summary.failed)?;
+                o.reset()?;
+            }
+
+            if summary.pending > 0 {
+                write!(o, ", ")?;
+                o.set_color(&yellow)?;
+                write!(o, "{} pending", summary.pending)?;
+                o.reset()?;
+            }
+
+            writeln!(o, "  {}", summary.label)?;
         }
 
-        if summary.pending > 0 {
-            write!(o, ", ")?;
-            o.set_color(&yellow)?;
-            write!(o, "{} pending", summary.pending)?;
-            o.reset()?;
-        }
+        Ok(())
+    };
 
-        writeln!(o, "  {}", summary.label)?;
-    }
-
-    Ok(())
+    write().context(Message::WritingOutput)
 }
 
 fn show_execution(exec: &Execution, show_all_output: bool) -> Result<()> {
@@ -226,118 +230,122 @@ fn show_execution(exec: &Execution, show_all_output: bool) -> Result<()> {
     let mut yellow = ColorSpec::new();
     yellow.set_fg(Some(Color::Yellow)).set_bold(true);
 
-    o.set_color(&bold)?;
-    write!(o, "Execution {}", exec.id)?;
-    o.reset()?;
-    writeln!(o, "  ({})", exec.created_local())?;
-
-    writeln!(o, "  Task:   {}", exec.label)?;
-    writeln!(
-        o,
-        "  Root:   {}{}",
-        exec.root.tilde(),
-        if exec.global { " (global)" } else { "" }
-    )?;
-
-    write!(o, "  Result: ")?;
-    o.set_color(&green)?;
-    write!(o, "{succeeded} succeeded")?;
-    o.reset()?;
-    if failed > 0 {
-        write!(o, ", ")?;
-        o.set_color(&red)?;
-        write!(o, "{failed} failed")?;
+    let mut write = || -> io::Result<()> {
+        o.set_color(&bold)?;
+        write!(o, "Execution {}", exec.id)?;
         o.reset()?;
-    }
-    if pending > 0 {
-        write!(o, ", ")?;
-        o.set_color(&yellow)?;
-        write!(o, "{pending} pending")?;
+        writeln!(o, "  ({})", exec.created_local())?;
+
+        writeln!(o, "  Task:   {}", exec.label)?;
+        writeln!(
+            o,
+            "  Root:   {}{}",
+            exec.root.tilde(),
+            if exec.global { " (global)" } else { "" }
+        )?;
+
+        write!(o, "  Result: ")?;
+        o.set_color(&green)?;
+        write!(o, "{succeeded} succeeded")?;
         o.reset()?;
-    }
-    writeln!(o, " ({} total)", exec.items.len())?;
-    writeln!(o)?;
-
-    let mut hidden_output = 0usize;
-
-    for item in &exec.items {
-        match item.status {
-            ItemStatus::Succeeded => {
-                o.set_color(&green)?;
-                write!(o, "  ✓ ")?;
-                o.reset()?;
-            }
-            ItemStatus::Failed => {
-                o.set_color(&red)?;
-                write!(o, "  ✗ ")?;
-                o.reset()?;
-            }
-            ItemStatus::Pending => {
-                o.set_color(&yellow)?;
-                write!(o, "  ○ ")?;
-                o.reset()?;
-            }
-        }
-
-        write!(o, "{}", item.display)?;
-
-        if item.duration_ms > 0 {
-            o.set_color(&dim)?;
-            write!(o, " ({:.1}s)", item.duration_ms as f64 / 1000.0)?;
-            o.reset()?;
-        }
-
-        if let Some(err) = &item.error {
-            write!(o, " — ")?;
+        if failed > 0 {
+            write!(o, ", ")?;
             o.set_color(&red)?;
-            write!(o, "{err}")?;
+            write!(o, "{failed} failed")?;
+            o.reset()?;
+        }
+        if pending > 0 {
+            write!(o, ", ")?;
+            o.set_color(&yellow)?;
+            write!(o, "{pending} pending")?;
+            o.reset()?;
+        }
+        writeln!(o, " ({} total)", exec.items.len())?;
+        writeln!(o)?;
+
+        let mut hidden_output = 0usize;
+
+        for item in &exec.items {
+            match item.status {
+                ItemStatus::Succeeded => {
+                    o.set_color(&green)?;
+                    write!(o, "  ✓ ")?;
+                    o.reset()?;
+                }
+                ItemStatus::Failed => {
+                    o.set_color(&red)?;
+                    write!(o, "  ✗ ")?;
+                    o.reset()?;
+                }
+                ItemStatus::Pending => {
+                    o.set_color(&yellow)?;
+                    write!(o, "  ○ ")?;
+                    o.reset()?;
+                }
+            }
+
+            write!(o, "{}", item.display)?;
+
+            if item.duration_ms > 0 {
+                o.set_color(&dim)?;
+                write!(o, " ({:.1}s)", item.duration_ms as f64 / 1000.0)?;
+                o.reset()?;
+            }
+
+            if let Some(err) = &item.error {
+                write!(o, " — ")?;
+                o.set_color(&red)?;
+                write!(o, "{err}")?;
+                o.reset()?;
+            }
+
+            writeln!(o)?;
+
+            let has_output = !item.stdout.is_empty() || !item.stderr.is_empty();
+            if !has_output {
+                continue;
+            }
+
+            if item.status == ItemStatus::Failed || show_all_output {
+                if !item.stdout.is_empty() {
+                    write_indented(&mut o, &item.stdout)?;
+                }
+                if !item.stderr.is_empty() {
+                    write_indented(&mut o, &item.stderr)?;
+                }
+            } else {
+                hidden_output += 1;
+            }
+        }
+
+        if hidden_output > 0 {
+            writeln!(o)?;
+            o.set_color(&dim)?;
+            writeln!(
+                o,
+                "  ({hidden_output} succeeded repo(s) have captured output; pass `--all-output` or `-V` to show)"
+            )?;
             o.reset()?;
         }
 
-        writeln!(o)?;
-
-        let has_output = !item.stdout.is_empty() || !item.stderr.is_empty();
-        if !has_output {
-            continue;
+        if exec.has_remaining() {
+            writeln!(o)?;
+            o.set_color(&dim)?;
+            writeln!(
+                o,
+                "  Resume remaining repos with `kick execution --continue {}`",
+                exec.id
+            )?;
+            o.reset()?;
         }
 
-        if item.status == ItemStatus::Failed || show_all_output {
-            if !item.stdout.is_empty() {
-                write_indented(&mut o, &item.stdout)?;
-            }
-            if !item.stderr.is_empty() {
-                write_indented(&mut o, &item.stderr)?;
-            }
-        } else {
-            hidden_output += 1;
-        }
-    }
+        Ok(())
+    };
 
-    if hidden_output > 0 {
-        writeln!(o)?;
-        o.set_color(&dim)?;
-        writeln!(
-            o,
-            "  ({hidden_output} succeeded repo(s) have captured output; pass `--all-output` or `-V` to show)"
-        )?;
-        o.reset()?;
-    }
-
-    if exec.has_remaining() {
-        writeln!(o)?;
-        o.set_color(&dim)?;
-        writeln!(
-            o,
-            "  Resume remaining repos with `kick execution --continue {}`",
-            exec.id
-        )?;
-        o.reset()?;
-    }
-
-    Ok(())
+    write().context(Message::WritingOutput)
 }
 
-fn write_indented(o: &mut StandardStream, bytes: &[u8]) -> Result<()> {
+fn write_indented(o: &mut StandardStream, bytes: &[u8]) -> io::Result<()> {
     let text = String::from_utf8_lossy(bytes);
     for line in text.lines() {
         writeln!(o, "      {line}")?;

@@ -46,10 +46,7 @@ enum Command {
     Release(self::release::Opts),
 }
 
-pub(crate) async fn entry<'repo>(
-    with_repos: &mut WithRepos<'repo>,
-    opts: &Opts,
-) -> anyhow::Result<()> {
+pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
     let client = with_repos.cx().octokit()?;
 
     match &opts.command {

@@ -151,8 +151,6 @@ mod worktree;
 
 use std::process::ExitCode;
 
-use anyhow::Result;
-
 /// The version of kick in use.
 ///
 /// This can be overridden at build time through `KICK_BUILD_VERSION`. Note that
@@ -183,6 +181,20 @@ static USER_AGENT: reqwest::header::HeaderValue =
 
 /// Entrypoint for the `kick` CLI.
 #[tokio::main]
-pub async fn main() -> Result<ExitCode> {
-    cli::main().await
+pub async fn main() -> ExitCode {
+    match cli::main().await {
+        Ok(code) => code,
+        Err(error) => {
+            if !error.is_reported() {
+                let mut stderr = std::io::stderr().lock();
+                let _ = error.write_report(&mut stderr, tui::is_stderr_colored());
+            } else {
+                for hint in error.hints() {
+                    tui::show_hint(&hint);
+                }
+            }
+
+            ExitCode::FAILURE
+        }
+    }
 }

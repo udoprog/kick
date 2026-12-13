@@ -60,7 +60,7 @@ pub(crate) async fn entry<'repo>(
     opts: &Opts,
     store: &ExecutionStore,
     global_repos: bool,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     run_plan(with_repos, opts, store, None, global_repos).await
 }
 
@@ -70,7 +70,7 @@ pub(crate) async fn continue_plan<'repo>(
     store: &ExecutionStore,
     execution: &mut Execution,
     allow_dangerous: Option<&str>,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     let opts = Opts {
         init: spec.init_git.then_some(Kind::Git),
         allow_dangerous: allow_dangerous.map(str::to_owned),
@@ -85,7 +85,7 @@ async fn run_plan<'repo>(
     store: &ExecutionStore,
     existing: Option<&mut Execution>,
     global_repos: bool,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     confirm(with_repos.cx(), opts)?;
 
     let repos_meta: Vec<(RelativePathBuf, String)> = with_repos
@@ -149,7 +149,7 @@ async fn run_plan<'repo>(
                     );
                 }
 
-                Ok(result?)
+                result
             },
         )
         .await?;
@@ -513,7 +513,6 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    use anyhow::Result;
     use clap::Parser;
     use relative_path::RelativePathBuf;
     use tempfile::TempDir;
@@ -523,6 +522,7 @@ mod tests {
     use crate::config::{self, Distribution, Os};
     use crate::ctxt::{Ctxt, Paths};
     use crate::env::Env;
+    use crate::error::Result;
     use crate::execution::{Execution, ExecutionStore, ItemStatus};
     use crate::model::{Repo, RepoSource};
     use crate::overlay::Overlay;
@@ -980,7 +980,10 @@ mod tests {
         }
 
         fn refused(&self, repos: &[Repo], args: &[&str]) -> String {
-            format!("{:#}", self.sync(repos, args).unwrap_err())
+            self.sync(repos, args)
+                .unwrap_err()
+                .display_chain()
+                .to_string()
         }
 
         fn latest(&self) -> Execution {
@@ -1124,7 +1127,7 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
 
             if applies {
-                let error = format!("{:#}", result.unwrap_err());
+                let error = result.unwrap_err().display_chain().to_string();
                 assert!(error.contains("Permission denied"), "{error}");
             }
 
@@ -1150,7 +1153,11 @@ mod tests {
         let before = r.stored();
 
         for allow in [None, Some("overwrite-2-directories")] {
-            let error = format!("{:#}", r.resume(&repos(), allow).unwrap_err());
+            let error = r
+                .resume(&repos(), allow)
+                .unwrap_err()
+                .display_chain()
+                .to_string();
             assert!(error.contains("~/alpha: `README`, `notes`\n"), "{error}");
             assert!(!error.contains("done"), "{error}");
             assert!(

@@ -44,7 +44,7 @@ pub(crate) struct Opts {
 pub(crate) async fn entry<'repo>(
     with_repos: &mut WithRepos<'repo>,
     opts: &Opts,
-) -> anyhow::Result<usize> {
+) -> Result<usize> {
     let urls = std::sync::Mutex::new(Urls::default());
     let latest = latest_actions(&with_repos.cx);
 
@@ -54,7 +54,7 @@ pub(crate) async fn entry<'repo>(
         urls.lock()
             .unwrap_or_else(|e| e.into_inner())
             .extend(local_urls);
-        Ok(result?)
+        result
     })?;
 
     let urls = urls.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -70,12 +70,14 @@ pub(crate) async fn entry<'repo>(
             changes::temporary_line_fix(&test.file, test.range.start, test.line_offset)?;
 
         if let Some(error) = &test.error {
-            writeln!(o, "{path}:{line}:{column}: bad url: `{url}`: {error}")?;
+            writeln!(o, "{path}:{line}:{column}: bad url: `{url}`: {error}")
+                .context(Message::WritingOutput)?;
         } else {
-            writeln!(o, "{path}:{line}:{column}: bad url: `{url}`")?;
+            writeln!(o, "{path}:{line}:{column}: bad url: `{url}`")
+                .context(Message::WritingOutput)?;
         }
 
-        writeln!(o, "{string}")?;
+        writeln!(o, "{string}").context(Message::WritingOutput)?;
     }
 
     tui::write_output(&o, &[]);

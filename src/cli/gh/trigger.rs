@@ -82,7 +82,7 @@ pub(super) async fn entry(
     opts: &Opts,
     with_repos: &mut WithRepos<'_>,
     client: &octokit::Client,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     let workflow = workflow_name(&opts.workflow);
     confirm(with_repos.cx(), opts, &workflow)?;
 
@@ -92,7 +92,7 @@ pub(super) async fn entry(
         .run_async(
             "gh trigger",
             format_args!("Github API (trigger): {opts:?}"),
-            async |cx, repo| Ok(run(cx, repo, opts, &workflow, &inputs, client).await?),
+            async |cx, repo| run(cx, repo, opts, &workflow, &inputs, client).await,
             |_| Ok(()),
         )
         .await?;

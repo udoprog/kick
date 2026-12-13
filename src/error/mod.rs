@@ -255,6 +255,7 @@ pub(crate) enum Source {
     NondestructiveToml(nondestructive::toml::Error),
     NondestructiveYaml(nondestructive::yaml::Error),
     TomlDe(toml::de::Error),
+    TomlSer(toml::ser::Error),
     SerdeJson(serde_json::Error),
     Persist(tempfile::PersistError),
     PathPersist(tempfile::PathPersistError),
@@ -267,6 +268,8 @@ pub(crate) enum Source {
     Zip(zip::result::ZipError),
     ZipDateTime(zip::result::DateTimeRangeError),
     RelativeFromPath(relative_path::FromPathError),
+    Ctrlc(ctrlc::Error),
+    TracingFilter(tracing_subscriber::filter::ParseError),
 }
 
 #[cfg(test)]

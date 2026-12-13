@@ -75,10 +75,10 @@ pub(crate) struct Opts {
     command: Vec<String>,
 }
 
-pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> anyhow::Result<()> {
+pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
     with_repos.run("find msrv", format_args!("msrv: {opts:?}"), |cx, repo| {
         tui::set_step("probing toolchains");
-        Ok(msrv(cx, repo, opts)?)
+        msrv(cx, repo, opts)
     })?;
 
     Ok(())

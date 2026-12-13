@@ -103,14 +103,11 @@ pub(crate) struct Opts {
     github_action: bool,
 }
 
-pub(crate) fn entry<'repo>(
-    with_repos: &mut WithRepos<'repo>,
-    opts: &Opts,
-) -> anyhow::Result<()> {
+pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
     with_repos.run(
         "publish github release",
         format_args!("github-release: {opts:?}"),
-        |cx, repo| Ok(define(cx, repo, opts)?),
+        |cx, repo| define(cx, repo, opts),
     )?;
 
     Ok(())

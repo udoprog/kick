@@ -65,15 +65,15 @@ pub(super) async fn entry(
     opts: &Opts,
     with_repos: &mut WithRepos<'_>,
     client: &octokit::Client,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     with_repos
         .run_async(
             "gh logs",
             format_args!("Github API (logs): {opts:?}"),
-            async |cx, repo| Ok(do_logs(cx, repo, opts, client).await?),
+            async |cx, repo| do_logs(cx, repo, opts, client).await,
             |outcome| {
                 let mut o = StandardStream::stdout(ColorChoice::Never);
-                Ok(outcome.display(&mut o, opts.tail())?)
+                outcome.display(&mut o, opts.tail())
             },
         )
         .await?;

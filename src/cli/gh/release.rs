@@ -79,7 +79,7 @@ pub(super) async fn entry(
     opts: &Opts,
     with_repos: &mut WithRepos<'_>,
     client: &octokit::Client,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     confirm(with_repos.cx(), opts)?;
 
     let sha_from_env = if opts.github_action {
@@ -113,7 +113,7 @@ pub(super) async fn entry(
         .run_async(
             "gh release",
             format_args!("Github API (release): {opts:?}"),
-            async |cx, repo| Ok(run(cx, repo, opts, client, env_sha).await?),
+            async |cx, repo| run(cx, repo, opts, client, env_sha).await,
             |_| Ok(()),
         )
         .await?;

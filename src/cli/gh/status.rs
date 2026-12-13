@@ -26,7 +26,7 @@ pub(super) async fn entry(
     opts: &Opts,
     with_repos: &mut WithRepos<'_>,
     client: &octokit::Client,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     let today = OnceCell::new();
 
     let verbose = opts.verbose || opts.jobs;
@@ -35,10 +35,10 @@ pub(super) async fn entry(
         .run_async(
             "gh status",
             format_args!("Github API (status): {opts:?}"),
-            async |cx, repo| Ok(do_status(cx, repo, opts, client).await?),
+            async |cx, repo| do_status(cx, repo, opts, client).await,
             |outcome| {
                 let mut o = StandardStream::stdout(tui::color_choice());
-                Ok(outcome.display(&mut o, &today, verbose)?)
+                outcome.display(&mut o, &today, verbose)
             },
         )
         .await?;

@@ -1,9 +1,8 @@
 use std::collections::HashSet;
-use std::io::Write;
+use std::io::{self, Write};
 use std::iter;
 use std::time::Instant;
 
-use anyhow::{Result, bail};
 use clap::Parser;
 use relative_path::RelativePathBuf;
 use termcolor::{Buffer, WriteColor};
@@ -11,6 +10,7 @@ use termcolor::{Buffer, WriteColor};
 use crate::cli::WithRepos;
 use crate::commands::{Batch, BatchOptions, Colors, LoadedWorkflows, Record, Session};
 use crate::ctxt::Ctxt;
+use crate::error::{Context, Error, Message, Result};
 use crate::execution::{
     Execution, ExecutionItem, ExecutionSpec, ExecutionStore, ItemStatus, RunSpec,
 };
@@ -200,7 +200,7 @@ async fn run_plan<'repo>(
         if let Some(exec) = execution.as_deref_mut() {
             let (status, error) = match &result {
                 Ok(()) => (ItemStatus::Succeeded, None),
-                Err(err) => (ItemStatus::Failed, Some(format!("{err:#}"))),
+                Err(err) => (ItemStatus::Failed, Some(err.display_chain().to_string())),
             };
 
             exec.record_outcome(
@@ -332,7 +332,7 @@ async fn run_with(
 
     if opts.first_os || opts.each_os {
         if opts.first_os && opts.each_os {
-            bail!("Cannot specify both --first-os and --each-os");
+            return Err(Error::new(Message::RunConflictingOsFlags));
         }
 
         let limit = if opts.first_os { 1 } else { usize::MAX };
@@ -353,7 +353,7 @@ async fn run_with(
 
         if opts.list_jobs {
             let mut o = tui::stdout_buffer();
-            list_jobs(&mut o, cx, repo, &w)?;
+            list_jobs(&mut o, cx, repo, &w).context(Message::WritingOutput)?;
             tui::write_output(o.as_slice(), &[]);
             record.output(o.as_slice());
         }
@@ -405,7 +405,7 @@ fn list_jobs(
     cx: &Ctxt<'_>,
     repo: &Repo,
     w: &LoadedWorkflows<'_, '_>,
-) -> Result<()> {
+) -> io::Result<()> {
     let colors = Colors::new();
     let repo_display = cx.display(repo.path()).to_string();
     let repo_display = if repo_display.is_empty() {

@@ -2,7 +2,6 @@ use core::fmt;
 use std::fs;
 use std::io;
 
-use anyhow::Result;
 use clap::Parser;
 use relative_path::RelativePath;
 use semver::{Op, Version, VersionReq};
@@ -14,6 +13,7 @@ use crate::cargo::{
 use crate::cli::WithRepos;
 use crate::cli::index::{CRATES_IO, Index, Release};
 use crate::ctxt::Ctxt;
+use crate::error::{Context, Error, Message, Result};
 use crate::model::Repo;
 use crate::workspace::{self, Crates};
 
@@ -121,7 +121,13 @@ pub(crate) async fn entry(with_repos: &mut WithRepos<'_>, opts: &Opts) -> Result
         return patched_entry(with_repos, opts);
     }
 
-    let spec = parse_spec(&opts.spec.join(" ")).map_err(anyhow::Error::msg)?;
+    let raw_spec = opts.spec.join(" ");
+    let spec = parse_spec(&raw_spec).map_err(|reason| {
+        Error::new(Message::InvalidDepSpec {
+            spec: raw_spec,
+            reason,
+        })
+    })?;
     let matches = std::sync::atomic::AtomicUsize::new(0);
     let repos = std::sync::atomic::AtomicUsize::new(0);
 
@@ -182,9 +188,13 @@ fn optional_spec(opts: &Opts) -> Result<Option<Spec>> {
         return Ok(None);
     }
 
-    Ok(Some(
-        parse_spec(&opts.spec.join(" ")).map_err(anyhow::Error::msg)?,
-    ))
+    let raw_spec = opts.spec.join(" ");
+    Ok(Some(parse_spec(&raw_spec).map_err(|reason| {
+        Error::new(Message::InvalidDepSpec {
+            spec: raw_spec,
+            reason,
+        })
+    })?))
 }
 
 fn patched_entry(with_repos: &mut WithRepos<'_>, opts: &Opts) -> Result<()> {
@@ -439,11 +449,7 @@ pub(crate) struct LockedPackage {
     dependents: Vec<String>,
 }
 
-pub(crate) fn read_lock(
-    path: &std::path::Path,
-) -> crate::error::Result<Option<Vec<LockedPackage>>> {
-    use crate::error::{Context as _, Message};
-
+pub(crate) fn read_lock(path: &std::path::Path) -> Result<Option<Vec<LockedPackage>>> {
     let input = match fs::read_to_string(path) {
         Ok(input) => input,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),

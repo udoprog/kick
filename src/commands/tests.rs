@@ -436,7 +436,7 @@ async fn run_repos(
     let mut report = |(record, result): (Record, Result<()>)| {
         recorded.extend(record.into_bytes());
         reported(&result);
-        result.map_err(anyhow::Error::from)
+        result
     };
 
     tui::lines_to_stdout();

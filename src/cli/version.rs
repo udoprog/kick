@@ -173,13 +173,13 @@ impl Opts {
     }
 }
 
-pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> anyhow::Result<()> {
+pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
     if opts.verify && (opts.is_change() || opts.commit || opts.dry_run) {
-        return Err(Error::new(Message::VersionVerifyConflictingFlags).into());
+        return Err(Error::new(Message::VersionVerifyConflictingFlags));
     }
 
     if opts.commit && !opts.is_change() {
-        return Err(Error::new(Message::VersionCommitRequiresChange).into());
+        return Err(Error::new(Message::VersionCommitRequiresChange));
     }
 
     let (level, levels) = opts.levels()?;
@@ -214,7 +214,7 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> an
     }
 
     if version_set.any.is_some() && version_set.has_levels() {
-        return Err(Error::new(Message::VersionExactWithLevel).into());
+        return Err(Error::new(Message::VersionExactWithLevel));
     }
 
     let filter = opts
@@ -228,7 +228,7 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> an
         format_args!("version: {opts:?}"),
         |cx, repo| {
             crate::tui::set_step("processing versions");
-            Ok(version(cx, opts, repo, &version_set, &filter)?)
+            version(cx, opts, repo, &version_set, &filter)
         },
     )?;
 

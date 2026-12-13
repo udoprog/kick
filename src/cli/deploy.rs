@@ -242,10 +242,7 @@ fn details<'a>(
     Ok(())
 }
 
-pub(crate) fn entry<'repo>(
-    with_repos: &mut WithRepos<'repo>,
-    opts: &Opts,
-) -> anyhow::Result<()> {
+pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
     // NB: Every repo is planned before any of them is deployed, since how many
     // there are decides whether to go ahead at all.
     let plans = plan_repos(with_repos.cx(), opts);
@@ -257,12 +254,12 @@ pub(crate) fn entry<'repo>(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(repo.path())
-            .context(ErrorMessage::MissingDeploymentPlan)??;
+            .ok_or_else(|| Error::new(ErrorMessage::MissingDeploymentPlan))??;
 
         let mut buf = tui::stdout_buffer();
         let result = deploy(&mut buf, cx, opts, repo, &planned);
         tui::write_output(buf.as_slice(), &[]);
-        Ok(result?)
+        result
     })?;
 
     if let Some(phrase) = would_need {
@@ -3297,7 +3294,7 @@ systemd = { scope = "user", sysusers = {} }
             f(&mut WithRepos::new(cx, 1))
         }
 
-        fn deploy(repos: &[Repo], args: &[&str]) -> anyhow::Result<()> {
+        fn deploy(repos: &[Repo], args: &[&str]) -> crate::error::Result<()> {
             with_repos(repos, CONFIG, false, |repos| entry(repos, &opts(args)))
         }
 

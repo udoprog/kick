@@ -37,9 +37,9 @@ pub(crate) fn entry<'repo>(
     with_repos: &mut WithRepos<'repo>,
     opts: &Opts,
     verbose: bool,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     with_repos.run("build .msix", format_args!("msix: {opts:?}"), |cx, repo| {
-        Ok(msix(cx, repo, opts, verbose)?)
+        msix(cx, repo, opts, verbose)
     })?;
 
     Ok(())

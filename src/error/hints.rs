@@ -478,6 +478,20 @@ pub(super) fn collect_hints(error: &Error) -> Vec<String> {
                     String::from("pass `--force` to remove it anyway"),
                 );
             }
+            Message::UpdateCommandRemoved => {
+                push_unique(
+                    &mut hints,
+                    String::from(
+                        "use `kick self-update` to update kick itself or `kick upgrade` to upgrade dependencies",
+                    ),
+                );
+            }
+            Message::SetNotFound { .. } => {
+                push_unique(
+                    &mut hints,
+                    String::from("list available sets with `kick set ls`"),
+                );
+            }
             _ => {}
         }
     }

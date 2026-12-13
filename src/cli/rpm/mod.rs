@@ -33,9 +33,9 @@ pub(crate) fn entry<'repo>(
     with_repos: &mut WithRepos<'repo>,
     opts: &Opts,
     verbose: bool,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     with_repos.run("build .rpm", format_args!("rpm: {opts:?}"), |cx, repo| {
-        Ok(rpm(cx, repo, opts, verbose)?)
+        rpm(cx, repo, opts, verbose)
     })?;
 
     Ok(())

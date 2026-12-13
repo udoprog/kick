@@ -4,11 +4,11 @@
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::Result;
 use clap::Parser;
 
 use crate::cli::WithRepos;
 use crate::ctxt::Ctxt;
+use crate::error::{Context, Message, Result};
 use crate::model::Repo;
 use crate::tui;
 
@@ -21,7 +21,7 @@ pub(crate) fn entry(with_repos: &mut WithRepos<'_>, _: &Opts) -> Result<()> {
     with_repos.run("variables", "variables", |cx, repo| {
         tui::set_step("rendering variables");
         let variables = variables(cx, repo)?;
-        let document = toml::to_string(&variables)?;
+        let document = toml::to_string(&variables).context(Message::SerializingToml)?;
 
         let mut out = String::new();
 
@@ -45,7 +45,7 @@ pub(crate) fn variables(cx: &Ctxt<'_>, repo: &Repo) -> Result<toml::Table> {
 
     let package = crates.primary_package()?.ensure_package()?;
     let params = cx.repo_params(package, repo)?;
-    Ok(toml::Table::try_from(&params)?)
+    toml::Table::try_from(&params).context(Message::SerializingToml)
 }
 
 #[cfg(test)]

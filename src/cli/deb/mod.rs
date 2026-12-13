@@ -30,9 +30,9 @@ pub(crate) fn entry<'repo>(
     with_repos: &mut WithRepos<'repo>,
     opts: &Opts,
     verbose: bool,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     with_repos.run("build .deb", format_args!("deb: {opts:?}"), |cx, repo| {
-        Ok(deb(cx, repo, opts, verbose)?)
+        deb(cx, repo, opts, verbose)
     })?;
 
     Ok(())

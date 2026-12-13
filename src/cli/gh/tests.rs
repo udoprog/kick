@@ -5,13 +5,13 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::thread::{self, JoinHandle};
 
-use anyhow::Result;
 use clap::Parser;
 
 use crate::cli::WithRepos;
 use crate::config::{self, Distribution, Os};
 use crate::ctxt::{Ctxt, Paths};
 use crate::env::Env;
+use crate::error::Result;
 use crate::model::{Repo, RepoSource};
 use crate::octokit;
 use crate::overlay::Overlay;

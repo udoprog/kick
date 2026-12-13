@@ -4,40 +4,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use crate::ctxt::Ctxt;
+use crate::error::{Error, Result};
 use crate::model::Repo;
-use crate::tui::Progress;
+use crate::tui::{self, Progress};
 
-use anyhow::Result;
 use futures_util::stream::StreamExt;
 use relative_path::RelativePath;
 use tracing::Instrument;
 
-/// Marker error indicating that the failure has already been rendered cleanly
-/// to the user, so `WithRepos` should record the repo as failed without logging
-/// a duplicate `ERROR` line.
-#[derive(Debug)]
-pub(crate) struct ReportedError(String);
-
-impl ReportedError {
-    pub(crate) fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
-    }
-}
-
-impl fmt::Display for ReportedError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for ReportedError {}
-
-fn log_repo_error(error: &anyhow::Error) {
-    if error.downcast_ref::<ReportedError>().is_some()
-        || error
-            .chain()
-            .any(|e| e.downcast_ref::<crate::error::Error>().is_some_and(crate::error::Error::is_reported))
-    {
+fn log_repo_error(error: &Error) {
+    if error.is_reported() {
         tracing::debug!("{error}");
         return;
     }
@@ -46,6 +22,10 @@ fn log_repo_error(error: &anyhow::Error) {
 
     for cause in error.chain().skip(1) {
         tracing::error!("Caused by: {cause}");
+    }
+
+    for hint in error.hints() {
+        tui::show_hint(&hint);
     }
 }
 
