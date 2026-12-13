@@ -746,7 +746,7 @@ fn select_profile(
             Choice::Profile(name) => Some(name.to_owned()),
             Choice::Ask(names) => {
                 let label = repo_label(cx, repo.path());
-                Some(ask_profile(&label, &names)?.to_owned())
+                Some(crate::tui::suspend(|| ask_profile(&label, &names))?.to_owned())
             }
         },
     )
@@ -1687,7 +1687,14 @@ fn run_script(
             command.arg(script);
             command.current_dir(root);
             let repr = command.display().abbreviated_as("local script").to_string();
-            run_as(o, opts, &mut command, &repr)
+
+            // NB: sudo prompts for a password on the terminal, even while the
+            // output of the script is captured.
+            if plan.sudo {
+                crate::tui::suspend(|| run_as(o, opts, &mut command, &repr))
+            } else {
+                run_as(o, opts, &mut command, &repr)
+            }
         }
     }
 }
@@ -1714,7 +1721,14 @@ fn run_remote(
         .display()
         .abbreviated_as("remote script")
         .to_string();
-    run_with_payload(o, opts, &mut command, &repr, uploads)
+
+    // NB: Without a shared connection ssh logs in again, for which it might
+    // prompt on the terminal even while its output is captured.
+    if ssh.is_connected(index) {
+        run_with_payload(o, opts, &mut command, &repr, uploads)
+    } else {
+        crate::tui::suspend(|| run_with_payload(o, opts, &mut command, &repr, uploads))
+    }
 }
 
 /// The error raised when a path starts with `~` but the home directory it
@@ -2677,6 +2691,11 @@ impl Ssh {
         Some(self.control.as_ref()?.path().join(index.to_string()))
     }
 
+    /// Whether the shared connection to the given host is open.
+    fn is_connected(&self, index: usize) -> bool {
+        self.control_path(index).is_some_and(|path| path.exists())
+    }
+
     fn program(&self) -> Command {
         #[allow(unused_mut)]
         let mut command = Command::new(&self.program);
@@ -3057,10 +3076,8 @@ fn check(
 
     // NB: Only stdout is captured, since ssh reports failures to authenticate
     // and any prompts it needs to make over stderr.
-    let output = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .output()?;
+    command.stdout(Stdio::piped()).stderr(Stdio::inherit());
+    let output = crate::tui::suspend(|| command.output())?;
 
     if !output.status.success() {
         bail!(

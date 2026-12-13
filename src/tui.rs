@@ -128,6 +128,43 @@ pub(crate) fn is_active() -> bool {
     lock(output_lock()).is_some()
 }
 
+/// Clear the live region of the active display, if any, while `f` runs, so
+/// that `f` can prompt and write straight to the terminal.
+pub(crate) fn suspend<T>(f: impl FnOnce() -> T) -> T {
+    let active = lock(output_lock()).clone();
+
+    match active {
+        Some(state) => suspend_state(&state, f),
+        None => f(),
+    }
+}
+
+fn suspend_state<T>(state: &Mutex<State>, f: impl FnOnce() -> T) -> T {
+    struct Resume<'a>(&'a Mutex<State>);
+
+    impl Drop for Resume<'_> {
+        fn drop(&mut self) {
+            let _ = io::stdout().flush();
+            let _ = io::stderr().flush();
+
+            let _guard = lock(output_lock());
+            let mut state = lock(self.0);
+            state.suspended = state.suspended.saturating_sub(1);
+            state.draw();
+        }
+    }
+
+    {
+        let _guard = lock(output_lock());
+        let mut state = lock(state);
+        state.erase();
+        state.suspended = state.suspended.saturating_add(1);
+    }
+
+    let _resume = Resume(state);
+    f()
+}
+
 /// Returns whether ANSI colors are enabled.
 #[inline]
 pub(crate) fn is_colored() -> bool {
@@ -424,7 +461,9 @@ struct State {
     drawn_lines: usize,
     colored: bool,
     stopped: bool,
-    suspended: bool,
+    /// How many are writing straight to the terminal, during which nothing is
+    /// drawn.
+    suspended: usize,
 }
 
 impl State {
@@ -440,7 +479,7 @@ impl State {
             drawn_lines: 0,
             colored,
             stopped: false,
-            suspended: false,
+            suspended: 0,
         }
     }
 
@@ -456,7 +495,7 @@ impl State {
     }
 
     fn draw(&mut self) {
-        if self.stopped || self.suspended {
+        if self.stopped || self.suspended > 0 {
             return;
         }
 
@@ -987,27 +1026,7 @@ impl Progress {
                 let _ = io::stderr().flush();
                 result
             }
-            ProgressKind::Live(live) => {
-                {
-                    let _guard = lock(output_lock());
-                    let mut state = lock(&live.state);
-                    state.erase();
-                    state.suspended = true;
-                }
-
-                let result = f();
-                let _ = io::stdout().flush();
-                let _ = io::stderr().flush();
-
-                {
-                    let _guard = lock(output_lock());
-                    let mut state = lock(&live.state);
-                    state.suspended = false;
-                    state.draw();
-                }
-
-                result
-            }
+            ProgressKind::Live(live) => suspend_state(&live.state, f),
         }
     }
 
@@ -1165,11 +1184,13 @@ impl Drop for TaskGuard {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     use super::{
-        ActiveTask, LineState, ProgressMode, State, format_duration, is_env_truthy, select_mode,
-        task_label, truncate_str,
+        ActiveTask, LineState, ProgressMode, State, format_duration, is_env_truthy, lock,
+        select_mode, suspend_state, task_label, truncate_str,
     };
 
     fn task(id: u64, label: &str, detail: Option<&str>, sub: Option<(usize, usize)>) -> ActiveTask {
@@ -1473,6 +1494,41 @@ mod tests {
         assert_eq!(state.finish_step(1, true), None);
         assert_eq!(state.complete(1, true), None);
         assert_eq!(state.completed, 1);
+    }
+
+    #[test]
+    fn suspended_draws_nothing_until_resumed() {
+        let mut state = State::new(String::from("deploy"), 1, false);
+        let mut active = task(1, ".", None, None);
+        active.start_step("checking access", ago(65));
+        state.active.push_back(active);
+        state.draw();
+        assert_eq!(state.drawn_lines, 2);
+
+        let state = Mutex::new(state);
+
+        let result = suspend_state(&state, || {
+            assert_eq!(lock(&state).drawn_lines, 0);
+
+            // Another task finishing first doesn't resume drawing.
+            suspend_state(&state, || ());
+
+            let mut state = lock(&state);
+            state.draw();
+            state.print_line("another task");
+            assert_eq!(state.drawn_lines, 0);
+            Err::<(), _>(io::Error::from(io::ErrorKind::NotFound))
+        });
+
+        assert!(result.is_err());
+
+        let mut state = lock(&state);
+        assert_eq!(state.drawn_lines, 2);
+        assert_eq!(
+            state.finish_step(1, false).as_deref(),
+            Some("✗ checking access (1m05s)")
+        );
+        state.erase();
     }
 
     #[test]
