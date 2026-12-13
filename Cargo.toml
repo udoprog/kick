@@ -21,7 +21,7 @@ exclude = ["/site"]
 [dependencies]
 async-stream = "0.3.5"
 base64 = "0.23.0"
-because = "0.1.2"
+because = "0.2.1"
 bstr = "1.4.0"
 bytes = "1.5.0"
 chrono = { version = "0.4.24", features = ["serde"] }

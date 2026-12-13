@@ -4,7 +4,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-because = "0.1.2"
+because = "0.2.1"
 bstr = "1.4.0"
 elf = "0.8.0"
 
