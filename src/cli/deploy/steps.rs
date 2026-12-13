@@ -2,7 +2,7 @@
 //!
 //! [`Install::decide`] compares what is being deployed with the [`State`] of
 //! the machine, and settles on the [`Steps`] which bring it up to date. The
-//! script which applies them is a flat list of commands, so there is nothing
+//! script which carries them out is a flat list of commands, so there is nothing
 //! left for it to decide.
 
 use std::collections::HashMap;
@@ -48,8 +48,6 @@ impl Sources<'_> {
 pub(super) struct Install<'a> {
     pub(super) opts: &'a Common,
     pub(super) config: &'a Deploy,
-    /// The machine, as it is named in the summary.
-    pub(super) host: &'a str,
     /// The prefix of privileged commands.
     pub(super) sudo: &'a str,
     pub(super) scope: SystemdScope,
@@ -153,8 +151,10 @@ impl fmt::Display for Started {
 /// What a [`Step`] does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Action {
-    /// Unpack the uploaded files into the staging directory.
-    Unpack,
+    /// Unpack the files into the staging directory as they arrive.
+    Upload {
+        files: usize,
+    },
     /// Stop the service since the given kind of file is replaced.
     Stop {
         service: String,
@@ -164,15 +164,13 @@ pub(super) enum Action {
         dest: String,
         why: Why,
     },
-    /// Leave an installed file alone, which takes no commands.
-    Keep {
-        dest: String,
-    },
     Sysusers {
         dest: String,
         why: Why,
     },
-    Reload,
+    Reload {
+        changed: Vec<String>,
+    },
     /// Run a configured command.
     Run {
         option: &'static str,
@@ -191,72 +189,68 @@ pub(super) enum Action {
     /// Check that the service is still running.
     Check {
         service: String,
-        started: Started,
     },
     /// Remove the uploaded files.
     Cleanup,
 }
 
 impl Action {
-    /// What is reported before the commands run.
-    pub(super) fn before(&self) -> Option<String> {
+    /// The command line it was configured with.
+    pub(super) fn line(&self) -> Option<&str> {
         match self {
-            Action::Stop { service, changed } => {
-                Some(format!("{service}: stopping ({changed} changed)"))
-            }
-            Action::Sysusers { dest, why } => {
-                Some(format!("{dest}: running systemd-sysusers ({why})"))
-            }
-            Action::Run { .. } => Some(self.to_string()),
-            Action::Restart { service, changed } => Some(format!(
-                "{service}: restarting ({} changed)",
-                changed.join(", ")
-            )),
-            Action::Start { service } => Some(format!("{service}: starting (not running)")),
+            Action::Run { line, .. } => Some(line),
             _ => None,
         }
     }
 
-    /// What is reported once the commands have succeeded.
-    pub(super) fn after(&self) -> Option<String> {
+    /// What came out of it once its commands have succeeded, which is mostly
+    /// why it was done.
+    pub(super) fn result(&self) -> Option<String> {
         match self {
-            Action::Install { dest, why } => Some(format!("{dest}: updated ({why})")),
-            Action::Keep { dest } => Some(format!("{dest}: unchanged")),
-            Action::Check { service, started } => Some(format!("{service}: {started}, active")),
-            _ => None,
+            Action::Stop { changed, .. } => Some(format!("{changed} changed")),
+            Action::Install { why, .. } | Action::Sysusers { why, .. } => Some(why.to_string()),
+            Action::Reload { changed } | Action::Restart { changed, .. } => {
+                Some(format!("{} changed", changed.join(", ")))
+            }
+            Action::Start { .. } => Some(String::from("was not running")),
+            Action::Check { .. } => Some(String::from("active")),
+            Action::Upload { .. }
+            | Action::Run { .. }
+            | Action::Enable { .. }
+            | Action::Cleanup => None,
         }
     }
 
-    /// What is reported as an error if a command fails, ahead of what
-    /// [`Step::on_failure`] prints.
-    pub(super) fn failed(&self) -> Option<String> {
+    /// What it means that a command failed, if that is more than that it did.
+    pub(super) fn failed(&self) -> Option<&'static str> {
         match self {
-            Action::Check { service, started } => Some(format!(
-                "{service}: not active after being {started}, last log lines:"
-            )),
+            Action::Check { .. } => Some("not active"),
             _ => None,
         }
     }
 }
 
-/// What the action is doing, for saying what it was that failed.
+/// What the action is doing.
 impl fmt::Display for Action {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Action::Unpack => write!(f, "unpacking the uploaded files"),
+            Action::Upload { files } => write!(f, "uploading {files} {}", plural(*files)),
             Action::Stop { service, .. } => write!(f, "stopping {service}"),
             Action::Install { dest, .. } => write!(f, "installing {dest}"),
-            Action::Keep { dest } => write!(f, "keeping {dest}"),
             Action::Sysusers { dest, .. } => write!(f, "running systemd-sysusers {dest}"),
-            Action::Reload => write!(f, "reloading systemd"),
-            Action::Run { option, line } => write!(f, "running {option}: {line}"),
+            Action::Reload { .. } => write!(f, "reloading systemd"),
+            Action::Run { option, .. } => write!(f, "running {option}"),
             Action::Enable { unit } => write!(f, "enabling {unit}"),
             Action::Restart { service, .. } => write!(f, "restarting {service}"),
             Action::Start { service } => write!(f, "starting {service}"),
-            Action::Check { service, .. } => write!(f, "checking that {service} is active"),
+            Action::Check { service } => write!(f, "checking that {service} is active"),
             Action::Cleanup => write!(f, "cleaning up the uploaded files"),
         }
     }
+}
+
+fn plural(files: usize) -> &'static str {
+    if files == 1 { "file" } else { "files" }
 }
 
 /// Something done on the machine being deployed to.
@@ -265,7 +259,8 @@ pub(super) struct Step {
     pub(super) action: Action,
     /// The command lines the step runs, in order.
     pub(super) commands: Vec<String>,
-    /// A command line which tells more about why the last command failed.
+    /// A command line which tells more about why the last command failed. It is
+    /// reported on as the command which comes after it.
     pub(super) on_failure: Option<String>,
 }
 
@@ -283,9 +278,11 @@ impl Step {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Steps {
     pub(super) steps: Vec<Step>,
+    /// Every file, and why it is installed unless it is left alone.
+    pub(super) files: Vec<(String, Option<Why>)>,
     /// The staged names of the files which are installed.
     pub(super) installed: Vec<String>,
-    /// The line which is reported once every step has succeeded.
+    /// What has been done once every step has succeeded.
     pub(super) summary: String,
 }
 
@@ -460,7 +457,9 @@ impl<'a> Install<'a> {
             let dir = SHELL.escape(dir);
 
             steps.push(Step::new(
-                Action::Unpack,
+                Action::Upload {
+                    files: changed.len(),
+                },
                 [format!("mkdir -p {dir}"), format!("tar -x -f - -C {dir}")],
             ));
         }
@@ -468,15 +467,9 @@ impl<'a> Install<'a> {
         steps.extend(self.stop(&systemctl, why(ItemKind::Binary), why(ItemKind::Socket)));
 
         for (item, why) in &items {
-            steps.push(match why {
-                Some(why) => self.install(item, why),
-                None => Step::new(
-                    Action::Keep {
-                        dest: item.dest.clone(),
-                    },
-                    [],
-                ),
-            });
+            if let Some(why) = why {
+                steps.push(self.install(item, why));
+            }
         }
 
         // NB: The users have to exist before a unit which runs as them is
@@ -497,9 +490,15 @@ impl<'a> Install<'a> {
             }
         }
 
-        if why(ItemKind::Unit).or(why(ItemKind::Socket)).is_some() {
+        let units = changed
+            .iter()
+            .filter(|item| matches!(item.kind, ItemKind::Unit | ItemKind::Socket))
+            .map(|item| item.reason())
+            .collect::<Vec<_>>();
+
+        if !units.is_empty() {
             let line = format!("{systemctl} daemon-reload");
-            steps.push(Step::new(Action::Reload, [line]));
+            steps.push(Step::new(Action::Reload { changed: units }, [line]));
         }
 
         // NB: The configured commands are part of starting the service, so a
@@ -541,10 +540,17 @@ impl<'a> Install<'a> {
             steps.push(Step::new(Action::Cleanup, lines));
         }
 
+        let installed = changed.iter().map(|item| item.name.to_owned()).collect();
+        let summary = self.summary(items.len(), changed.len(), started);
+
         Ok(Steps {
             steps,
-            installed: changed.iter().map(|item| item.name.to_owned()).collect(),
-            summary: self.summary(items.len(), changed.len(), started),
+            installed,
+            summary,
+            files: items
+                .into_iter()
+                .map(|(item, why)| (item.dest, why))
+                .collect(),
         })
     }
 
@@ -682,7 +688,6 @@ impl<'a> Install<'a> {
 
         let action = Action::Check {
             service: name.to_owned(),
-            started,
         };
 
         let commands = [
@@ -701,12 +706,12 @@ impl<'a> Install<'a> {
     }
 
     fn summary(&self, total: usize, changed: usize, started: Option<Started>) -> String {
-        let files = if total == 1 { "file" } else { "files" };
+        let files = plural(total);
 
         let mut summary = match (total, changed) {
-            (0, _) => format!("{}: installed", self.host),
-            (_, 0) => format!("{}: up to date, {total} {files} unchanged", self.host),
-            _ => format!("{}: changed {changed} of {total} {files}", self.host),
+            (0, _) => String::from("installed"),
+            (_, 0) => format!("up to date, {total} {files} unchanged"),
+            _ => format!("changed {changed} of {total} {files}"),
         };
 
         if let Some((name, _)) = self.unit {
@@ -731,14 +736,22 @@ impl Steps {
             .flat_map(|step| step.commands.iter().map(String::as_str))
     }
 
-    /// The script which applies the steps, reporting each command as it starts
-    /// and ends behind the given marker.
-    pub(super) fn script(&self, marker: &Marker, trace: bool) -> Result<String> {
-        let mut script = String::new();
+    /// What differs in a few words, unless there are no files to compare.
+    pub(super) fn compared(&self) -> Option<String> {
+        let total = self.files.len();
+        let files = plural(total);
 
-        // NB: Tracing the script is the most detailed insight into the remote
-        // half of the deployment, since it is run non-interactively over ssh.
-        writeln!(script, "{}", if trace { "set -eux" } else { "set -eu" })?;
+        match self.installed.len() {
+            _ if total == 0 => None,
+            0 => Some(format!("{total} {files} unchanged")),
+            changed => Some(format!("{changed} of {total} {files} to install")),
+        }
+    }
+
+    /// The script which carries out the steps, reporting each command as it
+    /// starts and ends behind the given marker.
+    pub(super) fn script(&self, marker: &Marker) -> Result<String> {
+        let mut script = String::from("set -eu\n");
 
         // NB: The marker is split up so that it isn't found in anything which
         // prints the script, such as `ps`.
@@ -752,6 +765,10 @@ impl Steps {
         // place left to report its exit code from.
         writeln!(script, r#"trap 'kick_event "exit $?"' EXIT"#)?;
 
+        // NB: What a command prints on stderr would otherwise arrive on its
+        // own, and couldn't be told from what other commands print.
+        writeln!(script, "exec 2>&1")?;
+
         for (index, step) in self.steps.iter().enumerate() {
             let last = step.commands.len().checked_sub(1);
 
@@ -760,10 +777,15 @@ impl Steps {
 
                 match &step.on_failure {
                     Some(on_failure) if Some(n) == last => {
-                        writeln!(script, "if ! {line}; then")?;
-                        writeln!(script, "  kick_event 'end {index} {n} 1'")?;
-                        writeln!(script, "  {on_failure} 2>&1 || true")?;
-                        writeln!(script, "  exit 1")?;
+                        let next = step.commands.len();
+                        writeln!(script, "if {line}; then :; else")?;
+                        writeln!(script, "  kick_code=$?")?;
+                        writeln!(script, "  kick_event \"end {index} {n} $kick_code\"")?;
+                        writeln!(script, "  kick_event 'start {index} {next}'")?;
+                        writeln!(script, "  kick_more=0")?;
+                        writeln!(script, "  {on_failure} || kick_more=$?")?;
+                        writeln!(script, "  kick_event \"end {index} {next} $kick_more\"")?;
+                        writeln!(script, "  exit \"$kick_code\"")?;
                         writeln!(script, "fi")?;
                     }
                     _ => writeln!(script, "{line}")?,
@@ -780,11 +802,11 @@ impl Steps {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::fmt::Write as _;
     use std::path::PathBuf;
-    use std::process::ExitStatus;
 
     use crate::cli::deploy::Common;
-    use crate::cli::deploy::events::{Console, Marker, Report};
+    use crate::cli::deploy::events::Marker;
     use crate::cli::deploy::state::{Checksum, Installed, State};
     use crate::config::{CommandLine, ConfigCommand, Deploy, Systemd, SystemdScope};
     use crate::packaging::Mode;
@@ -843,23 +865,25 @@ mod tests {
         steps.commands().collect()
     }
 
-    /// What is reported if every command succeeds.
+    /// What each step does and what comes out of it if every command succeeds,
+    /// followed by the summary.
     fn report(steps: &Steps) -> String {
-        let marker = Marker::new(0);
-        let (head, tail) = marker.split();
-        let console = Console::new(true);
-        let mut report = Report::new(steps, &console, &marker);
+        let mut out = String::new();
 
-        for (index, step) in steps.steps.iter().enumerate() {
-            for n in 0..step.commands.len() {
-                let events =
-                    format!("{head}{tail} start {index} {n}\n{head}{tail} end {index} {n} 0\n");
-                assert!(report.feed(events.as_bytes()).is_continue());
+        for step in &steps.steps {
+            write!(out, "{}", step.action).unwrap();
+
+            let line = step.action.line().map(str::to_owned);
+
+            if let Some(result) = line.or_else(|| step.action.result()) {
+                write!(out, ": {result}").unwrap();
             }
+
+            out.push('\n');
         }
 
-        report.finish(ExitStatus::default(), "test").unwrap();
-        String::from_utf8(console.take()).unwrap()
+        writeln!(out, "{}", steps.summary).unwrap();
+        out
     }
 
     /// A binary and a system unit over ssh.
@@ -867,7 +891,6 @@ mod tests {
         Install {
             opts,
             config,
-            host: "moore",
             sudo: "sudo -n ",
             scope: SystemdScope::System,
             binary: Some("track"),
@@ -899,7 +922,6 @@ mod tests {
             .map(|name| (PathBuf::from("src").join(name), name.to_owned()));
 
         f(&Install {
-            host: "localhost",
             sudo: "",
             scope: SystemdScope::User,
             binary: Some("kanban"),
@@ -918,9 +940,10 @@ mod tests {
     fn script() {
         let (opts, config) = (Common::default(), Deploy::default());
         let steps = first(&track(&opts, &config));
-        let script = steps.script(&Marker::new(0xabcd), false).unwrap();
+        let script = steps.script(&Marker::new(0xabcd)).unwrap();
 
         let expected = r#"trap 'kick_event "exit $?"' EXIT
+exec 2>&1
 kick_event 'start 0 0'
 mkdir -p .kick-deploy
 kick_event 'end 0 0 0'
@@ -955,10 +978,14 @@ kick_event 'start 7 0'
 sleep 1
 kick_event 'end 7 0 0'
 kick_event 'start 7 1'
-if ! sudo -n systemctl is-active --quiet track; then
-  kick_event 'end 7 1 1'
-  sudo -n journalctl -u track -n 20 --no-pager 2>&1 || true
-  exit 1
+if sudo -n systemctl is-active --quiet track; then :; else
+  kick_code=$?
+  kick_event "end 7 1 $kick_code"
+  kick_event 'start 7 2'
+  kick_more=0
+  sudo -n journalctl -u track -n 20 --no-pager || kick_more=$?
+  kick_event "end 7 2 $kick_more"
+  exit "$kick_code"
 fi
 kick_event 'end 7 1 0'
 kick_event 'start 8 0'
@@ -979,14 +1006,6 @@ kick_event 'end 8 1 0'
     }
 
     #[test]
-    fn script_with_tracing() {
-        let (opts, config) = (Common::default(), Deploy::default());
-        let steps = first(&track(&opts, &config));
-        let script = steps.script(&Marker::new(0), true).unwrap();
-        assert!(script.starts_with("set -eux\n"), "{script}");
-    }
-
-    #[test]
     fn installs_everything_at_first() {
         kanban(&Common::default(), |install| {
             let steps = first(install);
@@ -994,14 +1013,16 @@ kick_event 'end 8 1 0'
             assert_eq!(
                 report(&steps),
                 "\
-kanban: stopping (binary changed)
-bin/kanban: updated (new)
-etc/kanban.toml: updated (new)
-units/kanban.service: updated (new)
+stopping kanban: binary changed
+installing bin/kanban: new
+installing etc/kanban.toml: new
+installing units/kanban.service: new
+reloading systemd: kanban.service changed
 running post_install: echo hook
-kanban: restarting (binary, etc/kanban.toml, kanban.service changed)
-kanban: restarted, active
-localhost: changed 3 of 3 files, kanban restarted
+enabling kanban
+restarting kanban: binary, etc/kanban.toml, kanban.service changed
+checking that kanban is active: active
+changed 3 of 3 files, kanban restarted
 "
             );
 
@@ -1033,10 +1054,8 @@ localhost: changed 3 of 3 files, kanban restarted
             assert_eq!(
                 report(&steps),
                 "\
-bin/kanban: unchanged
-etc/kanban.toml: unchanged
-units/kanban.service: unchanged
-localhost: up to date, 3 files unchanged, kanban not restarted
+enabling kanban
+up to date, 3 files unchanged, kanban not restarted
 "
             );
             assert_eq!(commands(&steps), ["systemctl --user enable kanban"]);
@@ -1055,14 +1074,13 @@ localhost: up to date, 3 files unchanged, kanban not restarted
             assert_eq!(
                 report(&steps),
                 "\
-kanban: stopping (binary changed)
-bin/kanban: updated (changed)
-etc/kanban.toml: unchanged
-units/kanban.service: unchanged
+stopping kanban: binary changed
+installing bin/kanban: changed
 running post_install: echo hook
-kanban: restarting (binary changed)
-kanban: restarted, active
-localhost: changed 1 of 3 files, kanban restarted
+enabling kanban
+restarting kanban: binary changed
+checking that kanban is active: active
+changed 1 of 3 files, kanban restarted
 "
             );
             assert_eq!(
@@ -1094,13 +1112,13 @@ localhost: changed 1 of 3 files, kanban restarted
             assert_eq!(
                 report(&steps),
                 "\
-bin/kanban: unchanged
-etc/kanban.toml: unchanged
-units/kanban.service: updated (changed)
+installing units/kanban.service: changed
+reloading systemd: kanban.service changed
 running post_install: echo hook
-kanban: restarting (kanban.service changed)
-kanban: restarted, active
-localhost: changed 1 of 3 files, kanban restarted
+enabling kanban
+restarting kanban: kanban.service changed
+checking that kanban is active: active
+changed 1 of 3 files, kanban restarted
 "
             );
             assert_eq!(
@@ -1140,13 +1158,12 @@ localhost: changed 1 of 3 files, kanban restarted
                     report(&steps),
                     format!(
                         "\
-bin/kanban: unchanged
-etc/kanban.toml: updated ({why})
-units/kanban.service: unchanged
+installing etc/kanban.toml: {why}
 running post_install: echo hook
-kanban: restarting (etc/kanban.toml changed)
-kanban: restarted, active
-localhost: changed 1 of 3 files, kanban restarted
+enabling kanban
+restarting kanban: etc/kanban.toml changed
+checking that kanban is active: active
+changed 1 of 3 files, kanban restarted
 "
                     )
                 );
@@ -1169,12 +1186,10 @@ localhost: changed 1 of 3 files, kanban restarted
             assert_eq!(
                 report(&steps),
                 "\
-bin/kanban: unchanged
-etc/kanban.toml: unchanged
-units/kanban.service: unchanged
-kanban: starting (not running)
-kanban: started, active
-localhost: up to date, 3 files unchanged, kanban started
+enabling kanban
+starting kanban: was not running
+checking that kanban is active: active
+up to date, 3 files unchanged, kanban started
 "
             );
             assert_eq!(
@@ -1205,14 +1220,16 @@ localhost: up to date, 3 files unchanged, kanban started
             assert_eq!(
                 report(&decide(install, &state)),
                 "\
-kanban: stopping (binary changed)
-bin/kanban: updated (forced)
-etc/kanban.toml: updated (changed)
-units/kanban.service: updated (forced)
+stopping kanban: binary changed
+installing bin/kanban: forced
+installing etc/kanban.toml: changed
+installing units/kanban.service: forced
+reloading systemd: kanban.service changed
 running post_install: echo hook
-kanban: restarting (binary, etc/kanban.toml, kanban.service changed)
-kanban: restarted, active
-localhost: changed 3 of 3 files, kanban restarted
+enabling kanban
+restarting kanban: binary, etc/kanban.toml, kanban.service changed
+checking that kanban is active: active
+changed 3 of 3 files, kanban restarted
 "
             );
         });
@@ -1255,14 +1272,18 @@ localhost: changed 3 of 3 files, kanban restarted
         assert_eq!(
             report(&steps),
             "\
-track: stopping (binary changed)
-/usr/local/bin/track: updated (new)
-/etc/systemd/system/track.service: updated (new)
-/etc/sysusers.d/track.conf: updated (new)
-/etc/sysusers.d/track.conf: running systemd-sysusers (new)
-track: restarting (binary, track.service, track.conf changed)
-track: restarted, active
-moore: changed 3 of 3 files, track restarted
+uploading 3 files
+stopping track: binary changed
+installing /usr/local/bin/track: new
+installing /etc/systemd/system/track.service: new
+installing /etc/sysusers.d/track.conf: new
+running systemd-sysusers /etc/sysusers.d/track.conf: new
+reloading systemd: track.service changed
+enabling track
+restarting track: binary, track.service, track.conf changed
+checking that track is active: active
+cleaning up the uploaded files
+changed 3 of 3 files, track restarted
 "
         );
         assert_eq!(
@@ -1288,11 +1309,9 @@ moore: changed 3 of 3 files, track restarted
         assert_eq!(
             report(&steps),
             "\
-/usr/local/bin/track: unchanged
-/etc/systemd/system/track.service: unchanged
-/etc/sysusers.d/track.conf: unchanged
-/etc/sysusers.d/track.conf: running systemd-sysusers (user trackers missing)
-moore: up to date, 3 files unchanged, track not restarted
+running systemd-sysusers /etc/sysusers.d/track.conf: user trackers missing
+enabling track
+up to date, 3 files unchanged, track not restarted
 "
         );
         assert_eq!(
@@ -1309,7 +1328,7 @@ moore: up to date, 3 files unchanged, track not restarted
         state.users[0] = false;
         let report = report(&decide(&install, &state));
         assert!(
-            report.contains("/etc/sysusers.d/track.conf: running systemd-sysusers (changed)\n"),
+            report.contains("running systemd-sysusers /etc/sysusers.d/track.conf: changed\n"),
             "{report}"
         );
     }
@@ -1361,7 +1380,7 @@ moore: up to date, 3 files unchanged, track not restarted
         let steps = first(&install);
         let report = report(&steps);
         assert!(
-            report.starts_with("track: stopping (socket changed)\n"),
+            report.contains("stopping track: socket changed\n"),
             "{report}"
         );
 
@@ -1412,7 +1431,7 @@ moore: up to date, 3 files unchanged, track not restarted
         );
         assert_eq!(
             steps.summary,
-            "moore: up to date, 3 files unchanged, track not restarted"
+            "up to date, 3 files unchanged, track not restarted"
         );
     }
 
@@ -1529,8 +1548,9 @@ moore: up to date, 3 files unchanged, track not restarted
                 "\
 running post_install: sudo -n systemd-sysusers
 running post_install: track --db ~/track.db install
-track: restarting (binary, track.service changed)
-track: restarted, active
+enabling track
+restarting track: binary, track.service changed
+checking that track is active: active
 running post_start: echo started
 "
             ),
@@ -1582,11 +1602,11 @@ running post_start: echo started
             ]
         );
         assert_eq!(commands(&steps)[2..], hooks);
-        assert_eq!(steps.summary, "moore: changed 1 of 1 file");
+        assert_eq!(steps.summary, "changed 1 of 1 file");
 
         let steps = decide(&install, &up_to_date(&install));
         assert!(commands(&steps).is_empty());
-        assert_eq!(steps.summary, "moore: up to date, 1 file unchanged");
+        assert_eq!(steps.summary, "up to date, 1 file unchanged");
 
         let install = Install {
             binary: None,
@@ -1596,7 +1616,7 @@ running post_start: echo started
 
         let steps = first(&install);
         assert_eq!(commands(&steps), hooks);
-        assert_eq!(steps.summary, "moore: installed");
+        assert_eq!(steps.summary, "installed");
     }
 
     /// Paths and list-form commands are quoted so that the shell reads them
@@ -1649,6 +1669,8 @@ running post_start: echo started
             ]
         );
 
-        assert!(report(&steps).starts_with(&format!("/etc/{awkward}/dest!.conf: updated (new)\n")));
+        assert!(
+            report(&steps).starts_with(&format!("installing /etc/{awkward}/dest!.conf: new\n"))
+        );
     }
 }

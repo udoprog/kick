@@ -44,17 +44,19 @@ A dry run doesn't look at what is already installed, so it prints every command
 a first install would run. For real, the binary is only replaced when it differs
 from the installed one.
 
-Run it for real and each step leaves a line with how long it took as it
-completes, followed by the total. A step which fails is marked with `✗`:
+Run it for real and you see what kick is on. Each step leaves a line with how
+long it took as it completes, followed by the total:
 
 ```text
-✓ building (48.1s)
-✓ installing (0.1s)
-✓ install (48.2s)
+✓  48.1s  building · release profile
+✓   0.0s  localhost › comparing with what is installed · 1 of 1 file to install
+✓   0.0s  localhost › installing /home/me/.local/bin/tool · changed
+✓   0.1s  localhost · changed 1 of 1 file
+✓  48.2s  install
 ```
 
-`kick deploy` does the same, with a step for each host it checks access to and
-deploys to. Run over several repos, each line names the repo it belongs to.
+See [follow what kick is doing](many-repos.md#follow-what-kick-is-doing) for how
+to read these, and pass `--verbose` to see every command which is run.
 
 ## Describe the build
 
@@ -156,12 +158,17 @@ the service while its binary is replaced, starts the service again and checks
 that it's running:
 
 ```text
-tool: stopping (binary changed)
-/usr/local/bin/tool: updated (changed)
-/etc/systemd/system/tool.service: unchanged
-tool: restarting (binary changed)
-tool: restarted, active
-moore: changed 1 of 2 files, tool restarted
+✓   0.4s  checking access to moore · logged in as integration
+✓  48.1s  building · release profile
+✓   0.1s  moore › comparing with what is installed · 1 of 2 files to install
+✓   1.3s  moore › uploading 1 file · 12.4 MB
+✓   0.1s  moore › stopping tool · binary changed
+✓   0.0s  moore › installing /usr/local/bin/tool · changed
+✓   0.1s  moore › enabling tool
+✓   0.1s  moore › restarting tool · binary changed
+✓   1.1s  moore › checking that tool is active · active
+✓   2.9s  moore · changed 1 of 2 files, tool restarted
+✓  51.4s  deploy
 ```
 
 Deploy again without changing anything, and nothing is installed or restarted.

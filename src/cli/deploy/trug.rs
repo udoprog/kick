@@ -6,7 +6,7 @@
 //!
 //! [trug]: https://github.com/udoprog/trug
 
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Write as _};
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::thread;
@@ -19,7 +19,7 @@ use termcolor::WriteColor;
 use crate::cargo::runner::{parse_cargo_status, strip_ansi};
 use crate::config::Build;
 use crate::process::{Command, OsArg};
-use crate::tui::{self, TaskHandle};
+use crate::tui::{self, CommandLog, TaskHandle};
 
 /// The newest version of the message format which is understood.
 const FORMAT: u32 = 1;
@@ -57,8 +57,6 @@ pub(super) fn build(
         return Ok(());
     }
 
-    tracing::info!("{repr}");
-
     let color = if tui::is_stderr_colored() {
         "always"
     } else {
@@ -83,8 +81,9 @@ fn run(command: &mut Command, task: &TaskHandle, repr: &str) -> Result<()> {
     let mut child = command.spawn().map_err(missing)?;
     let stdout = child.stdout()?;
     let stderr = child.stderr()?;
+    let log = child.log().clone();
 
-    read_output(stdout, stderr, || child.wait(), task, repr)
+    read_output(stdout, stderr, || child.wait(), task, &log, repr)
 }
 
 /// Follow a build through its output, calling `wait` for its status once both
@@ -94,17 +93,20 @@ fn read_output(
     stderr: impl io::Read + Send,
     wait: impl FnOnce() -> Result<ExitStatus>,
     task: &TaskHandle,
+    log: &CommandLog,
     repr: &str,
 ) -> Result<()> {
     let mut reader = Reader::default();
 
     // NB: Both pipes are drained at once, since trug stalls if either fills up.
     let (stdout, stderr) = thread::scope(|scope| {
-        let stderr = scope.spawn(|| each_line(stderr, |line| stderr_line(task, line)));
+        let stderr = scope.spawn(tui::inherit(|| {
+            each_line(stderr, |line| stderr_line(task, log, line))
+        }));
 
         let stdout = each_line(stdout, |line| {
             if let Some(event) = reader.line(line) {
-                apply(task, event);
+                apply(task, log, event);
             }
         });
 
@@ -140,7 +142,7 @@ fn read_output(
     }
 
     if let Some(summary) = reader.summary {
-        print(&format!("  {summary}"));
+        tui::set_result(summary);
     }
 
     Ok(())
@@ -179,39 +181,43 @@ fn each_line(read: impl io::Read, mut f: impl FnMut(&str)) -> io::Result<()> {
 
 /// Handle a line written by one of the programs trug runs, where what cargo is
 /// up to is only shown as it happens in the live display.
-fn stderr_line(task: &TaskHandle, line: &str) {
+fn stderr_line(task: &TaskHandle, log: &CommandLog, line: &str) {
     if let Some(status) = parse_cargo_status(strip_ansi(line).trim()) {
         task.set_step(status);
 
-        if tui::is_enabled() {
+        if tui::is_enabled() && !log.is_shown() {
             return;
         }
     }
 
-    print(line);
+    print(log, line);
 }
 
-fn print(line: &str) {
-    tui::write_stderr(format!("{line}\n").as_bytes());
+fn print(log: &CommandLog, line: &str) {
+    if log.is_shown() {
+        _ = log.output().write_all(line.as_bytes());
+    } else {
+        tui::show_output(line.as_bytes());
+    }
 }
 
-fn apply(task: &TaskHandle, event: Event) {
+fn apply(task: &TaskHandle, log: &CommandLog, event: Event) {
     match event {
         Event::Started(step) => task.start_sub_step(&step),
         Event::Finished(step, took) => task.finish_sub_step(&step, true, took),
         Event::Detail(detail) => task.set_step(detail),
         Event::Idle => task.clear_step(),
-        Event::Line(line) => print(&line),
-        Event::Warning(message) => print_diagnostic("warning", "\x1b[1;33m", &message),
-        Event::Error(message) => print_diagnostic("error", "\x1b[1;31m", &message),
+        Event::Line(line) => print(log, &line),
+        Event::Warning(message) => print_diagnostic(log, "warning", "\x1b[1;33m", &message),
+        Event::Error(message) => print_diagnostic(log, "error", "\x1b[1;31m", &message),
     }
 }
 
-fn print_diagnostic(level: &str, color: &str, message: &str) {
+fn print_diagnostic(log: &CommandLog, level: &str, color: &str, message: &str) {
     if tui::is_stderr_colored() {
-        print(&format!("{color}{level}\x1b[0m: {message}"));
+        print(log, &format!("{color}{level}\x1b[0m: {message}"));
     } else {
-        print(&format!("{level}: {message}"));
+        print(log, &format!("{level}: {message}"));
     }
 }
 
@@ -595,15 +601,24 @@ mod tests {
         use std::thread;
 
         use crate::process::Command;
-        use crate::tui::TaskHandle;
+        use crate::tui::{CommandLog, TaskHandle};
 
         use super::super::read_output;
 
         fn read(stdout: impl Read, stderr: impl Read + Send, code: i32) -> Result<(), String> {
             let wait = || Ok(ExitStatus::from_raw(code << 8));
 
-            read_output(stdout, stderr, wait, &TaskHandle::current(), "trug build")
-                .map_err(|e| e.to_string())
+            let task = TaskHandle::current();
+
+            read_output(
+                stdout,
+                stderr,
+                wait,
+                &task,
+                &CommandLog::default(),
+                "trug build",
+            )
+            .map_err(|e| e.to_string())
         }
 
         #[test]

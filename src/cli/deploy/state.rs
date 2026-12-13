@@ -295,7 +295,6 @@ mod tests {
         f(&Install {
             opts: &Common::default(),
             config: &Deploy::default(),
-            host: "moore",
             sudo: "sudo -n ",
             scope: SystemdScope::System,
             binary: Some("track"),

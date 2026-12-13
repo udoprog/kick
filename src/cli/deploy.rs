@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::env::consts::EXE_EXTENSION;
 use std::fmt::Write as _;
-use std::io::{IsTerminal as _, Read, Write as _};
+use std::io::{self, IsTerminal as _, Read, Write as _};
 use std::ops::{ControlFlow, Deref};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output, Stdio};
 use std::sync::Mutex;
+use std::sync::mpsc::Receiver;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser};
@@ -21,9 +22,12 @@ use crate::glob::Glob;
 use crate::model::Repo;
 use crate::packaging::{self, Mode};
 use crate::process::Command;
+use crate::shell::Shell;
 use crate::systemd::{self, UnitKind};
+use crate::tui::{self, CommandLog};
 
-use self::events::{Console, Marker, Report};
+use self::events::Marker;
+use self::follow::{Message, Script};
 #[cfg(test)]
 use self::plan::expand_home;
 use self::plan::{Builtins, Dirs, Plan, local_home};
@@ -32,6 +36,7 @@ use self::steps::{Install, Sources, Steps, SysusersInstall};
 use crate::tilde::Tilde;
 
 mod events;
+mod follow;
 pub(crate) mod plan;
 mod state;
 mod steps;
@@ -157,22 +162,11 @@ pub(crate) struct Common {
     pub(crate) dry_run: bool,
     /// The level of the global `--verbose` flag.
     ///
-    /// One level `-V` prints the plan, the systemd unit and the commands which
-    /// are run, and traces the script which runs them as it executes. Two levels `-VV`
-    /// additionally prints the access check of a deployment and the script
-    /// which finds out what is installed, and passes `-v` to `ssh`.
+    /// One level `-V` prints the plan, the systemd unit and what each file is
+    /// compared to, along with the commands which are run like it does for any
+    /// other command. Two levels `-VV` additionally passes `-v` to `ssh`.
     #[arg(skip)]
     pub(crate) verbose: u8,
-}
-
-impl Common {
-    /// Whether details about what is being done should be printed.
-    ///
-    /// A dry run is verbose by definition, since printing what would be done
-    /// is the only thing it does.
-    fn details(&self) -> bool {
-        self.verbose >= 1 || self.dry_run
-    }
 }
 
 #[derive(Default, Debug, Clone, Parser)]
@@ -230,7 +224,7 @@ impl Deref for Opts {
 
 /// Print a block of `#` prefixed lines describing what is being done.
 fn details<'a>(
-    o: &mut dyn WriteColor,
+    o: &mut dyn io::Write,
     title: &str,
     lines: impl IntoIterator<Item = &'a str>,
 ) -> Result<()> {
@@ -261,9 +255,9 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
             .remove(repo.path())
             .context("Missing deployment plan")??;
 
-        let mut buf = crate::tui::stdout_buffer();
+        let mut buf = tui::stdout_buffer();
         let result = deploy(&mut buf, cx, opts, repo, &planned);
-        crate::tui::write_output(buf.as_slice(), &[]);
+        tui::write_output(buf.as_slice(), &[]);
         result
     })?;
 
@@ -564,7 +558,7 @@ fn step<T>(opts: &Opts, name: &str, f: impl FnOnce() -> Result<T>) -> Result<T> 
         return f();
     }
 
-    crate::tui::timed_step(name, f)
+    tui::timed_step(name, f)
 }
 
 /// Run a planned install or deployment.
@@ -627,13 +621,17 @@ pub(crate) fn deploy(
 
     // NB: A dry run compares nothing, and the binary might not be built.
     if !opts.dry_run {
-        for (path, name) in &files.uploads {
-            let checksum = std::fs::File::open(path)
-                .and_then(Checksum::of)
-                .with_context(|| anyhow!("Reading {}", path.tilde()))?;
+        step(opts, "reading the files to install", || {
+            for (path, name) in &files.uploads {
+                let checksum = std::fs::File::open(path)
+                    .and_then(Checksum::of)
+                    .with_context(|| anyhow!("Reading {}", path.tilde()))?;
 
-            checksums.insert(name.clone(), checksum);
-        }
+                checksums.insert(name.clone(), checksum);
+            }
+
+            Ok(())
+        })?;
     }
 
     let session = Session {
@@ -743,20 +741,8 @@ pub(crate) fn deploy(
             continue;
         }
 
-        let name = match plan.section {
-            Section::Install => String::from("installing"),
-            Section::Deploy => format!("deploying to {}", target.host),
-        };
-
-        step(opts, &name, || {
-            let console = Console::new(crate::tui::is_active());
-            let result = session.deploy(o, &console, index, binary.as_deref(), &host);
-
-            if result.is_err() {
-                crate::tui::write_stderr(&console.take());
-            }
-
-            result
+        step(opts, &target.host, || {
+            session.deploy(o, index, binary.as_deref(), &host)
         })?;
     }
 
@@ -783,7 +769,7 @@ fn select_profile(
             Choice::Profile(name) => Some(name.to_owned()),
             Choice::Ask(names) => {
                 let label = repo_label(cx, repo.path());
-                Some(crate::tui::suspend(|| ask_profile(&label, &names))?.to_owned())
+                Some(tui::suspend(|| ask_profile(&label, &names))?.to_owned())
             }
         },
     )
@@ -969,19 +955,15 @@ fn build_project(
 ) -> Result<()> {
     pre_build(o, opts, &plan.build, root)?;
 
-    if let Some(mut command) = trug::command(&plan.build, &plan.cargo_profile) {
-        step(opts, "trug", || {
-            trug::build(o, opts.dry_run, &mut command, root)
-        })?;
-    }
-
     step(opts, "building", || {
-        if plan.custom {
-            for command in &plan.config.commands {
-                run(o, opts, &mut command.to_command(root))?;
-            }
+        if let Some(mut command) = trug::command(&plan.build, &plan.cargo_profile) {
+            step(opts, "trug", || {
+                trug::build(o, opts.dry_run, &mut command, root)
+            })?;
+        }
 
-            return Ok(());
+        if plan.custom {
+            return run_configured(o, opts, &plan.config.commands, root);
         }
 
         cargo_build(
@@ -992,8 +974,38 @@ fn build_project(
             manifest_dir,
             &plan.cargo_profile,
             plan.package.as_deref(),
-        )
+        )?;
+
+        if !opts.dry_run {
+            tui::set_result(format!("{} profile", plan.cargo_profile));
+        }
+
+        Ok(())
     })
+}
+
+/// Run configured commands as part of the current step.
+fn run_configured(
+    o: &mut dyn WriteColor,
+    opts: &Opts,
+    commands: &[ConfigCommand],
+    root: &Path,
+) -> Result<()> {
+    for (index, command) in commands.iter().enumerate() {
+        let mut command = command.to_command(root);
+
+        if !opts.dry_run {
+            tui::set_step(command.display().abbreviated().to_string());
+
+            if commands.len() > 1 {
+                tui::set_sub_progress(index.saturating_add(1), commands.len());
+            }
+        }
+
+        run(o, opts, &mut command)?;
+    }
+
+    Ok(())
 }
 
 /// The path of the built binary which is installed.
@@ -1519,7 +1531,6 @@ impl HostDeployment<'_> {
         Install {
             opts,
             config: &plan.config,
-            host: &self.target.host,
             sudo: plan.sudo_prefix(),
             scope: plan.scope,
             binary: self.binary,
@@ -1554,20 +1565,17 @@ impl Session<'_> {
     fn deploy(
         &self,
         o: &mut dyn WriteColor,
-        console: &Console,
         index: usize,
         binary: Option<&str>,
         host: &HostDeployment<'_>,
     ) -> Result<()> {
         let install = host.install(self.plan, self.opts);
 
-        let state = if self.opts.dry_run {
-            State::nothing(&install)
+        let steps = if self.opts.dry_run {
+            install.decide(&host.checksums, &State::nothing(&install))?
         } else {
-            self.ask(o, index, host.target, &install)?
+            self.compare(index, host, &install)?
         };
-
-        let steps = install.decide(&host.checksums, &state)?;
 
         // NB: A local deployment installs files from where they are.
         let uploads = match self.plan.kind {
@@ -1580,11 +1588,55 @@ impl Session<'_> {
             DeployKind::Local => Vec::new(),
         };
 
-        if self.opts.details() {
-            print_details(o, self.opts, self.plan, binary, host, &uploads, &steps)?;
+        let describe = |o: &mut dyn io::Write| print_details(o, self.plan, binary, host, &uploads);
+
+        if self.opts.dry_run {
+            describe(o)?;
+            print_commands(o, self.plan.kind, &steps)?;
+            return self.print_command(o, index, host.target, &uploads, &steps);
         }
 
-        self.apply(o, console, index, host.target, &uploads, &steps)
+        if self.opts.verbose >= 1 {
+            let mut out = Vec::new();
+            describe(&mut out)?;
+            tui::show_output(&out);
+        }
+
+        self.apply(index, host.target, uploads, &steps)?;
+        tui::set_result(&steps.summary);
+        Ok(())
+    }
+
+    /// Decide what to do by comparing what is deployed with what is installed.
+    fn compare(
+        &self,
+        index: usize,
+        host: &HostDeployment<'_>,
+        install: &Install<'_>,
+    ) -> Result<Steps> {
+        tui::timed_step("comparing with what is installed", || {
+            let state = self.ask(index, host.target, install)?;
+            let steps = install.decide(&host.checksums, &state)?;
+
+            if self.opts.verbose >= 1 {
+                let mut out = String::new();
+
+                for (dest, why) in &steps.files {
+                    match why {
+                        Some(why) => writeln!(out, "{dest}: {why}")?,
+                        None => writeln!(out, "{dest}: unchanged")?,
+                    }
+                }
+
+                tui::show_output(out.as_bytes());
+            }
+
+            if let Some(compared) = steps.compared() {
+                tui::set_result(compared);
+            }
+
+            Ok(steps)
+        })
     }
 
     /// The command which runs a script on a host.
@@ -1607,48 +1659,83 @@ impl Session<'_> {
         }
     }
 
+    /// Whether running a command on a host might prompt on the terminal, which
+    /// then has to be left alone.
+    ///
+    /// Without a shared connection ssh logs in again, and locally sudo asks for
+    /// a password.
+    fn prompts(&self, index: usize) -> bool {
+        match self.plan.kind {
+            DeployKind::Ssh => !self.ssh.is_connected(index),
+            DeployKind::Local => self.plan.sudo,
+        }
+    }
+
     /// Ask a host for the state of everything the deployment might change.
     ///
     /// This is separate from the access check since that runs before the
     /// project is built, which leaves time for the state to change.
-    fn ask(
-        &self,
-        o: &mut dyn WriteColor,
-        index: usize,
-        target: &Target,
-        install: &Install<'_>,
-    ) -> Result<State> {
+    fn ask(&self, index: usize, target: &Target, install: &Install<'_>) -> Result<State> {
         let Some(question) = install.question() else {
             return Ok(State::default());
         };
 
-        if self.opts.verbose >= 2 {
-            details(o, "state script", question.lines())?;
-        }
-
         let mut command = self.command(index, target, &question);
-        let repr = command.display().abbreviated_as("state script").to_string();
-        tracing::debug!("{repr}");
+        command.stdin(Stdio::null()).stdout(Stdio::piped());
 
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+        let output = if self.prompts(index) {
+            command.stderr(Stdio::inherit());
+            tui::suspend(|| self.ssh.client.output(&mut command))?
+        } else {
+            command.stderr(Stdio::piped());
+            self.ssh.client.output(&mut command)?
+        };
 
-        // NB: Both ssh and sudo might prompt on the terminal.
-        let output = crate::tui::suspend(|| self.ssh.client.output(&mut command))?;
         let host = &target.ssh;
 
         if !output.status.success() {
-            bail!(
-                "Failed to find out what is installed on `{host}` with {}, see the error above",
-                output.status
-            );
+            let status = tui::describe_status(output.status);
+
+            // NB: With `--verbose` it has already been shown.
+            let printed = match self.opts.verbose {
+                0 => &output.stderr[..],
+                _ => &[],
+            };
+
+            tui::command_failed(&status, printed);
+            bail!("Failed to find out what is installed on `{host}`: {status}, see above");
         }
 
         install
             .answer(&String::from_utf8_lossy(&output.stdout))
             .with_context(|| anyhow!("Finding out what is installed on `{host}`"))
+    }
+
+    /// Print the command which would carry out the steps on a host.
+    fn print_command(
+        &self,
+        o: &mut dyn WriteColor,
+        index: usize,
+        target: &Target,
+        uploads: &[(PathBuf, String)],
+        steps: &Steps,
+    ) -> Result<()> {
+        let label = match self.plan.kind {
+            DeployKind::Ssh => "remote script",
+            DeployKind::Local => "local script",
+        };
+
+        let script = steps.script(&Marker::random())?;
+        let command = self.command(index, target, &script);
+        let repr = command.display().abbreviated_as(label);
+
+        if uploads.is_empty() {
+            writeln!(o, "{repr}")?;
+        } else {
+            writeln!(o, "{repr} < <tar archive of the uploads>")?;
+        }
+
+        Ok(())
     }
 
     /// Carry out the steps on a host.
@@ -1658,75 +1745,70 @@ impl Session<'_> {
     /// its stdout.
     fn apply(
         &self,
-        o: &mut dyn WriteColor,
-        console: &Console,
         index: usize,
         target: &Target,
-        uploads: &[(PathBuf, String)],
+        uploads: Vec<(PathBuf, String)>,
         steps: &Steps,
     ) -> Result<()> {
-        let marker = Marker::random();
-        let script = steps.script(&marker, self.opts.verbose >= 1)?;
-        let mut command = self.command(index, target, &script);
-
-        let (label, files) = match self.plan.kind {
-            DeployKind::Ssh => ("remote script", Some(uploads)),
-            DeployKind::Local => ("local script", None),
-        };
-
-        let repr = command.display().abbreviated_as(label).to_string();
-
-        if self.opts.dry_run {
-            if uploads.is_empty() {
-                writeln!(o, "{repr}")?;
-            } else {
-                writeln!(o, "{repr} < <tar archive of the uploads>")?;
-            }
-
+        if steps.steps.is_empty() {
             return Ok(());
         }
 
-        tracing::info!("{repr}");
+        let marker = Marker::random();
+        let script = steps.script(&marker)?;
+        let mut command = self.command(index, target, &script);
 
-        let mut report = Report::new(steps, console, &marker);
+        let size = follow::upload_size(&uploads);
+        let remote = self.plan.kind == DeployKind::Ssh;
+        let prompts = self.prompts(index);
 
-        let mut run = || {
-            self.ssh
-                .client
-                .run(&mut command, files, console, &mut |bytes| {
-                    report.feed(bytes)
-                })
-        };
+        if remote && prompts {
+            tell_login(target);
+        }
 
-        // NB: Without a shared connection ssh logs in again, and locally sudo
-        // asks for a password, either of which prompts on the terminal even
-        // while the output is captured.
-        let prompts = match self.plan.kind {
-            DeployKind::Ssh => !self.ssh.is_connected(index),
-            DeployKind::Local => self.plan.sudo,
-        };
+        // NB: The commands in the script are shown as they run, and how this
+        // one ends comes after all of them.
+        let log = CommandLog::start(1, None, || command.command_line(Shell::native()));
+        command.shown_by_caller();
 
-        let status = if prompts {
-            crate::tui::suspend(run)
-        } else {
-            run()
-        };
+        let messages = self
+            .ssh
+            .client
+            .start(&mut command, remote.then_some(uploads))
+            .inspect_err(|error| log.not_started(error))?;
 
-        let status = status.with_context(|| anyhow!("Running: {repr}"))?;
-        report.finish(status, &repr)
+        let mut script = Script::new(&target.host, remote, &marker, log, messages);
+        script.size = size;
+
+        match (prompts, remote) {
+            (true, true) => {
+                script.login();
+                script.follow(steps)
+            }
+            (true, false) => script.follow_interactive(steps),
+            (false, _) => script.follow(steps),
+        }
+    }
+}
+
+/// Say that a host is being logged into.
+///
+/// What is running isn't drawn in the meantime since ssh might ask for
+/// something, so it would otherwise look as if nothing happens.
+fn tell_login(target: &Target) {
+    if tui::is_enabled() {
+        tui::show_output(format!("logging into {}", target.ssh).as_bytes());
     }
 }
 
 /// Print what is deployed to a host, which is what `--verbose` and
 /// `--dry-run` show.
 fn print_details(
-    o: &mut dyn WriteColor,
-    opts: &Opts,
+    o: &mut dyn io::Write,
     plan: &Plan,
     binary: Option<&str>,
     host: &HostDeployment<'_>,
     uploads: &[(PathBuf, String)],
-    steps: &Steps,
 ) -> Result<()> {
     let kind = plan.kind;
     let target = host.target;
@@ -1872,19 +1954,22 @@ fn print_details(
         )?;
     }
 
+    Ok(())
+}
+
+/// Print the commands which would be run on a host.
+fn print_commands(o: &mut dyn io::Write, kind: DeployKind, steps: &Steps) -> Result<()> {
     let title = match kind {
         DeployKind::Ssh => "remote commands",
         DeployKind::Local => "local commands",
     };
 
     // NB: A dry run doesn't ask the host for what is already installed.
-    let title = if opts.dry_run {
-        format!("{title} (if nothing is installed yet)")
-    } else {
-        title.to_owned()
-    };
-
-    details(o, &title, steps.commands().flat_map(str::lines))
+    details(
+        o,
+        &format!("{title} (if nothing is installed yet)"),
+        steps.commands().flat_map(str::lines),
+    )
 }
 
 /// The error raised when a path starts with `~` but the home directory it
@@ -2003,17 +2088,18 @@ fn pre_build(o: &mut dyn WriteColor, opts: &Opts, build: &Build, root: &Path) ->
         .chain(extra)
         .collect::<Vec<_>>();
 
-    if commands.is_empty() {
-        return Ok(());
+    for command in &commands {
+        step(opts, "running pre_build", || {
+            if !opts.dry_run {
+                let command = command.to_command(root);
+                tui::set_result(command.display().abbreviated().to_string());
+            }
+
+            run_configured(o, opts, std::slice::from_ref(command), root)
+        })?;
     }
 
-    step(opts, "pre-build", || {
-        for command in &commands {
-            run(o, opts, &mut command.to_command(root))?;
-        }
-
-        Ok(())
-    })
+    Ok(())
 }
 
 /// Build the project.
@@ -2045,11 +2131,7 @@ fn cargo_build(
             );
         }
 
-        for command in &build.commands {
-            run(o, opts, &mut command.to_command(root))?;
-        }
-
-        return Ok(());
+        return run_configured(o, opts, &build.commands, root);
     }
 
     let mut command = Command::new("cargo");
@@ -2123,6 +2205,7 @@ fn manifest_dir(cx: &Ctxt<'_>, repo: &Repo) -> PathBuf {
 fn target_dir(manifest_dir: &Path) -> PathBuf {
     let output = Command::new("cargo")
         .args(["metadata", "--format-version", "1", "--no-deps"])
+        .lookup()
         .current_dir(manifest_dir)
         .stderr(Stdio::null())
         .output();
@@ -2159,18 +2242,12 @@ trait Client {
     /// Run a command to completion, returning what it captured.
     fn output(&self, command: &mut Command) -> Result<Output>;
 
-    /// Run a command, feeding what it prints on stdout to `stdout` as it
-    /// arrives until that breaks.
-    ///
-    /// Any `files` are streamed to its stdin as a tar archive, which is
-    /// otherwise inherited.
-    fn run(
+    /// Start a command, see [`follow::start`].
+    fn start(
         &self,
         command: &mut Command,
-        files: Option<&[(PathBuf, String)]>,
-        console: &Console,
-        stdout: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
-    ) -> Result<ExitStatus>;
+        files: Option<Vec<(PathBuf, String)>>,
+    ) -> Result<Receiver<Message>>;
 
     /// Run a command to completion without capturing anything.
     fn status(&self, command: &mut Command) -> Result<ExitStatus>;
@@ -2187,14 +2264,12 @@ impl Client for ProcessClient {
         command.output()
     }
 
-    fn run(
+    fn start(
         &self,
         command: &mut Command,
-        files: Option<&[(PathBuf, String)]>,
-        console: &Console,
-        stdout: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
-    ) -> Result<ExitStatus> {
-        run_streamed(command, files, console, stdout)
+        files: Option<Vec<(PathBuf, String)>>,
+    ) -> Result<Receiver<Message>> {
+        follow::start(command, files)
     }
 
     fn status(&self, command: &mut Command) -> Result<ExitStatus> {
@@ -2434,14 +2509,12 @@ fn run(o: &mut dyn WriteColor, opts: &Opts, command: &mut Command) -> Result<()>
     run_as(o, opts, command, &repr)
 }
 
-/// Run a command, printing and logging it as `repr`.
+/// Run a command, printing it as `repr`.
 fn run_as(o: &mut dyn WriteColor, opts: &Opts, command: &mut Command, repr: &str) -> Result<()> {
     if opts.dry_run {
         writeln!(o, "{repr}")?;
         return Ok(());
     }
-
-    tracing::info!("{repr}");
 
     // NB: Neither cargo nor any other command may write to the terminal
     // while the TUI is drawing, see `Command::status_in_tui`.
@@ -2456,78 +2529,6 @@ fn run_as(o: &mut dyn WriteColor, opts: &Opts, command: &mut Command, repr: &str
     }
 
     Ok(())
-}
-
-/// Run a command as a process, see [`Client::run`].
-fn run_streamed(
-    command: &mut Command,
-    files: Option<&[(PathBuf, String)]>,
-    console: &Console,
-    stdout: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
-) -> Result<ExitStatus> {
-    command.stdout(Stdio::piped());
-
-    if files.is_some() {
-        command.stdin(Stdio::piped());
-    }
-
-    if console.is_captured() {
-        command.stderr(Stdio::piped());
-    }
-
-    let mut child = command.spawn()?;
-
-    let payload = match files {
-        Some(files) => Some((child.stdin()?, files)),
-        None => None,
-    };
-
-    let mut out = child.stdout()?;
-
-    let err = match console.is_captured() {
-        true => Some(child.stderr()?),
-        false => None,
-    };
-
-    let (written, read) = std::thread::scope(|scope| {
-        // NB: Without any files nothing reads the archive, so stdin is only
-        // closed.
-        let writer = payload
-            .filter(|(_, files)| !files.is_empty())
-            .map(|(stdin, files)| scope.spawn(move || write_payload(stdin, files).map(drop)));
-
-        if let Some(mut err) = err {
-            scope.spawn(move || {
-                read_chunks(&mut err, &mut |bytes| {
-                    console.stderr(bytes);
-                    ControlFlow::Continue(())
-                })
-            });
-        }
-
-        let read = read_chunks(&mut out, stdout);
-        drop(out);
-
-        let written = match writer.map(|handle| handle.join()) {
-            Some(Ok(result)) => result,
-            Some(Err(..)) => Err(anyhow!("Panicked while sending files")),
-            None => Ok(()),
-        };
-
-        (written, read)
-    });
-
-    let status = child.wait()?;
-
-    // NB: The remote end hanging up while the archive is being written is
-    // reported through its exit status, which is the more useful of the two
-    // errors since it comes with whatever the remote script printed.
-    if status.success() {
-        written.context("Sending files")?;
-        read.context("Reading output")?;
-    }
-
-    Ok(status)
 }
 
 /// Read until the end or `f` breaks.
@@ -2549,43 +2550,6 @@ fn read_chunks(
             return Ok(());
         }
     }
-}
-
-/// Write the given files as a tar archive, each named by its staged name.
-///
-/// Entries are owned by uid and gid 0 and only readable by their owner. The
-/// owner only takes effect when the archive is unpacked as root, which is then
-/// who they should belong to, and the staged copies are only read by `install`
-/// which applies the mode they are actually installed with.
-fn write_payload<W>(out: W, files: &[(PathBuf, String)]) -> Result<W>
-where
-    W: std::io::Write,
-{
-    let mut builder = tar::Builder::new(out);
-
-    for (path, name) in files {
-        let file =
-            std::fs::File::open(path).with_context(|| anyhow!("Opening {}", path.tilde()))?;
-
-        let len = file
-            .metadata()
-            .with_context(|| anyhow!("Reading metadata of {}", path.tilde()))?
-            .len();
-
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(tar::EntryType::Regular);
-        header.set_size(len);
-        header.set_mode(0o600);
-        header.set_uid(0);
-        header.set_gid(0);
-        header.set_mtime(0);
-
-        builder
-            .append_data(&mut header, name, std::io::Read::take(file, len))
-            .with_context(|| anyhow!("Sending {}", path.tilde()))?;
-    }
-
-    Ok(builder.into_inner()?)
 }
 
 /// Check that the host being deployed to can actually be accessed before doing
@@ -2641,31 +2605,26 @@ fn check(
         )?;
     }
 
-    if opts.verbose >= 2 {
-        details(o, "access check", script.lines())?;
-    }
-
     let mut command = ssh.master(opts, config, index, target);
     command.arg(remote_command(&script));
 
-    let repr = command.display().abbreviated_as("access check").to_string();
-
     if opts.dry_run {
+        let repr = command.display().abbreviated_as("access check").to_string();
         writeln!(o, "{repr}")?;
     } else {
-        tracing::debug!("{repr}");
-        tracing::info!("Checking access to `{host}`");
+        tell_login(target);
     }
 
     // NB: Only stdout is captured, since ssh reports failures to authenticate
     // and any prompts it needs to make over stderr.
     command.stdout(Stdio::piped()).stderr(Stdio::inherit());
-    let output = crate::tui::suspend(|| ssh.client.output(&mut command))?;
+    let output = tui::suspend(|| ssh.client.output(&mut command))?;
 
     if !output.status.success() {
+        let status = tui::describe_status(output.status);
+        tui::command_failed(&status, &[]);
         bail!(
-            "Failed to access `{host}` over ssh with {}, see the error above (pass `--no-check` to skip this check)",
-            output.status
+            "Failed to access `{host}` over ssh: {status}, see the error above (pass `--no-check` to skip this check)"
         );
     }
 
@@ -2696,9 +2655,10 @@ fn check(
         (Some(expected), Some(user)) if expected != user => {
             tracing::warn!("Logged into `{host}` as `{user}`, but expected `{expected}`");
         }
-        (_, Some(user)) => {
-            tracing::info!("Logged into `{host}` as `{user}`");
+        (_, Some(user)) if !opts.dry_run => {
+            tui::set_result(format!("logged in as {user}"));
         }
+        (_, Some(..)) => {}
         (_, None) => {
             tracing::warn!("Logged into `{host}`, but could not determine which user as");
         }
@@ -3413,56 +3373,6 @@ systemd = { scope = "user", sysusers = {} }
     }
 
     #[test]
-    fn payload_round_trips() {
-        let dir = tempfile::TempDir::new().unwrap();
-
-        let binary = dir.path().join("track");
-        std::fs::write(&binary, b"\x7fELF binary").unwrap();
-
-        let unit = dir.path().join("track.service");
-        std::fs::write(&unit, b"[Service]\n").unwrap();
-
-        let long = "x".repeat(150);
-        let config = dir.path().join("config.toml");
-        std::fs::write(&config, b"").unwrap();
-
-        let files = vec![
-            (binary, String::from("track")),
-            (unit, String::from("track.service")),
-            (config, long.clone()),
-        ];
-
-        let archive = super::write_payload(Vec::new(), &files).unwrap();
-        assert_eq!(archive.len() % 512, 0);
-
-        let mut archive = tar::Archive::new(&archive[..]);
-        let mut entries = Vec::new();
-
-        for entry in archive.entries().unwrap() {
-            let mut entry = entry.unwrap();
-            let header = entry.header();
-            assert_eq!(header.entry_type(), tar::EntryType::Regular);
-            assert_eq!(header.mode().unwrap(), 0o600);
-            assert_eq!(header.uid().unwrap(), 0);
-            assert_eq!(header.gid().unwrap(), 0);
-
-            let path = entry.path().unwrap().to_string_lossy().into_owned();
-            let mut contents = Vec::new();
-            std::io::Read::read_to_end(&mut entry, &mut contents).unwrap();
-            entries.push((path, contents));
-        }
-
-        assert_eq!(
-            entries,
-            [
-                (String::from("track"), b"\x7fELF binary".to_vec()),
-                (String::from("track.service"), b"[Service]\n".to_vec()),
-                (long, Vec::new()),
-            ]
-        );
-    }
-
-    #[test]
     fn multiplexing_options() {
         let options = |values: &[&str]| {
             super::configures_multiplexing(
@@ -3515,10 +3425,10 @@ systemd = { scope = "user", sysusers = {} }
     mod ssh {
         use std::cell::RefCell;
         use std::collections::{HashMap, HashSet};
-        use std::ops::ControlFlow;
         use std::path::{Path, PathBuf};
         use std::process::{ExitStatus, Output};
         use std::rc::Rc;
+        use std::sync::mpsc::{self, Receiver};
 
         use anyhow::Result;
         use termcolor::NoColor;
@@ -3526,10 +3436,11 @@ systemd = { scope = "user", sysusers = {} }
         use crate::config::{Build, CommandLine, ConfigCommand, Deploy, DeployKind, Section};
         use crate::packaging::Mode;
         use crate::process::Command;
+        use crate::tui;
 
         use super::super::state::Checksum;
         use super::super::{
-            CHECKSUM_COMMANDS, Client, Common, Console, HostDeployment, Opts, Plan,
+            CHECKSUM_COMMANDS, Client, Common, HostDeployment, Message, Opts, Plan,
             REQUIRED_COMMANDS, Session, Ssh, Target, check, render_units,
         };
 
@@ -3544,8 +3455,8 @@ systemd = { scope = "user", sysusers = {} }
             sockets: HashSet<PathBuf>,
             /// The answer to what is installed.
             answer: String,
-            /// The command which fails, and what it exits with.
-            fails: Option<(&'static str, i32)>,
+            /// The command which fails, what it exits with and what it prints.
+            fails: Option<(&'static str, i32, &'static str)>,
             /// The commands which have been run.
             ran: Vec<String>,
             /// The names of the files sent with each deployment.
@@ -3677,26 +3588,36 @@ systemd = { scope = "user", sysusers = {} }
 
             /// Reports every command in the script as run, up to the one which
             /// fails.
-            fn run(
+            fn start(
                 &self,
                 command: &mut Command,
-                files: Option<&[(PathBuf, String)]>,
-                _: &Console,
-                stdout: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
-            ) -> Result<ExitStatus> {
+                files: Option<Vec<(PathBuf, String)>>,
+            ) -> Result<Receiver<Message>> {
                 self.call(command);
 
                 let mut state = self.state.borrow_mut();
+                let (sender, messages) = mpsc::channel();
+
+                if files.as_ref().is_some_and(|files| !files.is_empty()) {
+                    sender.send(Message::Sent(1000)).unwrap();
+                    sender.send(Message::Sent(12_300_000)).unwrap();
+                }
 
                 state
                     .sent
-                    .push(files.map(|files| files.iter().map(|(_, name)| name.clone()).collect()));
+                    .push(files.map(|files| files.into_iter().map(|(_, name)| name).collect()));
 
                 let script = script(command);
                 let mut lines = script.lines();
 
-                let quoted = lines.nth(1).unwrap().split('\'').collect::<Vec<_>>();
+                let define = lines.find(|line| line.starts_with("kick_event()"));
+                let quoted = define.unwrap().split('\'').collect::<Vec<_>>();
                 let marker = format!("{}{}", quoted[3], quoted[5]);
+
+                let send = |event: &str| {
+                    let line = format!("{marker} {event}\n");
+                    sender.send(Message::Stdout(line.into_bytes())).unwrap();
+                };
 
                 while let Some(line) = lines.next() {
                     let Some(event) = line
@@ -3706,7 +3627,7 @@ systemd = { scope = "user", sysusers = {} }
                         continue;
                     };
 
-                    assert!(stdout(format!("{marker} {event}\n").as_bytes()).is_continue());
+                    send(event);
 
                     if !event.starts_with("start ") {
                         continue;
@@ -3715,14 +3636,23 @@ systemd = { scope = "user", sysusers = {} }
                     let line = lines.next().unwrap();
                     state.ran.push(line.to_owned());
 
-                    if let Some((_, code)) = state.fails.filter(|(fails, _)| line.contains(fails)) {
-                        assert!(stdout(format!("{marker} exit {code}\n").as_bytes()).is_break());
-                        return Ok(exit_status(code));
+                    let fails = state.fails.filter(|(fails, ..)| line.contains(fails));
+
+                    if let Some((_, code, printed)) = fails {
+                        sender
+                            .send(Message::Stdout(printed.as_bytes().to_vec()))
+                            .unwrap();
+                        send(&format!("exit {code}"));
+                        sender.send(Message::Exited(Ok(exit_status(code)))).unwrap();
+                        return Ok(messages);
                     }
                 }
 
-                assert!(stdout(format!("{marker} exit 0\n").as_bytes()).is_break());
-                Ok(ExitStatus::default())
+                send("exit 0");
+                sender
+                    .send(Message::Exited(Ok(ExitStatus::default())))
+                    .unwrap();
+                Ok(messages)
             }
 
             fn status(&self, command: &mut Command) -> Result<ExitStatus> {
@@ -3831,64 +3761,73 @@ systemd = { scope = "user", sysusers = {} }
                 )
             }
 
-            /// Check access and deploy to each host, returning what is printed
-            /// about the plan, what is reported and the result.
+            /// Check access and deploy to each host.
             fn deploy(&self, client: &FakeClient, opts: &Opts, multiplex: bool) -> Deployed {
-                let mut ssh = Ssh::with_client(Box::new(client.clone()), multiplex).unwrap();
                 let mut o = NoColor::new(Vec::new());
+                let mut paths = Vec::new();
 
-                if self.plan.kind == DeployKind::Ssh && !opts.no_check {
-                    for (index, target) in self.targets.iter().enumerate() {
-                        check(
-                            &mut o,
-                            opts,
-                            &self.plan.config,
-                            &mut ssh,
-                            index,
-                            target,
-                            false,
-                            REQUIRED_COMMANDS,
-                        )
-                        .unwrap();
-                    }
-                }
+                let (result, shown) = tui::capture(opts.verbose, || {
+                    tui::task("deploy", || {
+                        let mut ssh = Ssh::with_client(Box::new(client.clone()), multiplex)?;
+                        self.deploy_with(&mut o, &mut ssh, opts, &mut paths)
+                    })
+                });
 
-                let paths = (0..self.targets.len())
-                    .filter_map(|index| ssh.control_path(index))
-                    .collect::<Vec<_>>();
-
-                let session = Session {
-                    opts,
-                    plan: &self.plan,
-                    ssh: &ssh,
-                    root: Path::new("/src"),
-                };
-
-                let console = Console::new(true);
-
-                let result = self
-                    .targets
-                    .iter()
-                    .enumerate()
-                    .try_for_each(|(index, target)| {
-                        session.deploy(&mut o, &console, index, Some("track"), &self.host(target))
-                    });
-
-                drop(ssh);
                 assert!(client.state.borrow().sockets.is_empty());
 
                 Deployed {
                     printed: String::from_utf8(o.into_inner()).unwrap(),
-                    report: String::from_utf8(console.take()).unwrap(),
+                    shown,
                     result,
                     paths,
                 }
             }
+
+            fn deploy_with(
+                &self,
+                o: &mut NoColor<Vec<u8>>,
+                ssh: &mut Ssh,
+                opts: &Opts,
+                paths: &mut Vec<PathBuf>,
+            ) -> Result<()> {
+                if self.plan.kind == DeployKind::Ssh && !opts.no_check {
+                    for (index, target) in self.targets.iter().enumerate() {
+                        check(
+                            o,
+                            opts,
+                            &self.plan.config,
+                            ssh,
+                            index,
+                            target,
+                            false,
+                            REQUIRED_COMMANDS,
+                        )?;
+                    }
+                }
+
+                paths.extend((0..self.targets.len()).filter_map(|index| ssh.control_path(index)));
+
+                let session = Session {
+                    opts,
+                    plan: &self.plan,
+                    ssh,
+                    root: Path::new("/src"),
+                };
+
+                for (index, target) in self.targets.iter().enumerate() {
+                    super::super::step(opts, &target.host, || {
+                        session.deploy(o, index, Some("track"), &self.host(target))
+                    })?;
+                }
+
+                Ok(())
+            }
         }
 
         struct Deployed {
+            /// What a dry run prints.
             printed: String,
-            report: String,
+            shown: String,
             result: Result<()>,
             /// The control paths used.
             paths: Vec<PathBuf>,
@@ -3968,16 +3907,17 @@ systemd = { scope = "user", sysusers = {} }
 
             assert_eq!(out.printed, "");
             assert_eq!(
-                out.report,
+                out.shown,
                 "\
-track: stopping (binary changed)
-/usr/local/bin/track: updated (changed)
-/etc/track.toml: unchanged
-/etc/systemd/system/track.service: unchanged
-running post_install: track migrate
-track: restarting (binary changed)
-track: restarted, active
-moore: changed 1 of 3 files, track restarted
+✓   0.0s  moore › comparing with what is installed · 1 of 3 files to install
+✓   0.0s  moore › uploading 1 file · 12.3 MB
+✓   0.0s  moore › stopping track · binary changed
+✓   0.0s  moore › installing /usr/local/bin/track · changed
+✓   0.0s  moore › running post_install · track migrate
+✓   0.0s  moore › restarting track · binary changed
+✓   0.0s  moore › checking that track is active · active
+✓   0.0s  moore · changed 1 of 3 files, track restarted
+✓   0.0s  deploy
 "
             );
 
@@ -3995,7 +3935,7 @@ moore: changed 1 of 3 files, track restarted
                     "sudo -n systemctl enable track",
                     "sudo -n systemctl restart track",
                     "sleep 1",
-                    "if ! sudo -n systemctl is-active --quiet track; then",
+                    "if sudo -n systemctl is-active --quiet track; then :; else",
                     "rm -f .kick-deploy/track",
                 ]
             );
@@ -4009,12 +3949,11 @@ moore: changed 1 of 3 files, track restarted
             out.result.unwrap();
 
             assert_eq!(
-                out.report,
+                out.shown,
                 "\
-/usr/local/bin/track: unchanged
-/etc/track.toml: unchanged
-/etc/systemd/system/track.service: unchanged
-moore: up to date, 3 files unchanged, track not restarted
+✓   0.0s  moore › comparing with what is installed · 3 files unchanged
+✓   0.0s  moore · up to date, 3 files unchanged, track not restarted
+✓   0.0s  deploy
 "
             );
 
@@ -4027,22 +3966,26 @@ moore: up to date, 3 files unchanged, track not restarted
         fn failure_names_the_step_and_ends_the_deployment() {
             let f = Fixture::new(DeployKind::Ssh, &["moore", "dahl"]);
             let client = client(f.answer("old binary", "active"));
-            client.state.borrow_mut().fails = Some(("track migrate", 7));
+            client.state.borrow_mut().fails = Some(("track migrate", 7, "no such table"));
 
             let out = f.deploy(&client, &Opts::default(), true);
             let error = out.result.unwrap_err().to_string();
-            assert!(error.starts_with("Command failed with "), "{error}");
-            assert!(error.contains(" moore <remote script, "), "{error}");
+            assert_eq!(
+                error,
+                "Failed on `moore` while running post_install `track migrate`: exit code 7"
+            );
 
             assert!(
-                out.report.ends_with(
+                out.shown.ends_with(
                     "\
-running post_install: track migrate
-kick: failed while running post_install: track migrate (exit 7)
+✗   0.0s  moore › running post_install · track migrate · exit code 7
+          │ no such table
+✗   0.0s  moore · failed
+✗   0.0s  deploy · failed
 "
                 ),
                 "{}",
-                out.report
+                out.shown
             );
 
             // Nothing is sent to the second host.
@@ -4076,7 +4019,7 @@ kick: failed while running post_install: track migrate (exit 7)
 
             let out = f.deploy(&client, &opts, false);
             out.result.unwrap();
-            assert_eq!(out.report, "");
+            assert_eq!(out.shown, "✓   0.0s  deploy\n");
             assert_eq!(client.state.borrow().log, ["login moore "]);
             assert!(client.state.borrow().sent.is_empty());
 
@@ -4105,10 +4048,10 @@ kick: failed while running post_install: track migrate (exit 7)
             out.result.unwrap();
 
             assert!(
-                out.report
-                    .ends_with("localhost: changed 1 of 3 files, track restarted\n"),
+                out.shown
+                    .contains("✓   0.0s  localhost · changed 1 of 3 files, track restarted\n"),
                 "{}",
-                out.report
+                out.shown
             );
 
             let state = client.state.borrow();
@@ -4124,7 +4067,7 @@ kick: failed while running post_install: track migrate (exit 7)
                     "systemctl --user enable track",
                     "systemctl --user restart track",
                     "sleep 1",
-                    "if ! systemctl --user is-active --quiet track; then",
+                    "if systemctl --user is-active --quiet track; then :; else",
                 ]
             );
         }

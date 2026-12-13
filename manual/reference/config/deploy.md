@@ -64,30 +64,41 @@ changing anything. Then:
 `--force` installs everything and restarts the service regardless, as if every
 file had changed.
 
-`kick` reports what it does as it goes, and ends with a summary for the host. A
-deployment where only the binary changed prints:
+`kick` [shows what it does](../../many-repos.md#follow-what-kick-is-doing) as it
+goes, and ends with a summary for the host. A deployment where only the binary
+changed prints:
 
 ```text
-track: stopping (binary changed)
-/usr/local/bin/track: updated (changed)
-/etc/systemd/system/track.service: unchanged
-track: restarting (binary changed)
-track: restarted, active
-moore: changed 1 of 2 files, track restarted
+✓   0.1s  moore › comparing with what is installed · 1 of 2 files to install
+✓   1.3s  moore › uploading 1 file · 12.4 MB
+✓   0.1s  moore › stopping track · binary changed
+✓   0.0s  moore › installing /usr/local/bin/track · changed
+✓   0.1s  moore › enabling track
+✓   0.1s  moore › restarting track · binary changed
+✓   1.1s  moore › checking that track is active · active
+✓   2.9s  moore · changed 1 of 2 files, track restarted
 ```
 
 And one where nothing changed:
 
 ```text
-/usr/local/bin/track: unchanged
-/etc/systemd/system/track.service: unchanged
-moore: up to date, 2 files unchanged, track not restarted
+✓   0.1s  moore › comparing with what is installed · 2 files unchanged
+✓   0.1s  moore › enabling track
+✓   0.3s  moore · up to date, 2 files unchanged, track not restarted
 ```
 
-A failing step is named, as in `kick: failed while running post_install:
-systemd-sysusers (exit 1)`. A configured command which
-ends the script early, such as by running `exit 0`, also fails the deployment.
-Pass `-V` to also trace every command which is run.
+A step which fails is followed by what the command printed, and ends the
+deployment:
+
+```text
+✗   0.2s  moore › running post_install · tool migrate · exit code 1
+          │ no such table: users
+✗   1.9s  moore · failed
+```
+
+A configured command which ends the script early, such as by running `exit 0`,
+also fails the deployment. Pass `--verbose` to list the files which are
+unchanged and to see [every command](#options) which is run.
 
 <br>
 
@@ -153,8 +164,7 @@ user = "integration"
 
 Use `kick deploy --dry-run` to print the unit which would be installed and every
 command which would be run without changing anything on the remote host, or
-`kick deploy --verbose` to see the same information for a deployment which is
-actually being performed.
+`kick deploy --verbose` to see the same for a deployment as it is performed.
 
 <br>
 
@@ -1406,10 +1416,18 @@ by `kick install`:
   of a deployment where everything is new. The command which runs them refers to
   them by size, as in `ssh moore <remote script, 3275 bytes>`. Logs and errors
   abbreviate long arguments the same way.
-* `--verbose` / `-V` prints the deployment plan, the unit being installed and
-  the commands which are run remotely, and traces them as they are run. Passing
-  it twice (`-VV`) also prints the [access check](#access-check) and the script
-  which asks for what is installed, and makes `ssh` verbose.
+* `--verbose` / `-V` prints what is deployed, the unit being installed and how
+  each file compares to what is installed. It also prints every command just
+  before it runs, followed by its output, exit code and time, both on this
+  machine and on the host. Those run on a host are told apart by its name:
+
+  ```text
+            moore $ sudo -n systemctl restart track
+            moore └ exit code 0 in 0.1s
+  ```
+
+  The `ssh` commands are printed with the whole script they run. Passing it
+  twice (`-VV`) also makes `ssh` verbose.
 
 <br>
 
