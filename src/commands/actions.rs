@@ -496,7 +496,7 @@ fn load_action(
     if found.is_none() {
         let Some(meta) = load_meta(&meta_path)? else {
             return Err(match (not_loaded, remotes) {
-                (Some(error), _) => error,
+                (Some(error), _) => error.into(),
                 (None, Some(_)) => anyhow!("There is no branch or tag named `{version}`"),
                 (None, None) => anyhow!("It could not be fetched, and is not in the cache"),
             });

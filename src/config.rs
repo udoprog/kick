@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::str::{self, FromStr};
 
-use anyhow::{Context, Error, Result, anyhow, bail};
+use crate::error::{Context, Error, Message, Result};
 use musli::{Decode, Encode};
 use relative_path::{RelativePath, RelativePathBuf};
 use url::Url;
@@ -339,7 +339,12 @@ impl FromStr for DeployKind {
         match s {
             "ssh" => Ok(DeployKind::Ssh),
             "local" => Ok(DeployKind::Local),
-            other => bail!("unsupported deploy kind `{other}`, expected `ssh` or `local`"),
+            other => {
+                return Err(Message::UnsupportedDeployKind {
+                    kind: other.to_owned(),
+                }
+                .into());
+            }
         }
     }
 }
@@ -378,7 +383,12 @@ impl FromStr for SystemdScope {
         match s {
             "system" => Ok(SystemdScope::System),
             "user" => Ok(SystemdScope::User),
-            other => bail!("unsupported systemd scope `{other}`, expected `system` or `user`"),
+            other => {
+                return Err(Message::UnsupportedSystemdScope {
+                    scope: other.to_owned(),
+                }
+                .into());
+            }
         }
     }
 }
@@ -751,7 +761,10 @@ impl FromStr for VersionRequirement {
         }
 
         let Some((op, version)) = string.split_once(' ') else {
-            return Err(anyhow!("illegal version specification: {string}"));
+            return Err(Message::IllegalVersionSpec {
+                spec: string.to_owned(),
+            }
+            .into());
         };
 
         let op = match op {
@@ -760,18 +773,30 @@ impl FromStr for VersionRequirement {
             "=" => VersionConstraint::Eq,
             ">=" => VersionConstraint::Ge,
             ">" => VersionConstraint::Gt,
-            version => return Err(anyhow!("illegal version constraint: {version}")),
+            version => {
+                return Err(Message::IllegalVersionConstraint {
+                    constraint: version.to_owned(),
+                }
+                .into());
+            }
         };
 
         if version.is_empty() {
-            return Err(anyhow!("empty version in version specification: {string}"));
+            return Err(Message::EmptyVersionSpec {
+                spec: string.to_owned(),
+            }
+            .into());
         }
 
         if let Some(c) = version
             .chars()
             .find(|&c| c.is_whitespace() || matches!(c, ',' | '|' | '(' | ')'))
         {
-            return Err(anyhow!("illegal character {c:?} in version: {version:?}"));
+            return Err(Message::IllegalVersionChar {
+                ch: c,
+                version: version.to_owned(),
+            }
+            .into());
         }
 
         Ok(VersionRequirement::Constraint(op, version.to_owned()))
@@ -821,7 +846,7 @@ impl Replacement {
             let glob = Glob::new(root, path);
 
             for path in glob.matcher() {
-                let path = path?;
+                let path = path.with_context(|| Message::ListingDir(root.to_owned()))?;
                 let output_path = path.to_path(root);
 
                 let content = match overlay.read(&output_path) {
@@ -830,7 +855,7 @@ impl Replacement {
                         tracing::warn!("{}: failed to read", output_path.tilde());
                         continue;
                     }
-                    Err(e) => return Err(Error::from(e)).context(path),
+                    Err(e) => return Err(e).with_context(|| Message::RelativePath(path.to_string())),
                 };
 
                 let mut ranges = Vec::new();
@@ -1172,7 +1197,12 @@ impl FromStr for WorkflowFeature {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "schedule-random-weekly" => Ok(WorkflowFeature::ScheduleRandomWeekly),
-            other => bail!("Unknown workflow feature: {other}"),
+            other => {
+                return Err(Message::UnknownWorkflowFeature {
+                    feature: other.to_owned(),
+                }
+                .into());
+            }
         }
     }
 }
@@ -1207,8 +1237,8 @@ impl FromStr for Id {
         match (chars.next(), chars.as_str()) {
             (Some('-'), rest) if !rest.is_empty() => Ok(Id::Disabled(rest.to_owned())),
             (Some('+'), rest) if !rest.is_empty() => Ok(Id::Enabled(rest.to_owned())),
-            (Some('-' | '+'), "") => Err(anyhow!("expected id after `+` and `-`")),
-            _ => Err(anyhow!("expected `+` and `-` in id, but got `{s}`")),
+            (Some('-' | '+'), "") => Err(Message::MissingIdAfterSign.into()),
+            _ => Err(Message::MissingIdSign { id: s.to_owned() }.into()),
         }
     }
 }
@@ -1647,7 +1677,10 @@ impl Config<'_> {
             };
 
             if crate::lints::get(name).is_none() {
-                bail!("unknown lint `{name}`, run `kick lint ls` to list available lints");
+                return Err(Message::UnknownLint {
+                    name: name.to_owned(),
+                }
+                .into());
             }
 
             parsed.push(if enabled {
@@ -1727,11 +1760,11 @@ pub(crate) struct ConfigWordmark {
 
 impl ConfigWordmark {
     pub(crate) fn markdown(&self, params: &RepoParams<'_>) -> Result<String> {
-        Ok(self.markdown.render(params)?)
+        self.markdown.render(params)
     }
 
     pub(crate) fn html(&self, params: &RepoParams<'_>) -> Result<String> {
-        Ok(self.html.render(params)?)
+        self.html.render(params)
     }
 }
 
@@ -2125,11 +2158,11 @@ impl<'a> Cx<'a> {
             }
         }
 
-        let error = anyhow!(
-            "{path}: {}: {error}",
-            self.keys,
-            path = self.config_file().tilde()
-        );
+        let error = Error::from(Message::ConfigKeyError {
+            path: self.config_file(),
+            keys: self.keys.to_string(),
+            detail: error.to_string(),
+        });
 
         if fatal {
             self.errors.borrow_mut().push(error);
@@ -3427,9 +3460,12 @@ pub(crate) fn finish_load(loaded: Loaded<'_>) -> Result<Config<'_>> {
             _ => "errors",
         };
 
-        return Err(anyhow!(
-            "{KICK_TOML}: Failed to load configuration due to {count} {what}"
-        ));
+        return Err(Message::ConfigLoadFailed {
+            file: KICK_TOML,
+            count,
+            what,
+        }
+        .into());
     }
 
     Ok(loaded.config)

@@ -40,7 +40,7 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use crate::error::{Context, Message, Result};
 use nondestructive::toml::{Document, Entry, Table, TableMut};
 use relative_path::RelativePathBuf;
 
@@ -541,11 +541,12 @@ impl Global {
 
         let ids = self.locations().map(|l| l.id()).collect::<Vec<_>>();
 
-        bail!(
-            "No configuration repo named `{id}` in {}, the ones there are: {}",
-            display(&self.home, &self.dir().join(REPOS_D)),
-            ids.join(", ")
-        );
+        Err(Message::NoConfigRepo {
+            id: id.to_owned(),
+            dir: display(&self.home, &self.dir().join(REPOS_D)),
+            available: ids.join(", "),
+        }
+        .into())
     }
 
     /// The location of the configuration file at `path`, if any.
@@ -589,29 +590,32 @@ impl Global {
         let string = match fs::read_to_string(&path) {
             Ok(string) => string,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e).with_context(|| format!("Reading {}", path.tilde())),
+            Err(e) => return Err(e).with_context(|| Message::ReadingFile(path)),
         };
 
         let table = toml::from_str::<toml::Table>(&string)
-            .with_context(|| format!("Parsing {}", path.tilde()))?;
+            .with_context(|| Message::ParsingFile(path.clone()))?;
 
         if let Some(version) = table.get(VERSION) {
             let Some(version) = version.as_str() else {
-                bail!("{}: `{VERSION}` must be a string", path.tilde());
+                return Err(Message::ConfigKeyMustBeString { path, key: VERSION }.into());
             };
 
             let (major, _) = parse_config_version(version).with_context(|| {
-                format!(
-                    "{}: `{VERSION}` must be in `<major>.<minor>` format, got `{version}`",
-                    path.tilde()
-                )
+                Message::ConfigInvalidVersion {
+                    path: path.clone(),
+                    key: VERSION,
+                    version: version.to_owned(),
+                }
             })?;
 
             if major != 1 {
-                bail!(
-                    "{}: unsupported `{VERSION}` `{version}`, this version of kick supports 1.x",
-                    path.tilde()
-                );
+                return Err(Message::ConfigUnsupportedVersion {
+                    path,
+                    key: VERSION,
+                    version: version.to_owned(),
+                }
+                .into());
             }
         }
 
@@ -628,7 +632,7 @@ impl Global {
         match table.get(DEFAULT) {
             None => Ok(None),
             Some(toml::Value::String(name)) => Ok(Some(name.clone())),
-            Some(_) => bail!("{}: `{DEFAULT}` must be a string", path.tilde()),
+            Some(_) => Err(Message::ConfigKeyMustBeString { path, key: DEFAULT }.into()),
         }
     }
 
@@ -642,7 +646,7 @@ impl Global {
         match table.get(ROOT) {
             None => Ok(None),
             Some(toml::Value::String(root)) => Ok(Some(root.clone())),
-            Some(_) => bail!("{}: `{ROOT}` must be a string", path.tilde()),
+            Some(_) => Err(Message::ConfigKeyMustBeString { path, key: ROOT }.into()),
         }
     }
 
@@ -654,10 +658,10 @@ impl Global {
     pub(crate) fn default_location(&self) -> Result<Location<'_>> {
         if let Some(id) = self.configured_default()? {
             return self.location(&id).with_context(|| {
-                format!(
-                    "`{DEFAULT}` in {} names a missing configuration repo",
-                    self.local_config_path().tilde()
-                )
+                Message::ConfigMissingDefaultRepo {
+                    key: DEFAULT,
+                    path: self.local_config_path(),
+                }
             });
         }
 
@@ -682,11 +686,11 @@ impl Global {
             .map(|r| r.name.as_str())
             .collect::<Vec<_>>();
 
-        bail!(
-            "No default configuration repo among {}, pick one with --id or set `{DEFAULT} = \"<name>\"` in {}",
-            names.join(", "),
-            self.config_toml().tilde()
-        );
+        Err(Message::NoDefaultConfigRepo {
+            names: names.join(", "),
+            config_toml: self.config_toml(),
+        }
+        .into())
     }
 }
 
@@ -723,16 +727,16 @@ impl Global {
 
                 String::new()
             }
-            Err(e) => return Err(e).with_context(|| format!("Reading {}", read_path.tilde())),
+            Err(e) => return Err(e).with_context(|| Message::ReadingFile(read_path)),
         };
 
         let mut doc = nondestructive::toml::from_slice(&string)
-            .with_context(|| format!("Parsing {}", read_path.tilde()))?;
+            .with_context(|| Message::ParsingFile(read_path.clone()))?;
 
         let mut root = doc
             .as_mut()
             .into_table_mut()
-            .with_context(|| format!("{} is not a table", read_path.tilde()))?;
+            .with_context(|| Message::FileNotTable(read_path))?;
 
         match value {
             Some(value) => {
@@ -750,11 +754,11 @@ impl Global {
         }
 
         if let Some(parent) = write_path.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("Creating {}", parent.tilde()))?;
+            fs::create_dir_all(parent)
+                .with_context(|| Message::CreatingDir(parent.to_owned()))?;
         }
 
-        fs::write(&write_path, doc.to_string())
-            .with_context(|| format!("Writing {}", write_path.tilde()))
+        fs::write(&write_path, doc.to_string()).with_context(|| Message::WritingFile(write_path))
     }
 }
 
@@ -770,15 +774,15 @@ fn set_string(table: &mut nondestructive::toml::TableMut<'_>, key: &str, value: 
 /// Parse a `<major>.<minor>` configuration version string.
 fn parse_config_version(value: &str) -> Result<(u32, u32)> {
     let Some((major, minor)) = value.split_once('.') else {
-        bail!("missing `.` separator");
+        return Err(Message::MissingVersionDot.into());
     };
 
     if minor.contains('.') {
-        bail!("expected `<major>.<minor>`");
+        return Err(Message::ExpectedMajorMinor.into());
     }
 
-    let major = major.parse::<u32>().context("invalid major version")?;
-    let minor = minor.parse::<u32>().context("invalid minor version")?;
+    let major = major.parse::<u32>().context(Message::InvalidMajorVersion)?;
+    let minor = minor.parse::<u32>().context(Message::InvalidMinorVersion)?;
     Ok((major, minor))
 }
 
@@ -834,9 +838,10 @@ pub(crate) fn check_repo_name(name: &str) -> Result<()> {
         && !name.contains(['/', '\\']);
 
     if !plain || name.starts_with('.') {
-        bail!(
-            "`{name}` can't name a configuration repo, it must be a plain directory name which doesn't start with `.`"
-        );
+        return Err(Message::InvalidConfigRepoName {
+            name: name.to_owned(),
+        }
+        .into());
     }
 
     Ok(())
@@ -1312,11 +1317,11 @@ impl Projects {
         let string = match fs::read_to_string(path) {
             Ok(string) => string,
             Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(e).with_context(|| format!("Reading {}", path.tilde())),
+            Err(e) => return Err(e).with_context(|| Message::ReadingFile(path.to_owned())),
         };
 
         let doc = nondestructive::toml::from_slice(&string)
-            .with_context(|| format!("Parsing {}", path.tilde()))?;
+            .with_context(|| Message::ParsingFile(path.to_owned()))?;
 
         Ok(Self {
             path: path.to_owned(),
@@ -1373,17 +1378,17 @@ impl Projects {
     /// key it was registered under.
     pub(crate) fn add(&mut self, path: &Path, url: &str) -> Result<String> {
         if let Some(existing) = self.find(None, path) {
-            bail!(
-                "{} is already registered as [repo.\"{}\"] in {}",
-                path.tilde(),
-                existing.key,
-                self.path.tilde()
-            );
+            return Err(Message::ProjectAlreadyRegistered {
+                path: path.to_owned(),
+                key: existing.key,
+                config: self.path.clone(),
+            }
+            .into());
         }
 
         let key = repo_storage_key(&self.home, self.root.as_deref(), path);
         let mut repos = repos_mut(&mut self.doc, &self.path, true)?
-            .context("`repo` in the global configuration is not a table")?;
+            .context(Message::GlobalRepoNotTable)?;
         repos.insert_table(&key).insert_string("url", url);
         Ok(key)
     }
@@ -1392,11 +1397,12 @@ impl Projects {
     /// `path`, returning the removed project.
     pub(crate) fn remove(&mut self, raw: &str, path: &Path) -> Result<Project> {
         let Some(project) = self.find(Some(raw), path) else {
-            bail!(
-                "No project registered at {} in {}",
-                path.tilde(),
-                self.path.tilde()
-            );
+            return Err(Message::ProjectNotRegistered {
+                path: path.to_owned(),
+                config: self.path.clone(),
+                suggest_add: false,
+            }
+            .into());
         };
 
         if let Some(mut repos) = repos_mut(&mut self.doc, &self.path, false)? {
@@ -1414,18 +1420,21 @@ impl Projects {
 
         repos_mut(&mut self.doc, &self.path, false)?
             .and_then(|mut repos| repos.take_entry(key))
-            .context("Missing project")
+            .context(Message::MissingProject)
     }
 
     /// Insert a project entry taken from another configuration file under
     /// `key`, preserving its settings and comments.
     pub(crate) fn insert_entry(&mut self, key: &str, entry: &Entry) -> Result<()> {
         let mut repos = repos_mut(&mut self.doc, &self.path, true)?
-            .with_context(|| format!("`repo` in {} is not a table", self.path.tilde()))?;
+            .with_context(|| Message::RepoNotTableIn(self.path.clone()))?;
 
-        repos
-            .insert_entry(key, entry)
-            .with_context(|| format!("Inserting [repo.\"{key}\"] into {}", self.path.tilde()))
+        repos.insert_entry(key, entry).with_context(|| {
+            Message::InsertingRepoEntry {
+                key: key.to_owned(),
+                config: self.path.clone(),
+            }
+        })
     }
 
     /// Register the project registered under `key` at the directory `path`
@@ -1435,12 +1444,12 @@ impl Projects {
     /// around it.
     pub(crate) fn rename(&mut self, key: &str, path: &Path) -> Result<String> {
         if let Some(existing) = self.find(None, path) {
-            bail!(
-                "{} is already registered as [repo.\"{}\"] in {}",
-                path.tilde(),
-                existing.key,
-                self.path.tilde()
-            );
+            return Err(Message::ProjectAlreadyRegistered {
+                path: path.to_owned(),
+                key: existing.key,
+                config: self.path.clone(),
+            }
+            .into());
         }
 
         let new = repo_storage_key(&self.home, self.root.as_deref(), path);
@@ -1450,10 +1459,12 @@ impl Projects {
             .is_some_and(|mut repos| repos.rename(key, &new));
 
         if !renamed {
-            bail!(
-                "Could not rename [repo.\"{key}\"] to [repo.\"{new}\"] in {}",
-                self.path.tilde()
-            );
+            return Err(Message::RenameRepoFailed {
+                key: key.to_owned(),
+                new,
+                config: self.path.clone(),
+            }
+            .into());
         }
 
         Ok(new)
@@ -1465,11 +1476,12 @@ impl Projects {
     pub(crate) fn get(&self, raw: Option<&str>, path: &Path) -> Result<Project> {
         match self.find(raw, path) {
             Some(project) => Ok(project),
-            None => bail!(
-                "No project registered at {} in {}, register it with `kick config add`",
-                path.tilde(),
-                self.path.tilde()
-            ),
+            None => Err(Message::ProjectNotRegistered {
+                path: path.to_owned(),
+                config: self.path.clone(),
+                suggest_add: true,
+            }
+            .into()),
         }
     }
 
@@ -1497,9 +1509,10 @@ impl Projects {
     /// and the rest of the configuration is left untouched. Nothing is
     /// changed on errors.
     pub(crate) fn set_settings(&mut self, key: &str, settings: &str) -> Result<()> {
-        let edited = nondestructive::toml::from_slice(settings)?;
+        let edited =
+            nondestructive::toml::from_slice(settings).context(Message::ParsingSettings)?;
         let has_body = self.repo_table(key)?.body().is_some();
-        let repos = self.repos().context("Missing `repo` table")?;
+        let repos = self.repos().context(Message::MissingRepoTable)?;
         let has_headers = has_headers(&repos, key);
         let index = repos
             .iter()
@@ -1508,7 +1521,7 @@ impl Projects {
 
         let mut doc = self.doc.clone();
         let mut repos = repos_mut(&mut doc, &self.path, false)?
-            .with_context(|| format!("`repo` in {} is not a table", self.path.tilde()))?;
+            .with_context(|| Message::RepoNotTableIn(self.path.clone()))?;
 
         // Replace the body of a `[repo."<key>"]` table in place, or else the
         // whole entry, as an inline table if it is written as key-value lines
@@ -1518,18 +1531,25 @@ impl Projects {
                 repos
                     .get_mut(key)
                     .and_then(|value| value.into_table_mut())
-                    .context("Missing project")?
-                    .replace_body(&body)?;
+                    .context(Message::MissingProject)?
+                    .replace_body(&body)
+                    .context(Message::EditingSettings)?;
                 Ok(())
             })
         } else if !has_headers {
-            inline_entry(&edited).and_then(|entry| Ok(repos.insert_entry_at(index, key, &entry)?))
+            inline_entry(&edited).and_then(|entry| {
+                repos
+                    .insert_entry_at(index, key, &entry)
+                    .context(Message::EditingSettings)
+            })
         } else {
-            Err(anyhow::anyhow!("No body to replace"))
+            Err(Message::NoBodyToReplace.into())
         };
 
         if replaced.is_err() {
-            repos.insert_entry_at(index, key, &header_entry(&edited, key)?)?;
+            repos
+                .insert_entry_at(index, key, &header_entry(&edited, key)?)
+                .context(Message::EditingSettings)?;
         }
 
         self.doc = doc;
@@ -1544,26 +1564,30 @@ impl Projects {
     /// The table of the project registered under `key`.
     fn repo_table(&self, key: &str) -> Result<Table<'_>> {
         let value = self.repos().and_then(|r| r.get(key)).with_context(|| {
-            format!(
-                "No project registered as [repo.\"{key}\"] in {}",
-                self.path.tilde()
-            )
+            Message::ProjectKeyNotRegistered {
+                key: key.to_owned(),
+                config: self.path.clone(),
+            }
         })?;
 
         value
             .as_table()
-            .with_context(|| format!("[repo.\"{key}\"] in {} is not a table", self.path.tilde()))
+            .with_context(|| Message::ProjectEntryNotTable {
+                key: key.to_owned(),
+                config: self.path.clone(),
+            })
     }
 
     /// Write the configuration back to disk, creating its directory if
     /// needed.
     pub(crate) fn save(&self) -> Result<()> {
         if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("Creating {}", parent.tilde()))?;
+            fs::create_dir_all(parent)
+                .with_context(|| Message::CreatingDir(parent.to_owned()))?;
         }
 
         fs::write(&self.path, self.doc.to_string())
-            .with_context(|| format!("Writing {}", self.path.tilde()))
+            .with_context(|| Message::WritingFile(self.path.clone()))
     }
 }
 
@@ -1574,7 +1598,7 @@ fn repos_mut<'a>(doc: &'a mut Document, path: &Path, create: bool) -> Result<Opt
     let mut root = doc
         .as_mut()
         .into_table_mut()
-        .with_context(|| format!("{} is not a table", path.tilde()))?;
+        .with_context(|| Message::FileNotTable(path.to_owned()))?;
 
     if !root.contains_key("repo") {
         if !create {
@@ -1587,7 +1611,7 @@ fn repos_mut<'a>(doc: &'a mut Document, path: &Path, create: bool) -> Result<Opt
     let repos = root
         .get_into_mut("repo")
         .and_then(|value| value.into_table_mut())
-        .with_context(|| format!("`repo` in {} is not a table", path.tilde()))?;
+        .with_context(|| Message::RepoNotTableIn(path.to_owned()))?;
 
     Ok(Some(repos))
 }
@@ -1638,7 +1662,7 @@ fn absolute_body(settings: &Document, key: &str) -> Result<String> {
     let table = settings
         .as_ref()
         .as_table()
-        .context("Settings are not a table")?;
+        .context(Message::SettingsNotTable)?;
 
     let headers = table
         .iter()
@@ -1653,19 +1677,22 @@ fn absolute_body(settings: &Document, key: &str) -> Result<String> {
 
     // A setting named `repo` is in the way of the path of the headers.
     if table.contains_key("repo") {
-        bail!("A `repo` setting conflicts with the headers of the settings");
+        return Err(Message::RepoSettingConflict.into());
     }
 
     let mut doc = settings.clone();
 
     {
-        let mut root = doc.as_mut().into_table_mut().context("Missing root")?;
+        let mut root = doc
+            .as_mut()
+            .into_table_mut()
+            .context(Message::MissingRootTable)?;
 
         let entries = headers
             .iter()
             .map(|k| {
                 root.take_entry(k)
-                    .context("Missing setting")
+                    .context(Message::MissingSetting)
                     .map(|e| (k, e))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1674,7 +1701,8 @@ fn absolute_body(settings: &Document, key: &str) -> Result<String> {
         let mut new = repos.insert_implicit_table(key);
 
         for (k, entry) in &entries {
-            new.insert_entry(k, entry)?;
+            new.insert_entry(k, entry)
+                .context(Message::EditingSettings)?;
         }
     }
 
@@ -1687,18 +1715,23 @@ fn header_entry(settings: &Document, key: &str) -> Result<Entry> {
     let settings = settings
         .as_ref()
         .as_table()
-        .context("Settings are not a table")?;
+        .context(Message::SettingsNotTable)?;
 
-    let mut doc = nondestructive::toml::from_slice("")?;
+    let mut doc = nondestructive::toml::from_slice("").context(Message::EditingSettings)?;
 
     {
-        let mut root = doc.as_mut().into_table_mut().context("Missing root")?;
+        let mut root = doc
+            .as_mut()
+            .into_table_mut()
+            .context(Message::MissingRootTable)?;
         let mut repos = root.insert_implicit_table("repo");
         let mut table = repos.insert_table(key);
 
         for (k, _) in settings.iter() {
-            let entry = settings.copy_entry(k).context("Missing setting")?;
-            table.insert_entry(k, &entry)?;
+            let entry = settings.copy_entry(k).context(Message::MissingSetting)?;
+            table
+                .insert_entry(k, &entry)
+                .context(Message::EditingSettings)?;
         }
     }
 
@@ -1707,7 +1740,7 @@ fn header_entry(settings: &Document, key: &str) -> Result<Entry> {
         .and_then(|r| r.get("repo"))
         .and_then(|r| r.as_table())
         .and_then(|r| r.copy_entry(key))
-        .context("Missing settings")
+        .context(Message::MissingSettings)
 }
 
 /// The entry of an inline table holding `settings`, without their comments.
@@ -1715,24 +1748,29 @@ fn inline_entry(settings: &Document) -> Result<Entry> {
     let settings = settings
         .as_ref()
         .as_table()
-        .context("Settings are not a table")?;
+        .context(Message::SettingsNotTable)?;
 
-    let mut doc = nondestructive::toml::from_slice("")?;
+    let mut doc = nondestructive::toml::from_slice("").context(Message::EditingSettings)?;
 
     {
-        let mut root = doc.as_mut().into_table_mut().context("Missing root")?;
+        let mut root = doc
+            .as_mut()
+            .into_table_mut()
+            .context(Message::MissingRootTable)?;
         let mut table = root.insert_inline_table("settings");
 
         for (k, _) in settings.iter() {
-            let entry = settings.copy_entry(k).context("Missing setting")?;
-            table.insert_entry(k, &entry)?;
+            let entry = settings.copy_entry(k).context(Message::MissingSetting)?;
+            table
+                .insert_entry(k, &entry)
+                .context(Message::EditingSettings)?;
         }
     }
 
     doc.as_ref()
         .as_table()
         .and_then(|r| r.copy_entry("settings"))
-        .context("Missing settings")
+        .context(Message::MissingSettings)
 }
 
 /// Test if the entry at `key` in `table` is written with `[header]` sections
@@ -1764,14 +1802,18 @@ fn has_headers(table: &Table<'_>, key: &str) -> bool {
 /// The entries of `table` copied into a new document, with headers relative
 /// to it.
 fn copy_entries(table: &Table<'_>) -> Result<String> {
-    let mut doc = nondestructive::toml::from_slice("")?;
+    let mut doc = nondestructive::toml::from_slice("").context(Message::EditingSettings)?;
 
     {
-        let mut root = doc.as_mut().into_table_mut().context("Missing root")?;
+        let mut root = doc
+            .as_mut()
+            .into_table_mut()
+            .context(Message::MissingRootTable)?;
 
         for (k, _) in table.iter() {
-            let entry = table.copy_entry(k).context("Missing setting")?;
-            root.insert_entry(k, &entry)?;
+            let entry = table.copy_entry(k).context(Message::MissingSetting)?;
+            root.insert_entry(k, &entry)
+                .context(Message::EditingSettings)?;
         }
     }
 
@@ -2318,7 +2360,11 @@ mod tests {
 
         // Unregistered projects point at `kick config add`.
         let error = projects.get(None, &home.join("b")).unwrap_err();
-        assert!(error.to_string().contains("kick config add"), "{error}");
+        assert!(
+            error.hints().iter().any(|h| h.contains("kick config add")),
+            "{error} (hints: {:?})",
+            error.hints()
+        );
         assert!(projects.get(Some("~/a"), Path::new("/nope")).is_ok());
     }
 
@@ -2431,7 +2477,6 @@ mod tests {
             Global::new(&config, &home, false)
                 .default_location()
                 .map(|l| l.id().to_owned())
-                .map_err(|e| format!("{e:#}"))
         };
 
         // Nothing at all: the top-level configuration, which is created.
@@ -2444,8 +2489,12 @@ mod tests {
         // Several, without one named `default`.
         write("repos.d/private/Kick.toml", "");
         let error = default().unwrap_err();
-        assert!(error.contains("private, work"), "{error}");
-        assert!(error.contains("--id"), "{error}");
+        assert!(error.to_string().contains("private, work"), "{error}");
+        assert!(
+            error.hints().iter().any(|h| h.contains("--id")),
+            "{error} (hints: {:?})",
+            error.hints()
+        );
 
         write("repos.d/default/Kick.toml", "");
         assert_eq!(default().unwrap(), "default");
@@ -2462,14 +2511,14 @@ mod tests {
         assert_eq!(default().unwrap(), ".");
 
         write("repos.toml", "default = \"missing\"\n");
-        let error = default().unwrap_err();
+        let error = default().unwrap_err().display_chain().to_string();
         assert!(
             error.contains("names a missing configuration repo"),
             "{error}"
         );
 
         write("repos.toml", "default = 1\n");
-        let error = default().unwrap_err();
+        let error = default().unwrap_err().display_chain().to_string();
         assert!(error.contains("must be a string"), "{error}");
 
         write("repos.toml", "");

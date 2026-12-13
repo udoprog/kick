@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::str;
 
-use anyhow::{Context, Result, anyhow, bail};
+use crate::error::{Context, Message, Result};
 use bstr::ByteSlice;
 use nondestructive::yaml;
 use relative_path::{RelativePath, RelativePathBuf};
@@ -161,8 +161,7 @@ impl<'a, 'cx> WorkflowManifests<'a, 'cx> {
             return Ok(None);
         };
 
-        let doc = yaml::from_slice(bytes)
-            .with_context(|| anyhow!("{}: Reading YAML file", p.display()))?;
+        let doc = yaml::from_slice(bytes).with_context(|| Message::ReadingYaml(p))?;
 
         Ok(Some(WorkflowManifest {
             cx: self.cx,
@@ -183,7 +182,7 @@ fn build_job(
     let runs_on = value
         .get("runs-on")
         .and_then(|value| value.as_str())
-        .context("Missing runs-on")?;
+        .context(Message::WorkflowMissingRunsOn)?;
 
     let name = value.get("name").and_then(|v| v.as_str());
 
@@ -197,9 +196,12 @@ fn build_job(
         let eval = Eval::new(&tree);
 
         let steps = Steps {
-            runs_on: eval.eval(runs_on)?.into_owned(),
+            runs_on: eval
+                .eval(runs_on)
+                .context(Message::WorkflowEvalExpr)?
+                .into_owned(),
             name: name
-                .map(|name| eval.eval(name))
+                .map(|name| eval.eval(name).context(Message::WorkflowEvalExpr))
                 .transpose()?
                 .map(Cow::into_owned),
             env: tree.children(["env"]),
@@ -263,7 +265,7 @@ pub(crate) fn load_steps(
             continue;
         };
 
-        let at = || anyhow!(".steps[{index}]");
+        let at = || Message::WorkflowStepIndex(index);
         let text = |key| get_text(&value, key).with_context(at);
 
         let env = extract_text(&value, "env").with_context(at)?;
@@ -276,8 +278,17 @@ pub(crate) fn load_steps(
         if let Some(value) = value.get("if") {
             condition = match value.as_any() {
                 yaml::Any::Bool(b) => Some(b.to_string()),
-                yaml::Any::Number(n) => Some(n.as_raw().to_str()?.to_owned()),
-                yaml::Any::String(s) => Some(s.to_str()?.to_owned()),
+                yaml::Any::Number(n) => Some(
+                    n.as_raw()
+                        .to_str()
+                        .context(Message::WorkflowDecodeUtf8)?
+                        .to_owned(),
+                ),
+                yaml::Any::String(s) => Some(
+                    s.to_str()
+                        .context(Message::WorkflowDecodeUtf8)?
+                        .to_owned(),
+                ),
                 _ => None,
             };
 
@@ -288,12 +299,15 @@ pub(crate) fn load_steps(
         let mut uses_mapping = None;
 
         if let Some((id, s)) = value.get("uses").and_then(|v| Some((v.id(), v.as_str()?))) {
-            uses = Some(eval.eval(s)?.as_rc());
+            uses = Some(eval.eval(s).context(Message::WorkflowEvalExpr)?.as_rc());
             uses_mapping = Some(id);
         }
 
         let id = text("id")?;
-        let id = id.as_ref().map(|id| eval.eval(id)).transpose()?;
+        let id = id
+            .as_ref()
+            .map(|id| eval.eval(id).context(Message::WorkflowEvalExpr))
+            .transpose()?;
         let name = text("name")?;
         let run = text("run")?;
         let run_mapping = value.get("run").filter(|_| run.is_some()).map(|v| v.id());
@@ -363,7 +377,7 @@ fn build_matrices(
         };
 
         for (key, value) in matrix {
-            let key = str::from_utf8(key).context("Bad matrix key")?;
+            let key = str::from_utf8(key).context(Message::WorkflowBadMatrixKey)?;
 
             if key == "include" {
                 for (index, mapping) in value
@@ -377,14 +391,18 @@ fn build_matrices(
 
                     for (key, value) in mapping {
                         let id = value.id();
-                        let key = str::from_utf8(key).context("Bad matrix key")?;
+                        let key = str::from_utf8(key).context(Message::WorkflowBadMatrixKey)?;
 
                         if let Some(sequence) = value.as_sequence() {
                             for value in sequence {
                                 let id = value.id();
 
-                                let value = value_as_string(eval, value)?
-                                    .with_context(|| anyhow!(".include[{index}][{key}]: Matrix value in array must be scalar"))?;
+                                let value = value_as_string(eval, value)?.with_context(|| {
+                                    Message::WorkflowIncludeArrayNotScalar {
+                                        index,
+                                        key: key.to_owned(),
+                                    }
+                                })?;
 
                                 if filter(key, value.as_ref()) {
                                     matrix.insert_with_id(key, value, id);
@@ -393,7 +411,10 @@ fn build_matrices(
                         }
 
                         let value = value_as_string(eval, value)?.with_context(|| {
-                            anyhow!(".include[{index}][{key}]: Value must be a scalar value")
+                            Message::WorkflowIncludeNotScalar {
+                                index,
+                                key: key.to_owned(),
+                            }
                         })?;
 
                         if filter(key, value.as_ref()) {
@@ -419,7 +440,10 @@ fn build_matrices(
                     let id = value.id();
 
                     let value = value_as_string(eval, value)?.with_context(|| {
-                        anyhow!(".{key}[{index}]: Matrix array value must be scalar")
+                        Message::WorkflowMatrixArrayNotScalar {
+                            key: key.to_owned(),
+                            index,
+                        }
                     })?;
 
                     if filter(key, value.as_ref()) {
@@ -480,8 +504,14 @@ fn build_matrices(
 fn value_as_string(eval: &Eval, value: yaml::Value<'_>) -> Result<Option<RString>> {
     match value.as_any() {
         yaml::Any::Bool(b) => Ok(Some(RString::from(if b { "true" } else { "false" }))),
-        yaml::Any::Number(n) => Ok(Some(RString::from(n.as_raw().to_str()?))),
-        yaml::Any::String(value) => Ok(Some(eval.eval(value.to_str()?)?.into_owned())),
+        yaml::Any::Number(n) => Ok(Some(RString::from(
+            n.as_raw().to_str().context(Message::WorkflowDecodeUtf8)?,
+        ))),
+        yaml::Any::String(value) => Ok(Some(
+            eval.eval(value.to_str().context(Message::WorkflowDecodeUtf8)?)
+                .context(Message::WorkflowEvalExpr)?
+                .into_owned(),
+        )),
         _ => Ok(None),
     }
 }
@@ -490,7 +520,10 @@ fn extract_env(eval: &Eval, m: &yaml::Mapping<'_>) -> Result<BTreeMap<String, RS
     extract_text(m, "env")?
         .into_iter()
         .map(|(key, value)| {
-            let value = eval.eval(&value)?.into_owned();
+            let value = eval
+                .eval(&value)
+                .context(Message::WorkflowEvalExpr)?
+                .into_owned();
             Ok((key, value))
         })
         .collect()
@@ -505,8 +538,11 @@ fn extract_text(m: &yaml::Mapping<'_>, name: &str) -> Result<BTreeMap<String, St
     };
 
     for (key, value) in m {
-        let key = str::from_utf8(key).context("Decoding key")?;
-        let value = value_to_text(value).with_context(|| anyhow!(".{name}.{key}"))?;
+        let key = str::from_utf8(key).context(Message::WorkflowDecodingKey)?;
+        let value = value_to_text(value).with_context(|| Message::WorkflowMappingKey {
+            name: name.to_owned(),
+            key: key.to_owned(),
+        })?;
         values.insert(key.to_owned(), value.unwrap_or_default());
     }
 
@@ -518,7 +554,9 @@ fn get_text(m: &yaml::Mapping<'_>, name: &str) -> Result<Option<String>> {
         return Ok(None);
     };
 
-    value_to_text(value).with_context(|| anyhow!(".{name}"))
+    value_to_text(value).with_context(|| Message::WorkflowKey {
+        name: name.to_owned(),
+    })
 }
 
 /// Get the text which GitHub turns a value into, or `None` if it is null.
@@ -531,16 +569,24 @@ pub(crate) fn value_to_text(value: yaml::Value<'_>) -> Result<Option<String>> {
         yaml::Any::Number(n) => {
             return Ok(Some(match n.as_f64() {
                 Some(n) => number_to_text(n),
-                None => n.as_raw().to_str()?.to_owned(),
+                None => n
+                    .as_raw()
+                    .to_str()
+                    .context(Message::WorkflowDecodeUtf8)?
+                    .to_owned(),
             }));
         }
-        yaml::Any::String(s) => return Ok(Some(s.to_str()?.to_owned())),
+        yaml::Any::String(s) => {
+            return Ok(Some(
+                s.to_str().context(Message::WorkflowDecodeUtf8)?.to_owned(),
+            ));
+        }
         yaml::Any::Mapping(..) => "a mapping",
         yaml::Any::Sequence(..) => "a list",
         _ => "something else",
     };
 
-    bail!("Expected text, a number or a boolean, but found {found}")
+    Err(Message::WorkflowExpectedScalar { found }.into())
 }
 
 /// Format a number like GitHub does, which is how .NET formats it with `G15`.
@@ -605,10 +651,7 @@ impl WorkflowManifest<'_, '_> {
         filter: &[(String, String)],
     ) -> Result<Vec<Job>> {
         let Some(mapping) = self.doc.as_ref().as_mapping() else {
-            bail!(
-                "{}: Root is not a mapping",
-                self.cx.to_path(&self.path).display()
-            );
+            return Err(Message::WorkflowRootNotMapping(self.cx.to_path(&self.path)).into());
         };
 
         let mut tree = Tree::new();
@@ -621,7 +664,7 @@ impl WorkflowManifest<'_, '_> {
         }
 
         let new_env = extract_env(Eval::new(&tree), &mapping)
-            .with_context(|| anyhow!("{}", self.cx.to_path(&self.path).display()))?;
+            .with_context(|| Message::Path(self.cx.to_path(&self.path)))?;
         tree.insert_prefix(["env"], new_env);
 
         let eval = Eval::new(&tree);
@@ -636,18 +679,14 @@ impl WorkflowManifest<'_, '_> {
         let mut outputs = Vec::new();
 
         for (name, job) in jobs {
-            let name = str::from_utf8(name).with_context(|| {
-                anyhow!(
-                    "{}: Decoding job name",
-                    self.cx.to_path(&self.path).display()
-                )
-            })?;
+            let name = str::from_utf8(name)
+                .with_context(|| Message::WorkflowDecodingJobName(self.cx.to_path(&self.path)))?;
 
             outputs.push(build_job(name, job, ignore, filter, eval).with_context(|| {
-                anyhow!(
-                    "{}: Building job `{name}`",
-                    self.cx.to_path(&self.path).display()
-                )
+                Message::WorkflowBuildingJob {
+                    path: self.cx.to_path(&self.path),
+                    name: name.to_owned(),
+                }
             })?);
         }
 
@@ -1133,11 +1172,11 @@ fn list_workflow_paths(cx: &Ctxt<'_>, path: &RelativePath) -> Result<Vec<PathBuf
     let read_dir = match fs::read_dir(&path) {
         Ok(read_dir) => Some(read_dir),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e).context(path.display().to_string()),
+        Err(e) => return Err(e).with_context(|| Message::ListingDir(path)),
     };
 
     for e in read_dir.into_iter().flatten() {
-        let entry = e.with_context(|| path.display().to_string())?;
+        let entry = e.with_context(|| Message::ListingDir(path.clone()))?;
         paths.push(entry.path());
     }
 

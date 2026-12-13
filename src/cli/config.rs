@@ -1945,8 +1945,16 @@ mod tests {
         let private = f.repo("private", "");
 
         // Several repos and no top-level Kick.toml: no default.
-        let error = format!("{:#}", f.run(None, add("~/a")).unwrap_err());
-        assert!(error.contains("--id"), "{error}");
+        let error = f.run(None, add("~/a")).unwrap_err();
+        let hints = error
+            .chain()
+            .find_map(|e| e.downcast_ref::<crate::error::Error>())
+            .map(crate::error::Error::hints)
+            .unwrap_or_default();
+        assert!(
+            hints.iter().any(|h| h.contains("--id")),
+            "{error:#} (hints: {hints:?})"
+        );
         assert!(!f.config.exists());
 
         f.run_id(None, "work", add("~/a")).unwrap();

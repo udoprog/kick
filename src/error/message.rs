@@ -344,4 +344,202 @@ pub(crate) enum Message {
     ReleaseMsiMinorOutOfRange { value: u32 },
     #[message("Patch version must not be greater than 64: {value}")]
     ReleaseMsiPatchOutOfRange { value: u32 },
+
+    // --- Config & global ---
+    #[message("unsupported deploy kind `{kind}`, expected `ssh` or `local`")]
+    UnsupportedDeployKind { kind: String },
+    #[message("unsupported systemd scope `{scope}`, expected `system` or `user`")]
+    UnsupportedSystemdScope { scope: String },
+    #[message("illegal version specification: {spec}")]
+    IllegalVersionSpec { spec: String },
+    #[message("illegal version constraint: {constraint}")]
+    IllegalVersionConstraint { constraint: String },
+    #[message("empty version in version specification: {spec}")]
+    EmptyVersionSpec { spec: String },
+    #[message("illegal character {ch:?} in version: {version:?}")]
+    IllegalVersionChar { ch: char, version: String },
+    #[message("Unknown workflow feature: {feature}")]
+    UnknownWorkflowFeature { feature: String },
+    #[message("expected id after `+` and `-`")]
+    MissingIdAfterSign,
+    #[message("expected `+` and `-` in id, but got `{id}`")]
+    MissingIdSign { id: String },
+    #[message("unknown lint `{name}`")]
+    UnknownLint { name: String },
+    #[message("{path}: {keys}: {detail}", path = .path.tilde())]
+    ConfigKeyError {
+        path: PathBuf,
+        keys: String,
+        detail: String,
+    },
+    #[message("{file}: Failed to load configuration due to {count} {what}")]
+    ConfigLoadFailed {
+        file: &'static str,
+        count: usize,
+        what: &'static str,
+    },
+    #[message("No configuration repo named `{id}` in {dir}, the ones there are: {available}")]
+    NoConfigRepo {
+        id: String,
+        dir: String,
+        available: String,
+    },
+    #[message("Parsing {}", .0.tilde())]
+    ParsingFile(PathBuf),
+    #[message("Creating {}", .0.tilde())]
+    CreatingDir(PathBuf),
+    #[message("{path}: `{key}` must be a string", path = .path.tilde())]
+    ConfigKeyMustBeString { path: PathBuf, key: &'static str },
+    #[message("{path}: `{key}` must be in `<major>.<minor>` format, got `{version}`", path = .path.tilde())]
+    ConfigInvalidVersion {
+        path: PathBuf,
+        key: &'static str,
+        version: String,
+    },
+    #[message("{path}: unsupported `{key}` `{version}`, this version of kick supports 1.x", path = .path.tilde())]
+    ConfigUnsupportedVersion {
+        path: PathBuf,
+        key: &'static str,
+        version: String,
+    },
+    #[message("`{key}` in {path} names a missing configuration repo", path = .path.tilde())]
+    ConfigMissingDefaultRepo { key: &'static str, path: PathBuf },
+    #[message("No default configuration repo among {names}")]
+    NoDefaultConfigRepo { names: String, config_toml: PathBuf },
+    #[message("{} is not a table", .0.tilde())]
+    FileNotTable(PathBuf),
+    #[message("missing `.` separator")]
+    MissingVersionDot,
+    #[message("expected `<major>.<minor>`")]
+    ExpectedMajorMinor,
+    #[message("invalid major version")]
+    InvalidMajorVersion,
+    #[message("invalid minor version")]
+    InvalidMinorVersion,
+    #[message("`{name}` can't name a configuration repo, it must be a plain directory name which doesn't start with `.`")]
+    InvalidConfigRepoName { name: String },
+    #[message("{path} is already registered as [repo.\"{key}\"] in {config}", path = .path.tilde(), config = .config.tilde())]
+    ProjectAlreadyRegistered {
+        path: PathBuf,
+        key: String,
+        config: PathBuf,
+    },
+    #[message("`repo` in the global configuration is not a table")]
+    GlobalRepoNotTable,
+    #[message("`repo` in {} is not a table", .0.tilde())]
+    RepoNotTableIn(PathBuf),
+    #[message("No project registered at {path} in {config}", path = .path.tilde(), config = .config.tilde())]
+    ProjectNotRegistered {
+        path: PathBuf,
+        config: PathBuf,
+        suggest_add: bool,
+    },
+    #[message("Missing project")]
+    MissingProject,
+    #[message("Inserting [repo.\"{key}\"] into {config}", config = .config.tilde())]
+    InsertingRepoEntry { key: String, config: PathBuf },
+    #[message("Could not rename [repo.\"{key}\"] to [repo.\"{new}\"] in {config}", config = .config.tilde())]
+    RenameRepoFailed {
+        key: String,
+        new: String,
+        config: PathBuf,
+    },
+    #[message("Missing `repo` table")]
+    MissingRepoTable,
+    #[message("No body to replace")]
+    NoBodyToReplace,
+    #[message("No project registered as [repo.\"{key}\"] in {config}", config = .config.tilde())]
+    ProjectKeyNotRegistered { key: String, config: PathBuf },
+    #[message("[repo.\"{key}\"] in {config} is not a table", config = .config.tilde())]
+    ProjectEntryNotTable { key: String, config: PathBuf },
+    #[message("Settings are not a table")]
+    SettingsNotTable,
+    #[message("A `repo` setting conflicts with the headers of the settings")]
+    RepoSettingConflict,
+    #[message("Missing root")]
+    MissingRootTable,
+    #[message("Missing setting")]
+    MissingSetting,
+    #[message("Missing settings")]
+    MissingSettings,
+    #[message("Parsing settings")]
+    ParsingSettings,
+    #[message("Editing settings")]
+    EditingSettings,
+
+    // --- Workflows & actions ---
+    #[message("{}: Reading YAML file", .0.display())]
+    ReadingYaml(PathBuf),
+    #[message("Missing runs-on")]
+    WorkflowMissingRunsOn,
+    #[message("Evaluating workflow expression")]
+    WorkflowEvalExpr,
+    #[message("Decoding workflow text")]
+    WorkflowDecodeUtf8,
+    #[message(".steps[{0}]")]
+    WorkflowStepIndex(usize),
+    #[message("Bad matrix key")]
+    WorkflowBadMatrixKey,
+    #[message(".include[{index}][{key}]: Matrix value in array must be scalar")]
+    WorkflowIncludeArrayNotScalar { index: usize, key: String },
+    #[message(".include[{index}][{key}]: Value must be a scalar value")]
+    WorkflowIncludeNotScalar { index: usize, key: String },
+    #[message(".{key}[{index}]: Matrix array value must be scalar")]
+    WorkflowMatrixArrayNotScalar { key: String, index: usize },
+    #[message("Decoding key")]
+    WorkflowDecodingKey,
+    #[message(".{name}.{key}")]
+    WorkflowMappingKey { name: String, key: String },
+    #[message(".{name}")]
+    WorkflowKey { name: String },
+    #[message("Expected text, a number or a boolean, but found {found}")]
+    WorkflowExpectedScalar { found: &'static str },
+    #[message("{}: Root is not a mapping", .0.display())]
+    WorkflowRootNotMapping(PathBuf),
+    #[message("{}: Decoding job name", .0.display())]
+    WorkflowDecodingJobName(PathBuf),
+    #[message("{}: Building job `{name}`", .path.display())]
+    WorkflowBuildingJob { path: PathBuf, name: String },
+    #[message("Multiple action yml files: {existing} and {path}")]
+    MultipleActionYml { existing: String, path: String },
+    #[message("Reading {0}")]
+    ReadingActionPath(String),
+    #[message("Processing {0}")]
+    ProcessingActionPath(String),
+    #[message("Unsupported object: {kind}")]
+    UnsupportedGitObject { kind: String },
+    #[message("Could not determine runner kind")]
+    ActionUnknownRunnerKind,
+    #[message("Invalid node runner version `{node}`")]
+    ActionInvalidNodeVersion { node: String },
+    #[message("Missing main script")]
+    ActionMissingMainScript,
+    #[message("Missing {name} script in repo: {path}")]
+    ActionMissingScript { name: String, path: String },
+    #[message("Expected mapping")]
+    ActionExpectedMapping,
+    #[message("Missing .runs.using")]
+    ActionMissingRunsUsing,
+    #[message("Unsupported .runs.using: {using}")]
+    ActionUnsupportedRunsUsing { using: String },
+    #[message(".inputs.{key}.default")]
+    ActionInputDefault { key: String },
+    #[message(".outputs.{key}.value")]
+    ActionOutputValue { key: String },
+    #[message("Reading git object")]
+    ActionGitObject,
+    #[message("Failed to create file: {}", .0.tilde())]
+    CreatingFile(PathBuf),
+    #[message("Kick does not have project directories")]
+    MissingProjectDirs,
+    #[message("{}: Missing parent directory", .0.tilde())]
+    MissingParentDir(PathBuf),
+    #[message("Serializing cache {}", .0.tilde())]
+    SerializingCache(PathBuf),
+    #[message("{}: Failed to open", .0.tilde())]
+    OpeningGitRepo(PathBuf),
+    #[message("{}: Failed to initialize", .0.tilde())]
+    InitializingGitRepo(PathBuf),
+    #[message("Lookup did not run")]
+    ActionLookupDidNotRun,
 }

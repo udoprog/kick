@@ -175,6 +175,12 @@ pub(crate) enum Source {
     InvalidHeaderValue(reqwest::header::InvalidHeaderValue),
     MusliStorage(musli::storage::Error),
     NondestructiveToml(nondestructive::toml::Error),
+    NondestructiveYaml(nondestructive::yaml::Error),
+    TomlDe(toml::de::Error),
+    SerdeJson(serde_json::Error),
+    Persist(tempfile::PersistError),
+    BstrUtf8(bstr::Utf8Error),
+    WorkflowExpr(crate::workflows::ExprError),
     Gix(gix::Error),
 }
 

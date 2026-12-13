@@ -310,10 +310,16 @@ fn condition_which_is_a_boolean() {
 /// Load the only step of a job.
 fn load_step(step: &str) -> Result<Rc<Step>> {
     let src = format!("steps:\n  - {step}\n");
-    let doc = nondestructive::yaml::from_slice(src)?;
-    let mapping = doc.as_ref().as_mapping().context("Missing mapping")?;
+    let doc = nondestructive::yaml::from_slice(src).context(Message::ActionExpectedMapping)?;
+    let mapping = doc
+        .as_ref()
+        .as_mapping()
+        .context(Message::ActionExpectedMapping)?;
     let (steps, _, _) = load_steps(&mapping, Eval::empty())?;
-    steps.into_iter().next().context("Missing step")
+    steps
+        .into_iter()
+        .next()
+        .context(Message::WorkflowStepIndex(0))
 }
 
 #[test]
@@ -383,7 +389,7 @@ fn values_which_cannot_be_text_are_reported() {
         ),
     ] {
         let error = load_step(step).unwrap_err();
-        assert_eq!(format!("{error:#}"), expected);
+        assert_eq!(error.display_chain().to_string(), expected);
     }
 }
 

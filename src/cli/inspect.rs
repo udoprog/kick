@@ -43,9 +43,9 @@ pub(crate) struct Collected {
     pub(crate) sources: Vec<ConfigSource>,
     /// Configuration files which could not be loaded, which makes other
     /// commands refuse to run.
-    pub(crate) errors: Vec<anyhow::Error>,
+    pub(crate) errors: Vec<crate::error::Error>,
     /// Problems with settings, which other commands warn about and ignore.
-    pub(crate) warnings: Vec<anyhow::Error>,
+    pub(crate) warnings: Vec<crate::error::Error>,
     /// The error which selecting repos raised, which makes other commands
     /// refuse to run.
     pub(crate) selection_error: Option<String>,

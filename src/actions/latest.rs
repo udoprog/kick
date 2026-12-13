@@ -21,13 +21,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::thread;
 
-use anyhow::{Context, Result, anyhow};
 use bstr::{BStr, ByteSlice};
 use chrono::{DateTime, TimeDelta, Utc};
 use nondestructive::yaml;
 use serde::{Deserialize, Serialize};
 
 use crate::ctxt::Ctxt;
+use crate::error::{Context, Message, Result};
 use crate::model::Repo;
 use crate::tilde::Tilde;
 use crate::tui;
@@ -344,10 +344,7 @@ pub(crate) fn latest_versions<'a>(
     repos: impl IntoIterator<Item = &'a Repo>,
     force: bool,
 ) -> Result<LatestVersions> {
-    let cache = cx
-        .paths
-        .cache
-        .context("Kick does not have project directories")?;
+    let cache = cx.paths.cache.context(Message::MissingProjectDirs)?;
 
     let tally = Tally::from_repos(cx, repos)?;
 
@@ -406,8 +403,12 @@ fn refresh(options: &Options<'_>, tally: Tally) -> Result<LatestVersions> {
                 Err(error) => {
                     // Callers decide how to report failures, since they
                     // know what falls back to the cached entry.
-                    tracing::debug!("Failed to look up latest version of {name}: {error:#}");
-                    out.failed.insert(name.clone(), format!("{error:#}"));
+                    tracing::debug!(
+                        "Failed to look up latest version of {name}: {}",
+                        error.display_chain()
+                    );
+                    out.failed
+                        .insert(name.clone(), error.display_chain().to_string());
                 }
             }
 
@@ -461,18 +462,20 @@ fn read_cache(path: &Path) -> CacheFile {
 fn write_cache(path: &Path, cache: &CacheFile) -> Result<()> {
     let dir = path
         .parent()
-        .ok_or_else(|| anyhow!("{}: Missing parent directory", path.tilde()))?;
+        .with_context(|| Message::MissingParentDir(path.to_owned()))?;
 
-    fs::create_dir_all(dir).with_context(|| anyhow!("{}: Failed to create", dir.tilde()))?;
+    fs::create_dir_all(dir).with_context(|| Message::CreatingDir(dir.to_owned()))?;
 
     let mut file = tempfile::NamedTempFile::new_in(dir)
-        .with_context(|| anyhow!("{}: Failed to create temporary file", dir.tilde()))?;
+        .with_context(|| Message::CreatingTempFile(dir.to_owned()))?;
 
-    serde_json::to_writer_pretty(&mut file, cache)?;
-    file.write_all(b"\n")?;
+    serde_json::to_writer_pretty(&mut file, cache)
+        .with_context(|| Message::SerializingCache(path.to_owned()))?;
+    file.write_all(b"\n")
+        .with_context(|| Message::WritingFile(path.to_owned()))?;
 
     file.persist(path)
-        .with_context(|| anyhow!("{}: Failed to write", path.tilde()))?;
+        .with_context(|| Message::PersistingFile(path.to_owned()))?;
 
     Ok(())
 }
@@ -487,18 +490,17 @@ fn open_ls_refs_repo(dir: &Path) -> Result<gix::ThreadSafeRepository> {
     };
 
     if !error.is_not_found() {
-        return Err(error).context(anyhow!("{}: Failed to open", git_dir.tilde()));
+        return Err(error).with_context(|| Message::OpeningGitRepo(git_dir));
     }
 
-    fs::create_dir_all(&git_dir)
-        .with_context(|| anyhow!("{}: Failed to create", git_dir.tilde()))?;
+    fs::create_dir_all(&git_dir).with_context(|| Message::CreatingDir(git_dir.clone()))?;
 
     match gix::init_bare(&git_dir) {
         Ok(r) => Ok(r.into_sync()),
         // Another process might have initialized it first.
         Err(init) => match gix::open(&git_dir) {
             Ok(r) => Ok(r.into_sync()),
-            Err(_) => Err(init).context(anyhow!("{}: Failed to initialize", git_dir.tilde())),
+            Err(_) => Err(init).with_context(|| Message::InitializingGitRepo(git_dir)),
         },
     }
 }
@@ -540,7 +542,7 @@ fn lookup_all(options: &Options<'_>, names: &[String]) -> Result<Vec<Result<Late
 
                         tui::set_result(match &result {
                             Ok(latest) => latest.describe(),
-                            Err(error) => format!("{error:#}"),
+                            Err(error) => error.display_chain().to_string(),
                         });
 
                         drop(current);
@@ -574,10 +576,7 @@ fn lookup_all(options: &Options<'_>, names: &[String]) -> Result<Vec<Result<Late
 
     Ok(results
         .into_iter()
-        .map(|r| {
-            r.map(|r| r.map_err(anyhow::Error::from))
-                .unwrap_or_else(|| Err(anyhow!("Lookup did not run")))
-        })
+        .map(|r| r.unwrap_or_else(|| Err(Message::ActionLookupDidNotRun.into())))
         .collect())
 }
 

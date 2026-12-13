@@ -1,7 +1,5 @@
 use std::ops::BitAndAssign;
 
-use anyhow::Result;
-
 use super::parsing::Parser;
 use super::{ExprError, Syntax};
 

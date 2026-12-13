@@ -2,11 +2,10 @@ pub(crate) mod latest;
 
 use std::collections::{HashMap, HashSet};
 
-use anyhow::Result;
-
 use crate::actions::latest::{Latest, LatestVersions, parse_uses};
 use crate::changes::WorkflowError;
 use crate::edits::{self, Edits};
+use crate::error::Result;
 use crate::workflows::{Step, StepMapping};
 
 /// A single actions check.

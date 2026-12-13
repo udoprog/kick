@@ -6,7 +6,6 @@ use std::path::Path;
 use std::rc::Rc;
 use std::str::{self, FromStr};
 
-use anyhow::{Context, Result, anyhow, bail};
 use gix::objs::Kind;
 use gix::objs::tree::EntryMode;
 use gix::{Id, ObjectId, Repository};
@@ -14,7 +13,7 @@ use nondestructive::yaml;
 use relative_path::{RelativePath, RelativePathBuf};
 
 use crate::commands::StringObjectId;
-use crate::tilde::Tilde;
+use crate::error::{Context, Message, Result};
 use crate::workflows::{self, Eval, Step};
 
 /// Configuration of an action.
@@ -50,16 +49,19 @@ pub(super) fn load<'repo>(
 
     let mut queue = VecDeque::new();
 
-    let object = repo.find_object(id)?;
-    queue.push_back((object.peel_to_tree()?, RelativePathBuf::default()));
+    let object = repo.find_object(id).context(Message::ActionGitObject)?;
+    queue.push_back((
+        object.peel_to_tree().context(Message::ActionGitObject)?,
+        RelativePathBuf::default(),
+    ));
 
     while let Some((tree, mut path)) = queue.pop_front() {
         for entry in tree.iter() {
-            let entry = entry?;
+            let entry = entry.context(Message::ActionGitObject)?;
             let id = entry.id();
-            let header = id.header()?;
+            let header = id.header().context(Message::ActionGitObject)?;
 
-            let filename = str::from_utf8(entry.filename())?;
+            let filename = str::from_utf8(entry.filename()).context(Message::WorkflowDecodeUtf8)?;
             path.push(filename);
 
             match header.kind() {
@@ -72,16 +74,20 @@ pub(super) fn load<'repo>(
                         tracing::trace!(?path, "Processing action manifest");
 
                         if let Some(existing) = &cx.action_yml {
-                            bail!("Multiple action yml files: {existing} and {path}");
+                            return Err(Message::MultipleActionYml {
+                                existing: existing.to_string(),
+                                path: path.to_string(),
+                            }
+                            .into());
                         }
 
-                        let object = id.object()?;
+                        let object = id.object().context(Message::ActionGitObject)?;
 
                         let action_yml = yaml::from_slice(&object.data)
-                            .with_context(|| anyhow!("Reading {path}"))?;
+                            .with_context(|| Message::ReadingActionPath(path.to_string()))?;
 
                         cx.process_actions_yml(&action_yml, eval)
-                            .with_context(|| anyhow!("Processing {path}"))?;
+                            .with_context(|| Message::ProcessingActionPath(path.to_string()))?;
 
                         cx.action_yml = Some(path.to_owned());
                     }
@@ -93,11 +99,17 @@ pub(super) fn load<'repo>(
                     tracing::trace!(?path, "tree");
 
                     cx.dirs.push((path.clone(), entry.mode()));
-                    let object = id.object()?;
-                    queue.push_back((object.peel_to_tree()?, path.clone()));
+                    let object = id.object().context(Message::ActionGitObject)?;
+                    queue.push_back((
+                        object.peel_to_tree().context(Message::ActionGitObject)?,
+                        path.clone(),
+                    ));
                 }
                 kind => {
-                    bail!("Unsupported object: {kind}")
+                    return Err(Message::UnsupportedGitObject {
+                        kind: kind.to_string(),
+                    }
+                    .into());
                 }
             }
 
@@ -105,7 +117,7 @@ pub(super) fn load<'repo>(
         }
     }
 
-    let kind = cx.kind.take().context("Could not determine runner kind")?;
+    let kind = cx.kind.take().context(Message::ActionUnknownRunnerKind)?;
     Ok((kind, cx))
 }
 
@@ -145,12 +157,15 @@ impl<'repo> ActionContext<'repo> {
         let kind = match kind {
             ActionRunnerKind::Node(node) => {
                 let Ok(node_version) = u64::from_str(node.as_ref()) else {
-                    return Err(anyhow!("Invalid node runner version `{node}`"));
+                    return Err(Message::ActionInvalidNodeVersion {
+                        node: node.to_string(),
+                    }
+                    .into());
                 };
 
                 let main = self
                     .script(dir, self.main.as_deref(), "main")?
-                    .with_context(|| anyhow!("Missing main script"))?;
+                    .context(Message::ActionMissingMainScript)?;
                 let pre = self.script(dir, self.pre.as_deref(), "pre")?;
                 let post = self.script(dir, self.post.as_deref(), "post")?;
 
@@ -192,7 +207,11 @@ impl<'repo> ActionContext<'repo> {
         let relative_path = relative_path.normalize();
 
         if !self.paths.contains_key(&relative_path) {
-            bail!("Missing {name} script in repo: {relative_path}");
+            return Err(Message::ActionMissingScript {
+                name: name.to_owned(),
+                path: relative_path.to_string(),
+            }
+            .into());
         }
 
         Ok(Some(Rc::from(relative_path.to_path(dir))))
@@ -200,7 +219,7 @@ impl<'repo> ActionContext<'repo> {
 
     fn process_actions_yml(&mut self, action_yml: &yaml::Document, eval: &Eval) -> Result<()> {
         let Some(action_yml) = action_yml.as_ref().as_mapping() else {
-            bail!("Expected mapping");
+            return Err(Message::ActionExpectedMapping.into());
         };
 
         let runs = action_yml.get("runs").and_then(|v| v.as_mapping());
@@ -209,14 +228,17 @@ impl<'repo> ActionContext<'repo> {
             let using = runs
                 .get("using")
                 .and_then(|v| v.as_str())
-                .context("Missing .runs.using")?;
+                .context(Message::ActionMissingRunsUsing)?;
 
             if let Some(version) = using.strip_prefix("node") {
                 self.kind = Some(ActionRunnerKind::Node(version.trim().into()));
             } else if using == "composite" {
                 self.kind = Some(ActionRunnerKind::Composite);
             } else {
-                bail!("Unsupported .runs.using: {using}");
+                return Err(Message::ActionUnsupportedRunsUsing {
+                    using: using.to_owned(),
+                }
+                .into());
             }
 
             let (steps, _, _) = workflows::load_steps(&runs, eval)?;
@@ -254,8 +276,11 @@ impl<'repo> ActionContext<'repo> {
                 };
 
                 if let Some(default) = value.get("default") {
-                    let value = workflows::value_to_text(default)
-                        .with_context(|| anyhow!(".inputs.{key}.default"))?;
+                    let value = workflows::value_to_text(default).with_context(|| {
+                        Message::ActionInputDefault {
+                            key: key.to_owned(),
+                        }
+                    })?;
                     self.defaults
                         .insert(key.to_owned(), value.unwrap_or_default());
                 }
@@ -277,8 +302,11 @@ impl<'repo> ActionContext<'repo> {
                 };
 
                 if let Some(value) = value.get("value") {
-                    let value = workflows::value_to_text(value)
-                        .with_context(|| anyhow!(".outputs.{key}.value"))?;
+                    let value = workflows::value_to_text(value).with_context(|| {
+                        Message::ActionOutputValue {
+                            key: key.to_owned(),
+                        }
+                    })?;
                     self.outputs
                         .insert(key.to_owned(), value.unwrap_or_default());
                 }
@@ -303,32 +331,32 @@ fn export_tree(
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => {
-                return Err(e)
-                    .with_context(|| anyhow!("Failed to create directory: {}", path.tilde()));
+                return Err(e).with_context(|| Message::CreatingDir(path));
             }
         }
     }
 
     for (path, (id, mode)) in paths {
         let path = path.to_path(dir);
-        let object = id.object()?;
+        let object = id.object().context(Message::ActionGitObject)?;
 
-        let mut f = File::create(&path)
-            .with_context(|| anyhow!("Failed to create file: {}", path.tilde()))?;
+        let mut f = File::create(&path).with_context(|| Message::CreatingFile(path.clone()))?;
 
         f.write_all(&object.data[..])
-            .with_context(|| anyhow!("Failed to write file: {}", path.tilde()))?;
+            .with_context(|| Message::WritingFile(path.clone()))?;
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
 
-            let meta = f.metadata()?;
+            let meta = f
+                .metadata()
+                .with_context(|| Message::ReadingMetadata(path.clone()))?;
             let mut perm = meta.permissions();
             perm.set_mode(mode.value() as u32);
 
             f.set_permissions(perm)
-                .with_context(|| anyhow!("Failed to set permissions on file: {}", path.tilde()))?;
+                .with_context(|| Message::SettingPermissions(path.clone()))?;
         }
 
         #[cfg(not(unix))]
@@ -346,13 +374,12 @@ mod tests {
     use std::path::Path;
     use std::process::Command;
 
-    use anyhow::{Result, ensure};
     use gix::ObjectId;
 
     use super::ActionKind;
     use crate::workflows::Eval;
 
-    fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    fn git(dir: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
             .args(["-c", "user.name=kick", "-c", "user.email=kick@example.com"])
             .args([
@@ -363,9 +390,10 @@ mod tests {
             ])
             .args(args)
             .current_dir(dir)
-            .output()?;
-        ensure!(output.status.success(), "git {args:?} failed: {output:?}");
-        Ok(String::from_utf8(output.stdout)?)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?} failed: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
     }
 
     #[test]
@@ -385,41 +413,45 @@ mod tests {
     /// A node action whose main script imports a code-split sibling chunk, as
     /// produced by rollup, esbuild or vite.
     #[test]
-    fn node_action_imports_sibling_module() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
+    fn node_action_imports_sibling_module() {
+        let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("src");
         let work = tmp.path().join("work");
-        fs::create_dir_all(src.join("dist"))?;
-        fs::create_dir_all(&work)?;
+        fs::create_dir_all(src.join("dist")).unwrap();
+        fs::create_dir_all(&work).unwrap();
 
         fs::write(
             src.join("action.yml"),
             "name: test\nruns:\n  using: node24\n  main: ./dist/main.js\n  post: dist/post.js\n",
-        )?;
-        fs::write(src.join("package.json"), r#"{"type": "module"}"#)?;
+        )
+        .unwrap();
+        fs::write(src.join("package.json"), r#"{"type": "module"}"#).unwrap();
         fs::write(
             src.join("dist/chunk-ABC123.js"),
             "export const greeting = 'hello from chunk';\n",
-        )?;
+        )
+        .unwrap();
         fs::write(
             src.join("dist/main.js"),
             "import { greeting } from './chunk-ABC123.js';\nconsole.log(greeting);\n",
-        )?;
+        )
+        .unwrap();
         fs::write(
             src.join("dist/post.js"),
             "import { greeting } from './chunk-ABC123.js';\nconsole.log('post: ' + greeting);\n",
-        )?;
+        )
+        .unwrap();
 
-        git(&src, &["init", "-q"])?;
-        git(&src, &["add", "."])?;
-        git(&src, &["commit", "-q", "-m", "action"])?;
-        let id = git(&src, &["rev-parse", "HEAD"])?;
-        let id = ObjectId::from_hex(id.trim().as_bytes())?;
+        git(&src, &["init", "-q"]);
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-q", "-m", "action"]);
+        let id = git(&src, &["rev-parse", "HEAD"]);
+        let id = ObjectId::from_hex(id.trim().as_bytes()).unwrap();
 
-        let repo = gix::open(&src)?;
+        let repo = gix::open(&src).unwrap();
         let mut files = Vec::new();
-        let (kind, cx) = super::load(&repo, Eval::empty(), id, &mut files)?;
-        let action = cx.load(kind, &work, true)?;
+        let (kind, cx) = super::load(&repo, Eval::empty(), id, &mut files).unwrap();
+        let action = cx.load(kind, &work, true).unwrap();
 
         let ActionKind::Node {
             main,
@@ -443,9 +475,10 @@ mod tests {
         // Run the exported script the way kick does, if node is available.
         if let Ok(output) = Command::new("node").arg(&**main).output() {
             assert!(output.status.success(), "node failed: {output:?}");
-            assert_eq!(String::from_utf8(output.stdout)?, "hello from chunk\n");
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                "hello from chunk\n"
+            );
         }
-
-        Ok(())
     }
 }

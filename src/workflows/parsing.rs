@@ -1,5 +1,4 @@
 use Syntax::{Eof, Whitespace};
-use anyhow::Result;
 use syntree::{Builder, Error};
 
 use super::Syntax;

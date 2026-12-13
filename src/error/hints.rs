@@ -132,6 +132,29 @@ pub(super) fn collect_hints(error: &Error) -> Vec<String> {
                     String::from("set `primary_package` in `Kick.toml` to choose the primary crate"),
                 );
             }
+            Message::UnknownLint { .. } => {
+                push_unique(
+                    &mut hints,
+                    String::from("run `kick lint ls` to list available lints"),
+                );
+            }
+            Message::NoDefaultConfigRepo { config_toml, .. } => {
+                push_unique(
+                    &mut hints,
+                    format!(
+                        "pick one with `--id` or set `default = \"<name>\"` in {}",
+                        crate::tilde::Tilde::tilde(config_toml.as_path())
+                    ),
+                );
+            }
+            Message::ProjectNotRegistered {
+                suggest_add: true, ..
+            } => {
+                push_unique(
+                    &mut hints,
+                    String::from("register it with `kick config add`"),
+                );
+            }
             _ => {}
         }
     }
