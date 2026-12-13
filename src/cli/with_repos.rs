@@ -159,7 +159,7 @@ async fn with_repos_async<'repo, T>(
 }
 
 /// Run over repos sequentially with an async body (used when interactive stdio
-/// or single-repo streaming is needed).
+/// or single-repo streaming is needed), each as a task of its own.
 async fn with_repos_direct_async<'repo, T>(
     cx: &mut Ctxt<'repo>,
     what: impl fmt::Display,
@@ -168,6 +168,9 @@ async fn with_repos_direct_async<'repo, T>(
 ) -> Result<()> {
     let mut good = crate::repo_sets::RepoSet::default();
     let mut bad = crate::repo_sets::RepoSet::default();
+
+    let progress = Progress::new(what.to_string(), cx.repos().count());
+    align(&progress, cx);
 
     let mut it = cx.repos();
 
@@ -180,25 +183,28 @@ async fn with_repos_direct_async<'repo, T>(
             break;
         };
 
+        let label = repo_label(cx, repo.path());
         let span = tracing::info_span!(
             "repo",
             sources = repo.sources().to_string(),
-            path = cx.display(repo.path()).to_string()
+            path = label.as_str()
         );
 
-        let result = {
-            tracing::trace!("Running `{what}`");
-            f(cx, repo).instrument(span.clone()).await
-        };
+        let task = progress.start_task(label);
+
+        tracing::trace!("Running `{what}`");
+        let result = task.scope(f(cx, repo).instrument(span.clone())).await;
 
         let _span = span.enter();
 
         if let Err(error) = result {
+            task.finish_err();
             log_repo_error(&error);
 
             repo.set_error();
             bad.insert(repo);
         } else {
+            task.finish_ok();
             repo.set_success();
             good.insert(repo);
         }
@@ -208,6 +214,8 @@ async fn with_repos_direct_async<'repo, T>(
         repo.set_error();
         bad.insert(repo);
     }
+
+    progress.finish();
 
     cx.sets.save_temporary("good", good, &hint);
     cx.sets.save_temporary("bad", bad, &hint);

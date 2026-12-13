@@ -5,13 +5,13 @@ use std::str;
 use anyhow::{Result, bail};
 
 use crate::config::{Distribution, Os};
-use crate::ctxt::{Ctxt, DisplayPath};
+use crate::ctxt::Ctxt;
 use crate::model::Repo;
 use crate::rstr::{RStr, RString};
 use crate::shell::Shell;
 use crate::workflows::WorkflowManifests;
 
-use super::{Colors, LoadedWorkflows, RunOn};
+use super::{LoadedWorkflows, RunOn};
 
 const GITHUB_SERVER: &str = "https://github.com";
 
@@ -20,16 +20,16 @@ pub(crate) struct SessionConfig<'a, 'cx> {
     pub(super) cx: &'a Ctxt<'cx>,
     pub(super) process_id: u32,
     pub(super) path: PathBuf,
-    /// The path of the repo as it is shown to the user.
-    pub(super) display_path: DisplayPath,
     pub(super) shell: Shell,
-    pub(super) colors: Colors,
     pub(super) env: BTreeMap<String, String>,
     pub(super) env_passthrough: BTreeSet<String>,
     pub(super) run_on: Vec<(RunOn, Os)>,
     pub(super) verbose: u8,
     pub(super) dry_run: bool,
     pub(super) interactive: bool,
+    /// Whether nothing else is run at the same time, so that what a command
+    /// prints can be shown as it comes.
+    pub(super) alone: bool,
     pub(super) exposed: bool,
     pub(super) matrix_ignore: HashSet<String>,
     pub(super) matrix_filter: Vec<(String, String)>,
@@ -41,25 +41,19 @@ pub(crate) struct SessionConfig<'a, 'cx> {
 
 impl<'a, 'cx> SessionConfig<'a, 'cx> {
     /// Construct a new batch configuration.
-    pub(crate) fn new(
-        cx: &'a Ctxt<'cx>,
-        path: PathBuf,
-        display_path: DisplayPath,
-        shell: Shell,
-    ) -> Self {
+    pub(crate) fn new(cx: &'a Ctxt<'cx>, path: PathBuf, shell: Shell) -> Self {
         Self {
             cx,
             path,
-            display_path,
             shell,
             process_id: std::process::id(),
-            colors: Colors::new(),
             env: BTreeMap::new(),
             env_passthrough: BTreeSet::new(),
             run_on: Vec::new(),
             verbose: 0,
             dry_run: false,
             interactive: false,
+            alone: false,
             exposed: false,
             matrix_ignore: HashSet::new(),
             matrix_filter: Vec::new(),
@@ -81,6 +75,11 @@ impl<'a, 'cx> SessionConfig<'a, 'cx> {
     /// A github token, if available.
     pub(crate) fn github_token(&self) -> Option<&RStr> {
         self.github_token.as_deref()
+    }
+
+    /// Set if nothing else is run at the same time.
+    pub(crate) fn set_alone(&mut self, alone: bool) {
+        self.alone = alone;
     }
 
     /// Set an environment variable.

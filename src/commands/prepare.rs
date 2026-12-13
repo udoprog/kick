@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Stdio;
 use std::str;
+use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use semver::Version;
@@ -10,6 +11,7 @@ use crate::config::{Distribution, Os};
 use crate::process::Command;
 use crate::workflows::Eval;
 
+use super::host::{self, Host};
 use super::{ActionRunners, Actions, Remediations, SessionConfig};
 
 const CURL: &str = "curl --proto '=https' --tlsv1.2 -sSf";
@@ -38,6 +40,8 @@ pub(crate) struct Session {
     sequence: u32,
     /// Keep temporary files.
     keep: bool,
+    /// What runs the commands.
+    pub(super) host: Arc<dyn Host>,
 }
 
 impl Session {
@@ -54,6 +58,7 @@ impl Session {
             remove_paths: Vec::new(),
             sequence: 0,
             keep: c.keep,
+            host: Arc::new(host::System),
         }
     }
 

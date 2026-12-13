@@ -1,9 +1,9 @@
 use std::fmt;
 
 use anyhow::{Result, ensure};
-use termcolor::WriteColor;
 
 use crate::process::Command;
+use crate::tui::{self, CommandLog};
 
 use super::SessionConfig;
 
@@ -27,17 +27,18 @@ impl Remediations {
     }
 
     /// Apply remediations.
-    pub(crate) fn apply<O>(self, o: &mut O, c: &SessionConfig<'_, '_>) -> Result<()>
-    where
-        O: ?Sized + WriteColor,
-    {
+    pub(crate) fn apply(self, c: &SessionConfig<'_, '_>) -> Result<()> {
         for remediation in self.remediations {
             match remediation {
                 Remediation::Command { mut command, .. } => {
-                    o.set_color(&c.colors.title)?;
-                    writeln!(o, "Running: {}", command.display_with(c.shell))?;
-                    o.reset()?;
-                    let status = command.status()?;
+                    let log = CommandLog::start(0, None, || command.command_line(c.shell));
+
+                    let status = command
+                        .shown_by_caller()
+                        .status()
+                        .inspect_err(|error| log.not_started(error.root_cause()))?;
+
+                    log.finish(status);
                     ensure!(status.success(), status);
                 }
             }
@@ -47,23 +48,15 @@ impl Remediations {
     }
 
     /// Print suggestions.
-    pub(crate) fn print<O>(&self, o: &mut O, c: &SessionConfig<'_, '_>) -> Result<()>
-    where
-        O: ?Sized + WriteColor,
-    {
+    pub(crate) fn print(&self, c: &SessionConfig<'_, '_>) {
         for remediation in &self.remediations {
             match remediation {
                 Remediation::Command { title, command } => {
-                    o.set_color(&c.colors.warn)?;
-                    writeln!(o, "{title}")?;
-                    o.reset()?;
-
-                    writeln!(o, "  run: {}", command.display_with(c.shell))?;
+                    let command = command.command_line(c.shell);
+                    tui::show_output(format!("{title}\n  run: {command}").as_bytes());
                 }
             }
         }
-
-        Ok(())
     }
 }
 

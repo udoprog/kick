@@ -24,8 +24,9 @@ pub(crate) struct BatchOptions {
     pub(super) env: Vec<String>,
     /// The level of the global `--verbose` flag.
     ///
-    /// One level `-V` prints the environment of the command invoked. Two levels
-    /// `-VV` prints the full command as run from the host operating system.
+    /// One level `-V` shows every command, with the directory and environment of
+    /// those which aren't scripts, and what they print. Two levels `-VV` shows
+    /// the full command as run from the host operating system.
     #[arg(skip)]
     pub(crate) verbose: u8,
     /// When printing diagnostics output, exposed secrets.
@@ -144,7 +145,7 @@ impl BatchOptions {
 
         let shell = self.shell.unwrap_or_else(|| cx.os.shell());
 
-        let mut c = SessionConfig::new(cx, repo_path, cx.display(repo.path()), shell);
+        let mut c = SessionConfig::new(cx, repo_path, shell);
 
         for &run_on in &self.run_on {
             c.add_run_on(run_on.to_run_on(), run_on.to_os(&cx.os))?;

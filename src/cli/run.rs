@@ -1,13 +1,15 @@
 use std::collections::HashSet;
+use std::io::Write;
+use std::iter;
 use std::time::Instant;
 
 use anyhow::{Result, bail};
 use clap::Parser;
 use relative_path::RelativePathBuf;
-use termcolor::{Buffer, StandardStream, WriteColor};
+use termcolor::{Buffer, WriteColor};
 
 use crate::cli::WithRepos;
-use crate::commands::{Batch, BatchOptions, Colors, Session};
+use crate::commands::{Batch, BatchOptions, Colors, LoadedWorkflows, Record, Session};
 use crate::ctxt::Ctxt;
 use crate::execution::{
     Execution, ExecutionItem, ExecutionSpec, ExecutionStore, ItemStatus, RunSpec,
@@ -62,6 +64,9 @@ pub(crate) struct Opts {
     #[clap(flatten)]
     release: ReleaseOpts,
 }
+
+/// What came out of running in a repo, and for how many milliseconds.
+type Outcome = (RelativePathBuf, Record, u64, Result<()>);
 
 pub(crate) async fn entry<'repo>(
     with_repos: &mut WithRepos<'repo>,
@@ -181,65 +186,53 @@ async fn run_plan<'repo>(
 
     let mut execution = existing.or(owned_execution.as_mut());
 
-    if opts.batch_opts.is_interactive() || repo_count <= 1 {
-        let mut o = StandardStream::stdout(tui::color_choice());
+    let runs = opts.command.is_some() || opts.workflow.is_some() || opts.job.is_some();
 
+    // NB: A list is easier to use by itself.
+    if runs || !opts.list_jobs {
+        tui::lines_to_stdout();
+    }
+
+    let what = task_label(opts);
+    let hint = format!("for: {opts:?}");
+
+    let mut report = |(repo, record, duration_ms, result): Outcome| {
+        if let Some(exec) = execution.as_deref_mut() {
+            let (status, error) = match &result {
+                Ok(()) => (ItemStatus::Succeeded, None),
+                Err(err) => (ItemStatus::Failed, Some(format!("{err:#}"))),
+            };
+
+            exec.record_outcome(
+                &repo,
+                status,
+                record.into_bytes(),
+                Vec::new(),
+                error,
+                duration_ms,
+            );
+        }
+
+        result
+    };
+
+    let alone = opts.batch_opts.is_interactive() || repo_count <= 1;
+
+    let run = async |cx: &Ctxt<'_>, repo: &Repo| {
+        let started = Instant::now();
+        let mut record = Record::default();
+        let result = run_with(&mut record, cx, repo, opts, version, alone).await;
+        let duration_ms = started.elapsed().as_millis() as u64;
+        (repo.path().to_owned(), record, duration_ms, result)
+    };
+
+    if alone {
         with_repos
-            .run_direct_async(&label, format_args!("for: {opts:?}"), async |cx, repo| {
-                let started = Instant::now();
-                let result = run_direct(&mut o, cx, repo, opts, version).await;
-                let duration_ms = started.elapsed().as_millis() as u64;
-
-                if let Some(exec) = execution.as_deref_mut() {
-                    let (status, error) = match &result {
-                        Ok(()) => (ItemStatus::Succeeded, None),
-                        Err(err) => (ItemStatus::Failed, Some(format!("{err:#}"))),
-                    };
-                    exec.record_outcome(
-                        repo.path(),
-                        status,
-                        Vec::new(),
-                        Vec::new(),
-                        error,
-                        duration_ms,
-                    );
-                }
-
-                result
-            })
+            .run_direct_async(what, hint, async |cx, repo| report(run(cx, repo).await))
             .await?;
     } else {
         with_repos
-            .run_async(
-                &label,
-                format_args!("for: {opts:?}"),
-                async |cx, repo| {
-                    let started = Instant::now();
-                    let (stdout, result) = run_buffered(cx, repo, opts, version).await;
-                    let duration_ms = started.elapsed().as_millis() as u64;
-                    Ok((repo.path().to_owned(), stdout, duration_ms, result))
-                },
-                |(repo_path, stdout, duration_ms, result)| {
-                    tui::write_output(stdout.as_slice(), &[]);
-
-                    if let Some(exec) = execution.as_deref_mut() {
-                        let (status, error) = match &result {
-                            Ok(()) => (ItemStatus::Succeeded, None),
-                            Err(err) => (ItemStatus::Failed, Some(format!("{err:#}"))),
-                        };
-                        exec.record_outcome(
-                            &repo_path,
-                            status,
-                            stdout.into_inner(),
-                            Vec::new(),
-                            error,
-                            duration_ms,
-                        );
-                    }
-
-                    result
-                },
-            )
+            .run_async(what, hint, async |cx, repo| Ok(run(cx, repo).await), report)
             .await?;
     }
 
@@ -277,40 +270,43 @@ fn progress_label(opts: &Opts) -> String {
     }
 }
 
+/// What is being run, as it is shown to the user.
+fn task_label(opts: &Opts) -> String {
+    /// Longer commands are cut off.
+    const MAX_CHARS: usize = 60;
+
+    let label = if let Some(command) = &opts.command {
+        iter::once(command)
+            .chain(&opts.args)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        match (&opts.workflow, &opts.job) {
+            (Some(workflow), Some(job)) => format!("job {workflow} / {job}"),
+            (Some(workflow), None) => format!("workflow {workflow}"),
+            (None, Some(job)) => format!("job {job}"),
+            (None, None) => String::from("list jobs"),
+        }
+    };
+
+    match label.char_indices().nth(MAX_CHARS) {
+        Some((end, _)) => format!("{}…", label.get(..end).unwrap_or_default()),
+        None => label,
+    }
+}
+
 #[tracing::instrument(skip_all)]
-async fn run_direct(
-    o: &mut StandardStream,
+async fn run_with(
+    record: &mut Record,
     cx: &Ctxt<'_>,
     repo: &Repo,
     opts: &Opts,
     version: Option<(&str, &str)>,
+    alone: bool,
 ) -> Result<()> {
-    run_with(o, cx, repo, opts, version).await
-}
-
-#[tracing::instrument(skip_all)]
-async fn run_buffered(
-    cx: &Ctxt<'_>,
-    repo: &Repo,
-    opts: &Opts,
-    version: Option<(&str, &str)>,
-) -> (Buffer, Result<()>) {
-    let mut stdout = tui::stdout_buffer();
-    let result = run_with(&mut stdout, cx, repo, opts, version).await;
-    (stdout, result)
-}
-
-async fn run_with<O>(
-    o: &mut O,
-    cx: &Ctxt<'_>,
-    repo: &Repo,
-    opts: &Opts,
-    version: Option<(&str, &str)>,
-) -> Result<()>
-where
-    O: ?Sized + WriteColor,
-{
     let mut c = opts.batch_opts.build(cx, repo)?;
+    c.set_alone(alone);
 
     if let Some((env, version)) = version {
         c.set_env(env, version);
@@ -356,75 +352,10 @@ where
         let w = c.load_github_workflows(repo)?;
 
         if opts.list_jobs {
-            let colors = Colors::new();
-            let repo_display = cx.display(repo.path()).to_string();
-            let repo_display = if repo_display.is_empty() {
-                "."
-            } else {
-                repo_display.as_str()
-            };
-
-            let workflows: Vec<_> = w.iter().collect();
-            if !workflows.is_empty() {
-                o.set_color(&colors.accent)?;
-                write!(o, "▸ ")?;
-                o.reset()?;
-                o.set_color(&colors.title)?;
-                writeln!(o, "{repo_display}")?;
-                o.reset()?;
-            }
-
-            for workflow in workflows {
-                write!(o, "  ")?;
-                o.set_color(&colors.accent)?;
-                writeln!(o, "{}", workflow.id())?;
-                o.reset()?;
-
-                let mut entries = Vec::new();
-                for job in workflow.jobs() {
-                    let job_id = job.id().to_owned();
-                    for matrix in job.matrices() {
-                        let name = matrix
-                            .name()
-                            .filter(|n| *n != job_id.as_str())
-                            .map(|n| n.to_string());
-                        let matrix_str = if matrix.matrix().is_empty() {
-                            None
-                        } else {
-                            Some(matrix.matrix().display().to_string())
-                        };
-                        entries.push((job_id.clone(), name, matrix_str));
-                    }
-                }
-
-                let len = entries.len();
-                for (idx, (job_id, name, matrix_str)) in entries.into_iter().enumerate() {
-                    let connector = if idx + 1 == len { "└─" } else { "├─" };
-                    write!(o, "    ")?;
-                    o.set_color(&colors.muted)?;
-                    write!(o, "{connector} ")?;
-                    o.reset()?;
-
-                    o.set_color(&colors.title)?;
-                    write!(o, "{job_id}")?;
-                    o.reset()?;
-
-                    if let Some(name) = name {
-                        o.set_color(&colors.muted)?;
-                        write!(o, " ({name})")?;
-                        o.reset()?;
-                    }
-
-                    if let Some(matrix_str) = matrix_str {
-                        write!(o, " ")?;
-                        o.set_color(&colors.matrix)?;
-                        write!(o, "{matrix_str}")?;
-                        o.reset()?;
-                    }
-
-                    writeln!(o)?;
-                }
-            }
+            let mut o = tui::stdout_buffer();
+            list_jobs(&mut o, cx, repo, &w)?;
+            tui::write_output(o.as_slice(), &[]);
+            record.output(o.as_slice());
         }
 
         if opts.workflow.is_some() || opts.job.is_some() {
@@ -462,7 +393,87 @@ where
     let mut session = Session::new(&c);
 
     for batch in batches {
-        batch.commit(o, &c, &mut session).await?;
+        batch.commit(record, &c, &mut session).await?;
+    }
+
+    Ok(())
+}
+
+/// Write the jobs of the given workflows.
+fn list_jobs(
+    o: &mut Buffer,
+    cx: &Ctxt<'_>,
+    repo: &Repo,
+    w: &LoadedWorkflows<'_, '_>,
+) -> Result<()> {
+    let colors = Colors::new();
+    let repo_display = cx.display(repo.path()).to_string();
+    let repo_display = if repo_display.is_empty() {
+        "."
+    } else {
+        repo_display.as_str()
+    };
+
+    let workflows: Vec<_> = w.iter().collect();
+    if !workflows.is_empty() {
+        o.set_color(&colors.accent)?;
+        write!(o, "▸ ")?;
+        o.reset()?;
+        o.set_color(&colors.title)?;
+        writeln!(o, "{repo_display}")?;
+        o.reset()?;
+    }
+
+    for workflow in workflows {
+        write!(o, "  ")?;
+        o.set_color(&colors.accent)?;
+        writeln!(o, "{}", workflow.id())?;
+        o.reset()?;
+
+        let mut entries = Vec::new();
+        for job in workflow.jobs() {
+            let job_id = job.id().to_owned();
+            for matrix in job.matrices() {
+                let name = matrix
+                    .name()
+                    .filter(|n| *n != job_id.as_str())
+                    .map(|n| n.to_string());
+                let matrix_str = if matrix.matrix().is_empty() {
+                    None
+                } else {
+                    Some(matrix.matrix().display().to_string())
+                };
+                entries.push((job_id.clone(), name, matrix_str));
+            }
+        }
+
+        let len = entries.len();
+        for (idx, (job_id, name, matrix_str)) in entries.into_iter().enumerate() {
+            let connector = if idx + 1 == len { "└─" } else { "├─" };
+            write!(o, "    ")?;
+            o.set_color(&colors.muted)?;
+            write!(o, "{connector} ")?;
+            o.reset()?;
+
+            o.set_color(&colors.title)?;
+            write!(o, "{job_id}")?;
+            o.reset()?;
+
+            if let Some(name) = name {
+                o.set_color(&colors.muted)?;
+                write!(o, " ({name})")?;
+                o.reset()?;
+            }
+
+            if let Some(matrix_str) = matrix_str {
+                write!(o, " ")?;
+                o.set_color(&colors.matrix)?;
+                write!(o, "{matrix_str}")?;
+                o.reset()?;
+            }
+
+            writeln!(o)?;
+        }
     }
 
     Ok(())

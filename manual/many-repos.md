@@ -362,18 +362,24 @@ kick run git status --short
 ```
 
 ```text
-# In repos/alpha
-git status --short
-# In repos/beta
-git status --short
-?? notes.txt
+          repos/alpha  $ git status --short
+          repos/beta   $ git status --short
+          repos/alpha  └ exit code 0 in 0.0s
+✓   0.0s  repos/alpha  git status --short  1/2
+          repos/beta   │ ?? notes.txt
+          repos/beta   └ exit code 0 in 0.0s
+✓   0.0s  repos/beta   git status --short  2/2
 ```
 
-Each repo is announced, then the command is run in it. Commands run with stdin
-closed, so a tool that prompts for input gets end of input instead of stalling
-the run, and with `PAGER` and `GIT_PAGER` set to `cat`, so `git log` prints
-straight through instead of opening a pager per repo. Pass `--interactive` when
-you do want to answer prompts.
+The command runs in several repos at once, and every line tells which repo it is
+about. What the command prints follows a `│`, and is shown once it ends. In a
+single repo it is shown as it comes. All of this is written to stdout, so it can
+be piped to `less` or `grep`.
+
+Commands run with stdin closed, so a tool that prompts for input gets end of
+input instead of stalling the run, and with `PAGER` and `GIT_PAGER` set to
+`cat`, so `git log` prints straight through instead of opening a pager per repo.
+Pass `--interactive` when you do want to answer prompts.
 
 ## Follow what kick is doing
 

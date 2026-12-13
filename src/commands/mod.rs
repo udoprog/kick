@@ -25,11 +25,16 @@ pub(crate) use self::colors::Colors;
 mod env;
 use self::env::Env;
 
+mod host;
+
 mod r#prepare;
 pub(crate) use self::r#prepare::Session;
 
 mod remediations;
 pub(crate) use self::remediations::Remediations;
+
+mod report;
+pub(crate) use self::report::Record;
 
 mod run_on;
 use self::run_on::RunOn;
@@ -47,4 +52,7 @@ mod scheduler;
 use self::scheduler::Scheduler;
 
 mod workflows;
-use self::workflows::LoadedWorkflows;
+pub(crate) use self::workflows::LoadedWorkflows;
+
+#[cfg(all(test, unix))]
+mod tests;

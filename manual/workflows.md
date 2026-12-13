@@ -57,12 +57,32 @@ kick run --job fmt --dry-run
 ```
 
 ```text
-# In .
-cargo fmt --check
+          $ cargo fmt --check
+○         ci / fmt › cargo fmt --check · skipped: dry run
+✓   0.3s  ci / fmt · nothing run, 1 skipped
+✓   0.3s  job fmt
 ```
 
 Drop `--dry-run` and the steps run, in the repository, with your own toolchain.
 `kick run --workflow ci` runs every job of a workflow.
+
+Every step leaves a line with its result and time, or why it was skipped. What a
+step prints is only shown if it fails:
+
+```text
+○         ci / test › actions/checkout@v4 · skipped: already in the checkout
+          $ cargo test
+          │ error: test failed, to rerun pass `--lib`
+          └ exit code 101 in 3.2s
+✗   3.2s  ci / test › cargo test · exit code 101
+✗   3.5s  ci / test · failed
+✗   3.5s  job test · failed
+```
+
+With `--verbose` (`-V`) it is always shown, along with the commands run by
+actions. With `-VV` each command is shown as it is run on your system, including
+its environment and the script which contains the step. Secrets are shown as
+`***` unless `--exposed` is given.
 
 ![Running a matrix job on Windows and on Linux through WSL](../images/wsl.png)
 

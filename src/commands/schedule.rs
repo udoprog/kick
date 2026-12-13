@@ -184,7 +184,7 @@ impl ScheduleNodeAction {
             let eval = Eval::new(&self.env.tree);
 
             if !eval.test(&condition)? {
-                Some(condition)
+                Some(condition_reason(&condition))
             } else {
                 None
             }
@@ -249,7 +249,7 @@ impl ScheduleRun {
         if let Some(condition) = &self.step.condition
             && !eval.test(condition)?
         {
-            skipped = Some(condition.clone());
+            skipped = Some(condition_reason(condition));
         }
 
         let script = eval.eval(&self.script)?;
@@ -289,17 +289,27 @@ fn to_shell(shell: Option<&RStr>) -> Result<Shell> {
     }
 }
 
-/// Check if a use should be skipped.
-fn should_skip_use(uses: &str) -> bool {
+fn condition_reason(condition: &str) -> String {
+    format!("if: {condition}")
+}
+
+/// Why a use should be skipped, if it should.
+fn should_skip_use(uses: &str) -> Option<&'static str> {
+    const UNSUPPORTED: &str = "not an action like `owner/repo@version`";
+
     let Some((head, _)) = uses.split_once('@') else {
-        return true;
+        return Some(UNSUPPORTED);
     };
 
     let Some((_, what)) = head.split_once('/') else {
-        return true;
+        return Some(UNSUPPORTED);
     };
 
-    matches!(what, "checkout" | "rust-toolchain")
+    match what {
+        "checkout" => Some("already in the checkout"),
+        "rust-toolchain" => Some("the installed toolchain is used"),
+        _ => None,
+    }
 }
 
 #[derive(Clone)]
@@ -340,7 +350,7 @@ impl ScheduleUse {
         if let Some(condition) = &self.step.condition
             && eval.test(condition)?
         {
-            skipped = Some(condition.clone());
+            skipped = Some(condition_reason(condition));
         }
 
         let with = self
@@ -351,12 +361,19 @@ impl ScheduleUse {
             .collect::<Result<BTreeMap<_, _>>>()?;
 
         if builtin_action(&self.uses, id, &with, skipped.as_deref(), &mut main)? {
-            return Ok(RunGroup { main, pre, post });
+            return Ok(RunGroup {
+                main,
+                pre,
+                post,
+                skipped: None,
+            });
         }
 
         let uses_exposed = self.uses.to_exposed();
 
-        if !should_skip_use(uses_exposed.as_ref()) {
+        let skipped_use = should_skip_use(uses_exposed.as_ref());
+
+        if skipped_use.is_none() {
             let c = ActionConfig::new(os, self.uses.as_ref())
                 .repo_from_name()
                 .with_id(id)
@@ -370,7 +387,12 @@ impl ScheduleUse {
             post.extend(steps.post);
         }
 
-        Ok(RunGroup { main, pre, post })
+        Ok(RunGroup {
+            main,
+            pre,
+            post,
+            skipped: skipped_use,
+        })
     }
 }
 
@@ -378,6 +400,8 @@ pub(super) struct RunGroup {
     pub(super) main: Vec<Schedule>,
     pub(super) pre: Vec<Schedule>,
     pub(super) post: Vec<Schedule>,
+    /// Why there is nothing to run, if kick never runs the action.
+    pub(super) skipped: Option<&'static str>,
 }
 
 struct RustToolchain<'a> {

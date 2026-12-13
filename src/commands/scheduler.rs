@@ -3,7 +3,6 @@ use std::ffi::OsString;
 use std::rc::Rc;
 
 use anyhow::{Context, Result, bail};
-use termcolor::WriteColor;
 
 use crate::config::Os;
 use crate::rstr::{RStr, RString};
@@ -19,6 +18,16 @@ struct StackEntry {
     pre: VecDeque<Schedule>,
     post: VecDeque<Schedule>,
     outputs: Option<ScheduleOutputs>,
+}
+
+/// What the scheduler came to.
+pub(super) enum Next {
+    Run(Box<Run>),
+    /// A step which kick never runs.
+    Skipped {
+        name: String,
+        reason: &'static str,
+    },
 }
 
 pub(super) struct Scheduler {
@@ -152,16 +161,12 @@ impl Scheduler {
         }
     }
 
-    pub(super) fn advance<O>(
+    pub(super) fn advance(
         &mut self,
-        o: &mut O,
         config: &SessionConfig<'_, '_>,
         session: &mut Session,
         os: &Os,
-    ) -> Result<Option<Run>>
-    where
-        O: ?Sized + WriteColor,
-    {
+    ) -> Result<Option<Next>> {
         while let Some(schedule) = self.next_schedule()? {
             schedule.prepare(session)?;
 
@@ -171,11 +176,11 @@ impl Scheduler {
 
             if !remediations.is_empty() {
                 if !config.fix {
-                    remediations.print(o, config)?;
+                    remediations.print(config);
                     bail!("Failed to prepare commands, use `--fix` to try and fix the system");
                 }
 
-                remediations.apply(o, config)?;
+                remediations.apply(config)?;
             }
 
             match schedule {
@@ -192,22 +197,29 @@ impl Scheduler {
                 }
                 Schedule::BasicCommand(command) => {
                     let run = command.build();
-                    return Ok(Some(run));
+                    return Ok(Some(Next::Run(Box::new(run))));
                 }
                 Schedule::StaticSetup(setup) => {
                     let run = setup.build();
-                    return Ok(Some(run));
+                    return Ok(Some(Next::Run(Box::new(run))));
                 }
                 Schedule::NodeAction(node) => {
                     let run = node.build()?;
-                    return Ok(Some(run));
+                    return Ok(Some(Next::Run(Box::new(run))));
                 }
                 Schedule::Run(run) => {
                     let run = run.build(self.tree())?;
-                    return Ok(Some(run));
+                    return Ok(Some(Next::Run(Box::new(run))));
                 }
                 Schedule::Use(u) => {
+                    let uses = u.uses().to_owned();
                     let group = u.build(config, self.tree(), session.runners(), os)?;
+
+                    if let Some(reason) = group.skipped {
+                        let name = self.name(" › ", Some(&uses));
+                        let name = name.map(|name| name.to_string()).unwrap_or_default();
+                        return Ok(Some(Next::Skipped { name, reason }));
+                    }
 
                     let e = self
                         .stack

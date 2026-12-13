@@ -164,14 +164,6 @@ impl Paths<'_> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DisplayPath(PathBuf);
 
-impl DisplayPath {
-    /// Test if the path is empty, which is the case for the root shown from
-    /// the root.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.as_os_str().is_empty()
-    }
-}
-
 impl fmt::Display for DisplayPath {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

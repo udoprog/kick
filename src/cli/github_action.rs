@@ -4,9 +4,8 @@ use std::time::Instant;
 use anyhow::{Result, bail};
 use clap::Parser;
 use relative_path::RelativePathBuf;
-use termcolor::{Buffer, StandardStream, WriteColor};
 
-use crate::commands::{ActionConfig, BatchOptions, Session};
+use crate::commands::{ActionConfig, BatchOptions, Record, Session};
 use crate::ctxt::Ctxt;
 use crate::execution::{
     Execution, ExecutionItem, ExecutionSpec, ExecutionStore, GithubActionSpec, ItemStatus,
@@ -26,6 +25,9 @@ pub(crate) struct Opts {
     /// Inputs to the action in key=value form.
     input: Vec<String>,
 }
+
+/// What came out of running in a repo, and for how many milliseconds.
+type Outcome = (RelativePathBuf, Record, u64, Result<()>);
 
 pub(crate) async fn entry<'repo>(
     with_repos: &mut WithRepos<'repo>,
@@ -98,71 +100,48 @@ async fn run_plan<'repo>(
 
     let mut execution = existing.or(owned_execution.as_mut());
 
-    if opts.batch_opts.is_interactive() || repo_count <= 1 {
-        let mut o = StandardStream::stdout(tui::color_choice());
+    tui::lines_to_stdout();
 
+    let what = format!("action {}", opts.id);
+    let hint = format!("for: {opts:?}");
+
+    let mut report = |(repo, record, duration_ms, result): Outcome| {
+        if let Some(exec) = execution.as_deref_mut() {
+            let (status, error) = match &result {
+                Ok(()) => (ItemStatus::Succeeded, None),
+                Err(err) => (ItemStatus::Failed, Some(format!("{err:#}"))),
+            };
+
+            exec.record_outcome(
+                &repo,
+                status,
+                record.into_bytes(),
+                Vec::new(),
+                error,
+                duration_ms,
+            );
+        }
+
+        result
+    };
+
+    let alone = opts.batch_opts.is_interactive() || repo_count <= 1;
+
+    let run = async |cx: &Ctxt<'_>, repo: &Repo| {
+        let started = Instant::now();
+        let mut record = Record::default();
+        let result = action_with(&mut record, cx, repo, opts, alone).await;
+        let duration_ms = started.elapsed().as_millis() as u64;
+        (repo.path().to_owned(), record, duration_ms, result)
+    };
+
+    if alone {
         with_repos
-            .run_direct_async(&label, format_args!("for: {opts:?}"), async |cx, repo| {
-                let started = Instant::now();
-                let result = action_with(&mut o, cx, repo, opts).await;
-                let duration_ms = started.elapsed().as_millis() as u64;
-
-                if let Some(exec) = execution.as_deref_mut() {
-                    let (status, error) = match &result {
-                        Ok(()) => (ItemStatus::Succeeded, None),
-                        Err(err) => (ItemStatus::Failed, Some(format!("{err:#}"))),
-                    };
-                    exec.record_outcome(
-                        repo.path(),
-                        status,
-                        Vec::new(),
-                        Vec::new(),
-                        error,
-                        duration_ms,
-                    );
-                }
-
-                result
-            })
+            .run_direct_async(what, hint, async |cx, repo| report(run(cx, repo).await))
             .await?;
     } else {
         with_repos
-            .run_async(
-                &label,
-                format_args!("for: {opts:?}"),
-                async |cx, repo| {
-                    let started = Instant::now();
-                    let mut stdout = tui::stdout_buffer();
-                    let result = action_with(&mut stdout, cx, repo, opts).await;
-                    let duration_ms = started.elapsed().as_millis() as u64;
-                    Ok::<(RelativePathBuf, Buffer, u64, Result<()>), anyhow::Error>((
-                        repo.path().to_owned(),
-                        stdout,
-                        duration_ms,
-                        result,
-                    ))
-                },
-                |(repo_path, stdout, duration_ms, result)| {
-                    tui::write_output(stdout.as_slice(), &[]);
-
-                    if let Some(exec) = execution.as_deref_mut() {
-                        let (status, error) = match &result {
-                            Ok(()) => (ItemStatus::Succeeded, None),
-                            Err(err) => (ItemStatus::Failed, Some(format!("{err:#}"))),
-                        };
-                        exec.record_outcome(
-                            &repo_path,
-                            status,
-                            stdout.into_inner(),
-                            Vec::new(),
-                            error,
-                            duration_ms,
-                        );
-                    }
-
-                    result
-                },
-            )
+            .run_async(what, hint, async |cx, repo| Ok(run(cx, repo).await), report)
             .await?;
     }
 
@@ -183,13 +162,17 @@ async fn run_plan<'repo>(
 }
 
 #[tracing::instrument(skip_all)]
-async fn action_with<O>(o: &mut O, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()>
-where
-    O: ?Sized + WriteColor,
-{
+async fn action_with(
+    record: &mut Record,
+    cx: &Ctxt<'_>,
+    repo: &Repo,
+    opts: &Opts,
+    alone: bool,
+) -> Result<()> {
     let id = RStr::new(&opts.id);
 
-    let c = opts.batch_opts.build(cx, repo)?;
+    let mut c = opts.batch_opts.build(cx, repo)?;
+    c.set_alone(alone);
 
     let mut inputs = BTreeMap::new();
 
@@ -209,7 +192,7 @@ where
 
     let mut session = Session::new(&c);
 
-    batch.commit(o, &c, &mut session).await?;
+    batch.commit(record, &c, &mut session).await?;
 
     Ok(())
 }
