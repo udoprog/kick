@@ -987,10 +987,7 @@ mod tests {
             text
         };
 
-        assert_eq!(
-            run(0, false),
-            "✓   0.0s build · ran\nwarning: unused\n"
-        );
+        assert_eq!(run(0, false), "✓   0.0s build · ran\nwarning: unused\n");
         assert_eq!(
             run(101, false),
             "✗   0.0s build · ran · exit code 101\nwarning: unused\n"

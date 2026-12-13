@@ -119,12 +119,11 @@ async fn run(
         None => {
             tui::set_step("fetching the default branch");
 
-            let repository = client
-                .repository(r.owner, r.name)
-                .await
-                .with_context(|| Message::GhGettingDefaultBranch {
+            let repository = client.repository(r.owner, r.name).await.with_context(|| {
+                Message::GhGettingDefaultBranch {
                     path: path.to_string(),
-                })?;
+                }
+            })?;
 
             let Some(repository) = repository else {
                 return Err(Message::GhRepoNotFound {

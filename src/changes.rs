@@ -1475,8 +1475,8 @@ pub(crate) fn edited_workflow(
         }
 
         if changed {
-            doc = yaml::from_slice(text)
-                .with_context(|| Message::ReparsingYaml(path.to_owned()))?;
+            doc =
+                yaml::from_slice(text).with_context(|| Message::ReparsingYaml(path.to_owned()))?;
         }
     }
 

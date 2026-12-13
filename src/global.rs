@@ -601,13 +601,12 @@ impl Global {
                 return Err(Message::ConfigKeyMustBeString { path, key: VERSION }.into());
             };
 
-            let (major, _) = parse_config_version(version).with_context(|| {
-                Message::ConfigInvalidVersion {
+            let (major, _) =
+                parse_config_version(version).with_context(|| Message::ConfigInvalidVersion {
                     path: path.clone(),
                     key: VERSION,
                     version: version.to_owned(),
-                }
-            })?;
+                })?;
 
             if major != 1 {
                 return Err(Message::ConfigUnsupportedVersion {
@@ -657,12 +656,12 @@ impl Global {
     /// repo named `default`, else the only repo.
     pub(crate) fn default_location(&self) -> Result<Location<'_>> {
         if let Some(id) = self.configured_default()? {
-            return self.location(&id).with_context(|| {
-                Message::ConfigMissingDefaultRepo {
+            return self
+                .location(&id)
+                .with_context(|| Message::ConfigMissingDefaultRepo {
                     key: DEFAULT,
                     path: self.local_config_path(),
-                }
-            });
+                });
         }
 
         if self.path.is_file() || self.repos.is_empty() {
@@ -754,8 +753,7 @@ impl Global {
         }
 
         if let Some(parent) = write_path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| Message::CreatingDir(parent.to_owned()))?;
+            fs::create_dir_all(parent).with_context(|| Message::CreatingDir(parent.to_owned()))?;
         }
 
         fs::write(&write_path, doc.to_string()).with_context(|| Message::WritingFile(write_path))
@@ -1387,8 +1385,8 @@ impl Projects {
         }
 
         let key = repo_storage_key(&self.home, self.root.as_deref(), path);
-        let mut repos = repos_mut(&mut self.doc, &self.path, true)?
-            .context(Message::GlobalRepoNotTable)?;
+        let mut repos =
+            repos_mut(&mut self.doc, &self.path, true)?.context(Message::GlobalRepoNotTable)?;
         repos.insert_table(&key).insert_string("url", url);
         Ok(key)
     }
@@ -1429,12 +1427,12 @@ impl Projects {
         let mut repos = repos_mut(&mut self.doc, &self.path, true)?
             .with_context(|| Message::RepoNotTableIn(self.path.clone()))?;
 
-        repos.insert_entry(key, entry).with_context(|| {
-            Message::InsertingRepoEntry {
+        repos
+            .insert_entry(key, entry)
+            .with_context(|| Message::InsertingRepoEntry {
                 key: key.to_owned(),
                 config: self.path.clone(),
-            }
-        })
+            })
     }
 
     /// Register the project registered under `key` at the directory `path`
@@ -1582,8 +1580,7 @@ impl Projects {
     /// needed.
     pub(crate) fn save(&self) -> Result<()> {
         if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| Message::CreatingDir(parent.to_owned()))?;
+            fs::create_dir_all(parent).with_context(|| Message::CreatingDir(parent.to_owned()))?;
         }
 
         fs::write(&self.path, self.doc.to_string())

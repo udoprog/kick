@@ -851,7 +851,9 @@ impl Replacement {
                         tracing::warn!("{}: failed to read", output_path.tilde());
                         continue;
                     }
-                    Err(e) => return Err(e).with_context(|| Message::RelativePath(path.to_string())),
+                    Err(e) => {
+                        return Err(e).with_context(|| Message::RelativePath(path.to_string()));
+                    }
                 };
 
                 let mut ranges = Vec::new();

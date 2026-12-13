@@ -366,7 +366,8 @@ fn skip_reason(
         return Ok(None);
     };
 
-    Ok((!eval.test(condition).context(Message::WorkflowEvalExpr)?).then(|| format!("if: {condition}")))
+    Ok((!eval.test(condition).context(Message::WorkflowEvalExpr)?)
+        .then(|| format!("if: {condition}")))
 }
 
 /// Why a use should be skipped, if it should.

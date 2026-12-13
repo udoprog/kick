@@ -41,10 +41,7 @@ pub(crate) struct Opts {
 /// Check the selected repos, staging changes for what needs fixing.
 ///
 /// Returns the number of bad URLs found, which are left for the user to fix.
-pub(crate) async fn entry<'repo>(
-    with_repos: &mut WithRepos<'repo>,
-    opts: &Opts,
-) -> Result<usize> {
+pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<usize> {
     let urls = std::sync::Mutex::new(Urls::default());
     let latest = latest_actions(&with_repos.cx);
 

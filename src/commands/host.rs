@@ -40,8 +40,7 @@ impl Host for System {
                 make_dir(parent)?;
             }
 
-            File::create(path)
-                .with_context(|| Message::TruncatingTempFile(path.to_owned()))?;
+            File::create(path).with_context(|| Message::TruncatingTempFile(path.to_owned()))?;
         }
 
         for path in run.dirs() {

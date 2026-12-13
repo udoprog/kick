@@ -284,11 +284,9 @@ pub(crate) fn load_steps(
                         .context(Message::WorkflowDecodeUtf8)?
                         .to_owned(),
                 ),
-                yaml::Any::String(s) => Some(
-                    s.to_str()
-                        .context(Message::WorkflowDecodeUtf8)?
-                        .to_owned(),
-                ),
+                yaml::Any::String(s) => {
+                    Some(s.to_str().context(Message::WorkflowDecodeUtf8)?.to_owned())
+                }
                 _ => None,
             };
 

@@ -518,8 +518,11 @@ fn publish_crate(
     let result = cargo.publish(&mut command, name);
 
     if let Some(mut backup) = backup {
-        part("restoring Cargo.toml", count, || backup.restore())
-            .with_context(|| Message::PublishRestoreManifestFailed { dir: dir.to_string() })?;
+        part("restoring Cargo.toml", count, || backup.restore()).with_context(|| {
+            Message::PublishRestoreManifestFailed {
+                dir: dir.to_string(),
+            }
+        })?;
     }
 
     let published = result?;

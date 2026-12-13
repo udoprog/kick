@@ -189,7 +189,8 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
         levels,
         pre: match &opts.pre {
             Some(pre) if !pre.is_empty() => Some(
-                Prerelease::new(pre).with_context(|| Message::VersionInvalidPrerelease(pre.clone()))?,
+                Prerelease::new(pre)
+                    .with_context(|| Message::VersionInvalidPrerelease(pre.clone()))?,
             ),
             Some(..) => Some(Prerelease::EMPTY),
             _ => None,
@@ -1387,8 +1388,8 @@ fn find_version(dep: Value<'_>) -> Option<Value<'_>> {
 
 /// Parse and return a modified version requirement.
 fn modify_version_req(req: &str, o: &Version, n: &Version) -> Result<String> {
-    let mut req = VersionReq::parse(req)
-        .with_context(|| Message::VersionInvalidReq(req.to_owned()))?;
+    let mut req =
+        VersionReq::parse(req).with_context(|| Message::VersionInvalidReq(req.to_owned()))?;
 
     // Special case: we don't want to expand single caret requirements.
     if let &[

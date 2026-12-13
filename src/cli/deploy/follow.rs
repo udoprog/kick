@@ -155,7 +155,8 @@ where
     let mut count = 0;
 
     for (path, name) in files {
-        let file = std::fs::File::open(path).with_context(|| ErrorMessage::OpeningFile(path.clone()))?;
+        let file =
+            std::fs::File::open(path).with_context(|| ErrorMessage::OpeningFile(path.clone()))?;
 
         let len = file_size(path)?;
 
@@ -885,9 +886,7 @@ Hint: use `--force`
             Some("Failed on `moore` while installing /etc/track.toml: cut short, exit code 255")
         );
         assert!(
-            shown.contains(
-                "installing /etc/track.toml · cut short, exit code 255\nBroken pipe\n"
-            ),
+            shown.contains("installing /etc/track.toml · cut short, exit code 255\nBroken pipe\n"),
             "{shown}"
         );
 

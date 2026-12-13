@@ -16,11 +16,7 @@ pub(super) const TEMP_DIR: &str = "temp";
 
 /// Evaluate what belongs to a step, which is kept as it is written if that
 /// fails and the step is `skipped`.
-pub(super) fn eval_step<'s>(
-    eval: &Eval,
-    source: &'s str,
-    skipped: bool,
-) -> Result<Cow<'s, RStr>> {
+pub(super) fn eval_step<'s>(eval: &Eval, source: &'s str, skipped: bool) -> Result<Cow<'s, RStr>> {
     match eval.eval(source) {
         Err(_) if skipped => Ok(Cow::Borrowed(RStr::new(source))),
         result => result.context(Message::WorkflowEvalExpr),

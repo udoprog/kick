@@ -110,7 +110,8 @@ impl OutputDirectory<'_> {
 
         let contents = tui::timed_step("compressing", || {
             let mut contents = Vec::new();
-            build(&mut contents).with_context(|| Message::BuildingPackage { name: name.clone() })?;
+            build(&mut contents)
+                .with_context(|| Message::BuildingPackage { name: name.clone() })?;
             Ok::<_, Error>(contents)
         })?;
 
@@ -220,7 +221,9 @@ mod tests {
 
         let (result, shown) = tui::capture(0, || {
             tui::task("compress zip", || {
-                output.write_package("b.zip", |_| Err(crate::error::Message::FinishingArchive.into()))
+                output.write_package("b.zip", |_| {
+                    Err(crate::error::Message::FinishingArchive.into())
+                })
             })
         });
 

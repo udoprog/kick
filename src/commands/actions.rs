@@ -90,9 +90,8 @@ impl Actions {
     /// Add an action by id.
     pub(super) fn insert_action(&mut self, id: impl AsRef<RStr>) -> Result<()> {
         let id = id.as_ref().to_exposed();
-        let u = Use::parse(id.as_ref()).with_context(|| Message::BadActionUse {
-            id: id.to_string(),
-        })?;
+        let u = Use::parse(id.as_ref())
+            .with_context(|| Message::BadActionUse { id: id.to_string() })?;
 
         match u {
             Use::Github(repo, name, version) => {
@@ -163,8 +162,9 @@ impl Actions {
             match open_repo(&group.repo_dir) {
                 Ok(repo) => opened.push(Some(repo)),
                 Err(error) => {
-                    let error =
-                        ActionError::from(Err::<(), _>(error).context(group.context()).unwrap_err());
+                    let error = ActionError::from(
+                        Err::<(), _>(error).context(group.context()).unwrap_err(),
+                    );
 
                     for key in group.keys() {
                         runners.insert_error(key, error.clone());
@@ -275,8 +275,7 @@ fn open_repo(repo_dir: &Path) -> Result<(gix::ThreadSafeRepository, bool)> {
     let git_dir = repo_dir.join(GIT);
 
     if !git_dir.is_dir() {
-        fs::create_dir_all(&git_dir)
-            .with_context(|| Message::CreatingRepoDir(git_dir.clone()))?;
+        fs::create_dir_all(&git_dir).with_context(|| Message::CreatingRepoDir(git_dir.clone()))?;
     }
 
     let _lock = lock_repo(repo_dir)?;
@@ -600,8 +599,8 @@ fn load_meta(path: &Path) -> Result<Option<KickMeta>> {
         Err(e) => return Err(e).with_context(|| Message::Path(path.to_owned())),
     };
 
-    let value: serde_json::Value = serde_json::from_slice(&bytes)
-        .with_context(|| Message::ParsingJson(path.to_owned()))?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).with_context(|| Message::ParsingJson(path.to_owned()))?;
 
     let Some(version) = value.get("version").and_then(|version| version.as_str()) else {
         _ = fs::remove_file(path);

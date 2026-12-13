@@ -11,8 +11,8 @@ use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-use crate::tilde::Tilde;
 use crate::error::{Context, Error, Message, Result};
+use crate::tilde::Tilde;
 use musli::{Decode, Encode};
 use tempfile::NamedTempFile;
 
@@ -181,8 +181,8 @@ impl Overlay {
         let entry = match files.entry(key) {
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::btree_map::Entry::Vacant(e) => {
-                let original = read_original(path)
-                    .with_context(|| Message::ReadingFile(path.to_owned()))?;
+                let original =
+                    read_original(path).with_context(|| Message::ReadingFile(path.to_owned()))?;
 
                 e.insert(Entry {
                     display: path.to_owned(),
@@ -349,8 +349,9 @@ fn commit_with(
         for (w, created) in done.into_iter().rev() {
             let result = match &w.original {
                 Some(original) => write(&w.path, original),
-                None => fs::remove_file(&w.path)
-                    .with_context(|| Message::RemovingFile(w.path.clone())),
+                None => {
+                    fs::remove_file(&w.path).with_context(|| Message::RemovingFile(w.path.clone()))
+                }
             };
 
             match result {

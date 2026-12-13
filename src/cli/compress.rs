@@ -302,7 +302,10 @@ impl Archive for ZipArchive {
 
     fn finish(&mut self) -> Result<Vec<u8>> {
         let zip = self.zip.take().context(Message::ArchiveAlreadyFinished)?;
-        Ok(zip.finish().context(Message::FinishingArchive)?.into_inner())
+        Ok(zip
+            .finish()
+            .context(Message::FinishingArchive)?
+            .into_inner())
     }
 }
 

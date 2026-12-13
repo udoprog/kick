@@ -1151,11 +1151,11 @@ fn sync_checkout(git: &Git, dir: &Path) -> Result<SyncOutcome> {
     match (has_head, has_upstream) {
         (false, false) => Ok(SyncOutcome::Empty { upstream }),
         (true, false) => {
-            let ahead = git
-                .commit_count(dir, "HEAD")
-                .with_context(|| Message::GitCountingCommits {
-                    ref_name: tracking.branch.clone(),
-                })?;
+            let ahead =
+                git.commit_count(dir, "HEAD")
+                    .with_context(|| Message::GitCountingCommits {
+                        ref_name: tracking.branch.clone(),
+                    })?;
             tui::timed_step(&format!("pushing {} to {upstream}", commits(ahead)), || {
                 git.push_head_set_upstream(dir, &remote, &merge)
             })
@@ -1166,21 +1166,21 @@ fn sync_checkout(git: &Git, dir: &Path) -> Result<SyncOutcome> {
             Ok(SyncOutcome::Pushed { upstream, ahead })
         }
         (false, true) => {
-            let behind = git
-                .commit_count(dir, "@{upstream}")
-                .with_context(|| Message::GitCountingCommits {
+            let behind = git.commit_count(dir, "@{upstream}").with_context(|| {
+                Message::GitCountingCommits {
                     ref_name: upstream.clone(),
-                })?;
+                }
+            })?;
             fast_forward()?;
             Ok(SyncOutcome::FastForwarded { upstream, behind })
         }
         (true, true) => {
-            let (ahead, behind) =
-                git.ahead_behind(dir)
-                    .with_context(|| Message::GitComparing {
-                        branch: tracking.branch.clone(),
-                        upstream: upstream.clone(),
-                    })?;
+            let (ahead, behind) = git
+                .ahead_behind(dir)
+                .with_context(|| Message::GitComparing {
+                    branch: tracking.branch.clone(),
+                    upstream: upstream.clone(),
+                })?;
 
             let push = || {
                 tui::timed_step(&format!("pushing {} to {upstream}", commits(ahead)), || {

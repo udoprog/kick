@@ -80,7 +80,6 @@ where
             }
         }
         Some(lint) => {
-
             o.set_color(&bold)?;
             write!(o, "{}", lint.id)?;
             o.reset()?;

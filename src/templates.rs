@@ -50,8 +50,7 @@ impl Templating {
 
     /// Compile the template.
     pub(crate) fn compile(&self, source: &str) -> Result<Template> {
-        let template =
-            handlebars::Template::compile(source).context(Message::CompilingTemplate)?;
+        let template = handlebars::Template::compile(source).context(Message::CompilingTemplate)?;
 
         Ok(Template {
             handlebars: self.handlebars.clone(),

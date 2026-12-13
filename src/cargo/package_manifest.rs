@@ -297,11 +297,11 @@ impl<'a> PackageMut<'a> {
         }
 
         for (key, entry) in &entries {
-            self.doc
-                .insert_entry(key, entry)
-                .with_context(|| Message::CargoInsertingPackageKey {
+            self.doc.insert_entry(key, entry).with_context(|| {
+                Message::CargoInsertingPackageKey {
                     key: (*key).clone(),
-                })?;
+                }
+            })?;
         }
 
         Ok(())

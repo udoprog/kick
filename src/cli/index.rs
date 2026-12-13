@@ -194,59 +194,58 @@ impl Index {
     async fn fetch(&self, name: &str) -> Result<Option<Vec<Release>>> {
         let path = index_path(name);
 
-        let input = match &self.source {
-            Source::Sparse { client, base } => {
-                let url = base.join(&path).with_context(|| Message::InvalidUrl {
-                    url: format!("{base}{path}"),
-                })?;
-
-                let response = client
-                    .get(url.clone())
-                    .send()
-                    .await
-                    .with_context(|| Message::FetchingUrl {
-                        url: url.to_string(),
+        let input =
+            match &self.source {
+                Source::Sparse { client, base } => {
+                    let url = base.join(&path).with_context(|| Message::InvalidUrl {
+                        url: format!("{base}{path}"),
                     })?;
 
-                if matches!(
-                    response.status(),
-                    StatusCode::NOT_FOUND
-                        | StatusCode::GONE
-                        | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
-                ) {
-                    return Ok(None);
+                    let response = client.get(url.clone()).send().await.with_context(|| {
+                        Message::FetchingUrl {
+                            url: url.to_string(),
+                        }
+                    })?;
+
+                    if matches!(
+                        response.status(),
+                        StatusCode::NOT_FOUND
+                            | StatusCode::GONE
+                            | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+                    ) {
+                        return Ok(None);
+                    }
+
+                    let response =
+                        response
+                            .error_for_status()
+                            .with_context(|| Message::FetchingUrl {
+                                url: url.to_string(),
+                            })?;
+
+                    response
+                        .text()
+                        .await
+                        .with_context(|| Message::FetchingUrl {
+                            url: url.to_string(),
+                        })?
                 }
+                Source::Local(root) => {
+                    let path = root.join(&path);
 
-                let response = response
-                    .error_for_status()
-                    .with_context(|| Message::FetchingUrl {
-                        url: url.to_string(),
-                    })?;
-
-                response
-                    .text()
-                    .await
-                    .with_context(|| Message::FetchingUrl {
-                        url: url.to_string(),
-                    })?
-            }
-            Source::Local(root) => {
-                let path = root.join(&path);
-
-                match fs::read_to_string(&path) {
-                    Ok(input) => input,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-                    Err(e) => {
-                        return Err(e).with_context(|| Message::ReadingFile(path));
+                    match fs::read_to_string(&path) {
+                        Ok(input) => input,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                        Err(e) => {
+                            return Err(e).with_context(|| Message::ReadingFile(path));
+                        }
                     }
                 }
-            }
-        };
+            };
 
-        let releases =
-            parse_releases(&input).with_context(|| Message::ParsingIndexEntry {
-                name: name.to_owned(),
-            })?;
+        let releases = parse_releases(&input).with_context(|| Message::ParsingIndexEntry {
+            name: name.to_owned(),
+        })?;
         Ok(Some(releases))
     }
 }

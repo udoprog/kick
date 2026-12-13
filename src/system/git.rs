@@ -778,13 +778,14 @@ impl Git {
             .context(Message::OutputInvalidUtf8)
             .with_context(|| running(dir, &args))?;
 
-        stdout.trim().parse().with_context(|| {
-            Message::GitUnexpectedOutput {
+        stdout
+            .trim()
+            .parse()
+            .with_context(|| Message::GitUnexpectedOutput {
                 args: args.join(" "),
                 dir: absolute(dir),
                 output: stdout.trim().to_owned(),
-            }
-        })
+            })
     }
 
     /// List the configured remotes in `dir`.
@@ -889,13 +890,14 @@ impl Git {
             .context(Message::OutputInvalidUtf8)
             .with_context(|| running(dir, &args))?;
 
-        stdout.trim().parse().with_context(|| {
-            Message::GitUnexpectedOutput {
+        stdout
+            .trim()
+            .parse()
+            .with_context(|| Message::GitUnexpectedOutput {
                 args: args.join(" "),
                 dir: absolute(dir),
                 output: stdout.trim().to_owned(),
-            }
-        })
+            })
     }
 
     /// Get remote url.
@@ -1285,7 +1287,11 @@ mod tests {
             err.hints()
         );
 
-        let error = g.get_url(base, "origin").unwrap_err().display_chain().to_string();
+        let error = g
+            .get_url(base, "origin")
+            .unwrap_err()
+            .display_chain()
+            .to_string();
         assert!(error.contains("git remote get-url origin"), "{error}");
         assert!(error.contains("not a git repository"), "{error}");
 

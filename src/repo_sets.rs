@@ -539,7 +539,12 @@ impl RepoSets {
 
     /// Commit queued temporary set updates with timestamped snapshots and pruning.
     pub(crate) fn commit(&mut self) -> Result<()> {
-        fn write_set(set: &RepoSet, hint: &str, now: DateTime<Local>, mut f: File) -> io::Result<()> {
+        fn write_set(
+            set: &RepoSet,
+            hint: &str,
+            now: DateTime<Local>,
+            mut f: File,
+        ) -> io::Result<()> {
             writeln!(f, "# {hint}")?;
             writeln!(f, "# date: {now}")?;
 

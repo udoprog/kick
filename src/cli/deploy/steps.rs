@@ -521,12 +521,13 @@ impl<'a> Install<'a> {
         let mut items = Vec::new();
 
         for (index, item) in self.items().into_iter().enumerate() {
-            let installed = state
-                .files
-                .get(index)
-                .with_context(|| Message::DeployMissingItemState {
-                    dest: item.dest.clone(),
-                })?;
+            let installed =
+                state
+                    .files
+                    .get(index)
+                    .with_context(|| Message::DeployMissingItemState {
+                        dest: item.dest.clone(),
+                    })?;
 
             let why = self.differs(&item, checksums.get(item.name), installed);
             items.push((item, why));
@@ -1017,7 +1018,6 @@ impl Steps {
     }
 
     fn write_script(&self, script: &mut String, marker: &Marker) -> fmt::Result {
-
         // NB: The marker is split up so that it isn't found in anything which
         // prints the script, such as `ps`.
         let (head, tail) = marker.split();

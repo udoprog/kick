@@ -183,10 +183,9 @@ async fn publish(cx: &Ctxt<'_>, opts: &Opts, repo: &Repo, index: &Index) -> Resu
         };
 
         let trug_wasm = match planned.manifest.as_package() {
-            Some(package) => trug_module_wasm(package)
-                .with_context(|| {
-                    Message::RelativePath(cx.display(planned.manifest.path()).to_string())
-                })?,
+            Some(package) => trug_module_wasm(package).with_context(|| {
+                Message::RelativePath(cx.display(planned.manifest.path()).to_string())
+            })?,
             None => None,
         };
 
@@ -867,8 +866,7 @@ impl ManifestBackup {
             current.push(c);
 
             if !current.is_dir() {
-                fs::create_dir(&current)
-                    .with_context(|| Message::CreatingDir(current.clone()))?;
+                fs::create_dir(&current).with_context(|| Message::CreatingDir(current.clone()))?;
                 this.created.push(current.clone());
             }
         }
