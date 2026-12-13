@@ -4,13 +4,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::str;
 
-use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use bstr::ByteSlice;
 use reqwest::Url;
 
 use crate::env::SecretString;
+use crate::error::{Context, Error, Message, Result};
 use crate::process::Command;
 use crate::tilde::Tilde;
 use crate::tui;
@@ -42,7 +42,9 @@ impl Git {
             .current_dir(dir)
             .status()?;
 
-        ensure!(status.success(), status);
+        if !status.success() {
+            return Err(Error::from(Message::CommandStatus(status)));
+        }
         Ok(())
     }
 
@@ -164,7 +166,7 @@ impl Git {
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
     pub(crate) fn is_tracked(&self, dir: impl AsRef<Path>, path: &Path) -> Result<bool> {
         let dir = dir.as_ref();
-        let path = path.to_str().context("path is not valid UTF-8")?;
+        let path = path.to_str().context(Message::PathInvalidUtf8)?;
         let args = ["ls-files", "--error-unmatch", "--", path];
         let output = self.query(dir, &args)?;
 
@@ -309,7 +311,7 @@ impl Git {
         let output = self.query_checked(dir, &args)?;
 
         let path = str::from_utf8(&output.stdout)
-            .context("Output is not valid UTF-8")
+            .context(Message::OutputInvalidUtf8)
             .with_context(|| running(dir, &args))?;
 
         Ok(PathBuf::from(path.trim_end_matches(['\r', '\n'])))
@@ -356,7 +358,7 @@ impl Git {
         let output = self.query_checked(dir, &args)?;
 
         let stdout = str::from_utf8(&output.stdout)
-            .context("Output is not valid UTF-8")
+            .context(Message::OutputInvalidUtf8)
             .with_context(|| running(dir, &args))?;
 
         Ok(parse_upstream(stdout))
@@ -402,7 +404,9 @@ impl Git {
             .current_dir(dir)
             .status()?;
 
-        ensure!(status.success(), status);
+        if !status.success() {
+            return Err(Error::from(Message::CommandStatus(status)));
+        }
         Ok(())
     }
 
@@ -421,7 +425,9 @@ impl Git {
             .current_dir(dir)
             .status()?;
 
-        ensure!(status.success(), status);
+        if !status.success() {
+            return Err(Error::from(Message::CommandStatus(status)));
+        }
         Ok(())
     }
 
@@ -436,8 +442,10 @@ impl Git {
             .stdout(Stdio::piped())
             .output()?;
 
-        ensure!(output.status.success(), output.status);
-        let url = String::from_utf8(output.stdout)?;
+        if !output.status.success() {
+            return Err(Error::from(Message::CommandStatus(output.status)));
+        }
+        let url = String::from_utf8(output.stdout).context(Message::OutputInvalidUtf8)?;
         Ok(url.trim().to_owned())
     }
 
@@ -456,7 +464,9 @@ impl Git {
             .current_dir(dir)
             .status()?;
 
-        ensure!(status.success(), status);
+        if !status.success() {
+            return Err(Error::from(Message::CommandStatus(status)));
+        }
         Ok(())
     }
 
@@ -472,8 +482,13 @@ impl Git {
             .current_dir(dir)
             .output()?;
 
-        ensure!(output.status.success(), output.status);
-        Ok(str::from_utf8(&output.stdout)?.trim().to_owned())
+        if !output.status.success() {
+            return Err(Error::from(Message::CommandStatus(output.status)));
+        }
+        Ok(str::from_utf8(&output.stdout)
+            .context(Message::OutputInvalidUtf8)?
+            .trim()
+            .to_owned())
     }
 
     /// Get HEAD commit.
@@ -498,7 +513,7 @@ impl Git {
         }
 
         let string = std::str::from_utf8(&output.stdout)
-            .context("Output is not valid UTF-8")
+            .context(Message::OutputInvalidUtf8)
             .with_context(|| running(dir, &args))?
             .trim();
 
@@ -514,7 +529,7 @@ impl Git {
 
         let offset = offset
             .parse()
-            .with_context(|| format!("Parsing offset in `{string}`"))
+            .with_context(|| Message::GitParseOffset(string.to_owned()))
             .with_context(|| running(dir, &args))?;
 
         Ok(Some(DescribeTags {
@@ -535,7 +550,7 @@ impl Git {
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
     pub(crate) fn is_ignored(&self, dir: impl AsRef<Path>, path: &Path) -> Result<bool> {
         let dir = dir.as_ref();
-        let path = path.to_str().context("path is not valid UTF-8")?;
+        let path = path.to_str().context(Message::PathInvalidUtf8)?;
         let args = ["check-ignore", "--quiet", "--", path];
         let output = self.query(dir, &args)?;
 
@@ -559,7 +574,7 @@ impl Git {
         message: &str,
     ) -> Result<bool> {
         let dir = dir.as_ref();
-        let path = path.to_str().context("path is not valid UTF-8")?;
+        let path = path.to_str().context(Message::PathInvalidUtf8)?;
 
         self.run_checked(dir, &["add", "--", path])?;
 
@@ -664,7 +679,7 @@ impl Git {
         match output.status.code() {
             Some(0) => {
                 let stdout = str::from_utf8(&output.stdout)
-                    .context("Output is not valid UTF-8")
+                    .context(Message::OutputInvalidUtf8)
                     .with_context(|| running(dir, args))?;
                 Ok(Some(stdout.trim().to_owned()))
             }
@@ -688,7 +703,7 @@ impl Git {
         let output = self.query_checked(dir, &args)?;
 
         let stdout = str::from_utf8(&output.stdout)
-            .context("Output is not valid UTF-8")
+            .context(Message::OutputInvalidUtf8)
             .with_context(|| running(dir, &args))?;
 
         let mut counts = stdout.split_whitespace().map(str::parse::<usize>);
@@ -696,11 +711,11 @@ impl Git {
         let (Some(Ok(ahead)), Some(Ok(behind)), None) =
             (counts.next(), counts.next(), counts.next())
         else {
-            bail!(
-                "{}: Unexpected output `{}`",
-                running(dir, &args),
-                stdout.trim()
-            );
+            return Err(Error::from(Message::GitUnexpectedOutput {
+                args: args.join(" "),
+                dir: absolute(dir),
+                output: stdout.trim().to_owned(),
+            }));
         };
 
         Ok((ahead, behind))
@@ -760,15 +775,15 @@ impl Git {
         let output = self.query_checked(dir, &args)?;
 
         let stdout = str::from_utf8(&output.stdout)
-            .context("Output is not valid UTF-8")
+            .context(Message::OutputInvalidUtf8)
             .with_context(|| running(dir, &args))?;
 
         stdout.trim().parse().with_context(|| {
-            format!(
-                "{}: Unexpected output `{}`",
-                running(dir, &args),
-                stdout.trim()
-            )
+            Message::GitUnexpectedOutput {
+                args: args.join(" "),
+                dir: absolute(dir),
+                output: stdout.trim().to_owned(),
+            }
         })
     }
 
@@ -780,7 +795,7 @@ impl Git {
         let output = self.query_checked(dir, &args)?;
 
         let stdout = str::from_utf8(&output.stdout)
-            .context("Output is not valid UTF-8")
+            .context(Message::OutputInvalidUtf8)
             .with_context(|| running(dir, &args))?;
 
         Ok(stdout
@@ -829,7 +844,7 @@ impl Git {
     /// `dir`.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
     pub(crate) fn clone_into(&self, dir: impl AsRef<Path>, url: &str, dest: &Path) -> Result<()> {
-        let dest = dest.to_str().context("Destination is not valid UTF-8")?;
+        let dest = dest.to_str().context(Message::DestinationInvalidUtf8)?;
         self.run_checked(dir.as_ref(), &["clone", "--quiet", "--", url, dest])?;
         Ok(())
     }
@@ -856,7 +871,7 @@ impl Git {
         }
 
         let url = str::from_utf8(&output.stdout)
-            .context("Output is not valid UTF-8")
+            .context(Message::OutputInvalidUtf8)
             .with_context(|| running(dir, &args))?;
         Ok(Some(url.trim().to_owned()))
     }
@@ -871,15 +886,15 @@ impl Git {
         let output = self.query_checked(dir, &args)?;
 
         let stdout = str::from_utf8(&output.stdout)
-            .context("Output is not valid UTF-8")
+            .context(Message::OutputInvalidUtf8)
             .with_context(|| running(dir, &args))?;
 
         stdout.trim().parse().with_context(|| {
-            format!(
-                "{}: Unexpected output `{}`",
-                running(dir, &args),
-                stdout.trim()
-            )
+            Message::GitUnexpectedOutput {
+                args: args.join(" "),
+                dir: absolute(dir),
+                output: stdout.trim().to_owned(),
+            }
         })
     }
 
@@ -888,10 +903,10 @@ impl Git {
         let dir = dir.as_ref();
 
         let Some(url) = self.remote_url(dir, remote)? else {
-            bail!(
-                "Repository at {} has no `{remote}` remote; kick uses it to identify the project. Add one with `git remote add {remote} <url>`",
-                absolute(dir).tilde()
-            );
+            return Err(Error::from(Message::GitMissingRemote {
+                dir: absolute(dir),
+                remote: remote.to_owned(),
+            }));
         };
 
         Ok(url)
@@ -912,10 +927,12 @@ impl Git {
             return Err(failed(&output)).with_context(|| running(dir, &args));
         }
 
-        let url = String::from_utf8(output.stdout)?;
+        let url = String::from_utf8(output.stdout).context(Message::OutputInvalidUtf8)?;
         let url = url.trim();
-        let url =
-            parse_url(url).with_context(|| format!("Parsing url of remote `{remote}`: {url}"))?;
+        let url = parse_url(url).with_context(|| Message::GitParseRemoteUrl {
+            remote: remote.to_owned(),
+            url: url.to_owned(),
+        })?;
         Ok(Some(url))
     }
 
@@ -932,11 +949,13 @@ impl Git {
 
         let mut stdin = child.stdin()?;
 
-        write!(stdin, "host={host}\nprotocol={protocol}\n")?;
+        write!(stdin, "host={host}\nprotocol={protocol}\n").context(Message::GitCredentialWrite)?;
         drop(stdin);
 
         let output = child.wait_with_output()?;
-        ensure!(output.status.success(), output.status);
+        if !output.status.success() {
+            return Err(Error::from(Message::CommandStatus(output.status)));
+        }
 
         let mut username = None;
         let mut password = None;
@@ -957,8 +976,8 @@ impl Git {
             }
         }
 
-        let username = username.context("missing username")?;
-        let password = password.context("missing password")?;
+        let username = username.context(Message::GitMissingUsername)?;
+        let password = password.context(Message::GitMissingPassword)?;
 
         let mut combined = Vec::with_capacity(username.len() + password.len() + 1);
         combined.extend_from_slice(&username);
@@ -1063,12 +1082,11 @@ fn parse_status(output: &str) -> Vec<String> {
 }
 
 /// Describe running git with the given arguments in `dir`.
-fn running(dir: &Path, args: &[&str]) -> String {
-    format!(
-        "Running `git {}` in {}",
-        args.join(" "),
-        absolute(dir).tilde()
-    )
+fn running(dir: &Path, args: &[&str]) -> Message {
+    Message::GitRunning {
+        args: args.join(" "),
+        dir: absolute(dir),
+    }
 }
 
 /// Make `dir` absolute for diagnostics.
@@ -1085,14 +1103,19 @@ fn check(dir: &Path, args: &[&str], output: &Output) -> Result<()> {
 }
 
 /// Build an error describing a failed git command from its output.
-fn failed(output: &Output) -> anyhow::Error {
+fn failed(output: &Output) -> Error {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stderr = stderr.trim();
 
     if stderr.is_empty() {
-        anyhow::anyhow!("git failed: {}", output.status)
+        Error::from(Message::GitFailed {
+            status: output.status,
+        })
     } else {
-        anyhow::anyhow!("git failed: {}: {stderr}", output.status)
+        Error::from(Message::GitFailedWithStderr {
+            status: output.status,
+            stderr: stderr.to_owned(),
+        })
     }
 }
 
@@ -1138,18 +1161,20 @@ pub(crate) fn parse_url(string: &str) -> Result<Url> {
             None => head,
         };
 
-        ensure!(!host.is_empty(), "Missing host in `[<user>@]<host>:<path>`");
+        if host.is_empty() {
+            return Err(Error::from(Message::GitUrlMissingHost));
+        }
 
         let path = tail.trim_start_matches('/');
-        ensure!(!path.is_empty(), "Missing path in `[<user>@]<host>:<path>`");
+        if path.is_empty() {
+            return Err(Error::from(Message::GitUrlMissingPath));
+        }
 
         let string = format!("https://{host}/{path}");
-        return Url::parse(&string).with_context(|| format!("Parsing scp-like url as `{string}`"));
+        return Url::parse(&string).with_context(|| Message::GitParseScpUrl(string));
     }
 
-    Url::parse(string).context(
-        "Expected a url such as `https://github.com/udoprog/kick`, or an scp-like remote such as `git@github.com:udoprog/kick`",
-    )
+    Url::parse(string).context(Message::GitInvalidUrl)
 }
 
 /// Strip the `.git` suffix which remotes commonly have from the path of `url`.
@@ -1228,13 +1253,13 @@ mod tests {
         // A missing directory names the command and the directory.
         let missing = base.join("missing");
         let error = g.is_outdated(&missing, false).unwrap_err();
-        let error = format!("{error:#}");
+        let error = error.display_chain().to_string();
         assert!(error.contains("git status"), "{error}");
         assert!(error.contains(missing.to_str().unwrap()), "{error}");
 
         // Not a repository includes git's stderr.
         let error = g.is_outdated(base, false).unwrap_err();
-        let error = format!("{error:#}");
+        let error = error.display_chain().to_string();
         assert!(error.contains("not a git repository"), "{error}");
     }
 
@@ -1248,12 +1273,19 @@ mod tests {
 
         let g = Git::new("git".into());
 
-        let error = format!("{:#}", g.get_url(&repo, "origin").unwrap_err());
+        let err = g.get_url(&repo, "origin").unwrap_err();
+        let error = err.display_chain().to_string();
         assert!(error.contains("has no `origin` remote"), "{error}");
         assert!(error.contains(repo.to_str().unwrap()), "{error}");
-        assert!(error.contains("git remote add origin <url>"), "{error}");
+        assert!(
+            err.hints()
+                .iter()
+                .any(|h| h.contains("git remote add origin <url>")),
+            "{:?}",
+            err.hints()
+        );
 
-        let error = format!("{:#}", g.get_url(base, "origin").unwrap_err());
+        let error = g.get_url(base, "origin").unwrap_err().display_chain().to_string();
         assert!(error.contains("git remote get-url origin"), "{error}");
         assert!(error.contains("not a git repository"), "{error}");
 

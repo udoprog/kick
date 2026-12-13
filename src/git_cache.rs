@@ -3,10 +3,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
-use anyhow::{Context, Result};
 use relative_path::RelativePath;
 
 use crate::ctxt::Paths;
+use crate::error::{Context, Error, Message, Result};
 use crate::model::Repo;
 use crate::system::{Git, System};
 use crate::tui::Progress;
@@ -62,11 +62,7 @@ impl<'repo, 'a> GitCache<'repo, 'a> {
     where
         F: Fn(&Git, &Path) -> Result<bool> + Sync,
     {
-        let git = self
-            .system
-            .git
-            .first()
-            .context("no working git command found")?;
+        let git = self.system.git.first().context(Message::NoWorkingGit)?;
 
         let repo_paths: Vec<&'repo RelativePath> = self.repos.iter().map(|r| r.path()).collect();
 
@@ -77,7 +73,7 @@ impl<'repo, 'a> GitCache<'repo, 'a> {
         let progress = Progress::new(label, repo_paths.len());
         let next = AtomicUsize::new(0);
         let failed = AtomicBool::new(false);
-        let first_error: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+        let first_error: Mutex<Option<Error>> = Mutex::new(None);
         let matches: Mutex<Vec<bool>> = Mutex::new(vec![false; repo_paths.len()]);
 
         let workers = self.parallelism.min(repo_paths.len());
@@ -110,7 +106,10 @@ impl<'repo, 'a> GitCache<'repo, 'a> {
 
                         let result = {
                             let _current = task.enter();
-                            check(git, &path).with_context(|| checking(paths, repo_path, what))
+                            check(git, &path).with_context(|| Message::GitCacheChecking {
+                                repo: display_label(paths, repo_path),
+                                what: what.to_owned(),
+                            })
                         };
 
                         match result {
@@ -234,10 +233,4 @@ fn display_label(paths: Paths<'_>, path: &RelativePath) -> String {
     } else {
         path
     }
-}
-
-/// Describe checking a property of the repo at `path`.
-fn checking(paths: Paths<'_>, path: &RelativePath, what: &str) -> String {
-    let path = display_label(paths, path);
-    format!("Checking if repo `{path}` {what}")
 }

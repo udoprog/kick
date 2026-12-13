@@ -1,8 +1,11 @@
 mod hints;
 mod message;
 
+use std::char::DecodeUtf16Error;
 use std::fmt;
 use std::io;
+use std::num::ParseIntError;
+use std::str::Utf8Error;
 use std::string::FromUtf8Error;
 
 pub(crate) use because::Context;
@@ -159,7 +162,10 @@ impl fmt::Display for DisplayChain<'_> {
 pub(crate) enum Source {
     Error(Error),
     Io(io::Error),
+    Utf8(Utf8Error),
     FromUtf8(FromUtf8Error),
+    DecodeUtf16(DecodeUtf16Error),
+    ParseInt(ParseIntError),
     HandlebarsTemplate(handlebars::TemplateError),
     HandlebarsRender(handlebars::RenderError),
     Minijinja(minijinja::Error),

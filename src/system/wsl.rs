@@ -1,8 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, ensure};
-
 use crate::config::Distribution;
+use crate::error::{Context, Error, Message, Result};
 use crate::process::Command;
 
 #[derive(Debug)]
@@ -37,7 +36,9 @@ impl Wsl {
             .lookup()
             .output()?;
 
-        ensure!(output.status.success(), output.status);
+        if !output.status.success() {
+            return Err(Error::from(Message::CommandStatus(output.status)));
+        }
 
         let string = decode_utf16(&output.stdout)?;
         Ok(string
@@ -59,7 +60,7 @@ fn decode_utf16(bytes: &[u8]) -> Result<String> {
     let mut string = String::with_capacity(bytes.len() / 2);
 
     for c in char::decode_utf16(it) {
-        string.push(c?);
+        string.push(c.context(Message::WslDecodeUtf16)?);
     }
 
     Ok(string)

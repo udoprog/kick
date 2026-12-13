@@ -72,6 +72,46 @@ pub(super) fn collect_hints(error: &Error) -> Vec<String> {
                     ),
                 );
             }
+            Message::NoWorkingGit => {
+                push_unique(
+                    &mut hints,
+                    String::from("make sure `git` is installed and available on your PATH"),
+                );
+            }
+            Message::NodeNotFound => {
+                push_unique(
+                    &mut hints,
+                    String::from("install Node.js and make sure `node` is on your PATH"),
+                );
+            }
+            Message::NodeVersionNotFound { major, .. } => {
+                push_unique(
+                    &mut hints,
+                    format!("install Node.js {major} or newer"),
+                );
+            }
+            Message::ToolNotAvailable { tool } => {
+                push_unique(
+                    &mut hints,
+                    format!("make sure `{tool}` is installed and available on your PATH"),
+                );
+            }
+            Message::GitMissingRemote { remote, .. } => {
+                push_unique(
+                    &mut hints,
+                    format!(
+                        "kick uses `{remote}` to identify the project; add one with `git remote add {remote} <url>`"
+                    ),
+                );
+            }
+            Message::GitInvalidUrl => {
+                push_unique(
+                    &mut hints,
+                    String::from(
+                        "expected a url such as `https://github.com/udoprog/kick`, or an scp-like remote such as `git@github.com:udoprog/kick`",
+                    ),
+                );
+            }
             _ => {}
         }
     }

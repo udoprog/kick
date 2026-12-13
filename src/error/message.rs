@@ -174,4 +174,77 @@ pub(crate) enum Message {
     CannotRenameTemporarySet { old: String, new: String },
     #[message("{id}: missing latest set")]
     MissingLatestSet { id: String },
+
+    // --- System & git CLI ---
+    #[message("Expected package name from dnf")]
+    DnfExpectedPackageName,
+    #[message("Illegal package name from dnf")]
+    DnfIllegalPackageName,
+    #[message("Reading dnf output")]
+    DnfReadOutput,
+    #[message("Decoding dnf output")]
+    DnfDecodeOutput,
+    #[message("Command exited with {0}")]
+    CommandStatus(std::process::ExitStatus),
+    #[message("Decoding UTF-16 output from WSL")]
+    WslDecodeUtf16,
+    #[message("Could not find any node installations on the system")]
+    NodeNotFound,
+    #[message("Could not find node {major} on the system, alternatives: {alternatives}")]
+    NodeVersionNotFound { major: u64, alternatives: String },
+    #[message("{tool} not available")]
+    ToolNotAvailable { tool: &'static str },
+    #[message("{command}")]
+    ProbingCommand { command: String },
+    #[message("{command} {arg}")]
+    ProbingCommandArg { command: String, arg: String },
+    #[message("Decoding output of `{command}`")]
+    DecodingCommandOutput { command: String },
+    #[message("Failed to query installed packages: {0}")]
+    DpkgQueryFailed(std::process::ExitStatus),
+    #[message("No working git command found")]
+    NoWorkingGit,
+    #[message("Checking {what} in {repo}")]
+    GitCacheChecking { repo: String, what: String },
+    #[message("Running `git {args}` in {dir}", dir = .dir.tilde())]
+    GitRunning { args: String, dir: PathBuf },
+    #[message("git failed: {status}")]
+    GitFailed { status: std::process::ExitStatus },
+    #[message("git failed: {status}: {stderr}")]
+    GitFailedWithStderr {
+        status: std::process::ExitStatus,
+        stderr: String,
+    },
+    #[message("Output is not valid UTF-8")]
+    OutputInvalidUtf8,
+    #[message("Path is not valid UTF-8")]
+    PathInvalidUtf8,
+    #[message("Destination is not valid UTF-8")]
+    DestinationInvalidUtf8,
+    #[message("Parsing offset in `{0}`")]
+    GitParseOffset(String),
+    #[message("Running `git {args}` in {dir}: Unexpected output `{output}`", dir = .dir.tilde())]
+    GitUnexpectedOutput {
+        args: String,
+        dir: PathBuf,
+        output: String,
+    },
+    #[message("Repository at {dir} has no `{remote}` remote", dir = .dir.tilde())]
+    GitMissingRemote { dir: PathBuf, remote: String },
+    #[message("Parsing url of remote `{remote}`: {url}")]
+    GitParseRemoteUrl { remote: String, url: String },
+    #[message("Writing to git credential manager")]
+    GitCredentialWrite,
+    #[message("Missing username from git credentials")]
+    GitMissingUsername,
+    #[message("Missing password from git credentials")]
+    GitMissingPassword,
+    #[message("Missing host in `[<user>@]<host>:<path>`")]
+    GitUrlMissingHost,
+    #[message("Missing path in `[<user>@]<host>:<path>`")]
+    GitUrlMissingPath,
+    #[message("Parsing scp-like url as `{0}`")]
+    GitParseScpUrl(String),
+    #[message("Invalid git remote URL")]
+    GitInvalidUrl,
 }

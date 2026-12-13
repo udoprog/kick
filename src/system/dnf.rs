@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 use std::process::Stdio;
 
-use anyhow::{Context, Result};
 use bstr::ByteSlice;
 use bstr::io::BufReadExt;
 
+use crate::error::{Context, Message, Result};
 use crate::process::Command;
 
 #[derive(Debug)]
@@ -29,19 +29,21 @@ impl Dnf {
         let output = dnf.output()?.stdout;
 
         for line in output.byte_lines().skip(1) {
-            let mut line = line?;
+            let mut line = line.context(Message::DnfReadOutput)?;
 
             if line.is_empty() {
                 continue;
             }
 
             let mut it = line.split_str(" ");
-            let name = it.next().context("expected package name")?;
+            let name = it.next().context(Message::DnfExpectedPackageName)?;
 
-            let (name, _) = name.split_once_str(".").context("illegal name")?;
+            let (name, _) = name
+                .split_once_str(".")
+                .context(Message::DnfIllegalPackageName)?;
 
             line.resize(name.len(), b' ');
-            out.push(String::from_utf8(line)?);
+            out.push(String::from_utf8(line).context(Message::DnfDecodeOutput)?);
         }
 
         Ok(out)

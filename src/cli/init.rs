@@ -81,7 +81,8 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
     fs::create_dir_all(parent).with_context(|| format!("Creating {}", parent.tilde()))?;
 
     if let Err(error) = git.clone_into(parent, &opts.url, dir) {
-        let error = error.context(format!("Cloning {} into {}", opts.url, dir.tilde()));
+        let error = anyhow::Error::from(error)
+            .context(format!("Cloning {} into {}", opts.url, dir.tilde()));
 
         if let Some(backup) = &backup
             && is_missing_or_empty(dir)?

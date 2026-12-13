@@ -818,7 +818,10 @@ fn commit(cx: &Cx<'_>, file: &Path, command: &str) -> Result<()> {
             Ok(())
         }
         Ok(false) => Ok(()),
-        Err(error) => Err(error.context(format!("{} was written but not committed", file.tilde()))),
+        Err(error) => {
+            Err(anyhow::Error::from(error)
+                .context(format!("{} was written but not committed", file.tilde())))
+        }
     }
 }
 

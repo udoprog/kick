@@ -16,10 +16,9 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
-
 use crate::commands::Remediations;
 use crate::config::Distribution;
+use crate::error::{Context, Error, Message, Result};
 use crate::process::Command;
 
 pub(crate) use self::dnf::Dnf;
@@ -76,7 +75,7 @@ impl System {
     /// Find a node version to use.
     pub(crate) fn find_node(&self, major: u64) -> Result<&Node> {
         if self.node.is_empty() {
-            bail!("Could not find any node installations on the system");
+            return Err(Error::from(Message::NodeNotFound));
         }
 
         let Some(node) = self.node.iter().find(|n| n.version.major >= major) else {
@@ -87,7 +86,10 @@ impl System {
                 .collect::<Vec<_>>()
                 .join(", ");
 
-            bail!("Could not find node {major} on the system, alternatives: {alternatives}");
+            return Err(Error::from(Message::NodeVersionNotFound {
+                major,
+                alternatives,
+            }));
         };
 
         Ok(node)
@@ -236,15 +238,17 @@ impl System {
         suggestions: &mut Remediations,
     ) -> Result<()> {
         let Some(sudo) = self.sudo.first() else {
-            bail!("sudo not available");
+            return Err(Error::from(Message::ToolNotAvailable { tool: "sudo" }));
         };
 
         let Some(dpkg_query) = self.dpkg_query.first() else {
-            bail!("dpkg-query not available");
+            return Err(Error::from(Message::ToolNotAvailable {
+                tool: "dpkg-query",
+            }));
         };
 
         let Some(apt) = self.apt.first() else {
-            bail!("apt not available");
+            return Err(Error::from(Message::ToolNotAvailable { tool: "apt" }));
         };
 
         let mut wanted = BTreeSet::new();
@@ -296,7 +300,7 @@ impl System {
         let path = path.as_ref();
 
         let Some(wsl) = self.wsl.first() else {
-            bail!("WSL not available");
+            return Err(Error::from(Message::ToolNotAvailable { tool: "WSL" }));
         };
 
         let mut wanted = BTreeSet::new();
@@ -335,11 +339,11 @@ impl System {
         suggestions: &mut Remediations,
     ) -> Result<()> {
         let Some(sudo) = self.sudo.first() else {
-            bail!("sudo not available");
+            return Err(Error::from(Message::ToolNotAvailable { tool: "sudo" }));
         };
 
         let Some(dnf) = self.dnf.first() else {
-            bail!("dnf not available");
+            return Err(Error::from(Message::ToolNotAvailable { tool: "dnf" }));
         };
 
         let mut wanted = BTreeSet::new();
@@ -578,7 +582,9 @@ fn ensure_present(command: &OsStr) -> Result<()> {
     let look_up = |path: &Path| fs::symlink_metadata(path).map(drop);
 
     match missing(Path::new(command), EXE_SUFFIX, look_up) {
-        Some(error) => Err(error).context(anyhow!("{}", command.to_string_lossy())),
+        Some(error) => Err(error).with_context(|| Message::ProbingCommand {
+            command: command.to_string_lossy().into_owned(),
+        }),
         None => Ok(()),
     }
 }
@@ -597,11 +603,10 @@ fn probe(command: impl AsRef<OsStr>, arg: impl AsRef<OsStr>) -> Result<bool> {
         .status()
     {
         Ok(status) => Ok(status.success()),
-        Err(e) => Err(e).context(anyhow!(
-            "{} {}",
-            command.to_string_lossy(),
-            arg.to_string_lossy()
-        )),
+        Err(e) => Err(e).with_context(|| Message::ProbingCommandArg {
+            command: command.to_string_lossy().into_owned(),
+            arg: arg.to_string_lossy().into_owned(),
+        }),
     }
 }
 
@@ -623,14 +628,17 @@ fn probe_with_out(command: impl AsRef<OsStr>, arg: impl AsRef<OsStr>) -> Result<
                 return Ok(None);
             }
 
-            let string = String::from_utf8(output.stdout)?;
+            let string = String::from_utf8(output.stdout).with_context(|| {
+                Message::DecodingCommandOutput {
+                    command: command.to_string_lossy().into_owned(),
+                }
+            })?;
             Ok(Some(string))
         }
-        Err(e) => Err(e).context(anyhow!(
-            "{} {}",
-            command.to_string_lossy(),
-            arg.to_string_lossy()
-        )),
+        Err(e) => Err(e).with_context(|| Message::ProbingCommandArg {
+            command: command.to_string_lossy().into_owned(),
+            arg: arg.to_string_lossy().into_owned(),
+        }),
     }
 }
 
@@ -641,11 +649,9 @@ fn dpkg_query_list_installed(mut command: Command, mut visit: impl FnMut(&str)) 
         .stdout(Stdio::piped())
         .output()?;
 
-    ensure!(
-        output.status.success(),
-        "Failed to query installed packages: {}",
-        output.status
-    );
+    if !output.status.success() {
+        return Err(Error::from(Message::DpkgQueryFailed(output.status)));
+    }
 
     for line in output.stdout.split(|&b| b == b'\n') {
         let Ok(line) = str::from_utf8(line) else {
