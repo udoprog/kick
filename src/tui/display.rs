@@ -70,6 +70,8 @@ pub(super) struct Node {
     /// What came out of it.
     pub(super) result: Option<String>,
     failures: Vec<Failure>,
+    /// What to do about it if it fails.
+    pub(super) hint: Option<String>,
     /// Whether any of its steps left a line.
     told: bool,
     /// Whether any of its steps ran.
@@ -89,6 +91,7 @@ impl Node {
             count: None,
             result: None,
             failures: Vec::new(),
+            hint: None,
             told: false,
             ran: false,
             skipped: false,
@@ -290,7 +293,7 @@ impl Display {
         push_outcome(&mut line, node.outcome(ok), ok);
 
         let mut lines = vec![line];
-        self.push_failures(&mut lines, task, &node);
+        self.push_failures(&mut lines, task, &node, ok);
         lines
     }
 
@@ -360,11 +363,11 @@ impl Display {
         }
 
         let mut lines = vec![line];
-        self.push_failures(&mut lines, Some(&node), &node);
+        self.push_failures(&mut lines, Some(&node), &node, ok);
         lines
     }
 
-    fn push_failures(&self, lines: &mut Vec<Line>, task: Option<&Node>, node: &Node) {
+    fn push_failures(&self, lines: &mut Vec<Line>, task: Option<&Node>, node: &Node, ok: bool) {
         for failure in &node.failures {
             let output = failure
                 .output
@@ -382,6 +385,14 @@ impl Display {
                 push_gutter(&mut line, None, text);
                 lines.push(line);
             }
+        }
+
+        if let Some(hint) = node.hint.as_ref().filter(|_| !ok) {
+            let mut line = Line::default();
+            line.pad_to(INDENT);
+            self.push_repo(&mut line, task, MAX_REPO_WIDTH);
+            line.push(Style::Bold, hint);
+            lines.push(line);
         }
     }
 

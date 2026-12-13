@@ -444,6 +444,10 @@ impl<'a> Script<'a> {
 
         tui::command_failed(&status, printed);
 
+        if let Some(hint) = &step.hint {
+            tui::set_hint(hint);
+        }
+
         let error = anyhow!(
             "Failed on `{}` while {}: {status}",
             self.host,
@@ -614,6 +618,7 @@ mod tests {
             action,
             commands: commands.iter().map(|c| c.to_string()).collect(),
             on_failure: None,
+            hint: None,
         };
 
         Steps {
@@ -672,14 +677,16 @@ mod tests {
     ];
 
     fn follow(messages: Receiver<Message>) -> Result<()> {
-        let steps = steps();
+        follow_steps(&steps(), messages)
+    }
 
+    fn follow_steps(steps: &Steps, messages: Receiver<Message>) -> Result<()> {
         tui::task("deploy", || {
             tui::timed_step("moore", || {
                 let log = CommandLog::start(1, None, || String::from("ssh moore '...'"));
                 let mut script = Script::new("moore", true, &Marker::new(1), log, messages);
                 script.size = Some(4_000_000);
-                script.follow(&steps)?;
+                script.follow(steps)?;
                 tui::set_result(&steps.summary);
                 Ok(())
             })
@@ -830,6 +837,35 @@ mod tests {
             ),
             "{shown}"
         );
+    }
+
+    /// The hint comes last and apart from what the command printed, with and
+    /// without a terminal, and also if the output has already been shown.
+    #[test]
+    fn failed_command_with_a_hint() {
+        let failed = &["@ start 2 0\nno such table@ exit 7\n", "*exit 7"];
+        let streams: [&[&str]; 3] = [UPLOADED, INSTALLED, failed];
+
+        let mut steps = steps();
+        steps.steps[2].hint = Some(String::from("use `--force`"));
+
+        let expected = "\
+✗   0.0s  moore › running post_install · track migrate · exit code 7
+          │ no such table
+          use `--force`
+✗   0.0s  moore · failed
+✗   0.0s  deploy · failed
+";
+
+        let (_, shown) = tui::capture(0, || follow_steps(&steps, receive(&streams)));
+        assert!(shown.ends_with(expected), "{shown}");
+
+        let (_, shown) = tui::capture_live(80, 0, || follow_steps(&steps, receive(&streams)));
+        assert!(shown.ends_with(expected), "{shown}");
+
+        let (_, shown) = tui::capture(1, || follow_steps(&steps, receive(&streams)));
+        let expected = expected.replace("          │ no such table\n", "");
+        assert!(shown.ends_with(&expected), "{shown}");
     }
 
     /// The script doesn't get to say how it ended if the connection is lost,

@@ -1529,6 +1529,7 @@ impl HostDeployment<'_> {
         let units = self.units.as_ref();
 
         Install {
+            command: plan.section.as_str(),
             opts,
             config: &plan.config,
             sudo: plan.sudo_prefix(),
@@ -3980,6 +3981,7 @@ systemd = { scope = "user", sysusers = {} }
                     "\
 ✗   0.0s  moore › running post_install · track migrate · exit code 7
           │ no such table
+          the files are already installed, so the next `kick deploy` won't run post_install, but `kick deploy --force` does
 ✗   0.0s  moore · failed
 ✗   0.0s  deploy · failed
 "

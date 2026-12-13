@@ -293,6 +293,7 @@ mod tests {
         let users = [String::from("track"), String::from("o'brien")];
 
         f(&Install {
+            command: "deploy",
             opts: &Common::default(),
             config: &Deploy::default(),
             sudo: "sudo -n ",

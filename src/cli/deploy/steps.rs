@@ -46,6 +46,8 @@ impl Sources<'_> {
 
 /// What is installed on a machine.
 pub(super) struct Install<'a> {
+    /// The subcommand of `kick` which installs it.
+    pub(super) command: &'a str,
     pub(super) opts: &'a Common,
     pub(super) config: &'a Deploy,
     /// The prefix of privileged commands.
@@ -262,6 +264,9 @@ pub(super) struct Step {
     /// A command line which tells more about why the last command failed. It is
     /// reported on as the command which comes after it.
     pub(super) on_failure: Option<String>,
+    /// What to tell if the step fails and the next deployment doesn't make up
+    /// for it, since it finds every file in place.
+    pub(super) hint: Option<String>,
 }
 
 impl Step {
@@ -270,8 +275,17 @@ impl Step {
             action,
             commands: commands.into_iter().collect(),
             on_failure: None,
+            hint: None,
         }
     }
+}
+
+/// Whether the service is running once a step has failed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Running {
+    No,
+    Maybe,
+    Yes,
 }
 
 /// Everything done on the machine being deployed to.
@@ -475,19 +489,22 @@ impl<'a> Install<'a> {
         // NB: The users have to exist before a unit which runs as them is
         // (re)started. A user can be missing although the file is in place,
         // such as on a machine where it was put there by hand.
-        if let Some(conf) = self.sysusers {
-            let missing = || {
-                let mut users = conf.users.iter().zip(&state.users);
-                let (user, _) = users.find(|(_, exists)| !**exists)?;
-                Some(Why::MissingUser(user.clone()))
-            };
+        let missing = self
+            .users()
+            .iter()
+            .zip(&state.users)
+            .find(|(_, exists)| !**exists)
+            .map(|(user, _)| Why::MissingUser(user.clone()));
 
-            if let Some(why) = why(ItemKind::Sysusers).or_else(missing) {
-                let dest = format!("{}/{}", conf.dir, conf.file_name);
-                let sudo = self.unit_sudo();
-                let line = format!("{sudo}systemd-sysusers {}", SHELL.escape(&dest));
-                steps.push(Step::new(Action::Sysusers { dest, why }, [line]));
-            }
+        let users_missing = missing.is_some();
+
+        if let Some(conf) = self.sysusers
+            && let Some(why) = why(ItemKind::Sysusers).or(missing)
+        {
+            let dest = format!("{}/{}", conf.dir, conf.file_name);
+            let sudo = self.unit_sudo();
+            let line = format!("{sudo}systemd-sysusers {}", SHELL.escape(&dest));
+            steps.push(Step::new(Action::Sysusers { dest, why }, [line]));
         }
 
         let units = changed
@@ -538,6 +555,11 @@ impl<'a> Install<'a> {
             });
 
             steps.push(Step::new(Action::Cleanup, lines));
+        }
+
+        // NB: With nothing to compare, every deployment does everything.
+        if !items.is_empty() {
+            self.hints(&mut steps, state.active, users_missing);
         }
 
         let installed = changed.iter().map(|item| item.name.to_owned()).collect();
@@ -636,15 +658,17 @@ impl<'a> Install<'a> {
         }
     }
 
-    fn enable(&self, systemctl: &str) -> Option<Step> {
-        let (name, _) = self.unit?;
-
-        let enable = self
-            .config
+    fn enabled(&self) -> bool {
+        self.config
             .systemd
             .as_ref()
             .and_then(|s| s.enable)
-            .unwrap_or(true);
+            .unwrap_or(true)
+    }
+
+    fn enable(&self, systemctl: &str) -> Option<Step> {
+        let (name, _) = self.unit?;
+        let enable = self.enabled();
 
         // NB: It is the socket which is enabled rather than the service, since
         // the service is started by connections to the socket.
@@ -703,6 +727,118 @@ impl<'a> Install<'a> {
         });
 
         Some(started)
+    }
+
+    /// Add hints to the steps which come after every file has been installed.
+    fn hints(&self, steps: &mut [Step], active: bool, users_missing: bool) {
+        let first = steps
+            .iter()
+            .rposition(|step| matches!(step.action, Action::Install { .. }))
+            .map_or(0, |last| last.saturating_add(1));
+
+        let stopped = steps
+            .iter()
+            .any(|step| matches!(step.action, Action::Stop { .. }));
+
+        let hints = (first..steps.len())
+            .map(|index| {
+                let left = steps.get(index..).unwrap_or_default();
+                self.hint(left, active, stopped, users_missing)
+            })
+            .collect::<Vec<_>>();
+
+        for (step, hint) in steps.iter_mut().skip(first).zip(hints) {
+            step.hint = hint;
+        }
+    }
+
+    /// What to tell if the first of the steps which are `left` fails, where
+    /// the service was running to begin with if `active` is set.
+    fn hint(
+        &self,
+        left: &[Step],
+        active: bool,
+        stopped: bool,
+        users_missing: bool,
+    ) -> Option<String> {
+        let failed = &left.first()?.action;
+        let was_running = active && !stopped;
+
+        // NB: Restarting can be refused, which leaves the old version running,
+        // and a service which failed its check might be restarted by systemd.
+        let running = match failed {
+            Action::Check { .. } => Running::Maybe,
+            Action::Restart { .. } if was_running => Running::Maybe,
+            Action::Restart { .. } | Action::Start { .. } => Running::No,
+            Action::Run {
+                option: "post_start",
+                ..
+            } => Running::Yes,
+            _ if was_running => Running::Yes,
+            _ => Running::No,
+        };
+
+        // Whether the next deployment starts the service, which comes with
+        // everything that follows from it.
+        let starts = self.starts_service() && running == Running::No;
+        let mut skipped = Vec::<String>::new();
+
+        for step in left {
+            let what = match &step.action {
+                // A user which is missing is reason enough to run it.
+                Action::Sysusers { .. } if !users_missing => String::from("run systemd-sysusers"),
+                // NB: `systemctl enable` reloads systemd as well, and is part
+                // of every deployment.
+                Action::Reload { .. } if !self.enabled() => String::from("reload systemd"),
+                Action::Run {
+                    option: "post_start",
+                    ..
+                } if starts => continue,
+                Action::Run { option, .. } => format!("run {option}"),
+                // A service which was stopped along with its socket is started
+                // by the socket, unless that is what failed.
+                Action::Restart { service, .. }
+                    if !starts && (self.socket.is_none() || !stopped || *failed == step.action) =>
+                {
+                    format!("restart {service}")
+                }
+                // Nothing but a restart checks a service with a socket.
+                Action::Check { service } if self.socket.is_some() && *failed == step.action => {
+                    format!("restart {service}")
+                }
+                _ => continue,
+            };
+
+            if !skipped.contains(&what) {
+                skipped.push(what);
+            }
+        }
+
+        let last = skipped.pop()?;
+
+        let skipped = match &skipped[..] {
+            [] => last,
+            rest => format!("{} or {last}", rest.join(", ")),
+        };
+
+        let condition = match self.service() {
+            Some(service) if self.starts_service() && running == Running::Maybe => {
+                format!(" if {service} is running")
+            }
+            _ => String::new(),
+        };
+
+        let command = self.command;
+        let no_restart = if self.opts.no_restart {
+            " --no-restart"
+        } else {
+            ""
+        };
+
+        Some(format!(
+            "the files are already installed, so the next `kick {command}` won't \
+            {skipped}{condition}, but `kick {command} --force{no_restart}` does"
+        ))
     }
 
     fn summary(&self, total: usize, changed: usize, started: Option<Started>) -> String {
@@ -811,7 +947,7 @@ mod tests {
     use crate::config::{CommandLine, ConfigCommand, Deploy, Systemd, SystemdScope};
     use crate::packaging::Mode;
 
-    use super::{Install, Sources, Steps, SysusersInstall};
+    use super::{Action, Install, Sources, Steps, SysusersInstall};
 
     fn checksum(contents: &str) -> Checksum {
         Checksum::of(contents.as_bytes()).unwrap()
@@ -889,6 +1025,7 @@ mod tests {
     /// A binary and a system unit over ssh.
     fn track<'a>(opts: &'a Common, config: &'a Deploy) -> Install<'a> {
         Install {
+            command: "deploy",
             opts,
             config,
             sudo: "sudo -n ",
@@ -1617,6 +1754,304 @@ running post_start: echo started
         let steps = first(&install);
         assert_eq!(commands(&steps), hooks);
         assert_eq!(steps.summary, "installed");
+    }
+
+    /// What the hint of each step says that the next deployment won't do.
+    fn skipped(steps: &Steps) -> Vec<(String, Option<&str>)> {
+        steps
+            .steps
+            .iter()
+            .filter(|step| !matches!(step.action, Action::Upload { .. } | Action::Cleanup))
+            .map(|step| {
+                let hint = step.hint.as_deref().map(|hint| {
+                    hint.strip_prefix(
+                        "the files are already installed, so the next `kick deploy` won't ",
+                    )
+                    .and_then(|hint| hint.strip_suffix(", but `kick deploy --force` does"))
+                    .unwrap()
+                });
+
+                (step.action.to_string(), hint)
+            })
+            .collect()
+    }
+
+    #[track_caller]
+    fn assert_skipped(steps: &Steps, expected: &[(&str, Option<&str>)]) {
+        let actual = skipped(steps);
+        let actual = actual
+            .iter()
+            .map(|(action, hint)| (action.as_str(), *hint))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+
+        for step in &steps.steps {
+            if matches!(step.action, Action::Upload { .. } | Action::Cleanup) {
+                assert_eq!(step.hint, None, "{}", step.action);
+            }
+        }
+    }
+
+    const SYSUSERS: &str = "running systemd-sysusers /etc/sysusers.d/track.conf";
+
+    /// The service is stopped to replace its binary, so the next deployment
+    /// starts it. It also enables the unit, which reloads systemd.
+    #[test]
+    fn hints_when_the_service_was_stopped() {
+        let (opts, config) = (Common::default(), configured());
+        let users = [String::from("track")];
+
+        for scope in [SystemdScope::System, SystemdScope::User] {
+            let install = Install {
+                scope,
+                sysusers: Some(SysusersInstall {
+                    dir: "/etc/sysusers.d",
+                    file_name: "track.conf",
+                    users: &users,
+                }),
+                ..track(&opts, &config)
+            };
+
+            let installing = [
+                ("stopping track", None),
+                ("installing /usr/local/bin/track", None),
+                ("installing /etc/systemd/system/track.service", None),
+                ("installing /etc/sysusers.d/track.conf", None),
+            ];
+
+            let rest = [
+                ("reloading systemd", Some("run post_install")),
+                ("running post_install", Some("run post_install")),
+                ("running post_install", Some("run post_install")),
+                ("enabling track", None),
+                ("restarting track", None),
+                (
+                    "checking that track is active",
+                    Some("run post_start if track is running"),
+                ),
+                ("running post_start", Some("run post_start")),
+            ];
+
+            // The user is still missing, so it is created by the next one.
+            let sysusers = [(SYSUSERS, Some("run post_install"))];
+            assert_skipped(
+                &first(&install),
+                &[&installing[..], &sysusers, &rest].concat(),
+            );
+
+            let state = State {
+                active: true,
+                users: vec![true],
+                ..State::nothing(&install)
+            };
+            let sysusers = [(SYSUSERS, Some("run systemd-sysusers or run post_install"))];
+            assert_skipped(
+                &decide(&install, &state),
+                &[&installing[..], &sysusers, &rest].concat(),
+            );
+        }
+    }
+
+    /// A service which is left running while its unit is replaced keeps running
+    /// the old version until it is restarted.
+    #[test]
+    fn hints_when_the_service_is_left_running() {
+        let (opts, config) = (Common::default(), configured());
+        let install = track(&opts, &config);
+        let mut state = up_to_date(&install);
+        state.files[1] = file("old", 0o644);
+
+        let rest = Some("run post_install, restart track or run post_start");
+
+        assert_skipped(
+            &decide(&install, &state),
+            &[
+                ("installing /etc/systemd/system/track.service", None),
+                ("reloading systemd", rest),
+                ("running post_install", rest),
+                ("running post_install", rest),
+                ("enabling track", Some("restart track or run post_start")),
+                (
+                    "restarting track",
+                    Some("restart track or run post_start if track is running"),
+                ),
+                (
+                    "checking that track is active",
+                    Some("run post_start if track is running"),
+                ),
+                ("running post_start", Some("run post_start")),
+            ],
+        );
+
+        // It wasn't running, so the next deployment starts it.
+        state.active = false;
+        let steps = decide(&install, &state);
+        assert_eq!(
+            skipped(&steps)[4..6],
+            [
+                (String::from("enabling track"), None),
+                (String::from("restarting track"), None),
+            ]
+        );
+    }
+
+    /// The next deployment never starts a service with a socket. Once stopped
+    /// it is started by the socket, which the next deployment does start.
+    #[test]
+    fn hints_with_a_socket() {
+        let (opts, config) = (Common::default(), configured());
+
+        let install = Install {
+            socket: Some("track.socket"),
+            ..track(&opts, &config)
+        };
+
+        let mut state = up_to_date(&install);
+        state.files[0] = file("old", 0o755);
+
+        let rest = Some("run post_install, restart track or run post_start");
+        let restart = Some("restart track or run post_start");
+
+        let started = [
+            ("restarting track", restart),
+            ("checking that track is active", restart),
+            ("running post_start", Some("run post_start")),
+        ];
+
+        assert_skipped(
+            &decide(&install, &state),
+            &[
+                &[
+                    ("installing /usr/local/bin/track", None),
+                    ("running post_install", rest),
+                    ("running post_install", rest),
+                    ("enabling track.socket", restart),
+                ][..],
+                &started,
+            ]
+            .concat(),
+        );
+
+        let rest = Some("run post_install or run post_start");
+
+        assert_skipped(
+            &first(&install),
+            &[
+                &[
+                    ("stopping track", None),
+                    ("installing /usr/local/bin/track", None),
+                    ("installing /etc/systemd/system/track.service", None),
+                    ("installing /etc/systemd/system/track.socket", None),
+                    ("reloading systemd", rest),
+                    ("running post_install", rest),
+                    ("running post_install", rest),
+                    ("enabling track.socket", Some("run post_start")),
+                ][..],
+                &started,
+            ]
+            .concat(),
+        );
+    }
+
+    /// Nothing else reloads systemd if the unit isn't enabled.
+    #[test]
+    fn hints_when_not_enabled() {
+        let config = Deploy {
+            systemd: Some(Systemd {
+                enable: Some(false),
+                ..Systemd::default()
+            }),
+            ..Deploy::default()
+        };
+
+        let opts = Common::default();
+        let steps = first(&track(&opts, &config));
+        assert_eq!(
+            skipped(&steps)[3],
+            (String::from("reloading systemd"), Some("reload systemd"))
+        );
+
+        // What is suggested doesn't restart the service either.
+        let opts = Common {
+            no_restart: true,
+            ..Common::default()
+        };
+        let steps = first(&Install {
+            command: "install",
+            ..track(&opts, &config)
+        });
+        assert_eq!(
+            steps
+                .steps
+                .iter()
+                .filter_map(|s| s.hint.as_deref())
+                .collect::<Vec<_>>(),
+            [
+                "the files are already installed, so the next `kick install` won't reload systemd, but `kick install --force --no-restart` does"
+            ]
+        );
+    }
+
+    /// Nothing changed, so whatever fails is done again, except for what comes
+    /// after the service has been started.
+    #[test]
+    fn hints_when_up_to_date() {
+        let (opts, config) = (Common::default(), configured());
+        let install = track(&opts, &config);
+        let state = State {
+            active: false,
+            ..up_to_date(&install)
+        };
+
+        assert_skipped(
+            &decide(&install, &state),
+            &[
+                ("enabling track", None),
+                ("starting track", None),
+                (
+                    "checking that track is active",
+                    Some("run post_start if track is running"),
+                ),
+                ("running post_start", Some("run post_start")),
+            ],
+        );
+    }
+
+    #[test]
+    fn hints_without_a_unit() {
+        let (opts, config) = (Common::default(), configured());
+
+        let install = Install {
+            unit: None,
+            ..track(&opts, &config)
+        };
+
+        let both = Some("run post_install or run post_start");
+
+        assert_skipped(
+            &first(&install),
+            &[
+                ("installing /usr/local/bin/track", None),
+                ("running post_install", both),
+                ("running post_install", both),
+                ("running post_start", Some("run post_start")),
+            ],
+        );
+
+        // With nothing to compare, the commands always run.
+        let install = Install {
+            binary: None,
+            ..install
+        };
+
+        assert_skipped(
+            &first(&install),
+            &[
+                ("running post_install", None),
+                ("running post_install", None),
+                ("running post_start", None),
+            ],
+        );
     }
 
     /// Paths and list-form commands are quoted so that the shell reads them

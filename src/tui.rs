@@ -495,6 +495,12 @@ pub(crate) fn command_failed(status: impl fmt::Display, output: &[u8]) {
     }
 }
 
+/// Tell what to do about the current step if it fails, below what its command
+/// printed.
+pub(crate) fn set_hint(hint: impl Into<String>) {
+    update(|node| node.hint = Some(hint.into()));
+}
+
 /// Show something a command printed, which is worth it even if the command went
 /// well, such as a warning.
 pub(crate) fn show_output(output: &[u8]) {

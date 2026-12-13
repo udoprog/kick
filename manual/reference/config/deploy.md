@@ -93,8 +93,24 @@ deployment:
 ```text
 ✗   0.2s  moore › running post_install · tool migrate · exit code 1
           │ no such table: users
+          the files are already installed, so the next `kick deploy` won't run post_install, but `kick deploy --force` does
 ✗   1.9s  moore · failed
 ```
+
+The last line is there since the next deployment finds every file in place, and
+so [has nothing to change](#only-what-changed). Once the cause is fixed, use
+`--force` to do the rest. The line names what the next deployment would skip:
+
+* `post_install`, and `post_start` unless the next deployment starts the service.
+* Restarting a service which is still running the old version, such as when only
+  its unit changed. A service which was stopped or failed to start is started by
+  the next deployment, unless it has a [socket](#socket-units).
+* `systemd-sysusers`, unless a user it creates is missing.
+* Reloading systemd with `enable = false`. Otherwise the next deployment does so
+  as part of `systemctl enable`.
+
+There is no such line if the next deployment makes up for the failure by itself,
+such as when a file couldn't be installed.
 
 A configured command which ends the script early, such as by running `exit 0`,
 also fails the deployment. Pass `--verbose` to list the files which are
