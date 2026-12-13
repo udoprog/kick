@@ -4,8 +4,9 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result, bail};
 use bstr::ByteSlice;
+
+use crate::error::{Context, Error, Message, Result};
 
 const FIND_REQUIRES: &str = "/usr/lib/rpm/find-requires";
 
@@ -38,17 +39,30 @@ pub(crate) fn find(exe: impl AsRef<Path>) -> Result<Vec<String>> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .with_context(|| format!("spawning {FIND_REQUIRES}"))?;
+        .context(Message::Spawning {
+            program: FIND_REQUIRES,
+        })?;
 
     if let Some(mut stdin) = child.stdin.take() {
         let executable = as_bytes(exe);
-        stdin.write_all(executable.as_ref())?;
-        stdin.write_all(b"\n")?;
+        stdin
+            .write_all(executable.as_ref())
+            .context(Message::WritingInput {
+                program: FIND_REQUIRES,
+            })?;
+        stdin.write_all(b"\n").context(Message::WritingInput {
+            program: FIND_REQUIRES,
+        })?;
     }
 
-    let output = child.wait_with_output()?;
+    let output = child.wait_with_output().context(Message::Waiting {
+        program: FIND_REQUIRES,
+    })?;
     if !output.status.success() {
-        bail!("{FIND_REQUIRES} exited with {}", output.status);
+        return Err(Error::from(Message::CommandExited {
+            program: FIND_REQUIRES,
+            status: output.status,
+        }));
     }
 
     let mut set = Vec::new();
@@ -57,7 +71,11 @@ pub(crate) fn find(exe: impl AsRef<Path>) -> Result<Vec<String>> {
         if line.is_empty() {
             continue;
         }
-        set.push(String::from_utf8(line.to_vec())?);
+        set.push(
+            String::from_utf8(line.to_vec()).context(Message::DecodingOutput {
+                program: FIND_REQUIRES,
+            })?,
+        );
     }
 
     Ok(set)

@@ -3,12 +3,13 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result};
 use bstr::{BStr, ByteSlice};
 use elf::ElfStream;
 use elf::abi::{EM_ALPHA, SHT_GNU_HASH, SHT_HASH};
 use elf::endian::AnyEndian;
 use elf::file::Class;
+
+use crate::error::{Context, Message, Result};
 
 /// Probe RPM `Requires` entries for an ELF binary using ELF headers and `ldd -v`.
 pub fn find(exe: impl AsRef<Path>) -> Result<Vec<String>> {
@@ -27,8 +28,8 @@ pub fn find(exe: impl AsRef<Path>) -> Result<Vec<String>> {
 // Adapted from <https://github.com/cat-in-136/cargo-generate-rpm> (MIT license,
 // Copyright (c) 2020 @cat_in_136).
 fn elf_header(path: &Path) -> Result<ElfHeader> {
-    let f = File::open(path).with_context(|| path.display().to_string())?;
-    let stream = ElfStream::<AnyEndian, _>::open_stream(f).context("Open ELF stream")?;
+    let f = File::open(path).with_context(|| Message::OpenFile(path.to_owned()))?;
+    let stream = ElfStream::<AnyEndian, _>::open_stream(f).context(Message::OpenElfStream)?;
     let headers = stream.section_headers();
 
     let machine = (stream.ehdr.class, stream.ehdr.e_machine);
@@ -66,12 +67,12 @@ fn find_requires_by_ldd(path: &Path, marker: &[u8]) -> Result<Vec<String>> {
         .arg(path)
         .stdout(Stdio::piped())
         .spawn()
-        .context("spawning ldd")?;
+        .context(Message::Spawning { program: "ldd" })?;
 
     let stdout = child
         .stdout
         .take()
-        .context("missing stdout from ldd process")?;
+        .context(Message::MissingStdout { program: "ldd" })?;
     let requires = parse_ldd_output(BufReader::new(stdout), marker)?;
     let _ = child.wait();
     Ok(requires)
@@ -90,7 +91,9 @@ fn parse_ldd_output(mut reader: impl BufRead, marker: &[u8]) -> Result<Vec<Strin
 
     loop {
         line.clear();
-        let n = reader.read_until(b'\n', &mut line)?;
+        let n = reader
+            .read_until(b'\n', &mut line)
+            .context(Message::ReadingOutput { program: "ldd" })?;
         if n == 0 {
             break;
         }

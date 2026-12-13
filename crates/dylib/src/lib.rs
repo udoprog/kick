@@ -3,13 +3,13 @@
 //! Dynamic library dependency probing for ELF executables.
 
 mod by_elf;
+mod error;
 mod find_requires;
 
 use std::path::Path;
 
-use anyhow::Result;
-
 pub use self::by_elf::find as find_rpm_requires_by_elf;
+pub use self::error::{Error, Result};
 pub use self::find_requires::detect as has_rpm_find_requires;
 
 /// Probe RPM `Requires` dependencies for an executable.
