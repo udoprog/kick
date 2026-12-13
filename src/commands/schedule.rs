@@ -198,6 +198,7 @@ pub(super) struct ScheduleStaticSetup {
     name: &'static str,
     args: Vec<RString>,
     skipped: Option<String>,
+    env: Rc<BTreeMap<String, RString>>,
 }
 
 impl ScheduleStaticSetup {
@@ -206,17 +207,23 @@ impl ScheduleStaticSetup {
         name: &'static str,
         args: Vec<RString>,
         skipped: Option<String>,
+        env: Rc<BTreeMap<String, RString>>,
     ) -> Self {
         Self {
             command,
             name,
             args,
             skipped,
+            env,
         }
     }
 
     pub(super) fn build(self) -> Run {
+        let env = self.env.iter();
+        let env = env.map(|(k, v)| (k.clone(), OsArg::from(v))).collect();
+
         Run::command(self.command, self.args)
+            .with_env(env)
             .with_name(Some(self.name))
             .with_skipped(self.skipped)
     }
@@ -381,7 +388,14 @@ impl ScheduleUse {
 
         with.extend(self.inputs);
 
-        if builtin_action(&self.uses, id, &with, skipped.as_deref(), &mut main)? {
+        if builtin_action(
+            &self.uses,
+            id,
+            &with,
+            skipped.as_deref(),
+            &env.step_env,
+            &mut main,
+        )? {
             return Ok(RunGroup {
                 main,
                 pre,
@@ -399,7 +413,8 @@ impl ScheduleUse {
                 .repo_from_name()
                 .with_id(id)
                 .with_skipped(skipped.as_ref())
-                .with_inputs(with);
+                .with_inputs(with)
+                .with_env(env.step_env.as_ref().clone());
 
             let steps = runners.build(batch, &c)?;
 
@@ -436,6 +451,7 @@ fn builtin_action(
     id: Option<&Rc<RStr>>,
     with: &BTreeMap<String, RString>,
     skipped: Option<&str>,
+    env: &Rc<BTreeMap<String, RString>>,
     main: &mut Vec<Schedule>,
 ) -> Result<bool> {
     let Some((head, version)) = uses.split_once('@') else {
@@ -477,6 +493,7 @@ fn builtin_action(
                 "install toolchain",
                 args.clone(),
                 skipped.map(str::to_owned),
+                env.clone(),
             )));
         }
 
@@ -485,6 +502,7 @@ fn builtin_action(
             "set default rust version",
             vec![RString::from("default"), rust_toolchain.version.to_owned()],
             skipped.map(str::to_owned),
+            env.clone(),
         )));
 
         main.push(Schedule::Group(ScheduleGroup::new(

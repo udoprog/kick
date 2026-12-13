@@ -13,6 +13,9 @@ use super::{ActionConfig, ActionRunner, Run, SessionConfig};
 #[derive(Clone)]
 pub(super) struct Env {
     pub(super) env: Rc<BTreeMap<String, RString>>,
+    /// The part of `env` which is set by steps, and so is seen by the actions
+    /// they use.
+    pub(super) step_env: Rc<BTreeMap<String, RString>>,
     pub(super) tree: Rc<Tree>,
     file_env: Rc<BTreeMap<&'static str, Rc<Path>>>,
     env_file: Rc<Path>,
@@ -42,7 +45,8 @@ impl Env {
         let runner_os;
 
         let mut tree = Tree::new();
-        let mut env = BTreeMap::new();
+        let step_env = c.map(|c| c.env().clone()).unwrap_or_default();
+        let mut env = step_env.clone();
         let mut file_env = BTreeMap::new();
 
         if let Some(runner) = runner {
@@ -126,6 +130,7 @@ impl Env {
 
         Ok(Self {
             env,
+            step_env: Rc::new(step_env),
             tree,
             file_env,
             env_file,
@@ -164,8 +169,12 @@ impl Env {
             tree.insert_prefix(["env"], new_env.clone());
 
             let mut env = self.env.as_ref().clone();
-            env.extend(new_env);
+            env.extend(new_env.clone());
             self.env = Rc::new(env);
+
+            let mut step_env = self.step_env.as_ref().clone();
+            step_env.extend(new_env);
+            self.step_env = Rc::new(step_env);
         }
 
         self.tree = Rc::new(tree);

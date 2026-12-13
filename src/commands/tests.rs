@@ -105,6 +105,8 @@ fn actions() -> ActionRunners {
         steps: steps.into_iter().map(Rc::new).collect(),
     };
 
+    let who_is_me = || BTreeMap::from([(String::from("WHO"), String::from("me"))]);
+
     let actions = [
         ("me/node@v1", node(None, None)),
         ("dtolnay/rust-toolchain@stable", node(None, None)),
@@ -118,6 +120,20 @@ fn actions() -> ActionRunners {
                     ..step(None, "echo you")
                 },
                 uses("me/node@v1", None),
+            ]),
+        ),
+        (
+            "me/env@v1",
+            composite(vec![
+                step(None, "echo ${{ env.WHO }} ${{ env.OTHER }}"),
+                Step {
+                    env: who_is_me(),
+                    ..step(None, "echo ${{ env.WHO }} ${{ env.OTHER }}")
+                },
+                Step {
+                    env: who_is_me(),
+                    ..uses("me/node@v1", None)
+                },
             ]),
         ),
         (
@@ -601,6 +617,74 @@ fn builtin_action_runs_if_its_condition_holds() {
     let (shown, ran) = run_use("dtolnay/rust-toolchain@stable", Some("false"));
     assert!(shown.contains(" · skipped: if: false\n"), "{shown}");
     assert!(ran.is_empty(), "{ran:?}");
+}
+
+/// Use the given action with an environment, showing what is run with it.
+fn run_use_with_env(action: &str, env: &[(&str, &str)]) -> String {
+    let host = Fake::new(&[(0, ""); 8]);
+
+    let steps = || {
+        let env = env.iter().map(|&(k, v)| (k.to_owned(), v.to_owned()));
+
+        vec![Step {
+            env: env.collect(),
+            with: BTreeMap::from([(String::from("extra"), String::from("input"))]),
+            ..uses(action, None)
+        }]
+    };
+
+    let (shown, _) = run(1, &["."], &host, |_| {}, job(steps));
+    shown
+}
+
+#[test]
+fn node_action_sees_the_environment_of_its_step() {
+    let env = [("A", "${{ runner.os }}"), ("INPUT_WHO", "you")];
+    let shown = run_use_with_env("me/node@v1", &env);
+
+    // The inputs of an action can't be changed through its environment.
+    assert_eq!(shown.matches("A=Linux ").count(), 3, "{shown}");
+    assert_eq!(shown.matches("INPUT_WHO=nobody ").count(), 3, "{shown}");
+    assert_eq!(shown.matches("INPUT_EXTRA=input ").count(), 3, "{shown}");
+}
+
+#[test]
+fn steps_of_a_composite_action_see_the_environment_of_its_step() {
+    let env = [("WHO", "you"), ("OTHER", "b")];
+    let shown = run_use_with_env("me/env@v1", &env);
+
+    assert!(shown.contains("$ echo you b\n"), "{shown}");
+    assert!(shown.contains("$ echo me b\n"), "{shown}");
+
+    // The inputs of the composite action are not for the actions it uses.
+    assert_eq!(shown.matches(" WHO=me ").count(), 3, "{shown}");
+    assert_eq!(shown.matches("OTHER=b ").count(), 3, "{shown}");
+    assert!(!shown.contains("INPUT_EXTRA="), "{shown}");
+}
+
+#[test]
+fn environment_of_a_step_is_only_for_that_step() {
+    let host = Fake::new(&[(0, ""); 3 + 1]);
+
+    let steps = || {
+        vec![
+            Step {
+                env: BTreeMap::from([(String::from("A"), String::from("b"))]),
+                ..uses("me/node@v1", None)
+            },
+            step(None, "echo '${{ env.A }}'"),
+        ]
+    };
+
+    let (shown, _) = run(0, &["."], &host, |_| {}, job(steps));
+    assert!(shown.contains("$ echo ''\n"), "{shown}");
+}
+
+#[test]
+fn builtin_action_sees_the_environment_of_its_step() {
+    let env = [("RUSTUP_HOME", "/rustup")];
+    let shown = run_use_with_env("dtolnay/rust-toolchain@stable", &env);
+    assert!(shown.contains("RUSTUP_HOME=/rustup "), "{shown}");
 }
 
 /// Run a single action as `kick github-action` does.

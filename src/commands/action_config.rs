@@ -15,6 +15,7 @@ pub(crate) struct ActionConfig<'a> {
     id: Option<&'a Rc<RStr>>,
     skipped: Option<String>,
     inputs: BTreeMap<String, RString>,
+    env: BTreeMap<String, RString>,
     pub(super) repo: Option<&'a RStr>,
 }
 
@@ -27,6 +28,7 @@ impl<'a> ActionConfig<'a> {
             id: None,
             skipped: None,
             inputs: BTreeMap::new(),
+            env: BTreeMap::new(),
             repo: None,
         }
     }
@@ -86,6 +88,17 @@ impl<'a> ActionConfig<'a> {
     /// Set inputs variables for runner.
     pub(crate) fn with_inputs(mut self, inputs: BTreeMap<String, RString>) -> Self {
         self.inputs = inputs;
+        self
+    }
+
+    /// Get the environment of the step which uses the action.
+    pub(super) fn env(&self) -> &BTreeMap<String, RString> {
+        &self.env
+    }
+
+    /// Set the environment of the step which uses the action.
+    pub(super) fn with_env(mut self, env: BTreeMap<String, RString>) -> Self {
+        self.env = env;
         self
     }
 
