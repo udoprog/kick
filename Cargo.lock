@@ -2773,9 +2773,9 @@ dependencies = [
 
 [[package]]
 name = "kolli"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84d76d0e7754fd05275664518ff8c48cce6a6e5db346972ac1df6e0fcb08fe0d"
+checksum = "069cade3da9666e9a80117b6733bb7e3dcb9a9e7ae5792a1b149e922708bd564"
 dependencies = [
  "ar",
  "base64",
