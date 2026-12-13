@@ -43,7 +43,7 @@ use std::str::{Chars, FromStr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use directories::{BaseDirs, ProjectDirs};
 use relative_path::{RelativePath, RelativePathBuf};
 use termcolor::StandardStream;
@@ -685,8 +685,55 @@ struct Opts {
     action: Command,
 }
 
+/// The command line, with help and usage errors colored or not.
+fn command(colored: bool) -> clap::Command {
+    let color = if colored {
+        clap::ColorChoice::Always
+    } else {
+        clap::ColorChoice::Never
+    };
+
+    Opts::command().color(color)
+}
+
+/// Parse arguments. An error, which help is too, comes with whether the stream
+/// it is written to is colored.
+fn parse_args<I, T>(
+    args: I,
+    stdout_colored: bool,
+    stderr_colored: bool,
+) -> Result<Opts, (bool, clap::Error)>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let mut command = Opts::command();
+
+    command
+        .try_get_matches_from_mut(args)
+        .and_then(|mut matches| {
+            Opts::from_arg_matches_mut(&mut matches).map_err(|error| error.format(&mut command))
+        })
+        .map_err(|error| {
+            let colored = if error.use_stderr() {
+                stderr_colored
+            } else {
+                stdout_colored
+            };
+
+            (colored, error)
+        })
+}
+
 pub(crate) async fn main() -> Result<ExitCode> {
-    let opts = Opts::parse();
+    tui::configure_colors();
+
+    let args = std::env::args_os();
+
+    let opts = match parse_args(args, tui::is_stdout_colored(), tui::is_stderr_colored()) {
+        Ok(opts) => opts,
+        Err((colored, error)) => error.with_cmd(&command(colored)).exit(),
+    };
 
     let shared = opts.action.shared();
     tui::configure(shared.no_tui, shared.verbose);
@@ -710,9 +757,11 @@ pub(crate) async fn main() -> Result<ExitCode> {
         .with_ansi(tui::is_stderr_colored())
         .with_env_filter(filter)
         .try_init()
-        .map_err(|e| Error::new(Message::InitLogging {
-            detail: e.to_string(),
-        }))?;
+        .map_err(|e| {
+            Error::new(Message::InitLogging {
+                detail: e.to_string(),
+            })
+        })?;
 
     entry(opts).await
 }
@@ -2570,9 +2619,9 @@ mod tests {
     use relative_path::RelativePath;
 
     use super::{
-        PathFilter, RepoOptions, collect_repos, is_handler_installed, nested_worktree,
-        selects_global_repos, unmatched_path_filters_message, unregistered_checkout_message,
-        unregistered_git_checkout,
+        PathFilter, RepoOptions, collect_repos, command, is_handler_installed, nested_worktree,
+        parse_args, selects_global_repos, unmatched_path_filters_message,
+        unregistered_checkout_message, unregistered_git_checkout,
     };
     use crate::config;
     use crate::ctxt::{Paths, Redirect};
@@ -2581,6 +2630,30 @@ mod tests {
     use crate::system::Git;
     use crate::templates::Templating;
     use crate::worktree::tests::{git, init};
+
+    #[test]
+    fn help_and_usage_errors_are_colored_by_their_stream() {
+        let parse = |args: &[&str], stdout_colored, stderr_colored| {
+            let (colored, error) =
+                parse_args(args.iter().copied(), stdout_colored, stderr_colored).err()?;
+            Some((error.use_stderr(), colored))
+        };
+
+        for colored in [false, true] {
+            let other = !colored;
+
+            for args in [&["kick", "--help"][..], &["kick", "check", "--help"]] {
+                assert_eq!(parse(args, colored, other), Some((false, colored)));
+            }
+
+            for args in [&["kick", "--nope"][..], &["kick", "check", "--nope"]] {
+                assert_eq!(parse(args, other, colored), Some((true, colored)));
+            }
+        }
+
+        assert_eq!(command(true).get_color(), clap::ColorChoice::Always);
+        assert_eq!(command(false).get_color(), clap::ColorChoice::Never);
+    }
 
     #[test]
     fn no_tui_and_set_show_global_preference() {

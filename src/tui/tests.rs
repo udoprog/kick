@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::ffi::OsString;
 use std::future;
 use std::io::{self, Write};
 use std::pin::pin;
@@ -6,15 +7,18 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use termcolor::ColorChoice;
+
 use super::display::{Count, Display};
 use super::line::{
     Format, Line, Output, Style, clean_output, format_bytes, format_duration, shorten_start,
 };
 use super::screen::{Mode, Screen, Settings};
 use super::{
-    ColorMode, CommandLog, Progress, TaskHandle, clear_sub_progress, command_failed, inherit,
-    is_env_truthy, select_color_mode, select_mode, set_byte_progress, set_result, set_step,
-    show_output, suspend_screen, timed_step, timed_step_async,
+    ColorMode, CommandLog, Progress, TaskHandle, clear_sub_progress, command_failed,
+    env_color_mode, inherit, is_env_truthy, select_color_mode, select_mode, set_byte_progress,
+    set_result, set_step, show_output, stream_color_choice, suspend_screen, timed_step,
+    timed_step_async,
 };
 
 #[derive(Clone, Default)]
@@ -927,10 +931,7 @@ fn text_stays_on_its_line() {
     let task = display.start_task(".", now);
     display.get_mut(task).unwrap().detail = Some(String::from("a\nb\x1b[2J"));
 
-    assert_eq!(
-        plain(&display.render(now, 0, 80, 8))[0],
-        "▸   0.0s a b [2J"
-    );
+    assert_eq!(plain(&display.render(now, 0, 80, 8))[0], "▸   0.0s a b [2J");
 }
 
 #[test]
@@ -967,12 +968,27 @@ fn what_turns_live_progress_off() {
 
 #[test]
 fn color_mode_overrides() {
-    assert_eq!(select_color_mode(None, false, false, false), ColorMode::Auto);
-    assert_eq!(select_color_mode(None, false, false, true), ColorMode::Never);
-    assert_eq!(select_color_mode(None, true, false, false), ColorMode::Never);
+    assert_eq!(
+        select_color_mode(None, false, false, false),
+        ColorMode::Auto
+    );
+    assert_eq!(
+        select_color_mode(None, false, false, true),
+        ColorMode::Never
+    );
+    assert_eq!(
+        select_color_mode(None, true, false, false),
+        ColorMode::Never
+    );
     assert_eq!(select_color_mode(None, true, true, false), ColorMode::Never);
-    assert_eq!(select_color_mode(None, false, true, false), ColorMode::Always);
-    assert_eq!(select_color_mode(None, false, true, true), ColorMode::Always);
+    assert_eq!(
+        select_color_mode(None, false, true, false),
+        ColorMode::Always
+    );
+    assert_eq!(
+        select_color_mode(None, false, true, true),
+        ColorMode::Always
+    );
 
     assert_eq!(
         select_color_mode(Some("always"), true, false, true),
@@ -1003,6 +1019,36 @@ fn color_mode_overrides() {
     assert!(!ColorMode::Auto.should_color(false));
     assert!(ColorMode::Always.should_color(false));
     assert!(!ColorMode::Never.should_color(true));
+}
+
+#[test]
+fn color_choice_of_reports_follows_terminal_and_environment() {
+    let choice = |vars: &[(&str, &str)], is_terminal: bool| {
+        let env = |name: &str| {
+            let (_, value) = vars.iter().find(|(n, _)| *n == name)?;
+            Some(OsString::from(value))
+        };
+
+        stream_color_choice(env_color_mode(env).should_color(is_terminal))
+    };
+
+    let (on, off) = (ColorChoice::Always, ColorChoice::Never);
+
+    assert_eq!(choice(&[], true), on);
+    assert_eq!(choice(&[], false), off);
+    assert_eq!(choice(&[("TERM", "dumb")], true), off);
+    assert_eq!(choice(&[("NO_COLOR", "1")], true), off);
+    assert_eq!(choice(&[("NO_COLOR", "")], true), on);
+    assert_eq!(choice(&[("CLICOLOR_FORCE", "1")], false), on);
+    assert_eq!(choice(&[("FORCE_COLOR", "1")], false), on);
+    assert_eq!(choice(&[("FORCE_COLOR", "0")], false), off);
+
+    let auto = [("KICK_COLOR", "auto"), ("NO_COLOR", "1")];
+    assert_eq!(choice(&auto, true), on);
+    assert_eq!(choice(&auto, false), off);
+
+    let always = [("KICK_COLOR", "always"), ("TERM", "dumb")];
+    assert_eq!(choice(&always, false), on);
 }
 
 #[test]

@@ -33,6 +33,7 @@
 
 use std::cell::RefCell;
 use std::env;
+use std::ffi::OsString;
 use std::fmt;
 use std::future::{self, Future};
 use std::io::{self, IsTerminal, Write};
@@ -131,20 +132,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Configure how colors are chosen from environment variables. Call this before
+/// anything is written, help for the arguments included.
+pub(crate) fn configure_colors() {
+    let mode = env_color_mode(|name| env::var_os(name));
+    COLOR_MODE.store(mode as u8, Ordering::Relaxed);
+}
+
 /// Configure how progress is shown from CLI options, environment variables and
 /// what stdout and stderr are.
 pub(crate) fn configure(no_tui: bool, verbose: u8) {
     let env_disabled = env::var("KICK_NO_TUI").is_ok_and(|v| is_env_truthy(&v));
     let dumb_term = env::var("TERM").is_ok_and(|v| v.eq_ignore_ascii_case("dumb"));
     let is_tty = io::stderr().is_terminal() && io::stdout().is_terminal();
-    let kick_color = env::var("KICK_COLOR").ok();
-    let no_color = env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
-    let force_color = env::var("CLICOLOR_FORCE").is_ok_and(|v| is_env_truthy(&v))
-        || env::var("FORCE_COLOR").is_ok_and(|v| is_env_truthy(&v));
-
-    let mode = select_color_mode(kick_color.as_deref(), no_color, force_color, dumb_term);
-    COLOR_MODE.store(mode as u8, Ordering::Relaxed);
-
     SCREEN.configure(Settings {
         mode: select_mode(no_tui, env_disabled, dumb_term, is_tty),
         colored: is_stderr_colored(),
@@ -173,6 +173,18 @@ fn select_mode(no_tui: bool, env_disabled: bool, dumb_term: bool, is_tty: bool) 
     } else {
         Mode::Lines
     }
+}
+
+fn env_color_mode(env: impl Fn(&str) -> Option<OsString>) -> ColorMode {
+    let string = |name| env(name).and_then(|v| v.into_string().ok());
+    let is_truthy = |name| string(name).is_some_and(|v| is_env_truthy(&v));
+
+    select_color_mode(
+        string("KICK_COLOR").as_deref(),
+        env("NO_COLOR").is_some_and(|v| !v.is_empty()),
+        is_truthy("CLICOLOR_FORCE") || is_truthy("FORCE_COLOR"),
+        string("TERM").is_some_and(|v| v.eq_ignore_ascii_case("dumb")),
+    )
 }
 
 fn select_color_mode(
@@ -275,13 +287,17 @@ pub(crate) fn is_stdout_colored() -> bool {
     color_mode().should_color(io::stdout().is_terminal())
 }
 
-/// Color choice for `termcolor::StandardStream` respecting `KICK_COLOR`,
-/// `NO_COLOR`, `CLICOLOR_FORCE`, and `FORCE_COLOR`.
+/// Color choice for a `termcolor::StandardStream` on stdout.
 pub(crate) fn color_choice() -> ColorChoice {
-    match color_mode() {
-        ColorMode::Auto => ColorChoice::Auto,
-        ColorMode::Always => ColorChoice::Always,
-        ColorMode::Never => ColorChoice::Never,
+    stream_color_choice(is_stdout_colored())
+}
+
+fn stream_color_choice(colored: bool) -> ColorChoice {
+    // Never `ColorChoice::Auto`, which doesn't check for a terminal.
+    if colored {
+        ColorChoice::Always
+    } else {
+        ColorChoice::Never
     }
 }
 

@@ -449,7 +449,9 @@ Any value of `KICK_NO_TUI` other than an empty one, `0` or `false` counts.
 ### Colors
 
 kick colors what it writes to a terminal, and decides this for stdout and stderr
-separately. The first of these which applies changes that:
+separately. The lines left behind, reports such as those of `kick check`, and
+`--help` and usage errors all go by it. The first of these which applies changes
+that:
 
 1. `KICK_COLOR` set to `always`, `1`, `true` or `yes` turns colors on, and
    `never`, `0`, `false` or `no` turns them off. `auto` colors terminals only,
@@ -465,11 +467,6 @@ For example, to keep the colors of the lines left behind on the way to a pager:
 ```sh
 KICK_COLOR=always kick upgrade 2>&1 | less -R
 ```
-
-The changes and warnings which kick reports, as from `kick check` and `kick
-changes`, and what `kick lint`, `kick gh status` and `kick execution` print
-don't check for a terminal. They are colored when piped too, unless one of the
-above turns colors off, so set `KICK_COLOR=never` to get them as plain text.
 
 ## Pick the repos to run over
 
