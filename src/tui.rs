@@ -59,7 +59,9 @@ mod tests;
 
 #[cfg(test)]
 #[allow(unused_imports)]
-pub(crate) use self::tests::{capture, capture_async, capture_live, on_terminal};
+pub(crate) use self::tests::{
+    capture, capture_async, capture_live, capture_live_async, on_terminal,
+};
 
 /// How often what is running is drawn anew.
 const TICK_INTERVAL: Duration = Duration::from_millis(80);

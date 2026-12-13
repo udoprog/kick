@@ -129,6 +129,11 @@ impl Captured {
         let _captured = enter_captured(Some(self.clone()));
         f()
     }
+
+    async fn run_async<T>(&self, f: impl Future<Output = T>) -> T {
+        let mut f = pin!(f);
+        future::poll_fn(|cx| self.run(|| f.as_mut().poll(cx))).await
+    }
 }
 
 thread_local! {
@@ -187,9 +192,19 @@ pub(crate) fn on_terminal() -> String {
 /// Like [`capture`], for a future.
 pub(crate) async fn capture_async<T>(verbose: u8, f: impl Future<Output = T>) -> (T, String) {
     let captured = Captured::new(Mode::Lines, verbose, 80);
-    let mut f = pin!(f);
-    let result = future::poll_fn(|cx| captured.run(|| f.as_mut().poll(cx))).await;
+    let result = captured.run_async(f).await;
     (result, captured.out.text())
+}
+
+/// Like [`capture_live`], for a future.
+pub(crate) async fn capture_live_async<T>(
+    columns: u16,
+    verbose: u8,
+    f: impl Future<Output = T>,
+) -> (T, String) {
+    let captured = Captured::new(Mode::Live, verbose, columns);
+    let result = captured.run_async(f).await;
+    (result, captured.out.terminal(usize::from(columns)))
 }
 
 #[test]
