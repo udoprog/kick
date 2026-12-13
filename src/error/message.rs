@@ -1,5 +1,8 @@
 use std::path::PathBuf;
 
+use relative_path::RelativePathBuf;
+
+use crate::KICK_TOML;
 use crate::tilde::Tilde;
 
 /// Typed error messages used across `kick`.
@@ -77,13 +80,17 @@ pub(crate) enum Message {
     InvalidSemver(String),
 
     // --- Version groups ---
-    #[message("[[version_group]]: unknown crate `{name}` in group [{members}], known crates are: {known}")]
+    #[message(
+        "[[version_group]]: unknown crate `{name}` in group [{members}], known crates are: {known}"
+    )]
     VersionGroupUnknownCrate {
         name: String,
         members: String,
         known: String,
     },
-    #[message("[[version_group]]: group [{members}] is named `{name}`, which is a crate outside of the group")]
+    #[message(
+        "[[version_group]]: group [{members}] is named `{name}`, which is a crate outside of the group"
+    )]
     VersionGroupNameOutsideGroup { name: String, members: String },
     #[message("[[version_group]]: groups [{first}] and [{second}] are both named `{name}`")]
     VersionGroupDuplicateName {
@@ -91,7 +98,9 @@ pub(crate) enum Message {
         first: String,
         second: String,
     },
-    #[message("[[version_group]]: crate `{name}` is in more than one group: [{first}] and [{second}]")]
+    #[message(
+        "[[version_group]]: crate `{name}` is in more than one group: [{first}] and [{second}]"
+    )]
     VersionGroupDuplicateCrate {
         name: String,
         first: String,
@@ -152,7 +161,9 @@ pub(crate) enum Message {
     InvalidExecutionHeader(PathBuf),
 
     // --- Repo sets ---
-    #[message("invalid group name `{name}`, expected a non-empty name containing a-z, A-Z, 0-9, or _")]
+    #[message(
+        "invalid group name `{name}`, expected a non-empty name containing a-z, A-Z, 0-9, or _"
+    )]
     InvalidGroupName { name: String },
     #[message("group name `{name}` is reserved for the built-in set `@{name}`")]
     ReservedGroupName { name: String },
@@ -322,7 +333,9 @@ pub(crate) enum Message {
     ReleaseBadDefine { define: String },
     #[message("Could not determine release from version")]
     ReleaseUnknownRelease,
-    #[message("Illegal appended component '{append}', must only contain ascii characters or digits")]
+    #[message(
+        "Illegal appended component '{append}', must only contain ascii characters or digits"
+    )]
     ReleaseIllegalAppend { append: String },
     #[message("Version `{version}` is not a semantic version")]
     ReleaseNotSemver { version: String },
@@ -416,7 +429,9 @@ pub(crate) enum Message {
     InvalidMajorVersion,
     #[message("invalid minor version")]
     InvalidMinorVersion,
-    #[message("`{name}` can't name a configuration repo, it must be a plain directory name which doesn't start with `.`")]
+    #[message(
+        "`{name}` can't name a configuration repo, it must be a plain directory name which doesn't start with `.`"
+    )]
     InvalidConfigRepoName { name: String },
     #[message("{path} is already registered as [repo.\"{key}\"] in {config}", path = .path.tilde(), config = .config.tilde())]
     ProjectAlreadyRegistered {
@@ -584,7 +599,9 @@ pub(crate) enum Message {
     ReportedStepStatus { name: String, status: String },
     #[message("{detail}")]
     ReportedCommandError { detail: String },
-    #[message("Failed to order packages for publishing, since they have cyclic dependencies which are not dev-dependencies:\nPending: {pending}\nOrdered: {ordered}")]
+    #[message(
+        "Failed to order packages for publishing, since they have cyclic dependencies which are not dev-dependencies:\nPending: {pending}\nOrdered: {ordered}"
+    )]
     PublishCyclicDependencies { pending: String, ordered: String },
     #[message("{backup}: Found the original manifest of an interrupted publish, so {manifest} might be modified", backup = .backup.tilde(), manifest = .manifest.tilde())]
     PublishLeftoverBackup { backup: PathBuf, manifest: PathBuf },
@@ -610,7 +627,9 @@ pub(crate) enum Message {
     CargoPackageListFailed { status: String, stderr: String },
     #[message("The trug module `{wasm}` is not in the package")]
     TrugNotInPackage { wasm: String },
-    #[message("{count} files in the crate contain changes that were not yet committed into git:\n\n{files}")]
+    #[message(
+        "{count} files in the crate contain changes that were not yet committed into git:\n\n{files}"
+    )]
     CrateDirtyFiles {
         count: usize,
         files: String,
@@ -694,7 +713,9 @@ pub(crate) enum Message {
     InvalidKeyValueLine { line: String },
     #[message("Missing the delimiter `{delimiter}`")]
     MissingDelimiter { delimiter: String },
-    #[message("No support for {target_os}/{target_dist} on current system {current_os}/{current_dist}")]
+    #[message(
+        "No support for {target_os}/{target_dist} on current system {current_os}/{current_dist}"
+    )]
     UnsupportedPlatform {
         target_os: String,
         target_dist: String,
@@ -711,7 +732,9 @@ pub(crate) enum Message {
     InvalidIndex { index: String },
     #[message("Invalid index `{index}`: not a local path")]
     IndexNotLocalPath { index: String },
-    #[message("Unsupported index `{index}`, expected `sparse+<url>`, `file://<path>` or a directory")]
+    #[message(
+        "Unsupported index `{index}`, expected `sparse+<url>`, `file://<path>` or a directory"
+    )]
     UnsupportedIndex { index: String },
     #[message("Building HTTP client")]
     BuildingHttpClient,
@@ -721,19 +744,20 @@ pub(crate) enum Message {
     ParsingIndexEntry { name: String },
     #[message("Joining PATH entries")]
     JoiningPaths,
-    #[message("Refusing to {action}:{affected}\nPass `--allow-dangerous {phrase}` to go ahead")]
+    #[message("Refusing to {action}:{affected}")]
     DangerousRefused {
         action: String,
         affected: String,
         phrase: String,
     },
-    #[message("`--allow-dangerous {given}` is not the phrase needed to {action}:{affected}\nPass `--allow-dangerous {phrase}`{optional} to go ahead")]
+    #[message("`--allow-dangerous {given}` is not the phrase needed to {action}:{affected}")]
     DangerousWrongPhrase {
         given: String,
         action: String,
         affected: String,
         phrase: String,
-        optional: &'static str,
+        /// Whether the action needs a phrase at all.
+        required: bool,
     },
 
     // --- Check (ci, readme, cargo) ---
@@ -758,7 +782,9 @@ pub(crate) enum Message {
     MissingDeploymentPlan,
     #[message("Cannot use profile `{profile}` since no profiles are defined")]
     DeployNoProfilesDefined { section: String, profile: String },
-    #[message("No profile named `{profile}` in `[{section}]`, the defined profiles are: {available}")]
+    #[message(
+        "No profile named `{profile}` in `[{section}]`, the defined profiles are: {available}"
+    )]
     DeployUnknownProfile {
         section: String,
         profile: String,
@@ -766,13 +792,17 @@ pub(crate) enum Message {
     },
     #[message("The `default_profile` in `[{section}]` is `{default}`, but no profiles are defined")]
     DeployDefaultProfileNoneDefined { section: String, default: String },
-    #[message("The `default_profile` in `[{section}]` is `{default}`, which is not a defined profile, the defined profiles are: {available}")]
+    #[message(
+        "The `default_profile` in `[{section}]` is `{default}`, which is not a defined profile, the defined profiles are: {available}"
+    )]
     DeployDefaultProfileUnknown {
         section: String,
         default: String,
         available: String,
     },
-    #[message("Multiple profiles are defined in `[{section}]` and none is selected, the defined profiles are: {available}")]
+    #[message(
+        "Multiple profiles are defined in `[{section}]` and none is selected, the defined profiles are: {available}"
+    )]
     DeployAmbiguousProfile { section: String, available: String },
     #[message("No profile selected")]
     DeployNoProfileSelected,
@@ -780,9 +810,13 @@ pub(crate) enum Message {
     DeployMissingProfile { name: String },
     #[message("Creating temporary directory")]
     CreatingTempDir,
-    #[message("Cannot use `sysusers` in `{label}` with a user unit (`scope = \"user\"`), since a user unit runs as the user it belongs to")]
+    #[message(
+        "Cannot use `sysusers` in `{label}` with a user unit (`scope = \"user\"`), since a user unit runs as the user it belongs to"
+    )]
     DeploySysusersWithUserScope { label: String },
-    #[message("Cannot use `--args` since `ExecStart` is set in `{table}`, which replaces the command the built-in template would start")]
+    #[message(
+        "Cannot use `--args` since `ExecStart` is set in `{table}`, which replaces the command the built-in template would start"
+    )]
     DeployArgsWithExecStart { table: String },
     #[message("Missing binary to install: {}", .0.tilde())]
     DeployMissingBinary(PathBuf),
@@ -840,13 +874,21 @@ pub(crate) enum Message {
     DeployMissingSystemctl { host: String },
     #[message("Missing `tar` on `{host}`, which is needed to receive the files being deployed")]
     DeployMissingTar { host: String },
-    #[message("Missing `{command}` on `{host}`, which is needed to create the users of the sysusers.d file")]
+    #[message(
+        "Missing `{command}` on `{host}`, which is needed to create the users of the sysusers.d file"
+    )]
     DeployMissingSysusersTool { host: String, command: String },
-    #[message("Missing `{command}` on `{host}`, which is needed to install the files being deployed")]
+    #[message(
+        "Missing `{command}` on `{host}`, which is needed to install the files being deployed"
+    )]
     DeployMissingRemoteTool { host: String, command: String },
-    #[message("Missing `sha256sum` or `shasum` on `{host}`, one of which is needed to compare the files being deployed with what is installed")]
+    #[message(
+        "Missing `sha256sum` or `shasum` on `{host}`, one of which is needed to compare the files being deployed with what is installed"
+    )]
     DeployMissingChecksumTool { host: String },
-    #[message("Cannot use sudo on `{host}` without a password, and the deployment is run non-interactively over ssh so there is nowhere to prompt for one")]
+    #[message(
+        "Cannot use sudo on `{host}` without a password, and the deployment is run non-interactively over ssh so there is nowhere to prompt for one"
+    )]
     DeploySudoNeedsPassword { host: String },
     #[message("Missing state of {dest}")]
     DeployMissingItemState { dest: String },
@@ -1076,16 +1118,22 @@ pub(crate) enum Message {
     UpgradeFileChanged(PathBuf),
 
     // --- Version ---
-    #[message("Only one level flag can be given without crates, but `{first}` and `{second}` both were")]
+    #[message(
+        "Only one level flag can be given without crates, but `{first}` and `{second}` both were"
+    )]
     VersionMultipleBareLevels {
         first: &'static str,
         second: &'static str,
     },
     #[message("No level given for {crates}")]
     VersionMissingLevelForCrates { crates: String, example: String },
-    #[message("`--verify` cannot be combined with `--major`, `--minor`, `--patch`, `--breaking`, `--feature`, `--fix`, `--pre`, `--exact`, `--commit` or `--dry-run`")]
+    #[message(
+        "`--verify` cannot be combined with `--major`, `--minor`, `--patch`, `--breaking`, `--feature`, `--fix`, `--pre`, `--exact`, `--commit` or `--dry-run`"
+    )]
     VersionVerifyConflictingFlags,
-    #[message("`--commit` requires one of `--major`, `--minor`, `--patch`, `--breaking`, `--feature`, `--fix`, `--pre` or `--exact`")]
+    #[message(
+        "`--commit` requires one of `--major`, `--minor`, `--patch`, `--breaking`, `--feature`, `--fix`, `--pre` or `--exact`"
+    )]
     VersionCommitRequiresChange,
     #[message("Invalid prerelease `{0}`")]
     VersionInvalidPrerelease(String),
@@ -1095,7 +1143,9 @@ pub(crate) enum Message {
     VersionInvalidReq(String),
     #[message("`--exact <version>` cannot be combined with a level flag")]
     VersionExactWithLevel,
-    #[message("Version `{tag}` is named `{name}`, which is not a crate or version group in the workspace")]
+    #[message(
+        "Version `{tag}` is named `{name}`, which is not a crate or version group in the workspace"
+    )]
     VersionVerifyUnknownTarget { tag: String, name: String },
     #[message("Version `{tag}` ({version}) does not match Cargo.toml: {mismatches}")]
     VersionVerifyMismatch {
@@ -1103,7 +1153,9 @@ pub(crate) enum Message {
         version: String,
         mismatches: String,
     },
-    #[message("Conflicting version overrides for version group containing `{member}`: {other}={existing} and {name}={version}")]
+    #[message(
+        "Conflicting version overrides for version group containing `{member}`: {other}={existing} and {name}={version}"
+    )]
     VersionGroupConflictingOverrides {
         member: String,
         other: String,
@@ -1117,7 +1169,9 @@ pub(crate) enum Message {
         first: &'static str,
         second: &'static str,
     },
-    #[message("Conflicting levels for version group containing `{member}`: `{first}` for `{other}` and `{second}` for `{name}`")]
+    #[message(
+        "Conflicting levels for version group containing `{member}`: `{first}` for `{other}` and `{second}` for `{name}`"
+    )]
     VersionGroupConflictingLevels {
         member: String,
         first: &'static str,
@@ -1129,7 +1183,9 @@ pub(crate) enum Message {
     VersionExactAndLevelConflict { conflicts: String },
     #[message("{detail}")]
     VersionZeroZeroBumpDisallowed { detail: String },
-    #[message("Crates `{first}` and `{second}` inherit their version from the workspace but would get different versions: {first_version} and {second_version}")]
+    #[message(
+        "Crates `{first}` and `{second}` inherit their version from the workspace but would get different versions: {first_version} and {second_version}"
+    )]
     VersionInheritedWorkspaceConflict {
         first: String,
         second: String,
@@ -1155,10 +1211,7 @@ pub(crate) enum Message {
     #[message("Parsing lock file")]
     ParsingLockFile,
     #[message("`{flag}` has no compatible bump for version {version}")]
-    VersionNoCompatibleBump {
-        flag: &'static str,
-        version: String,
-    },
+    VersionNoCompatibleBump { flag: &'static str, version: String },
     #[message("Bumping version {version} overflows")]
     VersionBumpOverflow { version: String },
     #[message("found version was not a string")]
@@ -1274,7 +1327,9 @@ pub(crate) enum Message {
     SerializingToml,
     #[message("expected a set operation like +, -, or ^ but found '{found}'")]
     SetOpExpected { found: char },
-    #[message("expected a non-empty set name containing a-z, A-Z, 0-9, or _ but found {remaining:?}")]
+    #[message(
+        "expected a non-empty set name containing a-z, A-Z, 0-9, or _ but found {remaining:?}"
+    )]
     SetNameExpected { remaining: String },
     #[message("Invalid log filter `{filter}`")]
     InvalidLogFilter { filter: String },
@@ -1294,20 +1349,102 @@ pub(crate) enum Message {
     LoadingKickConfig,
     #[message("Converting {} to a relative path", .0.tilde())]
     RelativePathFromPath(PathBuf),
-    #[message("{message}")]
-    NestedCheckout { message: String },
-    #[message("{message}")]
-    BrokenWorktree { message: String },
+    #[message("The current directory is inside git checkout `{}`, which is nested inside repo `{repo}` of kick's Kick.toml at `{}` but is not a git worktree of it", .checkout.tilde(), .root.tilde())]
+    NestedCheckout {
+        root: PathBuf,
+        checkout: PathBuf,
+        repo: RelativePathBuf,
+        repo_dir: PathBuf,
+    },
+    #[message("The current directory is inside git worktree `{}`, which is nested inside repo `{repo}` of kick's Kick.toml at `{}`, but its link is broken: its .git file points to gitdir `{}`, which does not exist", .checkout.tilde(), .root.tilde(), .gitdir.tilde())]
+    BrokenWorktree {
+        root: PathBuf,
+        checkout: PathBuf,
+        gitdir: PathBuf,
+        repo: RelativePathBuf,
+        repo_dir: PathBuf,
+    },
     #[message("Unknown set `@{group}`, expected a built-in set ({builtin}) or a group ({groups})")]
     UnknownSet {
         group: String,
         builtin: String,
         groups: String,
     },
-    #[message("{message}")]
-    UnregisteredCheckout { message: String },
-    #[message("{message}")]
-    UnmatchedPathFilters { message: String },
-    #[message("{message}")]
-    InvalidRepoNames { message: String },
+    #[message("The current directory looks like a project (git checkout `{}`) which is not tracked by kick's Kick.toml at `{}`", .dir.tilde(), .root.tilde())]
+    UnregisteredCheckout {
+        root: PathBuf,
+        dir: PathBuf,
+        checkout: RelativePathBuf,
+        url: Option<String>,
+    },
+    #[message("The `-p`/`--path` {} not match any repo configured in `{}`{}", do_not("filter", .unmatched), .root.join(KICK_TOML).tilde(), if .repos.is_empty() { ", which configures no repos" } else { "" })]
+    UnmatchedPathFilters {
+        root: PathBuf,
+        unmatched: Vec<String>,
+        repos: Vec<RelativePathBuf>,
+    },
+    #[message("{}", invalid_repo_names(.unknown, .ambiguous, .known))]
+    InvalidRepoNames {
+        unknown: Vec<String>,
+        /// Names along with the paths of the repos they match.
+        ambiguous: Vec<(String, Vec<String>)>,
+        known: Vec<String>,
+    },
+}
+
+/// The start of a sentence about what `names` do not do.
+fn do_not(noun: &str, names: &[String]) -> String {
+    let (plural, verb) = if names.len() == 1 {
+        ("", "does")
+    } else {
+        ("s", "do")
+    };
+
+    format!("{noun}{plural} {} {verb}", quoted(names))
+}
+
+fn quoted(names: &[String]) -> String {
+    let names = names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>();
+    names.join(", ")
+}
+
+fn invalid_repo_names(
+    unknown: &[String],
+    ambiguous: &[(String, Vec<String>)],
+    known: &[String],
+) -> String {
+    let mut lines = Vec::new();
+
+    if !unknown.is_empty() {
+        let cause = if known.is_empty() {
+            ", since no repos are configured"
+        } else {
+            ""
+        };
+
+        lines.push(format!(
+            "The `-n`/`--repo-name` {} not match any repo{cause}",
+            do_not("name", unknown)
+        ));
+    }
+
+    if !ambiguous.is_empty() {
+        let subject = if ambiguous.len() == 1 {
+            "name matches"
+        } else {
+            "names match"
+        };
+
+        let matches = ambiguous
+            .iter()
+            .map(|(name, paths)| format!("`{name}` matches {}", quoted(paths)))
+            .collect::<Vec<_>>();
+
+        lines.push(format!(
+            "The `-n`/`--repo-name` {subject} more than one repo: {}",
+            matches.join("; ")
+        ));
+    }
+
+    lines.join("\n")
 }

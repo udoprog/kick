@@ -311,7 +311,8 @@ option to pass, and neither clones nor fetches anything:
 ```text
 Error: Refusing to overwrite files in 1 directory which is not a repository:
   repos/alpha: `README.md`, `notes.txt`, `src`
-Pass `--allow-dangerous overwrite-1-directories` to go ahead
+
+Hint: pass `--allow-dangerous overwrite-1-directories` to go ahead
 ```
 
 ```sh

@@ -440,12 +440,17 @@ fn ask_profile<'a>(label: &str, names: &[&'a str]) -> Result<&'a str> {
     }
 
     loop {
-        write!(stderr, "Profile to use [1-{}]: ", names.len()).context(ErrorMessage::WritingOutput)?;
+        write!(stderr, "Profile to use [1-{}]: ", names.len())
+            .context(ErrorMessage::WritingOutput)?;
         stderr.flush().context(ErrorMessage::WritingOutput)?;
 
         let mut line = String::new();
 
-        if stdin.read_line(&mut line).context(ErrorMessage::ReadingInput)? == 0 {
+        if stdin
+            .read_line(&mut line)
+            .context(ErrorMessage::ReadingInput)?
+            == 0
+        {
             return Err(ErrorMessage::DeployNoProfileSelected.into());
         }
 
@@ -541,11 +546,12 @@ impl Planned {
         let selected = select_profile(cx, repo, &base, section, opts)?;
 
         let config = match &selected {
-            Some(name) => base
-                .with_profile(name)
-                .with_context(|| ErrorMessage::DeployMissingProfile {
-                    name: name.to_owned(),
-                })?,
+            Some(name) => {
+                base.with_profile(name)
+                    .with_context(|| ErrorMessage::DeployMissingProfile {
+                        name: name.to_owned(),
+                    })?
+            }
             None => base.clone(),
         };
 
@@ -3187,9 +3193,9 @@ m bob web
     /// Runs the command over configured repos, none of which are deployed for
     /// real.
     mod many {
+        use clap::Parser;
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
-        use clap::Parser;
 
         use crate::cli::{WithRepos, install};
         use crate::config::{self, Distribution, Os};
@@ -3319,16 +3325,16 @@ systemd = { scope = "user", sysusers = {} }
             let repos = [repo("alpha"), discovered];
 
             assert_eq!(
-                deploy(&repos, &[]).unwrap_err().to_string(),
-                "Refusing to deploy 2 repos over ssh:\n  \
+                deploy(&repos, &[]).unwrap_err().report(),
+                "Error: Refusing to deploy 2 repos over ssh:\n  \
                  ~/alpha: integration@moore, root@hilbert\n  \
-                 ~/beta (found through `discover`): profile `server`, dahl\n\
-                 Pass `--allow-dangerous deploy-2-repos` to go ahead"
+                 ~/beta (found through `discover`): profile `server`, dahl\n\n\
+                 Hint: pass `--allow-dangerous deploy-2-repos` to go ahead\n"
             );
 
             for wrong in ["deploy-3-repos", "deploy", ""] {
                 let error = deploy(&repos, &["--allow-dangerous", wrong]).unwrap_err();
-                let error = error.to_string();
+                let error = error.report();
                 assert!(error.contains("is not the phrase needed"), "{error}");
                 assert!(
                     error.contains("`--allow-dangerous deploy-2-repos`"),
@@ -3356,7 +3362,7 @@ systemd = { scope = "user", sysusers = {} }
             deploy(&repos, &[]).unwrap();
 
             repos.push(repo("beta"));
-            let error = deploy(&repos, &[]).unwrap_err().to_string();
+            let error = deploy(&repos, &[]).unwrap_err().report();
             assert!(
                 error.contains("`--allow-dangerous deploy-2-repos`"),
                 "{error}"
@@ -3368,7 +3374,7 @@ systemd = { scope = "user", sysusers = {} }
 
             // A host on the command line makes another repo deployable.
             let error = deploy(&repos, &["--host", "moore"]).unwrap_err();
-            let error = error.to_string();
+            let error = error.report();
             assert!(
                 error.contains("`--allow-dangerous deploy-3-repos`"),
                 "{error}"

@@ -80,11 +80,7 @@ impl Dangerous {
                 action: self.action.clone(),
                 affected: affected_lines,
                 phrase: self.phrase.clone(),
-                optional: if required.is_none() {
-                    ", or leave the option out,"
-                } else {
-                    ""
-                },
+                required: required.is_some(),
             }
             .into()),
             None => Err(Message::DangerousRefused {
@@ -116,7 +112,7 @@ mod tests {
     }
 
     fn error(count: usize, given: Option<&str>) -> String {
-        dangerous(count).check(given).unwrap_err().to_string()
+        dangerous(count).check(given).unwrap_err().report()
     }
 
     #[test]
@@ -126,10 +122,10 @@ mod tests {
 
         assert_eq!(
             error(2, None),
-            "Refusing to remove 2 things:\n  \
+            "Error: Refusing to remove 2 things:\n  \
              thing0: a, b\n  \
-             thing1: a, b\n\
-             Pass `--allow-dangerous remove-2-things` to go ahead"
+             thing1: a, b\n\n\
+             Hint: pass `--allow-dangerous remove-2-things` to go ahead\n"
         );
 
         for given in [
@@ -143,10 +139,10 @@ mod tests {
             assert_eq!(
                 error(2, Some(given)),
                 format!(
-                    "`--allow-dangerous {given}` is not the phrase needed to remove 2 things:\n  \
+                    "Error: `--allow-dangerous {given}` is not the phrase needed to remove 2 things:\n  \
                      thing0: a, b\n  \
-                     thing1: a, b\n\
-                     Pass `--allow-dangerous remove-2-things` to go ahead"
+                     thing1: a, b\n\n\
+                     Hint: pass `--allow-dangerous remove-2-things` to go ahead\n"
                 )
             );
         }
@@ -161,7 +157,7 @@ mod tests {
         let error = error(1, Some("remove-2-things"));
         assert!(
             error.ends_with(
-                "Pass `--allow-dangerous remove-1-things`, or leave the option out, to go ahead"
+                "Hint: pass `--allow-dangerous remove-1-things`, or leave the option out, to go ahead\n"
             ),
             "{error}"
         );

@@ -223,7 +223,8 @@ triggers nothing:
 Error: Refusing to trigger a workflow in 2 repos on GitHub:
   repos/alpha: example/alpha, `release.yml` on its default branch
   repos/beta: example/beta, `release.yml` on its default branch
-Pass `--allow-dangerous trigger-2-repos` to go ahead
+
+Hint: pass `--allow-dangerous trigger-2-repos` to go ahead
 ```
 
 Repos [found through `discover`](many-repos.md#discover-a-whole-directory) are

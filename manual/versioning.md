@@ -290,7 +290,8 @@ kick publish --all --save
 Error: Refusing to publish crates from 2 repos, which can't be undone:
   repos/hello: hello 0.2.0, hello-macros 0.2.0
   repos/world: world 1.0.3
-Pass `--allow-dangerous publish-2-repos` to go ahead
+
+Hint: pass `--allow-dangerous publish-2-repos` to go ahead
 ```
 
 ```sh

@@ -111,8 +111,15 @@ impl Error {
         hints::collect_hints(self)
     }
 
+    /// The plain error report with causes and hints.
+    #[cfg(test)]
+    pub(crate) fn report(&self) -> String {
+        let mut out = Vec::new();
+        self.write_report(&mut out, false).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
     /// Write a formatted error report with causes and hints.
-    #[allow(dead_code)]
     pub(crate) fn write_report(&self, out: &mut impl io::Write, colored: bool) -> io::Result<()> {
         if colored {
             write!(out, "\x1b[1;31mError:\x1b[0m ")?;
@@ -283,22 +290,89 @@ mod tests {
         assert_eq!(size_of::<Error>(), 2 * size_of::<usize>());
     }
 
-    #[test]
-    fn formats_report_with_causes_and_blue_hints() {
-        let err: Error = Err::<(), _>(io::Error::new(
-            io::ErrorKind::NotFound,
-            "No such file or directory",
-        ))
-        .context(Message::Spawning {
+    fn not_found() -> io::Error {
+        io::Error::new(io::ErrorKind::NotFound, "No such file or directory")
+    }
+
+    fn spawning() -> Message {
+        Message::Spawning {
             program: String::from("cargo"),
             command: String::from("cargo upgrade"),
-        })
-        .unwrap_err();
+        }
+    }
 
-        let mut plain = Vec::new();
-        err.write_report(&mut plain, false).unwrap();
-        assert_eq!(
-            String::from_utf8(plain).unwrap(),
+    #[track_caller]
+    fn assert_report(error: &Error, plain: &str, colored: &str) {
+        for (is_colored, expected) in [(false, plain), (true, colored)] {
+            let mut out = Vec::new();
+            error.write_report(&mut out, is_colored).unwrap();
+            assert_eq!(String::from_utf8(out).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn report_without_cause_or_hint() {
+        assert_report(
+            &Error::new(Message::MissingStdin),
+            "Error: Missing stdin\n",
+            "\x1b[1;31mError:\x1b[0m Missing stdin\n",
+        );
+    }
+
+    #[test]
+    fn report_with_hints_only() {
+        let error = Error::new(Message::UnmatchedPathFilters {
+            root: "/src".into(),
+            unmatched: vec![String::from("nope")],
+            repos: vec!["a".into()],
+        });
+
+        assert_report(
+            &error,
+            "\
+Error: The `-p`/`--path` filter `nope` does not match any repo configured in `/src/Kick.toml`
+
+Hint: `-p` takes a directory inside of a repo, or a repo path relative to `/src` which supports `*` wildcards, such as `a`
+Hint: use `--all` to run over every repo, or `--set` to select repos by set
+",
+            "\
+\x1b[1;31mError:\x1b[0m The `-p`/`--path` filter `nope` does not match any repo configured in `/src/Kick.toml`
+
+\x1b[1;34mHint:\x1b[0m `-p` takes a directory inside of a repo, or a repo path relative to `/src` which supports `*` wildcards, such as `a`
+\x1b[1;34mHint:\x1b[0m use `--all` to run over every repo, or `--set` to select repos by set
+",
+        );
+    }
+
+    #[test]
+    fn report_with_one_cause() {
+        let error = Err::<(), _>(io::Error::other("broken"))
+            .context(Message::WaitingForCommand)
+            .unwrap_err();
+
+        assert_report(
+            &error,
+            "\
+Error: Waiting for command
+
+Caused by:
+    broken
+",
+            "\
+\x1b[1;31mError:\x1b[0m Waiting for command
+
+\x1b[90mCaused by:\x1b[0m
+    broken
+",
+        );
+    }
+
+    #[test]
+    fn report_with_one_cause_and_hint() {
+        let error = Err::<(), _>(not_found()).context(spawning()).unwrap_err();
+
+        assert_report(
+            &error,
             "\
 Error: Spawning `cargo upgrade`
 
@@ -306,13 +380,7 @@ Caused by:
     No such file or directory
 
 Hint: make sure `cargo` is installed and available on your PATH
-"
-        );
-
-        let mut colored = Vec::new();
-        err.write_report(&mut colored, true).unwrap();
-        assert_eq!(
-            String::from_utf8(colored).unwrap(),
+",
             "\
 \x1b[1;31mError:\x1b[0m Spawning `cargo upgrade`
 
@@ -320,7 +388,37 @@ Hint: make sure `cargo` is installed and available on your PATH
     No such file or directory
 
 \x1b[1;34mHint:\x1b[0m make sure `cargo` is installed and available on your PATH
-"
+",
+        );
+    }
+
+    #[test]
+    fn report_with_several_causes_and_hint() {
+        let error = Err::<(), _>(not_found())
+            .context(spawning())
+            .context(Message::LoadingKickConfig)
+            .unwrap_err();
+
+        assert_report(
+            &error,
+            "\
+Error: Loading kick configuration
+
+Caused by:
+    0: Spawning `cargo upgrade`
+    1: No such file or directory
+
+Hint: make sure `cargo` is installed and available on your PATH
+",
+            "\
+\x1b[1;31mError:\x1b[0m Loading kick configuration
+
+\x1b[90mCaused by:\x1b[0m
+    0: Spawning `cargo upgrade`
+    1: No such file or directory
+
+\x1b[1;34mHint:\x1b[0m make sure `cargo` is installed and available on your PATH
+",
         );
     }
 }

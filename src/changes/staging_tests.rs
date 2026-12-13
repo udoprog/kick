@@ -1121,7 +1121,7 @@ fn publish_from_two_repos_needs_phrase() {
 
     let cx = publish(&project, index.path(), &[]);
 
-    let error = confirm(&cx, true, None).unwrap_err().to_string();
+    let error = confirm(&cx, true, None).unwrap_err().report();
     assert!(error.contains("2 repos"), "{error}");
     assert!(error.contains("proj: proj 0.1.0\n"), "{error}");
     assert!(error.contains("ws: a 0.3.0, b 0.3.0\n"), "{error}");
@@ -1131,7 +1131,7 @@ fn publish_from_two_repos_needs_phrase() {
     );
 
     for wrong in ["publish-1-repos", "publish-3-repos", "publish"] {
-        let error = confirm(&cx, true, Some(wrong)).unwrap_err().to_string();
+        let error = confirm(&cx, true, Some(wrong)).unwrap_err().report();
         assert!(error.contains("ws: a 0.3.0, b 0.3.0\n"), "{error}");
         assert!(
             error.contains("`--allow-dangerous publish-2-repos`"),
@@ -1191,7 +1191,7 @@ fn staged_publishes_need_phrase() {
 
     let ((), cx) = project.with_cx(|r| crate::cli::changes::entry(&r.cx, &file));
 
-    let error = confirm(&cx, true, None).unwrap_err().to_string();
+    let error = confirm(&cx, true, None).unwrap_err().report();
     assert!(error.contains("ws: a 0.3.0, b 0.3.0\n"), "{error}");
     assert_eq!(confirm(&cx, true, Some("publish-2-repos")).unwrap(), None);
 
@@ -1221,7 +1221,7 @@ fn staged_publishes_in_unknown_repos_are_counted() {
 
     let ((), cx) = project.with_cx(|r| crate::cli::changes::entry(&r.cx, &file));
 
-    let error = confirm(&cx, true, None).unwrap_err().to_string();
+    let error = confirm(&cx, true, None).unwrap_err().report();
     assert!(error.contains("proj: proj\n"), "{error}");
     assert!(error.contains("ws/a: a\n"), "{error}");
     assert!(error.contains("publish-2-repos"), "{error}");
@@ -1248,7 +1248,7 @@ fn staged_publishes_are_not_counted_as_an_enclosing_repo() {
     let ((), cx) = project.with_cx(|r| crate::cli::changes::entry(&r.cx, &file));
     assert_eq!(cx.repos().count(), 1);
 
-    let error = confirm(&cx, true, None).unwrap_err().to_string();
+    let error = confirm(&cx, true, None).unwrap_err().report();
     assert!(error.contains("proj: proj\n"), "{error}");
     assert!(error.contains("ws/a: a\n"), "{error}");
     assert!(error.contains("publish-2-repos"), "{error}");

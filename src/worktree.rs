@@ -4,7 +4,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::tilde::Tilde;
 use relative_path::{RelativePath, RelativePathBuf};
 
 /// A git checkout nested strictly below a registered repo.
@@ -192,46 +191,6 @@ fn found(path: std::io::Result<PathBuf>) -> CommonDir {
     }
 }
 
-/// Build the error explaining that the current directory is inside a checkout
-/// nested in a registered repo which kick can't use as that repo.
-pub(crate) fn nested_checkout_message(
-    root: &Path,
-    checkout_dir: &Path,
-    repo: &RelativePath,
-    repo_dir: &Path,
-) -> String {
-    format!(
-        "The current directory is inside git checkout `{checkout_dir}`, which is nested inside repo `{repo}` of kick's {kick_toml} at `{root}` but is not a git worktree of it.\n\
-         \n\
-         Run kick from the main checkout `{repo_dir}` instead, or pass `--all`, `-p`/`--path` or `--set` to select repos explicitly.",
-        checkout_dir = checkout_dir.tilde(),
-        kick_toml = crate::KICK_TOML,
-        root = root.tilde(),
-        repo_dir = repo_dir.tilde(),
-    )
-}
-
-/// Build the error explaining that the current directory is inside a worktree
-/// nested in a registered repo whose link to its `gitdir` is broken.
-pub(crate) fn broken_worktree_message(
-    root: &Path,
-    checkout_dir: &Path,
-    gitdir: &Path,
-    repo: &RelativePath,
-    repo_dir: &Path,
-) -> String {
-    format!(
-        "The current directory is inside git worktree `{checkout_dir}`, which is nested inside repo `{repo}` of kick's {kick_toml} at `{root}`, but its link is broken: its .git file points to gitdir `{gitdir}`, which does not exist. This usually happens when the repo was moved.\n\
-         \n\
-         To fix the link, run `git worktree repair {checkout_dir}` from the main checkout `{repo_dir}`. Otherwise run kick from the main checkout, or pass `--all`, `-p`/`--path` or `--set` to select repos explicitly.",
-        checkout_dir = checkout_dir.tilde(),
-        gitdir = gitdir.tilde(),
-        kick_toml = crate::KICK_TOML,
-        root = root.tilde(),
-        repo_dir = repo_dir.tilde(),
-    )
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use std::fs;
@@ -240,7 +199,7 @@ pub(crate) mod tests {
 
     use relative_path::RelativePath;
 
-    use super::{Nested, broken_worktree_message, detect, detect_root, is_linked, main_checkout};
+    use super::{Nested, detect, detect_root, is_linked, main_checkout};
 
     pub(crate) fn git(dir: &Path, args: &[&str]) {
         let status = Command::new("git")
@@ -433,24 +392,5 @@ pub(crate) mod tests {
         assert_eq!(main_checkout(&main), None);
         assert_eq!(main_checkout(&root.join("of-bare")), None);
         assert_eq!(main_checkout(&root), None);
-    }
-
-    #[test]
-    fn broken_worktree_message_names_gitdir() {
-        let message = broken_worktree_message(
-            Path::new("/root"),
-            Path::new("/root/repos/track/.claude/worktrees/stale"),
-            Path::new("/root/repos/old-track/.git/worktrees/stale"),
-            RelativePath::new("repos/track"),
-            Path::new("/root/repos/track"),
-        );
-
-        assert!(message.contains("gitdir `/root/repos/old-track/.git/worktrees/stale`"));
-        assert!(message.contains("does not exist"));
-        assert!(message.contains("repo was moved"));
-        assert!(message.contains(
-            "`git worktree repair /root/repos/track/.claude/worktrees/stale` from the main checkout `/root/repos/track`"
-        ));
-        assert!(message.contains("`--all`, `-p`/`--path` or `--set`"));
     }
 }

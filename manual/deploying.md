@@ -191,7 +191,8 @@ kick deploy --all
 Error: Refusing to deploy 2 repos over ssh:
   repos/tool: integration@moore
   repos/web: profile `server`, moore, dahl
-Pass `--allow-dangerous deploy-2-repos` to go ahead
+
+Hint: pass `--allow-dangerous deploy-2-repos` to go ahead
 ```
 
 ```sh

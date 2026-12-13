@@ -830,10 +830,7 @@ mod tests {
         let repos = [root.repo("a"), root.repo("b"), root.broken("c")];
 
         let shown = root.shown(0, &repos, &["--init"]);
-        assert!(
-            shown.contains("~/a sync 1/3 · cloned `main`\n"),
-            "{shown}"
-        );
+        assert!(shown.contains("~/a sync 1/3 · cloned `main`\n"), "{shown}");
         assert!(
             shown.contains("~/c fetching origin/main · failed\n"),
             "{shown}"
@@ -980,10 +977,7 @@ mod tests {
         }
 
         fn refused(&self, repos: &[Repo], args: &[&str]) -> String {
-            self.sync(repos, args)
-                .unwrap_err()
-                .display_chain()
-                .to_string()
+            self.sync(repos, args).unwrap_err().report()
         }
 
         fn latest(&self) -> Execution {
@@ -1050,9 +1044,9 @@ mod tests {
 
         assert_eq!(
             r.refused(&repos(), &["--init"]),
-            "Refusing to overwrite files in 1 directory which is not a repository:\n  \
-             ~/full: `README`, `notes`\n\
-             Pass `--allow-dangerous overwrite-1-directories` to go ahead"
+            "Error: Refusing to overwrite files in 1 directory which is not a repository:\n  \
+             ~/full: `README`, `notes`\n\n\
+             Hint: pass `--allow-dangerous overwrite-1-directories` to go ahead\n"
         );
 
         for wrong in ["overwrite-2-directories", "overwrite", ""] {
@@ -1099,10 +1093,10 @@ mod tests {
 
         assert_eq!(
             r.refused(&repos, &["--init"]),
-            "Refusing to overwrite files in 2 directories which are not repositories:\n  \
+            "Error: Refusing to overwrite files in 2 directories which are not repositories:\n  \
              ~/alpha: `README`, `notes`\n  \
-             ~/beta (found through `discover`): `README`, `a`, `b`, 1 more\n\
-             Pass `--allow-dangerous overwrite-2-directories` to go ahead"
+             ~/beta (found through `discover`): `README`, `a`, `b`, 1 more\n\n\
+             Hint: pass `--allow-dangerous overwrite-2-directories` to go ahead\n"
         );
     }
 
@@ -1153,15 +1147,13 @@ mod tests {
         let before = r.stored();
 
         for allow in [None, Some("overwrite-2-directories")] {
-            let error = r
-                .resume(&repos(), allow)
-                .unwrap_err()
-                .display_chain()
-                .to_string();
+            let error = r.resume(&repos(), allow).unwrap_err().report();
             assert!(error.contains("~/alpha: `README`, `notes`\n"), "{error}");
             assert!(!error.contains("done"), "{error}");
             assert!(
-                error.ends_with("Pass `--allow-dangerous overwrite-1-directories` to go ahead"),
+                error.ends_with(
+                    "\n\nHint: pass `--allow-dangerous overwrite-1-directories` to go ahead\n"
+                ),
                 "{error}"
             );
         }

@@ -340,7 +340,7 @@ async fn download_reports_what_is_received() {
 }
 
 fn error(repos: &[Repo], args: &[&str]) -> String {
-    gh(repos, args).unwrap_err().to_string()
+    gh(repos, args).unwrap_err().report()
 }
 
 fn allow<'a>(args: &[&'a str], phrase: &'a str) -> Vec<&'a str> {
@@ -358,10 +358,10 @@ fn more_than_one_repo_needs_exact_phrase() {
     let repos = [github("alpha"), github("beta")];
 
     for &(args, phrase) in COMMANDS {
-        let pass = format!("Pass `--allow-dangerous {phrase}` to go ahead");
+        let pass = format!("\n\nHint: pass `--allow-dangerous {phrase}` to go ahead\n");
 
         let error = self::error(&repos, args);
-        assert!(error.starts_with("Refusing to "), "{error}");
+        assert!(error.starts_with("Error: Refusing to "), "{error}");
         assert!(error.ends_with(&pass), "{error}");
 
         for wrong in [phrase.replace('2', "3"), phrase.replace("-2-repos", "")] {
@@ -439,10 +439,10 @@ fn refusal_lists_what_would_happen() {
 
     assert_eq!(
         error(&repos, &["release"]),
-        "Refusing to create or update releases in 2 repos on GitHub:\n  \
+        "Error: Refusing to create or update releases in 2 repos on GitHub:\n  \
          ~/alpha: example/alpha, tag 0.1.0\n  \
-         ~/beta (found through `discover`): example/beta, tag 0.1.0\n\
-         Pass `--allow-dangerous release-2-repos` to go ahead"
+         ~/beta (found through `discover`): example/beta, tag 0.1.0\n\n\
+         Hint: pass `--allow-dangerous release-2-repos` to go ahead\n"
     );
 
     let error = self::error(&repos, &["release", "--version", "v1.2.0", "--delete"]);
@@ -453,10 +453,10 @@ fn refusal_lists_what_would_happen() {
 
     assert_eq!(
         self::error(&repos, &["trigger", "ci"]),
-        "Refusing to trigger a workflow in 2 repos on GitHub:\n  \
+        "Error: Refusing to trigger a workflow in 2 repos on GitHub:\n  \
          ~/alpha: example/alpha, `ci.yml` on its default branch\n  \
-         ~/beta (found through `discover`): example/beta, `ci.yml` on its default branch\n\
-         Pass `--allow-dangerous trigger-2-repos` to go ahead"
+         ~/beta (found through `discover`): example/beta, `ci.yml` on its default branch\n\n\
+         Hint: pass `--allow-dangerous trigger-2-repos` to go ahead\n"
     );
 
     let error = self::error(&repos, &["trigger", "ci", "--ref", "next"]);
@@ -467,9 +467,9 @@ fn refusal_lists_what_would_happen() {
 
     assert_eq!(
         self::error(&repos, &["workflows", "--disable"]),
-        "Refusing to disable every workflow in 2 repos on GitHub:\n  \
+        "Error: Refusing to disable every workflow in 2 repos on GitHub:\n  \
          ~/alpha: example/alpha\n  \
-         ~/beta (found through `discover`): example/beta\n\
-         Pass `--allow-dangerous disable-workflows-in-2-repos` to go ahead"
+         ~/beta (found through `discover`): example/beta\n\n\
+         Hint: pass `--allow-dangerous disable-workflows-in-2-repos` to go ahead\n"
     );
 }

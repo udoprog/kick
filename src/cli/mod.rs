@@ -1073,7 +1073,7 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
     let (mut repos, from_group) = match collect_repos(&config, &root, system.git.first()) {
         Ok(collected) => collected,
         Err(error) if inspecting => {
-            report.selection_error = Some(error.display_chain().to_string());
+            report.selection_error = Some(error);
             (Vec::new(), false)
         }
         Err(error) => return Err(error),
@@ -1102,7 +1102,7 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
     let worktree = match nested_worktree(paths, repo_opts, staged_only, &repos, from_group) {
         Ok(worktree) => worktree,
         Err(error) if inspecting => {
-            report.selection_error = Some(error.to_string());
+            report.selection_error = Some(error);
             None
         }
         Err(error) => return Err(error),
@@ -1165,7 +1165,7 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
                 report.exclusions = exclusions;
             }
             Err(error) if inspecting && report.selection_error.is_none() => {
-                report.selection_error = Some(error.to_string());
+                report.selection_error = Some(error);
             }
             Err(error) => return Err(error),
         }
@@ -1616,34 +1616,24 @@ fn nested_worktree(
     match worktree::detect(paths.root, current, repos.iter().map(|r| r.path())) {
         Some(worktree::Nested::Worktree { repo, checkout }) => Ok(Some((repo, checkout))),
         Some(worktree::Nested::Other { repo, checkout }) if !explicit => {
-            let root = canonical_root(paths.root);
-
             Err(Error::new(Message::NestedCheckout {
-                message: worktree::nested_checkout_message(
-                    &root,
-                    &canonical(paths.root, &checkout),
-                    &repo,
-                    &canonical(paths.root, &repo),
-                ),
+                root: canonical_root(paths.root),
+                checkout: canonical(paths.root, &checkout),
+                repo_dir: canonical(paths.root, &repo),
+                repo,
             }))
         }
         Some(worktree::Nested::Broken {
             repo,
             checkout,
             gitdir,
-        }) if !explicit => {
-            let root = canonical_root(paths.root);
-
-            Err(Error::new(Message::BrokenWorktree {
-                message: worktree::broken_worktree_message(
-                    &root,
-                    &canonical(paths.root, &checkout),
-                    &gitdir,
-                    &repo,
-                    &canonical(paths.root, &repo),
-                ),
-            }))
-        }
+        }) if !explicit => Err(Error::new(Message::BrokenWorktree {
+            root: canonical_root(paths.root),
+            checkout: canonical(paths.root, &checkout),
+            gitdir,
+            repo_dir: canonical(paths.root, &repo),
+            repo,
+        })),
         _ => Ok(None),
     }
 }
@@ -1827,10 +1817,7 @@ fn apply_repo_options(
         && let Some(current) = paths.current
         && let Some(checkout) = unregistered_git_checkout(paths.root, current)
     {
-        let dir = checkout.to_path(paths.root);
-        let dir = dir.canonicalize().unwrap_or(dir);
-        let root = paths.root.canonicalize();
-        let root = root.as_deref().unwrap_or(paths.root);
+        let dir = canonical(paths.root, checkout);
 
         let url = system
             .git
@@ -1838,12 +1825,10 @@ fn apply_repo_options(
             .and_then(|git| git.get_url(&dir, "origin").ok());
 
         return Err(Error::new(Message::UnregisteredCheckout {
-            message: unregistered_checkout_message(
-                root,
-                &dir,
-                checkout,
-                url.as_ref().map(|u| u.as_str()),
-            ),
+            root: canonical_root(paths.root),
+            dir,
+            checkout: checkout.to_owned(),
+            url: url.map(|u| u.to_string()),
         }));
     }
 
@@ -1856,14 +1841,12 @@ fn apply_repo_options(
     // A `-p` filter which is neither a directory inside of a repo nor matches
     // any repo path, like `.` at the root, would silently select nothing.
     // Refuse to run in that case.
-    if let Some(message) = unmatched_path_filters_message(
+    check_path_filters(
         paths.root,
         &repo_opts.repos,
         &filters,
         repos.iter().map(|repo| repo.path()),
-    ) {
-        return Err(Error::new(Message::UnmatchedPathFilters { message }));
-    }
+    )?;
 
     if !repo_opts.names.is_empty() {
         let named = repos
@@ -1871,8 +1854,7 @@ fn apply_repo_options(
             .filter_map(|repo| Some((config.selection_name(paths.root, repo.path())?, repo.path())))
             .collect::<Vec<_>>();
 
-        let selected = select_by_name(&repo_opts.names, &named)
-            .map_err(|message| Error::new(Message::InvalidRepoNames { message }))?;
+        let selected = select_by_name(&repo_opts.names, &named)?;
         filters.extend(selected.into_iter().map(PathFilter::Repo));
     }
 
@@ -1909,93 +1891,32 @@ fn apply_repo_options(
     )
 }
 
-/// Number of example repo paths to show when `-p` filters match nothing.
-const PATH_FILTER_EXAMPLES: usize = 2;
-
-/// Build an error message if any of the `-p`/`--path` `filters` (with their
-/// original spelling in `raw`) matches none of the configured `repos`.
-///
-/// Returns `None` if every filter matches at least one repo.
-fn unmatched_path_filters_message<'a>(
+/// Fail if any of the `-p`/`--path` `filters` (with their original spelling in
+/// `raw`) matches none of the configured `repos`.
+fn check_path_filters<'a>(
     root: &Path,
     raw: &[String],
     filters: &[PathFilter<'_>],
     repos: impl IntoIterator<Item = &'a RelativePath>,
-) -> Option<String> {
+) -> Result<()> {
     let repos = repos.into_iter().collect::<Vec<_>>();
 
     let unmatched = raw
         .iter()
         .zip(filters)
         .filter(|(_, filter)| !repos.iter().any(|repo| filter.is_match(repo)))
-        .map(|(raw, _)| format!("`{raw}`"))
+        .map(|(raw, _)| raw.clone())
         .collect::<Vec<_>>();
 
     if unmatched.is_empty() {
-        return None;
+        return Ok(());
     }
 
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
-
-    let (noun, verb) = if unmatched.len() == 1 {
-        ("filter", "does")
-    } else {
-        ("filters", "do")
-    };
-
-    let examples = repos
-        .iter()
-        .take(PATH_FILTER_EXAMPLES)
-        .map(|repo| format!("`{}`", repo.as_str()))
-        .collect::<Vec<_>>();
-
-    let examples = if examples.is_empty() {
-        String::from(" (no repos are configured)")
-    } else {
-        format!(", such as {}", examples.join(" or "))
-    };
-
-    Some(format!(
-        "The `-p`/`--path` {noun} {unmatched} {verb} not match any repo configured in `{kick_toml}`.\n\
-         \n\
-         `-p` takes a directory inside of a repo, or a repo path relative to `{root}`{examples} which supports `*` wildcards.\n\
-         Use `--all` to run over every repo, or `--set` to select repos by set.",
-        unmatched = unmatched.join(", "),
-        kick_toml = root.join(KICK_TOML).tilde(),
-        root = root.tilde(),
-    ))
-}
-
-/// Placeholder used in the suggested `Kick.toml` snippet when the checkout has
-/// no readable `origin` remote.
-const URL_PLACEHOLDER: &str = "<url of the repo>";
-
-/// Build the error explaining that `dir` looks like a project not tracked by
-/// the `Kick.toml` in `root`, with a snippet registering it.
-fn unregistered_checkout_message(
-    root: &Path,
-    dir: &Path,
-    checkout: &RelativePath,
-    url: Option<&str>,
-) -> String {
-    let kick_toml = root.join(KICK_TOML);
-    let url = url.unwrap_or(URL_PLACEHOLDER);
-
-    format!(
-        "The current directory looks like a project (git checkout `{dir}`) which is not tracked by kick's {KICK_TOML} at `{root}`.\n\
-         \n\
-         Passing `--all` runs the command over every repo in that {KICK_TOML} hierarchy (or in the global configuration, if it declares any) instead of just this project.\n\
-         Use `-p`/`--path` or `--set` to select repos explicitly.\n\
-         \n\
-         To make this error go away, register the project in `{kick_toml}`:\n\
-         \n\
-         [repo.\"{checkout}\"]\n\
-         url = \"{url}\"",
-        dir = dir.tilde(),
-        root = root.tilde(),
-        kick_toml = kick_toml.tilde(),
-        checkout = checkout.as_str(),
-    )
+    Err(Error::new(Message::UnmatchedPathFilters {
+        root: canonical_root(root),
+        unmatched,
+        repos: repos.into_iter().map(RelativePath::to_owned).collect(),
+    }))
 }
 
 /// Find the nearest git checkout (a directory containing a `.git` directory or
@@ -2190,19 +2111,13 @@ fn display_repo_path(path: &RelativePath) -> String {
     }
 }
 
-/// Number of known repo names to show when a `-n` name matches nothing.
-const NAME_EXAMPLES: usize = 5;
-
 /// Resolve `-n`/`--repo-name` arguments to the paths of the repos they name, given
 /// the selection name of each repo in `named`.
 ///
 /// Every name must match exactly one repo. Otherwise the error lists the
 /// names which match nothing and the candidate paths of those which match
 /// more than one repo.
-fn select_by_name<S>(
-    names: &[String],
-    named: &[(S, &RelativePath)],
-) -> Result<Vec<RelativePathBuf>, String>
+fn select_by_name<S>(names: &[String], named: &[(S, &RelativePath)]) -> Result<Vec<RelativePathBuf>>
 where
     S: AsRef<str>,
 {
@@ -2221,15 +2136,15 @@ where
         candidates.dedup();
 
         match candidates.len() {
-            0 => unknown.push(format!("`{name}`")),
+            0 => unknown.push(name.clone()),
             1 => selected.extend(candidates),
             _ => {
                 let candidates = candidates
                     .iter()
-                    .map(|path| format!("`{}`", display_repo_path(path)))
+                    .map(|path| display_repo_path(path))
                     .collect::<Vec<_>>();
 
-                ambiguous.push(format!("`{name}` matches {}", candidates.join(", ")));
+                ambiguous.push((name.clone(), candidates));
             }
         }
     }
@@ -2238,60 +2153,18 @@ where
         return Ok(selected);
     }
 
-    let mut out = String::new();
+    let mut known = named
+        .iter()
+        .map(|(n, _)| n.as_ref().to_owned())
+        .collect::<Vec<_>>();
+    known.sort();
+    known.dedup();
 
-    if !unknown.is_empty() {
-        let (noun, verb) = if unknown.len() == 1 {
-            ("name", "does")
-        } else {
-            ("names", "do")
-        };
-
-        let mut known = named.iter().map(|(n, _)| n.as_ref()).collect::<Vec<_>>();
-        known.sort();
-        known.dedup();
-
-        let examples = if known.is_empty() {
-            String::from("No repos are configured.")
-        } else {
-            let mut examples = known
-                .iter()
-                .take(NAME_EXAMPLES)
-                .map(|n| format!("`{n}`"))
-                .collect::<Vec<_>>();
-
-            if known.len() > NAME_EXAMPLES {
-                examples.push(format!("and {} more", known.len() - NAME_EXAMPLES));
-            }
-
-            format!("Known names are {}.", examples.join(", "))
-        };
-
-        out.push_str(&format!(
-            "The `-n`/`--repo-name` {noun} {} {verb} not match any repo. {examples}\n",
-            unknown.join(", ")
-        ));
-    }
-
-    if !ambiguous.is_empty() {
-        let (noun, verb) = if ambiguous.len() == 1 {
-            ("name", "matches")
-        } else {
-            ("names", "match")
-        };
-
-        out.push_str(&format!(
-            "The `-n`/`--repo-name` {noun} {verb} more than one repo: {}.\n",
-            ambiguous.join("; ")
-        ));
-        out.push_str("Select one of them with `-p`/`--path`, or give it a distinct `alias` in its configuration.\n");
-    }
-
-    out.push_str(
-        "\nA repo's name is its `alias` if configured, else its `name`, else the last component of its directory.",
-    );
-
-    Err(out)
+    Err(Error::new(Message::InvalidRepoNames {
+        unknown,
+        ambiguous,
+        known,
+    }))
 }
 
 /// A `-p`/`--path` filter.
@@ -2619,9 +2492,8 @@ mod tests {
     use relative_path::RelativePath;
 
     use super::{
-        PathFilter, RepoOptions, collect_repos, command, is_handler_installed, nested_worktree,
-        parse_args, selects_global_repos, unmatched_path_filters_message,
-        unregistered_checkout_message, unregistered_git_checkout,
+        PathFilter, RepoOptions, check_path_filters, collect_repos, command, is_handler_installed,
+        nested_worktree, parse_args, selects_global_repos, unregistered_git_checkout,
     };
     use crate::config;
     use crate::ctxt::{Paths, Redirect};
@@ -3137,27 +3009,29 @@ groups = ["rust"]
         );
     }
 
-    fn path_filters_message(filters: &[&str], repos: &[&str]) -> Option<String> {
+    fn path_filters_error(filters: &[&str], repos: &[&str]) -> Option<String> {
         let raw = filters.iter().map(|f| f.to_string()).collect::<Vec<_>>();
         let fragments = raw
             .iter()
             .map(|f| PathFilter::Glob(Fragment::parse(f)))
             .collect::<Vec<_>>();
 
-        unmatched_path_filters_message(
+        let result = check_path_filters(
             Path::new("/nonexistent-kick-root"),
             &raw,
             &fragments,
             repos.iter().map(|r| RelativePath::new(*r)),
-        )
+        );
+
+        result.err().map(|error| error.report())
     }
 
     #[test]
     fn path_filters_all_matching() {
         let repos = ["repos/foo", "repos/bar", "other/baz"];
-        assert_eq!(path_filters_message(&[], &repos), None);
-        assert_eq!(path_filters_message(&["repos/foo"], &repos), None);
-        assert_eq!(path_filters_message(&["repos/*", "*baz"], &repos), None);
+        assert_eq!(path_filters_error(&[], &repos), None);
+        assert_eq!(path_filters_error(&["repos/foo"], &repos), None);
+        assert_eq!(path_filters_error(&["repos/*", "*baz"], &repos), None);
     }
 
     #[test]
@@ -3165,12 +3039,12 @@ groups = ["rust"]
         let repos = ["repos/foo", "repos/bar", "other/baz"];
 
         assert_eq!(
-            path_filters_message(&["."], &repos).as_deref(),
+            path_filters_error(&["."], &repos).as_deref(),
             Some(
-                "The `-p`/`--path` filter `.` does not match any repo configured in `/nonexistent-kick-root/Kick.toml`.\n\
+                "Error: The `-p`/`--path` filter `.` does not match any repo configured in `/nonexistent-kick-root/Kick.toml`\n\
                  \n\
-                 `-p` takes a directory inside of a repo, or a repo path relative to `/nonexistent-kick-root`, such as `repos/foo` or `repos/bar` which supports `*` wildcards.\n\
-                 Use `--all` to run over every repo, or `--set` to select repos by set."
+                 Hint: `-p` takes a directory inside of a repo, or a repo path relative to `/nonexistent-kick-root` which supports `*` wildcards, such as `repos/foo` or `repos/bar`\n\
+                 Hint: use `--all` to run over every repo, or `--set` to select repos by set\n"
             )
         );
     }
@@ -3179,60 +3053,23 @@ groups = ["rust"]
     fn path_filters_partially_unmatched() {
         let repos = ["repos/foo"];
 
-        let message = path_filters_message(&["repos/foo", ".", "nope*"], &repos)
+        let error = path_filters_error(&["repos/foo", ".", "nope*"], &repos)
             .expect("unmatched filters should fail");
 
         assert!(
-            message.starts_with(
+            error.contains(
                 "The `-p`/`--path` filters `.`, `nope*` do not match any repo configured in"
             ),
-            "{message}"
+            "{error}"
         );
-        assert!(message.contains("such as `repos/foo` which"), "{message}");
+        assert!(error.contains("such as `repos/foo`\n"), "{error}");
     }
 
     #[test]
     fn path_filters_without_repos() {
-        let message = path_filters_message(&["foo"], &[]).expect("no repos should fail");
-        assert!(message.contains("(no repos are configured)"), "{message}");
-    }
-
-    #[test]
-    fn unregistered_checkout_message_with_url() {
-        let message = unregistered_checkout_message(
-            Path::new("/src"),
-            Path::new("/src/repos/foo"),
-            RelativePath::new("repos/foo"),
-            Some("https://github.com/udoprog/foo"),
-        );
-
-        assert_eq!(
-            message,
-            "The current directory looks like a project (git checkout `/src/repos/foo`) which is not tracked by kick's Kick.toml at `/src`.\n\
-             \n\
-             Passing `--all` runs the command over every repo in that Kick.toml hierarchy (or in the global configuration, if it declares any) instead of just this project.\n\
-             Use `-p`/`--path` or `--set` to select repos explicitly.\n\
-             \n\
-             To make this error go away, register the project in `/src/Kick.toml`:\n\
-             \n\
-             [repo.\"repos/foo\"]\n\
-             url = \"https://github.com/udoprog/foo\""
-        );
-    }
-
-    #[test]
-    fn unregistered_checkout_message_without_url() {
-        let message = unregistered_checkout_message(
-            Path::new("/src"),
-            Path::new("/src/foo"),
-            RelativePath::new("foo"),
-            None,
-        );
-
-        assert!(
-            message.ends_with("[repo.\"foo\"]\nurl = \"<url of the repo>\""),
-            "{message}"
-        );
+        let error = path_filters_error(&["foo"], &[]).expect("no repos should fail");
+        assert!(error.contains("which configures no repos\n"), "{error}");
+        assert!(!error.contains("such as"), "{error}");
     }
 
     #[test]
@@ -4515,12 +4352,12 @@ license = \"private\"\n",
             .iter()
             .map(|r| PathFilter::new(r, &root, Some(&home), &root, &repos))
             .collect::<Vec<_>>();
-        let message =
-            unmatched_path_filters_message(&root, &raw, &filters, repos.iter().map(|r| r.path()))
-                .expect("unmatched filters should fail");
+        let error = check_path_filters(&root, &raw, &filters, repos.iter().map(|r| r.path()))
+            .unwrap_err()
+            .to_string();
         assert!(
-            message.contains("filters `.`, `nope` do not match"),
-            "{message}"
+            error.contains("filters `.`, `nope` do not match"),
+            "{error}"
         );
     }
 
@@ -4663,46 +4500,56 @@ license = \"private\"\n",
                 .to_vec()
         );
 
-        let message = super::select_by_name(&names(&["nope"]), &named).unwrap_err();
+        let error = |names: &[&str]| {
+            super::select_by_name(&super::tests::names(names), &named)
+                .unwrap_err()
+                .report()
+        };
+
         assert_eq!(
-            message,
-            "The `-n`/`--repo-name` name `nope` does not match any repo. Known names are `a`, `b`, `dup`, `root`.\n\
+            error(&["nope"]),
+            "Error: The `-n`/`--repo-name` name `nope` does not match any repo\n\
              \n\
-             A repo's name is its `alias` if configured, else its `name`, else the last component of its directory."
+             Hint: known names are `a`, `b`, `dup`, `root`\n\
+             Hint: a repo's name is its `alias` if configured, else its `name`, else the last component of its directory\n"
         );
 
-        let message = super::select_by_name(&names(&["a", "dup"]), &named).unwrap_err();
         assert_eq!(
-            message,
-            "The `-n`/`--repo-name` name matches more than one repo: `dup` matches `one/dup`, `two/dup`.\n\
-             Select one of them with `-p`/`--path`, or give it a distinct `alias` in its configuration.\n\
+            error(&["a", "dup"]),
+            "Error: The `-n`/`--repo-name` name matches more than one repo: `dup` matches `one/dup`, `two/dup`\n\
              \n\
-             A repo's name is its `alias` if configured, else its `name`, else the last component of its directory."
+             Hint: select one of them with `-p`/`--path`, or give it a distinct `alias` in its configuration\n\
+             Hint: a repo's name is its `alias` if configured, else its `name`, else the last component of its directory\n"
         );
 
         // Every problem is reported at once.
-        let message = super::select_by_name(&names(&["x", "dup", "y", "a"]), &named).unwrap_err();
-        assert!(
-            message.contains("names `x`, `y` do not match any repo"),
-            "{message}"
-        );
-        assert!(
-            message.contains("`dup` matches `one/dup`, `two/dup`"),
-            "{message}"
+        assert_eq!(
+            error(&["x", "dup", "y", "a"]),
+            "Error: The `-n`/`--repo-name` names `x`, `y` do not match any repo\n\
+             The `-n`/`--repo-name` name matches more than one repo: `dup` matches `one/dup`, `two/dup`\n\
+             \n\
+             Hint: known names are `a`, `b`, `dup`, `root`\n\
+             Hint: select one of them with `-p`/`--path`, or give it a distinct `alias` in its configuration\n\
+             Hint: a repo's name is its `alias` if configured, else its `name`, else the last component of its directory\n"
         );
 
         // The known names are capped.
         let many = (0..7)
             .map(|i| (format!("r{i}"), RelativePath::new("x")))
             .collect::<Vec<_>>();
-        let message = super::select_by_name(&names(&["nope"]), &many).unwrap_err();
+        let error = super::select_by_name(&names(&["nope"]), &many)
+            .unwrap_err()
+            .report();
         assert!(
-            message.contains("`r0`, `r1`, `r2`, `r3`, `r4`, and 2 more."),
-            "{message}"
+            error.contains("`r0`, `r1`, `r2`, `r3`, `r4`, and 2 more\n"),
+            "{error}"
         );
 
-        let message = super::select_by_name::<&str>(&names(&["nope"]), &[]).unwrap_err();
-        assert!(message.contains("No repos are configured."), "{message}");
+        let error = super::select_by_name::<&str>(&names(&["nope"]), &[])
+            .unwrap_err()
+            .report();
+        assert!(error.contains("no repos are configured\n"), "{error}");
+        assert!(!error.contains("known names"), "{error}");
     }
 
     #[test]

@@ -48,7 +48,7 @@ pub(crate) struct Collected {
     pub(crate) warnings: Vec<crate::error::Error>,
     /// The error which selecting repos raised, which makes other commands
     /// refuse to run.
-    pub(crate) selection_error: Option<String>,
+    pub(crate) selection_error: Option<crate::error::Error>,
     /// Why each repo is excluded from the selection, in repo order.
     pub(crate) exclusions: Vec<Option<Exclusion>>,
 }
@@ -211,6 +211,8 @@ struct SelectionReport {
     current_dir: Option<String>,
     /// Why the selection fails, in which case other commands refuse to run.
     error: Option<String>,
+    /// What to do about the error.
+    hints: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -477,7 +479,17 @@ fn build(cx: &Inspect<'_>, opts: &Opts) -> Report {
         supported_os: cx.repo_opts.supported_os,
         os: cx.os.to_string(),
         current_dir,
-        error: cx.collected.selection_error.clone(),
+        error: cx
+            .collected
+            .selection_error
+            .as_ref()
+            .map(|e| e.display_chain().to_string()),
+        hints: cx
+            .collected
+            .selection_error
+            .as_ref()
+            .map(|e| e.hints())
+            .unwrap_or_default(),
     };
 
     let mut repos = Vec::new();
@@ -1346,6 +1358,12 @@ fn write_text(o: &mut impl Write, r: &Report) -> io::Result<()> {
 
         for line in error.lines() {
             writeln!(o, "    {line}")?;
+        }
+
+        for hint in &s.hints {
+            for line in format!("Hint: {hint}").lines() {
+                writeln!(o, "    {line}")?;
+            }
         }
     }
 
