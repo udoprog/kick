@@ -20,8 +20,7 @@
 //! current thread, or the task if there is none, and do nothing outside of a
 //! task. [`WithRepos`] enters the task of each repo, for async bodies too. A
 //! thread started by a step takes part in it if its body is wrapped with
-//! [`inherit`]. Commands which are not run over repos use [`task`] or
-//! [`task_async`].
+//! [`inherit`]. Commands which are not run over repos use [`task_async`].
 //!
 //! Commands are shown by [`Command`] itself with `--verbose`, and what one
 //! printed is shown if it fails through [`command_failed`].
@@ -58,7 +57,6 @@ mod screen;
 mod tests;
 
 #[cfg(test)]
-#[allow(unused_imports)]
 pub(crate) use self::tests::{
     capture, capture_async, capture_live, capture_live_async, on_terminal,
 };
@@ -127,7 +125,6 @@ pub(crate) fn configure(no_tui: bool, verbose: u8) {
 /// What is running is still drawn on stderr, and logs still go there. However
 /// much a command prints is written, and if stdout is not a terminal each of its
 /// lines is left exactly as it is.
-#[allow(dead_code)]
 pub(crate) fn lines_to_stdout() {
     screen().lines_to_stdout();
 }
@@ -441,7 +438,6 @@ pub(crate) async fn timed_step_async<T, E>(
 ///
 /// A task which has only skipped steps is told as skipped too, unless it
 /// [`set_result`].
-#[allow(dead_code)]
 pub(crate) fn skip_step(name: &str, reason: impl fmt::Display) {
     if let Some(node) = current() {
         node.screen.finish(node.display, |display, _| {
@@ -534,7 +530,8 @@ pub(crate) fn describe_status(status: ExitStatus) -> String {
 /// and how it ends. Clones are of the same command.
 ///
 /// [`Command`](crate::process::Command) does this by itself. Use
-/// [`CommandLog::remote`] for one which something else runs on another host.
+/// [`CommandLog::start`] for one which something else runs, such as on another
+/// host.
 #[derive(Clone, Default)]
 pub(crate) struct CommandLog {
     /// Not set if the command isn't shown.
@@ -556,19 +553,13 @@ impl CommandLogInner {
 }
 
 impl CommandLog {
-    /// Show that `command` starts on `host`. It is shown as it is, so it should
-    /// be quoted and have any secrets redacted.
+    /// Show that a command starts, if `--verbose` is given `level` times. It is
+    /// shown as it is, so it should be quoted and have any secrets redacted.
     ///
-    /// What it prints goes to [`output`], and [`finish_code`] ends it.
+    /// What it prints goes to [`output`], and [`finish`] ends it.
     ///
     /// [`output`]: Self::output
-    /// [`finish_code`]: Self::finish_code
-    #[allow(dead_code)]
-    pub(crate) fn remote(host: &str, command: &str) -> Self {
-        Self::start(1, Some(host), || command.to_owned())
-    }
-
-    /// Show that a command starts, if `--verbose` is given `level` times.
+    /// [`finish`]: Self::finish
     pub(crate) fn start(level: u8, host: Option<&str>, command: impl FnOnce() -> String) -> Self {
         let node = current();
         let screen = node
@@ -614,7 +605,6 @@ impl CommandLog {
     }
 
     /// Show how the command ended, by its exit code.
-    #[allow(dead_code)]
     pub(crate) fn finish_code(&self, code: i32) {
         self.end(&format!("exit code {code}"), code == 0);
     }
@@ -883,9 +873,8 @@ impl Drop for TaskGuard {
     }
 }
 
-/// Run something which isn't over repos as the only task of `label`, such as
-/// `self-update`. Inside of a task this is a step of it instead.
-#[allow(dead_code)]
+/// Like [`task_async`], for a closure.
+#[cfg(test)]
 pub(crate) fn task<T, E>(label: &str, f: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
     if in_task() {
         return timed_step(label, f);
@@ -903,7 +892,8 @@ pub(crate) fn task<T, E>(label: &str, f: impl FnOnce() -> Result<T, E>) -> Resul
     result
 }
 
-/// Like [`task`], for a future.
+/// Run something which isn't over repos as the only task of `label`, such as
+/// `self-update`. Inside of a task this is a step of it instead.
 pub(crate) async fn task_async<T, E>(
     label: &str,
     f: impl Future<Output = Result<T, E>>,

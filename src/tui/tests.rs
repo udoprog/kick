@@ -1190,7 +1190,7 @@ fn command_on_another_host() {
 
     {
         let _current = task.enter();
-        let log = CommandLog::remote("moore", "systemctl restart web");
+        let log = CommandLog::start(1, Some("moore"), || String::from("systemctl restart web"));
         log.output().write_all(b"one\ntwo").unwrap();
         log.finish_code(0);
     }
