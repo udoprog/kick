@@ -11,6 +11,7 @@ use crate::rstr::{RStr, RString};
 use crate::shell::Shell;
 use crate::workflows::{Eval, Step, Tree};
 
+use super::env::eval_step;
 use super::{ActionConfig, ActionRunner, ActionRunners, Env, Run, Session, SessionConfig};
 
 /// Schedule outputs.
@@ -251,26 +252,30 @@ impl ScheduleRun {
     }
 
     pub(super) fn build(self, parent: &Tree) -> Result<Run> {
-        let env = self.env.extend_with(parent, &self.step.env)?;
+        let (env, skipped) = enter_step(self.env, parent, &self.step, self.skipped)?;
         let eval = Eval::new(&env.tree);
+        let is_skipped = skipped.is_some();
 
-        let skipped = skip_reason(self.skipped, self.step.condition.as_deref(), eval)?;
-
-        let script = eval.eval(&self.script)?;
+        let script = eval_step(eval, &self.script, is_skipped)?;
 
         // The shell of a step which is skipped might not be supported.
         let shell = match &self.step.shell {
-            Some(shell) if skipped.is_none() => to_shell(&eval.eval(shell)?)?,
+            Some(shell) if !is_skipped => to_shell(&eval.eval(shell)?)?,
             _ => Shell::Bash,
         };
 
-        let name = self.step.name.as_ref().map(|v| eval.eval(v)).transpose()?;
+        let name = self
+            .step
+            .name
+            .as_ref()
+            .map(|v| eval_step(eval, v, is_skipped))
+            .transpose()?;
 
         let working_directory = self
             .step
             .working_directory
             .as_ref()
-            .map(|v| Ok::<_, anyhow::Error>(eval.eval(v)?.into_owned()))
+            .map(|v| Ok::<_, anyhow::Error>(eval_step(eval, v, is_skipped)?.into_owned()))
             .transpose()?;
 
         let run = Run::script(script.as_ref(), shell)
@@ -290,6 +295,37 @@ fn to_shell(shell: &RStr) -> Result<Shell> {
         "powershell" => Ok(Shell::Powershell),
         _ => bail!("Unsupported shell: {shell}"),
     }
+}
+
+/// Get the environment of a step, and why it is skipped if it is.
+///
+/// A variable which can't be evaluated is only an error if the step runs, or if
+/// its condition might depend on the variable.
+fn enter_step(
+    env: Env,
+    parent: &Tree,
+    step: &Step,
+    skipped: Option<String>,
+) -> Result<(Env, Option<String>)> {
+    let (env, errors) = env.extend_with(parent, &step.env);
+    let condition = step.condition.as_deref();
+
+    let mut words = condition
+        .unwrap_or_default()
+        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '*'));
+
+    let is_needed = skipped.is_none()
+        && words.any(|word| word == "*" || errors.iter().any(|(key, _)| key == word));
+
+    let skipped = skip_reason(skipped, condition, Eval::new(&env.tree));
+
+    if let Some((_, error)) = errors.into_iter().next()
+        && (is_needed || !matches!(skipped, Ok(Some(_))))
+    {
+        return Err(error.into());
+    }
+
+    Ok((env, skipped?))
 }
 
 /// Why a step is skipped, if it is.
@@ -370,8 +406,9 @@ impl ScheduleUse {
         runners: &ActionRunners,
         os: &Os,
     ) -> Result<RunGroup> {
-        let env = self.env.extend_with(parent, &self.step.env)?;
+        let (env, skipped) = enter_step(self.env, parent, &self.step, self.skipped)?;
         let eval = Eval::new(&env.tree);
+        let is_skipped = skipped.is_some();
 
         let id = self.step.id.as_ref();
 
@@ -379,7 +416,6 @@ impl ScheduleUse {
         let mut pre = Vec::new();
         let mut post = Vec::new();
 
-        let skipped = skip_reason(self.skipped, self.step.condition.as_deref(), eval)?;
         let uses_exposed = self.uses.to_exposed();
 
         if let Some(error) = runners.error(&uses_exposed) {
@@ -399,7 +435,7 @@ impl ScheduleUse {
             .step
             .with
             .iter()
-            .map(|(k, v)| Ok((k.clone(), eval.eval(v)?.into_owned())))
+            .map(|(k, v)| Ok((k.clone(), eval_step(eval, v, is_skipped)?.into_owned())))
             .collect::<Result<BTreeMap<_, _>>>()?;
 
         with.extend(self.inputs);

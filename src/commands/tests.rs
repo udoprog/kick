@@ -94,6 +94,9 @@ impl Host for Fake {
 /// Why `me/docker@v1` can't be used.
 const UNUSABLE: &str = "Processing action.yml: Unsupported .runs.using: docker";
 
+/// An expression which kick can't evaluate.
+const UNKNOWN: &str = "${{ hashFiles('Cargo.lock') }}";
+
 /// The actions which are available without fetching them.
 fn actions() -> ActionRunners {
     let script = |name: &str| Rc::from(Path::new("/nonexistent").join(name));
@@ -161,6 +164,10 @@ fn actions() -> ActionRunners {
             ]),
         ),
         (
+            "me/hash@v1",
+            composite(vec![step(None, "echo ${{ inputs.hash }}")]),
+        ),
+        (
             "me/outer@v1",
             composite(vec![uses("me/composite@v1", Some("true"))]),
         ),
@@ -169,9 +176,20 @@ fn actions() -> ActionRunners {
     let mut runners = ActionRunners::default();
 
     for (name, kind) in actions {
-        let defaults = BTreeMap::from([(String::from("who"), String::from("nobody"))]);
+        let mut defaults = BTreeMap::from([(String::from("who"), String::from("nobody"))]);
+
+        if name == "me/hash@v1" {
+            defaults.insert(String::from("hash"), UNKNOWN.to_owned());
+        }
+
+        let mut outputs = BTreeMap::new();
+
+        if name == "me/old@v1" {
+            outputs.insert(String::from("hash"), UNKNOWN.to_owned());
+        }
+
         let dir = Rc::<Path>::from(Path::new("/nonexistent"));
-        let runner = ActionRunner::new(kind, defaults, BTreeMap::new(), dir.clone(), dir);
+        let runner = ActionRunner::new(kind, defaults, outputs, dir.clone(), dir);
         runners.insert(name.to_owned(), runner);
     }
 
@@ -710,6 +728,115 @@ fn step_which_is_not_skipped_fails_without_what_it_needs() {
         assert_eq!(*host.errors.lock().unwrap(), [expected]);
         assert!(host.ran.lock().unwrap().is_empty());
     }
+}
+
+/// Steps with an expression which can't be evaluated, and what is shown for
+/// them if they are skipped.
+fn steps_with_unknown() -> Vec<(Step, &'static str)> {
+    let unknown = |key: &str| BTreeMap::from([(key.to_owned(), UNKNOWN.to_owned())]);
+
+    vec![
+        (
+            step(None, "echo ${{ hashFiles('Cargo.lock') }}"),
+            "echo ${{ hashFiles('Cargo.lock') }}",
+        ),
+        (step(Some(UNKNOWN), "echo"), UNKNOWN),
+        (
+            Step {
+                working_directory: Some(UNKNOWN.to_owned()),
+                ..step(Some("On ${{ runner.os }}"), "echo")
+            },
+            "On Linux",
+        ),
+        (
+            Step {
+                env: unknown("KEY"),
+                ..step(None, "echo ${{ runner.os }}")
+            },
+            "echo Linux",
+        ),
+        (
+            Step {
+                with: unknown("who"),
+                ..uses("me/composite@v1", None)
+            },
+            "me/composite@v1",
+        ),
+        (uses("me/hash@v1", None), "me/hash@v1"),
+    ]
+}
+
+#[test]
+fn skipped_step_is_shown_as_written_if_it_cannot_be_evaluated() {
+    for (step, expected) in steps_with_unknown() {
+        let (shown, host) = run_before_another(|| Step {
+            condition: Some(String::from("runner.os == 'Windows'")),
+            ..step.clone()
+        });
+
+        let expected = format!("○         ci / test › {expected} · skipped: if: ");
+        assert!(shown.starts_with(&expected), "{shown}");
+        assert!(host.errors.lock().unwrap().is_empty(), "{shown}");
+        assert_eq!(*host.ran.lock().unwrap(), ["echo next", "bash"]);
+    }
+}
+
+#[test]
+fn step_which_is_not_skipped_fails_if_it_cannot_be_evaluated() {
+    for (step, _) in steps_with_unknown() {
+        let (_, host) = run_before_another(|| step.clone());
+        let errors = host.errors.lock().unwrap();
+        assert!(errors[0].contains("not been implemented"), "{errors:?}");
+        assert!(host.ran.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn condition_which_depends_on_what_cannot_be_evaluated_fails() {
+    for (condition, fails) in [
+        ("env.KEY == 'a'", true),
+        ("contains(env.*, 'a')", true),
+        ("env.KEY_ID == 'a'", false),
+    ] {
+        let (shown, host) = run_before_another(|| Step {
+            env: BTreeMap::from([(String::from("KEY"), UNKNOWN.to_owned())]),
+            condition: Some(condition.to_owned()),
+            ..step(None, "echo")
+        });
+
+        let errors = host.errors.lock().unwrap();
+        assert_eq!(errors.len(), usize::from(fails), "{shown}");
+        assert_eq!(host.ran.lock().unwrap().is_empty(), fails, "{shown}");
+    }
+}
+
+#[test]
+fn secrets_of_a_skipped_step_are_redacted() {
+    let configure = |c: &mut SessionConfig<'_, '_>| {
+        c.github_token = RString::redacted("hunter2").map(Box::from);
+    };
+
+    let skipped = |script: &str| Step {
+        condition: Some(String::from("false")),
+        ..step(None, script)
+    };
+
+    let steps = || {
+        vec![
+            skipped("login ${{ github.token }}"),
+            skipped("login ${{ github.token }} ${{ hashFiles('a') }}"),
+        ]
+    };
+
+    let host = Fake::new(&[]);
+    let (shown, recorded) = run(0, &["."], &host, configure, job(steps));
+    assert!(shown.contains("› login ***"), "{shown}");
+    assert!(
+        shown.contains("› login ${{ github.token }} ${{ hashFiles('a') }} · skipped"),
+        "{shown}"
+    );
+    assert!(!shown.contains("hunter2"), "{shown}");
+    assert!(!recorded.contains("hunter2"), "{recorded}");
 }
 
 #[test]

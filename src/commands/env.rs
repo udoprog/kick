@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
@@ -6,9 +7,22 @@ use anyhow::{Context, Result};
 
 use crate::process::OsArg;
 use crate::rstr::{RStr, RString};
-use crate::workflows::{Eval, Tree};
+use crate::workflows::{Eval, ExprError, Tree};
 
 use super::{ActionConfig, ActionRunner, Run, SessionConfig};
+
+/// Evaluate what belongs to a step, which is kept as it is written if that
+/// fails and the step is `skipped`.
+pub(super) fn eval_step<'s>(
+    eval: &Eval,
+    source: &'s str,
+    skipped: bool,
+) -> Result<Cow<'s, RStr>, ExprError> {
+    match eval.eval(source) {
+        Err(_) if skipped => Ok(Cow::Borrowed(RStr::new(source))),
+        result => result,
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Env {
@@ -96,7 +110,8 @@ impl Env {
                 let eval = Eval::new(&tree);
 
                 for (k, v) in runner.defaults() {
-                    inputs.insert(k.to_owned(), eval.eval(v)?.into_owned());
+                    let value = eval_step(eval, v, c.skipped().is_some())?;
+                    inputs.insert(k.to_owned(), value.into_owned());
                 }
             }
 
@@ -142,13 +157,19 @@ impl Env {
     }
 
     /// Extend with a specified set of environments.
+    ///
+    /// Variables which can't be evaluated are kept as they are written, and
+    /// returned with why. It is an error unless the step they are for is
+    /// skipped.
     pub(super) fn extend_with(
         mut self,
         parent: &Tree,
         raw_env: &BTreeMap<String, String>,
-    ) -> Result<Self> {
+    ) -> (Self, Vec<(String, ExprError)>) {
+        let mut errors = Vec::new();
+
         if parent.is_empty() && raw_env.is_empty() {
-            return Ok(self);
+            return (self, errors);
         }
 
         let mut tree = self.tree.as_ref().clone();
@@ -163,7 +184,15 @@ impl Env {
             let mut new_env = BTreeMap::new();
 
             for (k, v) in raw_env {
-                new_env.insert(k.clone(), eval.eval(v)?.into_owned());
+                let value = match eval.eval(v) {
+                    Ok(value) => value.into_owned(),
+                    Err(error) => {
+                        errors.push((k.clone(), error));
+                        RString::from(v)
+                    }
+                };
+
+                new_env.insert(k.clone(), value);
             }
 
             tree.insert_prefix(["env"], new_env.clone());
@@ -178,7 +207,7 @@ impl Env {
         }
 
         self.tree = Rc::new(tree);
-        Ok(self)
+        (self, errors)
     }
 
     /// Modify the tree of the environment.

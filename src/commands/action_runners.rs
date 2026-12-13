@@ -185,7 +185,7 @@ impl ActionRunners {
                     ))]),
                 );
 
-                if !outputs.is_empty() {
+                if !outputs.is_empty() && c.skipped().is_none() {
                     group = group.with_outputs(ScheduleOutputs {
                         env,
                         outputs: Rc::new(outputs),

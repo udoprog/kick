@@ -144,7 +144,7 @@ impl Scheduler {
 
             if let Some(o) = e.outputs {
                 let raw_env = BTreeMap::new();
-                let env = o.env.extend_with(&e.tree, &raw_env)?;
+                let (env, _) = o.env.extend_with(&e.tree, &raw_env);
 
                 let id = e.id.context("Missing id to store outputs")?;
                 let id = id.to_exposed();

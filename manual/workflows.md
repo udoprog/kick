@@ -100,7 +100,8 @@ A few things to know about how jobs run:
 * A step whose `if:` doesn't hold is skipped. For an action that covers
   everything it does: each step of a composite action, and what a Node action
   runs before and after itself. The shell, Node version or action it asks for
-  doesn't have to be available.
+  doesn't have to be available, and an expression kick can't evaluate is shown
+  as it is written.
 * `runs-on` decides where a job runs. A job for your own operating system runs
   directly; on Windows, a Linux job can run under WSL (Windows Subsystem for
   Linux). A job kick can't run on your machine is skipped with a warning, such
