@@ -6,7 +6,7 @@ use anyhow::Result;
 use crate::config::Os;
 use crate::rstr::{RStr, RString};
 
-use super::{Batch, SessionConfig};
+use super::{Batch, SessionConfig, StepEnv};
 
 /// An actions configuration.
 pub(crate) struct ActionConfig<'a> {
@@ -15,7 +15,7 @@ pub(crate) struct ActionConfig<'a> {
     id: Option<&'a Rc<RStr>>,
     skipped: Option<String>,
     inputs: BTreeMap<String, RString>,
-    env: BTreeMap<String, RString>,
+    env: StepEnv,
     pub(super) repo: Option<&'a RStr>,
 }
 
@@ -28,7 +28,7 @@ impl<'a> ActionConfig<'a> {
             id: None,
             skipped: None,
             inputs: BTreeMap::new(),
-            env: BTreeMap::new(),
+            env: StepEnv::default(),
             repo: None,
         }
     }
@@ -92,12 +92,12 @@ impl<'a> ActionConfig<'a> {
     }
 
     /// Get the environment of the step which uses the action.
-    pub(super) fn env(&self) -> &BTreeMap<String, RString> {
+    pub(super) fn env(&self) -> &StepEnv {
         &self.env
     }
 
     /// Set the environment of the step which uses the action.
-    pub(super) fn with_env(mut self, env: BTreeMap<String, RString>) -> Self {
+    pub(super) fn with_env(mut self, env: StepEnv) -> Self {
         self.env = env;
         self
     }

@@ -12,7 +12,7 @@ use crate::shell::Shell;
 use crate::workflows::{Eval, Step, Tree};
 
 use super::env::eval_step;
-use super::{ActionConfig, ActionRunner, ActionRunners, Env, Run, Session, SessionConfig};
+use super::{ActionConfig, ActionRunner, ActionRunners, Env, Run, Session, SessionConfig, StepEnv};
 
 /// Schedule outputs.
 #[derive(Clone)]
@@ -92,7 +92,7 @@ pub(super) fn build_steps(
     name: Option<&RStr>,
     steps: &[Rc<Step>],
     runner: Option<&ActionRunner>,
-    env: &BTreeMap<String, RString>,
+    env: &StepEnv,
 ) -> Result<Schedule> {
     let env = Env::new(batch, runner, c, env)?;
     let skipped = c.and_then(ActionConfig::skipped);
@@ -184,15 +184,16 @@ impl ScheduleNodeAction {
         }
     }
 
-    pub(super) fn build(self) -> Result<Run> {
-        let eval = Eval::new(&self.env.tree);
+    pub(super) fn build(self, written: &BTreeMap<String, String>) -> Result<Run> {
+        let env = self.env.with_written(written);
+        let eval = Eval::new(&env.tree);
         let skipped = skip_reason(self.skipped, self.condition.as_deref(), eval)?;
 
         let run = Run::node(self.node_version, self.path)
             .with_skipped(skipped)
-            .with_env(self.env.build_os_env());
+            .with_env(env.build_os_env());
 
-        Ok(self.env.decorate(run))
+        Ok(env.decorate(run))
     }
 }
 
@@ -202,7 +203,7 @@ pub(super) struct ScheduleStaticSetup {
     name: &'static str,
     args: Vec<RString>,
     skipped: Option<String>,
-    env: Rc<BTreeMap<String, RString>>,
+    env: Rc<StepEnv>,
 }
 
 impl ScheduleStaticSetup {
@@ -211,7 +212,7 @@ impl ScheduleStaticSetup {
         name: &'static str,
         args: Vec<RString>,
         skipped: Option<String>,
-        env: Rc<BTreeMap<String, RString>>,
+        env: Rc<StepEnv>,
     ) -> Self {
         Self {
             command,
@@ -223,7 +224,7 @@ impl ScheduleStaticSetup {
     }
 
     pub(super) fn build(self) -> Run {
-        let env = self.env.iter();
+        let env = self.env.values.iter();
         let env = env.map(|(k, v)| (k.clone(), OsArg::from(v))).collect();
 
         Run::command(self.command, self.args)
@@ -251,8 +252,9 @@ impl ScheduleRun {
         }
     }
 
-    pub(super) fn build(self, parent: &Tree) -> Result<Run> {
-        let (env, skipped) = enter_step(self.env, parent, &self.step, self.skipped)?;
+    pub(super) fn build(self, parent: &Tree, written: &BTreeMap<String, String>) -> Result<Run> {
+        let env = self.env.with_written(written);
+        let (env, skipped) = enter_step(env, parent, &self.step, self.skipped)?;
         let eval = Eval::new(&env.tree);
         let is_skipped = skipped.is_some();
 
@@ -403,10 +405,12 @@ impl ScheduleUse {
         self,
         batch: &SessionConfig<'_, '_>,
         parent: &Tree,
+        written: &BTreeMap<String, String>,
         runners: &ActionRunners,
         os: &Os,
     ) -> Result<RunGroup> {
-        let (env, skipped) = enter_step(self.env, parent, &self.step, self.skipped)?;
+        let env = self.env.with_written(written);
+        let (env, skipped) = enter_step(env, parent, &self.step, self.skipped)?;
         let eval = Eval::new(&env.tree);
         let is_skipped = skipped.is_some();
 
@@ -502,7 +506,7 @@ fn builtin_action(
     id: Option<&Rc<RStr>>,
     with: &BTreeMap<String, RString>,
     skipped: Option<&str>,
-    env: &Rc<BTreeMap<String, RString>>,
+    env: &Rc<StepEnv>,
     main: &mut Vec<Schedule>,
 ) -> Result<bool> {
     let Some((head, version)) = uses.split_once('@') else {

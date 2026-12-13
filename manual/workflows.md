@@ -94,7 +94,8 @@ A few things to know about how jobs run:
   runs them with the `env:` of the step.
 * Every step gets the `env:` of the workflow and of the job, also those which are
   actions. The closest one wins: a step over its job, and a job over the
-  workflow.
+  workflow. What a step writes to `$GITHUB_ENV` is for every step after it, and
+  wins over the job but not over the `env:` of a step.
 * Numbers and booleans in `env:` and `with:` become text the way they do on
   GitHub. Quote a version such as `"3.10"`, since `3.10` is the number `3.1`.
 * A step whose `if:` doesn't hold is skipped. For an action that covers
@@ -111,7 +112,7 @@ A few things to know about how jobs run:
   that value, and `--matrix-ignore <key>` drops a matrix variable.
 * `-E KEY=value` sets an environment variable for the steps, and `-E KEY` passes
   one through from your environment. It replaces what the workflow or the job
-  sets, but not the `env:` of a step.
+  sets, but not the `env:` of a step or what has been written to `$GITHUB_ENV`.
 
 Since `kick run` works over repos like every other command, `kick run --job
 fmt` from a projects root checks formatting everywhere, and

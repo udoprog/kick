@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -24,12 +24,32 @@ pub(super) fn eval_step<'s>(
     }
 }
 
+/// The environment which is set by the workflow, its jobs and steps, and so is
+/// seen by the actions they use.
+#[derive(Default, Clone)]
+pub(super) struct StepEnv {
+    pub(super) values: BTreeMap<String, RString>,
+    /// The variables which are set by a step, and so are not replaced by what
+    /// is written to `$GITHUB_ENV`.
+    from_steps: BTreeSet<String>,
+}
+
+impl StepEnv {
+    /// The environment which is set by the workflow and the job.
+    pub(super) fn from_job(values: BTreeMap<String, RString>) -> Self {
+        Self {
+            values,
+            from_steps: BTreeSet::new(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Env {
-    pub(super) env: Rc<BTreeMap<String, RString>>,
-    /// The part of `env` which is set by the workflow, its jobs and steps, and
-    /// so is seen by the actions they use.
-    pub(super) step_env: Rc<BTreeMap<String, RString>>,
+    env: Rc<BTreeMap<String, RString>>,
+    pub(super) step_env: Rc<StepEnv>,
+    /// The variables in `env` which kick sets itself.
+    reserved: Rc<BTreeSet<String>>,
     pub(super) tree: Rc<Tree>,
     file_env: Rc<BTreeMap<&'static str, Rc<Path>>>,
     env_file: Rc<Path>,
@@ -45,7 +65,7 @@ impl Env {
         batch: &SessionConfig<'_, '_>,
         runner: Option<&ActionRunner>,
         c: Option<&ActionConfig<'_>>,
-        step_env: &BTreeMap<String, RString>,
+        step_env: &StepEnv,
     ) -> Result<Self> {
         let cache_dir = batch.cx.paths.cache.context("Missing cache directory")?;
 
@@ -60,7 +80,7 @@ impl Env {
         let runner_os;
 
         let mut tree = Tree::new();
-        let mut env = step_env.clone();
+        let mut env = BTreeMap::new();
         let mut file_env = BTreeMap::new();
 
         if let Some(runner) = runner {
@@ -130,6 +150,14 @@ impl Env {
             }
         }
 
+        let reserved = env.keys().cloned();
+        let reserved = reserved.chain(file_env.keys().map(|&key| key.to_owned()));
+        let reserved = Rc::new(reserved.collect());
+
+        for (key, value) in &step_env.values {
+            env.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+
         let env_tree = env.iter().map(|(k, v)| (k.clone(), v.clone()));
         let env_tree = env_tree.chain(
             file_env
@@ -146,6 +174,7 @@ impl Env {
         Ok(Self {
             env,
             step_env: Rc::new(step_env.clone()),
+            reserved,
             tree,
             file_env,
             env_file,
@@ -154,6 +183,33 @@ impl Env {
             tools_path,
             temp_path,
         })
+    }
+
+    /// Add what has been written to `$GITHUB_ENV`, which replaces what the
+    /// workflow and the job set, but not what a step does.
+    pub(super) fn with_written(mut self, written: &BTreeMap<String, String>) -> Self {
+        let written = written
+            .iter()
+            .filter(|(key, _)| !self.step_env.from_steps.contains(*key))
+            .map(|(key, value)| (key.clone(), RString::from(value)))
+            .collect::<BTreeMap<_, _>>();
+
+        if written.is_empty() {
+            return self;
+        }
+
+        Rc::make_mut(&mut self.step_env)
+            .values
+            .extend(written.clone());
+
+        let written = written
+            .into_iter()
+            .filter(|(key, _)| !self.reserved.contains(key))
+            .collect::<BTreeMap<_, _>>();
+
+        Rc::make_mut(&mut self.tree).insert_prefix(["env"], written.clone());
+        Rc::make_mut(&mut self.env).extend(written);
+        self
     }
 
     /// Extend with a specified set of environments.
@@ -197,13 +253,11 @@ impl Env {
 
             tree.insert_prefix(["env"], new_env.clone());
 
-            let mut env = self.env.as_ref().clone();
-            env.extend(new_env.clone());
-            self.env = Rc::new(env);
+            Rc::make_mut(&mut self.env).extend(new_env.clone());
 
-            let mut step_env = self.step_env.as_ref().clone();
-            step_env.extend(new_env);
-            self.step_env = Rc::new(step_env);
+            let step_env = Rc::make_mut(&mut self.step_env);
+            step_env.from_steps.extend(new_env.keys().cloned());
+            step_env.values.extend(new_env);
         }
 
         self.tree = Rc::new(tree);

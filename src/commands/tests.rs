@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsStr;
 use std::io::Write;
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
@@ -28,8 +29,8 @@ use crate::workflows::{Matrix, Step};
 
 use super::host::Host;
 use super::{
-    ActionConfig, ActionRunner, ActionRunners, Batch, Record, Run, RunOn, Session, SessionConfig,
-    build_steps,
+    ActionConfig, ActionRunner, ActionRunners, Batch, Record, Run, RunKind, RunOn, Session,
+    SessionConfig, StepEnv, build_steps,
 };
 
 mod live;
@@ -43,14 +44,35 @@ struct Fake {
     ran: Mutex<Vec<String>>,
     /// Why the batches which failed did.
     errors: Mutex<Vec<String>>,
+    /// The scripts which write to a file, which one, and what.
+    writes: Vec<(&'static str, FileKind, &'static str)>,
+    files: Mutex<BTreeMap<PathBuf, &'static str>>,
+}
+
+/// A file which a step can write to.
+#[derive(Clone, Copy)]
+enum FileKind {
+    Env,
+    Output,
 }
 
 impl Fake {
     fn new(results: &[(i32, &'static str)]) -> Arc<Self> {
+        Self::with_writes(results, &[])
+    }
+
+    /// Scripts are told by what they contain, and those of actions by the name
+    /// of their file.
+    fn with_writes(
+        results: &[(i32, &'static str)],
+        writes: &[(&'static str, FileKind, &'static str)],
+    ) -> Arc<Self> {
         Arc::new(Self {
             results: Mutex::new(results.iter().copied().collect()),
             ran: Mutex::default(),
             errors: Mutex::default(),
+            writes: writes.to_vec(),
+            files: Mutex::default(),
         })
     }
 
@@ -67,7 +89,29 @@ impl Fake {
 }
 
 impl Host for Fake {
-    fn prepare(&self, _: &Run, script: Option<(&Path, &RStr)>) -> Result<()> {
+    fn prepare(&self, run: &Run, script: Option<(&Path, &RStr)>) -> Result<()> {
+        let source = match (&run.run, script) {
+            (RunKind::Node { script_file, .. }, _) => {
+                script_file.file_name().map(OsStr::to_string_lossy)
+            }
+            (_, Some((_, script))) => Some(script.to_exposed()),
+            _ => None,
+        };
+
+        let mut files = self.files.lock().unwrap();
+        files.clear();
+
+        for &(writer, kind, contents) in &self.writes {
+            let path = match kind {
+                FileKind::Env => run.env_file.as_deref(),
+                FileKind::Output => run.output_file.as_deref(),
+            };
+
+            if source.as_deref() == Some(writer) {
+                files.insert(path.unwrap().to_owned(), contents);
+            }
+        }
+
         if let Some((_, script)) = script {
             let script = script.to_exposed().into_owned();
             self.ran.lock().unwrap().push(script);
@@ -88,6 +132,11 @@ impl Host for Fake {
         }
 
         Ok(output)
+    }
+
+    fn read(&self, path: &Path) -> Option<Vec<u8>> {
+        let files = self.files.lock().unwrap();
+        files.get(path).map(|contents| contents.as_bytes().to_vec())
     }
 }
 
@@ -143,6 +192,13 @@ fn actions() -> ActionRunners {
                     env: who_is_me(),
                     ..uses("me/node@v1", None)
                 },
+            ]),
+        ),
+        (
+            "me/writes@v1",
+            composite(vec![
+                step(None, "write in action"),
+                step(None, "echo in action ${{ env.A }}"),
             ]),
         ),
         (
@@ -355,7 +411,7 @@ fn uses(action: &str, condition: Option<&str>) -> Step {
 fn job(steps: impl Fn() -> Vec<Step>) -> impl Fn(&SessionConfig<'_, '_>) -> Batch {
     move |c| {
         let steps = steps().into_iter().map(Rc::new).collect::<Vec<_>>();
-        let steps = build_steps(c, None, None, None, &steps, None, &BTreeMap::new()).unwrap();
+        let steps = build_steps(c, None, None, None, &steps, None, &StepEnv::default()).unwrap();
 
         Batch::new(
             RunOn::Same,
@@ -1015,6 +1071,181 @@ jobs:
     assert!(shown.contains(" STEP=step "), "{shown}");
     assert!(!shown.contains("CARGO_MANIFEST_DIR=workflow "), "{shown}");
     assert_eq!(host.ran.lock().unwrap()[0], "echo 'asked workflow step'");
+}
+
+/// Run a workflow whose scripts write to files, returning the scripts which
+/// were run and the command of each step.
+fn run_with_writes(
+    source: &'static str,
+    writes: &[(&'static str, FileKind, &'static str)],
+    configure: impl Fn(&mut SessionConfig<'_, '_>),
+) -> (Vec<String>, Vec<String>) {
+    let host = Fake::with_writes(&[(0, ""); 16], writes);
+    let (shown, _) = run(2, &["nonexistent"], &host, configure, workflow(source));
+    assert_eq!(*host.errors.lock().unwrap(), [""; 0], "{shown}");
+
+    let commands = shown.lines().filter(|line| line.contains(" $ "));
+    let commands = commands.map(str::to_owned).collect();
+
+    let ran = host.ran.lock().unwrap();
+    let scripts = ran.iter().filter(|ran| ran.contains(' '));
+    (scripts.cloned().collect(), commands)
+}
+
+#[test]
+fn outputs_of_a_step_reach_later_steps() {
+    const SOURCE: &str = "
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - run: write it
+      id: first
+    - run: echo ${{ steps.first.outputs.a }}
+";
+
+    let writes = [("write it", FileKind::Output, "a=b\n")];
+    let (scripts, _) = run_with_writes(SOURCE, &writes, |_| {});
+    assert_eq!(scripts, ["write it", "echo b"]);
+}
+
+#[test]
+fn what_is_written_to_the_environment_is_between_the_job_and_the_step() {
+    const SOURCE: &str = "
+env: {A: workflow, B: workflow}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env: {B: job}
+    steps:
+    - run: write it
+      env: {A: first}
+    - run: echo ${{ env.A }} ${{ env.B }} ${{ env.C }}
+    - run: echo ${{ env.A }} ${{ env.B }} ${{ env.C }} ${{ env.D }}
+      env: {A: step, D: 'from ${{ env.C }}'}
+      if: env.C == 'c'
+    - run: echo ${{ env.A }}
+";
+
+    let writes = [("write it", FileKind::Env, "A=a\nB=b\nC=c\n")];
+    let (scripts, commands) = run_with_writes(SOURCE, &writes, |_| {});
+
+    assert_eq!(
+        scripts,
+        ["write it", "echo a b c", "echo step b c from c", "echo a"]
+    );
+
+    for (command, expected) in commands.iter().zip([
+        &[" A=first ", " B=job "][..],
+        &[" A=a ", " B=b ", " C=c "],
+        &[" A=step ", " B=b ", " C=c ", " D='from c' "],
+        &[" A=a ", " B=b ", " C=c "],
+    ]) {
+        for expected in expected {
+            assert!(command.contains(expected), "{expected}: {command}");
+        }
+
+        assert_eq!(command.matches(" A=").count(), 1, "{command}");
+    }
+}
+
+#[test]
+fn what_an_action_writes_to_the_environment_is_for_every_later_step() {
+    const SOURCE: &str = "
+env: {A: workflow}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: me/writes@v1
+    - run: echo after ${{ env.A }}
+    - uses: me/writes@v1
+      env: {A: step}
+    - run: echo last ${{ env.A }}
+";
+
+    let writes = [("write in action", FileKind::Env, "A=action\n")];
+    let (scripts, commands) = run_with_writes(SOURCE, &writes, |_| {});
+
+    assert_eq!(
+        scripts,
+        [
+            "write in action",
+            "echo in action action",
+            "echo after action",
+            "write in action",
+            "echo in action step",
+            "echo last action",
+        ]
+    );
+
+    for (command, expected) in commands
+        .iter()
+        .zip(["workflow", "action", "action", "step", "step", "action"])
+    {
+        let expected = format!(" A={expected} ");
+        assert!(command.contains(&expected), "{expected}: {command}");
+    }
+}
+
+#[test]
+fn what_an_action_writes_to_the_environment_reaches_its_later_scripts() {
+    const SOURCE: &str = "
+env: {A: workflow, B: workflow}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: me/node@v1
+      with: {who: you}
+      env: {B: step}
+    - uses: dtolnay/rust-toolchain@stable
+";
+
+    let written = "A=pre\nB=pre\nINPUT_WHO=pre\nGITHUB_ENV=pre\n";
+    let writes = [("pre.js", FileKind::Env, written)];
+    let (_, commands) = run_with_writes(SOURCE, &writes, |_| {});
+    let [pre, main, rustup, post] = &commands[..] else {
+        panic!("{commands:?}");
+    };
+
+    assert!(pre.contains(" A=workflow "), "{pre}");
+
+    for command in [main, post] {
+        assert!(command.contains(" A=pre "), "{command}");
+        assert!(command.contains(" B=step "), "{command}");
+        assert!(command.contains(" INPUT_WHO=you "), "{command}");
+        assert!(!command.contains("GITHUB_ENV=pre "), "{command}");
+    }
+
+    assert!(rustup.contains(" A=pre "), "{rustup}");
+    assert!(rustup.contains(" B=pre "), "{rustup}");
+}
+
+#[test]
+fn what_is_written_to_the_environment_replaces_what_is_asked_for() {
+    const SOURCE: &str = "
+env: {A: workflow}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - run: write it
+    - run: echo ${{ env.A }}
+";
+
+    let writes = [("write it", FileKind::Env, "A=a\nB=b\n")];
+
+    let (scripts, commands) = run_with_writes(SOURCE, &writes, |c| {
+        c.set_env("A", "asked");
+        c.set_env("B", "asked");
+    });
+
+    assert_eq!(scripts, ["write it", "echo a"]);
+    assert!(commands[0].contains(" A=asked "), "{commands:?}");
+    assert!(commands[0].contains(" B=asked "), "{commands:?}");
+    assert!(commands[1].contains(" A=a "), "{commands:?}");
+    assert!(commands[1].contains(" B=b "), "{commands:?}");
 }
 
 #[test]

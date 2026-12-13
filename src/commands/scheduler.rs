@@ -36,7 +36,7 @@ pub(super) struct Scheduler {
     queue: VecDeque<Schedule>,
     /// Stack of tasks being executed.
     stack: Vec<StackEntry>,
-    /// Current environment variables set.
+    /// Environment variables which have been written to `$GITHUB_ENV`.
     env: BTreeMap<String, String>,
     /// Current paths configured.
     paths: Vec<OsString>,
@@ -96,10 +96,6 @@ impl Scheduler {
         self.queue.push_back(schedule);
     }
 
-    pub(super) fn env(&self) -> &BTreeMap<String, String> {
-        &self.env
-    }
-
     pub(super) fn paths(&self) -> &[OsString] {
         &self.paths
     }
@@ -144,7 +140,8 @@ impl Scheduler {
 
             if let Some(o) = e.outputs {
                 let raw_env = BTreeMap::new();
-                let (env, _) = o.env.extend_with(&e.tree, &raw_env);
+                let env = o.env.with_written(&self.env);
+                let (env, _) = env.extend_with(&e.tree, &raw_env);
 
                 let id = e.id.context("Missing id to store outputs")?;
                 let id = id.to_exposed();
@@ -205,16 +202,16 @@ impl Scheduler {
                     return Ok(Some(Next::Run(Box::new(run))));
                 }
                 Schedule::NodeAction(node) => {
-                    let run = node.build()?;
+                    let run = node.build(&self.env)?;
                     return Ok(Some(Next::Run(Box::new(run))));
                 }
                 Schedule::Run(run) => {
-                    let run = run.build(self.tree())?;
+                    let run = run.build(self.tree(), &self.env)?;
                     return Ok(Some(Next::Run(Box::new(run))));
                 }
                 Schedule::Use(u) => {
                     let uses = u.uses().to_owned();
-                    let group = u.build(config, self.tree(), session.runners(), os)?;
+                    let group = u.build(config, self.tree(), &self.env, session.runners(), os)?;
 
                     if let Some(reason) = group.skipped {
                         let name = self.name(" › ", Some(&uses));

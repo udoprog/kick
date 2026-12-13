@@ -22,6 +22,7 @@ use crate::shell::Shell;
 use crate::tui::{self, CommandLog};
 use crate::workflows::{Matrix, Step};
 
+use super::host::Host;
 use super::report::{self, Presented};
 use super::scheduler::Next;
 use super::{
@@ -233,7 +234,7 @@ impl Batch {
                 tui::timed_step_async(&name, async {
                     let status =
                         execute(record, c, session, command, &run, show, Some(&name)).await?;
-                    incorporate(c, scheduler, &run, run_on)?;
+                    incorporate(c, &*session.host, scheduler, &run, run_on)?;
                     tui::set_result(tui::describe_status(status));
                     Ok::<_, anyhow::Error>(())
                 })
@@ -438,16 +439,9 @@ fn setup<'run>(
     let env_keys = c.env_passthrough.iter();
     let env_keys = env_keys.chain(c.env.keys());
     let env_keys = env_keys.chain(run.env.keys());
-    let env_keys = env_keys.chain(scheduler.env().keys());
 
     let env = c.env.iter().map(|(k, v)| (k.clone(), OsArg::from(v)));
     let env = env.chain(run.env.iter().map(|(k, v)| (k.clone(), v.clone())));
-    let env = env.chain(
-        scheduler
-            .env()
-            .iter()
-            .map(|(k, v)| (k.clone(), OsArg::from(v))),
-    );
 
     match run_on {
         RunOn::Same => {
@@ -644,6 +638,7 @@ async fn execute(
 /// Take over what a command left behind for the commands which follow.
 fn incorporate(
     c: &SessionConfig<'_, '_>,
+    host: &dyn Host,
     scheduler: &mut Scheduler,
     run: &Run,
     run_on: RunOn,
@@ -653,13 +648,13 @@ fn incorporate(
     let mut new_outputs = Vec::new();
 
     if let Some(env_file) = &run.env_file
-        && let Ok(contents) = fs::read(env_file)
+        && let Some(contents) = host.read(env_file)
     {
         new_env = parse_key_values(&contents)?;
     }
 
     if let Some(path_file) = &run.path_file
-        && let Ok(contents) = fs::read(path_file)
+        && let Some(contents) = host.read(path_file)
     {
         new_paths = parse_lines(&contents)?;
 
@@ -671,7 +666,7 @@ fn incorporate(
     }
 
     if let Some(output_file) = &run.output_file
-        && let Ok(contents) = fs::read(output_file)
+        && let Some(contents) = host.read(output_file)
     {
         new_outputs = parse_key_values(&contents)?;
     }

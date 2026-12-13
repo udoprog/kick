@@ -23,6 +23,9 @@ pub(super) trait Host: Send + Sync {
     /// Run a command and capture what it prints to stdout and stderr in the
     /// order it is printed, which is also written to `tee` as it comes.
     fn output(&self, command: &mut Command, tee: Option<CommandOutput>) -> Result<MergedOutput>;
+
+    /// Read a file set up by [`Host::prepare`], if it is still there.
+    fn read(&self, path: &Path) -> Option<Vec<u8>>;
 }
 
 /// Runs commands as processes.
@@ -63,6 +66,10 @@ impl Host for System {
 
     fn output(&self, command: &mut Command, tee: Option<CommandOutput>) -> Result<MergedOutput> {
         command.merged_output_to(tee)
+    }
+
+    fn read(&self, path: &Path) -> Option<Vec<u8>> {
+        fs::read(path).ok()
     }
 }
 

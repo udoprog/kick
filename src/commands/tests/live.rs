@@ -27,6 +27,10 @@ impl Host for Watched {
         self.seen.lock().unwrap().push(tui::on_terminal());
         result
     }
+
+    fn read(&self, path: &Path) -> Option<Vec<u8>> {
+        self.fake.read(path)
+    }
 }
 
 /// Run in a single repo on a terminal, returning what it shows during each of
@@ -78,6 +82,10 @@ impl Host for Held {
             status: ExitStatus::from_raw(code << 8),
             output: output.as_bytes().to_vec(),
         })
+    }
+
+    fn read(&self, _: &Path) -> Option<Vec<u8>> {
+        None
     }
 }
 

@@ -23,7 +23,7 @@ mod colors;
 pub(crate) use self::colors::Colors;
 
 mod env;
-use self::env::Env;
+use self::env::{Env, StepEnv};
 
 mod host;
 

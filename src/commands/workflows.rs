@@ -7,7 +7,7 @@ use crate::config::{Distribution, Os};
 use crate::rstr::RStr;
 use crate::workflows::{Job, Matrix, Steps, WorkflowManifest};
 
-use super::{Batch, RunOn, SessionConfig, build_steps};
+use super::{Batch, RunOn, SessionConfig, StepEnv, build_steps};
 
 /// A collection of loaded workflows.
 pub(crate) struct LoadedWorkflow<'a, 'cx> {
@@ -153,7 +153,7 @@ impl<'a, 'cx> LoadedWorkflows<'a, 'cx> {
             (RunOn::from_os(self.batch, &os, dist)?, os)
         };
 
-        let env = self.batch.job_env(&steps.env);
+        let env = StepEnv::from_job(self.batch.job_env(&steps.env));
 
         let commands = build_steps(
             self.batch,
