@@ -187,24 +187,25 @@ impl Batch {
             let run = match next {
                 Next::Run(run) => run,
                 Next::Skipped { name, reason } => {
-                    record.skip(&name, reason);
+                    record.skip(&name, &reason);
                     tally.skipped = tally.skipped.saturating_add(1);
                     continue;
                 }
             };
 
-            let command = setup(c, session, scheduler, &run, run_on)?;
+            let name = scheduler.name(" › ", run.name.as_deref());
 
-            let name = step_label(
-                scheduler.name(" › ", run.name.as_deref()),
-                &command.summary(c),
-            );
-
-            if let Some(reason) = &command.skipped {
-                record.skip(&name, reason);
+            // What a skipped step needs might not be available, so this comes
+            // before setting it up.
+            if let Some(reason) = skip_reason(c, &run, run_on) {
+                let name = step_label(name, &skipped_summary(c, &run));
+                record.skip(&name, &reason);
                 tally.skipped = tally.skipped.saturating_add(1);
                 continue;
             }
+
+            let command = setup(c, session, scheduler, &run, run_on)?;
+            let name = step_label(name, &command.summary(c));
 
             if c.dry_run {
                 command.present(c).start(record);
@@ -320,7 +321,6 @@ struct Prepared<'run> {
     source: Option<(Cow<'run, RStr>, Shell)>,
     /// A script to write before running the command.
     script: Option<(Rc<Path>, Box<RStr>)>,
-    skipped: Option<String>,
 }
 
 impl Prepared<'_> {
@@ -372,6 +372,43 @@ impl Prepared<'_> {
     }
 }
 
+/// Why a run is skipped, if it is.
+fn skip_reason<'run>(
+    c: &SessionConfig<'_, '_>,
+    run: &'run Run,
+    run_on: RunOn,
+) -> Option<Cow<'run, str>> {
+    if let Some(reason) = &run.skipped {
+        return Some(Cow::Borrowed(reason));
+    }
+
+    let (RunOn::Same, RunKind::Shell { script, .. }) = (run_on, &run.run) else {
+        return None;
+    };
+
+    let dists = as_same_dist_specific(c, script.to_exposed().as_ref())?;
+    (!dists.contains(&c.cx.dist)).then_some(Cow::Borrowed("incompatible with distro"))
+}
+
+/// What a skipped run would have done, without looking for what it needs.
+fn skipped_summary(c: &SessionConfig<'_, '_>, run: &Run) -> String {
+    let command = match &run.run {
+        RunKind::Shell { script, .. } => return report::text(script, c.exposed),
+        RunKind::Command { command, args } => {
+            let mut c = Command::new(command);
+            c.args(args.as_ref());
+            c
+        }
+        RunKind::Node { script_file, .. } => {
+            let mut c = Command::new("node");
+            c.arg(script_file);
+            c
+        }
+    };
+
+    report::command_line(&command, c.shell, c.exposed, false)
+}
+
 /// Set up the command of a run.
 fn setup<'run>(
     c: &SessionConfig<'_, '_>,
@@ -412,17 +449,9 @@ fn setup<'run>(
             .map(|(k, v)| (k.clone(), OsArg::from(v))),
     );
 
-    let mut skipped = run.skipped.clone();
-
     match run_on {
         RunOn::Same => {
-            let skip;
-
-            (skip, command, paths, script_file) = setup_same(c, path, run)?;
-
-            if skip && skipped.is_none() {
-                skipped = Some(String::from("incompatible with distro"));
-            }
+            (command, paths, script_file) = setup_same(c, path, run)?;
 
             for (key, value) in env {
                 command.env(key, value);
@@ -531,7 +560,6 @@ fn setup<'run>(
         inner,
         source,
         script,
-        skipped,
     })
 }
 
@@ -835,47 +863,39 @@ fn setup_same<'a>(
     c: &SessionConfig<'_, 'a>,
     path: &Path,
     run: &Run,
-) -> Result<(bool, Command, &'a [PathBuf], Option<ScriptFile>)> {
-    let mut skip = false;
-
+) -> Result<(Command, &'a [PathBuf], Option<ScriptFile>)> {
     match &run.run {
-        RunKind::Shell { script, shell } => {
-            if let Some(dist) = as_same_dist_specific(c, script.to_exposed().as_ref()) {
-                skip = !dist.contains(&c.cx.dist);
-            }
+        RunKind::Shell { script, shell } => match shell {
+            Shell::Powershell => {
+                let Some(powershell) = c.cx.system.powershell.first() else {
+                    bail!("PowerShell not available");
+                };
 
-            match shell {
-                Shell::Powershell => {
-                    let Some(powershell) = c.cx.system.powershell.first() else {
-                        bail!("PowerShell not available");
+                let mut c = powershell.command_in(path);
+                c.arg("-Command");
+                c.arg(script);
+                Ok((c, &[], None))
+            }
+            Shell::Bash => {
+                let Some(bash) = c.cx.system.bash.first() else {
+                    if let Os::Windows = &c.cx.os {
+                        tracing::warn!("{WINDOWS_BASH_MESSAGE}");
                     };
 
-                    let mut c = powershell.command_in(path);
-                    c.arg("-Command");
-                    c.arg(script);
-                    Ok((skip, c, &[], None))
-                }
-                Shell::Bash => {
-                    let Some(bash) = c.cx.system.bash.first() else {
-                        if let Os::Windows = &c.cx.os {
-                            tracing::warn!("{WINDOWS_BASH_MESSAGE}");
-                        };
+                    bail!("Bash is not available");
+                };
 
-                        bail!("Bash is not available");
-                    };
-
-                    let mut c = bash.command_in(path);
-                    c.args(["-i"]);
-                    let script_file = ScriptFile::inline(None, true, script.clone(), "bash");
-                    Ok((skip, c, &bash.paths, Some(script_file)))
-                }
+                let mut c = bash.command_in(path);
+                c.args(["-i"]);
+                let script_file = ScriptFile::inline(None, true, script.clone(), "bash");
+                Ok((c, &bash.paths, Some(script_file)))
             }
-        }
+        },
         RunKind::Command { command, args } => {
             let mut c = Command::new(command);
             c.args(args.as_ref());
             c.current_dir(path);
-            Ok((skip, c, &[], None))
+            Ok((c, &[], None))
         }
         RunKind::Node {
             node_version,
@@ -885,7 +905,7 @@ fn setup_same<'a>(
             let mut c = Command::new(&node.path);
             c.arg(script_file);
             c.current_dir(path);
-            Ok((skip, c, &[], None))
+            Ok((c, &[], None))
         }
     }
 }

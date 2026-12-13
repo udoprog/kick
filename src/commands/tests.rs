@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use relative_path::RelativePath;
 
 use crate::action::ActionKind;
@@ -41,6 +41,8 @@ struct Fake {
     results: Mutex<VecDeque<(i32, &'static str)>>,
     /// The scripts which were written and the programs which were run.
     ran: Mutex<Vec<String>>,
+    /// Why the batches which failed did.
+    errors: Mutex<Vec<String>>,
 }
 
 impl Fake {
@@ -48,6 +50,7 @@ impl Fake {
         Arc::new(Self {
             results: Mutex::new(results.iter().copied().collect()),
             ran: Mutex::default(),
+            errors: Mutex::default(),
         })
     }
 
@@ -87,6 +90,9 @@ impl Host for Fake {
         Ok(output)
     }
 }
+
+/// Why `me/docker@v1` can't be used.
+const UNUSABLE: &str = "Processing action.yml: Unsupported .runs.using: docker";
 
 /// The actions which are available without fetching them.
 fn actions() -> ActionRunners {
@@ -137,6 +143,24 @@ fn actions() -> ActionRunners {
             ]),
         ),
         (
+            "me/old@v1",
+            ActionKind::Node {
+                main: script("main.js"),
+                pre: None,
+                pre_if: None,
+                post: None,
+                post_if: None,
+                node_version: 99,
+            },
+        ),
+        (
+            "me/unusable@v1",
+            composite(vec![
+                uses("me/docker@v1", Some("inputs.who == 'you'")),
+                step(None, "echo after"),
+            ]),
+        ),
+        (
             "me/outer@v1",
             composite(vec![uses("me/composite@v1", Some("true"))]),
         ),
@@ -151,6 +175,8 @@ fn actions() -> ActionRunners {
         runners.insert(name.to_owned(), runner);
     }
 
+    let error = anyhow!("Unsupported .runs.using: docker").context("Processing action.yml");
+    runners.insert_error(String::from("me/docker@v1"), error);
     runners
 }
 
@@ -163,7 +189,13 @@ fn run(
     configure: impl Fn(&mut SessionConfig<'_, '_>),
     batch: impl Fn(&SessionConfig<'_, '_>) -> Batch,
 ) -> (String, String) {
-    let run = run_repos(verbose, repos, 1, host.clone(), configure, batch, || {});
+    let reported = |result: &Result<()>| {
+        if let Err(error) = result {
+            host.errors.lock().unwrap().push(format!("{error:#}"));
+        }
+    };
+
+    let run = run_repos(verbose, repos, 1, host.clone(), configure, batch, reported);
     let (recorded, shown) = block_on(tui::capture_async(verbose, run));
     (shown, recorded)
 }
@@ -176,7 +208,7 @@ fn block_on<T>(f: impl Future<Output = T>) -> T {
 }
 
 /// Run over up to `parallelism` repos at once, returning what is recorded.
-/// Calls `reported` as each of several repos is done.
+/// Calls `reported` with how it went as each of the repos is done.
 async fn run_repos(
     verbose: u8,
     repos: &[&str],
@@ -184,7 +216,7 @@ async fn run_repos(
     host: Arc<dyn Host>,
     configure: impl Fn(&mut SessionConfig<'_, '_>),
     batch: impl Fn(&SessionConfig<'_, '_>) -> Batch,
-    reported: impl Fn(),
+    reported: impl Fn(&Result<()>),
 ) -> String {
     let root = Path::new("/nonexistent");
     let templating = Templating::new().unwrap();
@@ -257,7 +289,7 @@ async fn run_repos(
 
     let mut report = |(record, result): (Record, Result<()>)| {
         recorded.extend(record.into_bytes());
-        reported();
+        reported(&result);
         result
     };
 
@@ -617,6 +649,82 @@ fn builtin_action_runs_if_its_condition_holds() {
     let (shown, ran) = run_use("dtolnay/rust-toolchain@stable", Some("false"));
     assert!(shown.contains(" · skipped: if: false\n"), "{shown}");
     assert!(ran.is_empty(), "{ran:?}");
+}
+
+/// Run the given step followed by one which prints something.
+fn run_before_another(first: impl Fn() -> Step) -> (String, Arc<Fake>) {
+    let host = Fake::new(&[(0, "")]);
+    let steps = || vec![first(), step(None, "echo next")];
+    let (shown, _) = run(0, &["."], &host, |_| {}, job(steps));
+    (shown, host)
+}
+
+#[test]
+fn skipped_step_needs_nothing() {
+    for shell in ["powershell", "cmd"] {
+        let (shown, host) = run_before_another(|| Step {
+            shell: Some(shell.to_owned()),
+            condition: Some(String::from("runner.os == 'Windows'")),
+            ..step(None, "dir")
+        });
+
+        let expected = "○         ci / test › dir · skipped: if: runner.os == 'Windows'\n";
+        assert!(shown.starts_with(expected), "{shown}");
+        assert_eq!(*host.ran.lock().unwrap(), ["echo next", "bash"]);
+    }
+
+    for action in ["me/old@v1", "me/docker@v1", "./path", "docker://alpine:3"] {
+        let (shown, host) = run_before_another(|| uses(action, Some("false")));
+        let expected = format!("○         ci / test › {action} · skipped: if: false\n");
+        assert!(shown.starts_with(&expected), "{shown}");
+        assert_eq!(*host.ran.lock().unwrap(), ["echo next", "bash"]);
+    }
+}
+
+#[test]
+fn step_which_is_not_skipped_fails_without_what_it_needs() {
+    let with_shell = |shell: &str| Step {
+        shell: Some(shell.to_owned()),
+        condition: Some(String::from("true")),
+        ..step(None, "dir")
+    };
+
+    for (first, expected) in [
+        (with_shell("powershell"), "PowerShell not available"),
+        (with_shell("cmd"), "Unsupported shell: cmd"),
+        (
+            uses("me/old@v1", Some("true")),
+            "Could not find node 99 on the system, alternatives: 20.0.0",
+        ),
+        (uses("me/docker@v1", None), UNUSABLE),
+        (
+            uses("./path", Some("true")),
+            "Bad action `./path`: Expected <repo>/<name>@<version>",
+        ),
+    ] {
+        let (_, host) = run_before_another(|| first.clone());
+        assert_eq!(*host.errors.lock().unwrap(), [expected]);
+        assert!(host.ran.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn steps_before_one_which_cannot_be_run_are_run() {
+    let host = Fake::new(&[(0, "")]);
+    let steps = || vec![step(None, "echo first"), uses("me/docker@v1", None)];
+    run(0, &["."], &host, |_| {}, job(steps));
+    assert_eq!(*host.errors.lock().unwrap(), [UNUSABLE]);
+    assert_eq!(*host.ran.lock().unwrap(), ["echo first", "bash"]);
+}
+
+#[test]
+fn skipped_step_of_a_composite_action_needs_nothing() {
+    let (shown, ran) = run_use("me/unusable@v1", None);
+    assert!(
+        shown.contains("me/docker@v1 · skipped: if: inputs.who == 'you'\n"),
+        "{shown}"
+    );
+    assert_eq!(ran, ["echo after", "bash"]);
 }
 
 /// Use the given action with an environment, showing what is run with it.

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::rc::Rc;
@@ -23,10 +24,10 @@ struct StackEntry {
 /// What the scheduler came to.
 pub(super) enum Next {
     Run(Box<Run>),
-    /// A step which kick never runs.
+    /// A step which there is nothing to run for.
     Skipped {
         name: String,
-        reason: &'static str,
+        reason: Cow<'static, str>,
     },
 }
 
@@ -168,7 +169,7 @@ impl Scheduler {
         os: &Os,
     ) -> Result<Option<Next>> {
         while let Some(schedule) = self.next_schedule()? {
-            schedule.prepare(session)?;
+            schedule.prepare(session);
 
             // This will take care to synchronize any actions which are needed
             // to advance the scheduler.

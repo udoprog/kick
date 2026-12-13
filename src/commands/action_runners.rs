@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
+use std::error::Error;
+use std::fmt;
 use std::path::Path;
 use std::rc::Rc;
 use std::str;
+use std::sync::Arc;
 
 use anyhow::{Result, bail};
 
@@ -60,15 +63,50 @@ impl ActionRunner {
     }
 }
 
+/// Why an action can't be used, which is the same for every step using it.
+#[derive(Debug, Clone)]
+pub(super) struct ActionError(Arc<anyhow::Error>);
+
+impl From<anyhow::Error> for ActionError {
+    fn from(error: anyhow::Error) -> Self {
+        Self(Arc::new(error))
+    }
+}
+
+impl fmt::Display for ActionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Error for ActionError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.0.source()
+    }
+}
+
 #[derive(Default, Debug)]
 pub(crate) struct ActionRunners {
     runners: HashMap<String, ActionRunner>,
+    errors: HashMap<String, ActionError>,
 }
 
 impl ActionRunners {
-    /// Test if we contain the given runner.
+    /// Test if the given action has been loaded, or has failed to.
     pub(super) fn contains(&self, key: &str) -> bool {
-        self.runners.contains_key(key)
+        self.runners.contains_key(key) || self.errors.contains_key(key)
+    }
+
+    /// Keep why an action can't be used until a step needs it.
+    pub(super) fn insert_error(&mut self, key: String, error: impl Into<ActionError>) {
+        let error = error.into();
+        tracing::debug!(key, ?error, "Action can't be used");
+        self.errors.insert(key, error);
+    }
+
+    /// Get why an action can't be used, if it can't.
+    pub(super) fn error(&self, key: &str) -> Option<&ActionError> {
+        self.errors.get(key)
     }
 
     /// Insert an action runner.

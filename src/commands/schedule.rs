@@ -62,20 +62,21 @@ impl Schedule {
     ///
     /// A group adds every action used by its steps, including those of nested
     /// groups, so that they are synchronized together before the group runs.
-    pub(super) fn prepare(&self, session: &mut Session) -> Result<()> {
+    pub(super) fn prepare(&self, session: &mut Session) {
         match self {
             Schedule::Use(u) => {
-                session.actions_mut().insert_action(u.uses())?;
+                if let Err(error) = session.actions_mut().insert_action(u.uses()) {
+                    let key = u.uses().to_exposed().into_owned();
+                    session.runners.insert_error(key, error);
+                }
             }
             Schedule::Group(g) => {
                 for step in g.steps.iter() {
-                    step.prepare(session)?;
+                    step.prepare(session);
                 }
             }
             _ => {}
         }
-
-        Ok(())
     }
 }
 
@@ -255,8 +256,11 @@ impl ScheduleRun {
 
         let script = eval.eval(&self.script)?;
 
-        let shell = self.step.shell.as_ref().map(|v| eval.eval(v)).transpose()?;
-        let shell = to_shell(shell.as_deref())?;
+        // The shell of a step which is skipped might not be supported.
+        let shell = match &self.step.shell {
+            Some(shell) if skipped.is_none() => to_shell(&eval.eval(shell)?)?,
+            _ => Shell::Bash,
+        };
 
         let name = self.step.name.as_ref().map(|v| eval.eval(v)).transpose()?;
 
@@ -278,11 +282,7 @@ impl ScheduleRun {
     }
 }
 
-fn to_shell(shell: Option<&RStr>) -> Result<Shell> {
-    let Some(shell) = shell else {
-        return Ok(Shell::Bash);
-    };
-
+fn to_shell(shell: &RStr) -> Result<Shell> {
     match shell.to_exposed().as_ref() {
         "bash" => Ok(Shell::Bash),
         "powershell" => Ok(Shell::Powershell),
@@ -378,6 +378,20 @@ impl ScheduleUse {
         let mut post = Vec::new();
 
         let skipped = skip_reason(self.skipped, self.step.condition.as_deref(), eval)?;
+        let uses_exposed = self.uses.to_exposed();
+
+        if let Some(error) = runners.error(&uses_exposed) {
+            let Some(reason) = skipped else {
+                return Err(error.clone().into());
+            };
+
+            return Ok(RunGroup {
+                main,
+                pre,
+                post,
+                skipped: Some(Cow::Owned(reason)),
+            });
+        }
 
         let mut with = self
             .step
@@ -404,8 +418,6 @@ impl ScheduleUse {
             });
         }
 
-        let uses_exposed = self.uses.to_exposed();
-
         let skipped_use = should_skip_use(uses_exposed.as_ref());
 
         if skipped_use.is_none() {
@@ -427,7 +439,7 @@ impl ScheduleUse {
             main,
             pre,
             post,
-            skipped: skipped_use,
+            skipped: skipped_use.map(Cow::Borrowed),
         })
     }
 }
@@ -436,8 +448,9 @@ pub(super) struct RunGroup {
     pub(super) main: Vec<Schedule>,
     pub(super) pre: Vec<Schedule>,
     pub(super) post: Vec<Schedule>,
-    /// Why there is nothing to run, if kick never runs the action.
-    pub(super) skipped: Option<&'static str>,
+    /// Why there is nothing to run, if kick never runs the action or doesn't
+    /// know what it would have run.
+    pub(super) skipped: Option<Cow<'static, str>>,
 }
 
 struct RustToolchain<'a> {

@@ -4,7 +4,7 @@ mod action_config;
 pub(crate) use self::action_config::ActionConfig;
 
 mod action_runners;
-use self::action_runners::{ActionRunner, ActionRunners};
+use self::action_runners::{ActionError, ActionRunner, ActionRunners};
 
 mod actions;
 use self::actions::Actions;

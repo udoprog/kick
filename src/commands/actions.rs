@@ -20,7 +20,7 @@ use crate::ctxt::Ctxt;
 use crate::rstr::RStr;
 use crate::workflows::Eval;
 
-use super::{ActionRunner, ActionRunners};
+use super::{ActionError, ActionRunner, ActionRunners};
 use crate::tilde::Tilde;
 
 const GITHUB_BASE: &str = "https://github.com";
@@ -111,7 +111,9 @@ impl Actions {
     /// Synchronize github uses.
     ///
     /// Distinct repos are fetched concurrently, after which every action is
-    /// loaded, exported and registered in the order it was inserted.
+    /// loaded, exported and registered in the order it was inserted. One which
+    /// can't be is registered with its error, since the steps using it might
+    /// all be skipped.
     pub(super) fn synchronize(
         &mut self,
         runners: &mut ActionRunners,
@@ -134,8 +136,6 @@ impl Actions {
             .context("Kick does not have project directories")?;
 
         let actions_dir = cache_dir.join("actions");
-
-        let mut errors = Vec::new();
 
         // Group entries by repo, so that a single fetch covers every version
         // of it and no two fetches write the same bare git dir at once.
@@ -165,7 +165,12 @@ impl Actions {
             match open_repo(&group.repo_dir) {
                 Ok(repo) => opened.push(Some(repo)),
                 Err(error) => {
-                    errors.push(error.context(group.context()));
+                    let error = ActionError::from(error.context(group.context()));
+
+                    for key in group.keys() {
+                        runners.insert_error(key, error.clone());
+                    }
+
                     opened.push(None);
                 }
             }
@@ -194,23 +199,13 @@ impl Actions {
             );
 
             if let Err(error) = result {
-                errors.push(error.context(format!(
-                    "Failed to sync GitHub action {repo}/{name}@{version}"
-                )));
+                let key = format!("{repo}/{name}@{version}");
+                let error = error.context(format!("Failed to sync GitHub action {key}"));
+                runners.insert_error(key, error);
             }
         }
 
-        let mut errors = errors.into_iter();
-
-        let Some(first) = errors.next() else {
-            return Ok(());
-        };
-
-        for error in errors {
-            tracing::error!("{error:?}");
-        }
-
-        Err(first)
+        Ok(())
     }
 }
 
@@ -236,17 +231,12 @@ impl RepoGroup<'_> {
 
     /// Every pending action of the group, like `owner/name@v1, owner/name@v2`.
     fn label(&self) -> String {
-        let mut out = String::new();
+        self.keys().collect::<Vec<_>>().join(", ")
+    }
 
-        for (n, version) in self.versions.iter().enumerate() {
-            if n > 0 {
-                out.push_str(", ");
-            }
-
-            out.push_str(&format!("{}/{}@{version}", self.repo, self.name));
-        }
-
-        out
+    fn keys(&self) -> impl Iterator<Item = String> {
+        let versions = self.versions.iter();
+        versions.map(|version| format!("{}/{}@{version}", self.repo, self.name))
     }
 
     /// Refspecs fetching every version into a local ref of the same name, so

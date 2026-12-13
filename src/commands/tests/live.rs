@@ -44,7 +44,7 @@ fn watch(
     });
 
     let repos = [repo];
-    let run = run_repos(verbose, &repos, 1, host.clone(), |_| {}, batch, || {});
+    let run = run_repos(verbose, &repos, 1, host.clone(), |_| {}, batch, |_| {});
     let (_, left) = block_on(tui::capture_live_async(columns, verbose, run));
     let seen = std::mem::take(&mut *host.seen.lock().unwrap());
     (seen, left)
@@ -106,7 +106,7 @@ fn watch_several(
         results: Mutex::new(held),
     });
 
-    let reported = || reported.send(()).unwrap();
+    let reported = |_: &Result<()>| reported.send(()).unwrap();
     let run = run_repos(0, repos, repos.len(), host, |_| {}, batch, reported);
 
     let watch = async {
