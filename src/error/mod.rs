@@ -19,7 +19,8 @@ pub(crate) type Result<T, E = Error> = std::result::Result<T, E>;
 /// Typed error returned across `kick`.
 #[derive(because::Error)]
 pub(crate) struct Error {
-    message: Message,
+    #[error(boxed)]
+    message: Box<Message>,
     source: Option<Box<Source>>,
 }
 
@@ -27,13 +28,12 @@ impl Error {
     /// Construct an error with a message and no underlying source.
     pub(crate) fn new(message: Message) -> Self {
         Self {
-            message,
+            message: Box::new(message),
             source: None,
         }
     }
 
     /// The outermost typed message of this error.
-    #[allow(dead_code)]
     pub(crate) fn message(&self) -> &Message {
         &self.message
     }
@@ -52,7 +52,7 @@ impl Error {
         std::iter::from_fn(move || {
             let current = next?;
             next = next_error(current);
-            Some(&current.message)
+            Some(current.message())
         })
     }
 
@@ -277,6 +277,11 @@ mod tests {
     use std::io;
 
     use super::{Context, Error, Message};
+
+    #[test]
+    fn error_is_two_pointers() {
+        assert_eq!(size_of::<Error>(), 2 * size_of::<usize>());
+    }
 
     #[test]
     fn formats_report_with_causes_and_blue_hints() {

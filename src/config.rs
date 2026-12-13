@@ -339,12 +339,10 @@ impl FromStr for DeployKind {
         match s {
             "ssh" => Ok(DeployKind::Ssh),
             "local" => Ok(DeployKind::Local),
-            other => {
-                return Err(Message::UnsupportedDeployKind {
-                    kind: other.to_owned(),
-                }
-                .into());
+            other => Err(Message::UnsupportedDeployKind {
+                kind: other.to_owned(),
             }
+            .into()),
         }
     }
 }
@@ -383,12 +381,10 @@ impl FromStr for SystemdScope {
         match s {
             "system" => Ok(SystemdScope::System),
             "user" => Ok(SystemdScope::User),
-            other => {
-                return Err(Message::UnsupportedSystemdScope {
-                    scope: other.to_owned(),
-                }
-                .into());
+            other => Err(Message::UnsupportedSystemdScope {
+                scope: other.to_owned(),
             }
+            .into()),
         }
     }
 }
@@ -1197,12 +1193,10 @@ impl FromStr for WorkflowFeature {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "schedule-random-weekly" => Ok(WorkflowFeature::ScheduleRandomWeekly),
-            other => {
-                return Err(Message::UnknownWorkflowFeature {
-                    feature: other.to_owned(),
-                }
-                .into());
+            other => Err(Message::UnknownWorkflowFeature {
+                feature: other.to_owned(),
             }
+            .into()),
         }
     }
 }

@@ -129,7 +129,7 @@ fn remote(git: &Git, location: Location<'_>) -> Result<Option<String>> {
         _ => String::from("origin"),
     };
 
-    Ok(git.remote_url_raw(dir, &remote)?)
+    git.remote_url_raw(dir, &remote)
 }
 
 /// Test if `location` is a git checkout: the top-level directory if it is
