@@ -4,7 +4,7 @@ exclude = ["site"]
 
 [package]
 name = "kick"
-version = "0.4.5"
+version = "0.4.6"
 authors = ["John-John Tedro <udoprog@tedro.se>"]
 edition = "2024"
 rust-version = "1.100"
