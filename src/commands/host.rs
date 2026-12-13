@@ -1,5 +1,4 @@
 use std::fs::{self, File};
-use std::io::{self, Read, Write as _};
 use std::path::Path;
 use std::process::ExitStatus;
 
@@ -63,34 +62,7 @@ impl Host for System {
     }
 
     fn output(&self, command: &mut Command, tee: Option<CommandOutput>) -> Result<MergedOutput> {
-        let (reader, stdout) = io::pipe()?;
-        let stderr = stdout.try_clone()?;
-        let mut child = command.stdout(stdout).stderr(stderr).spawn()?;
-        let output = read(reader, tee)?;
-        let status = child.wait()?;
-        Ok(MergedOutput { status, output })
-    }
-}
-
-fn read(mut reader: impl Read, mut tee: Option<CommandOutput>) -> io::Result<Vec<u8>> {
-    let mut output = Vec::new();
-    let mut buf = vec![0; 8192];
-
-    loop {
-        let n = match reader.read(&mut buf) {
-            Ok(0) => return Ok(output),
-            Ok(n) => n,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        };
-
-        let read = buf.get(..n).unwrap_or_default();
-
-        if let Some(tee) = &mut tee {
-            tee.write_all(read)?;
-        }
-
-        output.extend_from_slice(read);
+        command.merged_output_to(tee)
     }
 }
 

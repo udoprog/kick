@@ -378,26 +378,20 @@ impl Command {
         Ok(output)
     }
 
-    /// Run the command and capture its stdout and stderr merged into a single
-    /// byte stream in chronological order.
+    /// Run the command and capture its stdout and stderr merged in the order
+    /// they are printed, which is also written to `tee` as it comes. Showing the
+    /// command is up to the caller.
     #[tracing::instrument(skip_all, fields(command = self.display().abbreviated().to_string(), current_dir = ?self.current_dir_repr()))]
-    pub(crate) async fn merged_output_async(&mut self) -> Result<MergedOutput> {
-        let log = self.log();
-        let tee = self.tee(&log);
-        let command = self.command();
-
-        let output = tokio::task::spawn_blocking(move || run_merged(command, tee))
-            .await
-            .context("Command worker panicked")?
-            .inspect_err(|error| log.not_started(error))
+    pub(crate) fn merged_output_to(&mut self, tee: Option<CommandOutput>) -> Result<MergedOutput> {
+        let output = run_merged(self.command(), tee)
             .with_context(|| anyhow!("Executing `{}`", self.display().abbreviated()))?;
 
-        log.finish(output.status);
         tracing::trace!(status = output.status.to_string());
         Ok(output)
     }
 
-    /// Like [`Command::merged_output_async`], along with how it was shown.
+    /// Like [`Command::merged_output_to`], showing the command by itself and
+    /// returning how it was shown.
     #[tracing::instrument(skip_all, fields(command = self.display().abbreviated().to_string(), current_dir = ?self.current_dir_repr()))]
     fn merged_output(&mut self) -> Result<(MergedOutput, CommandLog)> {
         let log = self.log();
@@ -500,7 +494,6 @@ impl Command {
         Display {
             inner: self,
             shell,
-            exposed: false,
             abbreviate: false,
             quoted: false,
             label: None,
@@ -659,18 +652,12 @@ const ABBREVIATE_LEN: usize = 100;
 pub(crate) struct Display<'a> {
     inner: &'a Command,
     shell: Shell,
-    exposed: bool,
     abbreviate: bool,
     quoted: bool,
     label: Option<&'a str>,
 }
 
 impl<'a> Display<'a> {
-    /// Configure display to be exposed.
-    pub(crate) fn with_exposed(self, exposed: bool) -> Self {
-        Self { exposed, ..self }
-    }
-
     /// Quote control characters too, so that the command can be printed as it is.
     fn quoted(self) -> Self {
         Self {
@@ -713,11 +700,7 @@ impl<'a> Display<'a> {
 
 impl fmt::Display for Display<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let lossy = if self.exposed {
-            self.inner.command.to_exposed_lossy()
-        } else {
-            self.inner.command.to_string_lossy()
-        };
+        let lossy = self.inner.command.to_string_lossy();
 
         let lossy = if self.abbreviate {
             tilde::abbreviate_str(lossy.as_ref())
@@ -736,11 +719,7 @@ impl fmt::Display for Display<'_> {
         for arg in &self.inner.args {
             f.write_char(' ')?;
 
-            let lossy = if self.exposed {
-                arg.to_exposed_lossy()
-            } else {
-                arg.to_string_lossy()
-            };
+            let lossy = arg.to_string_lossy();
 
             if self.abbreviate && (lossy.len() > ABBREVIATE_LEN || lossy.contains('\n')) {
                 match self.label {
