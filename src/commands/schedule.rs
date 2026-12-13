@@ -327,6 +327,7 @@ pub(crate) struct ScheduleUse {
     uses: Rc<RStr>,
     step: Rc<Step>,
     skipped: Option<String>,
+    inputs: BTreeMap<String, RString>,
     env: Env,
 }
 
@@ -336,8 +337,16 @@ impl ScheduleUse {
             uses,
             step,
             skipped: skipped.map(str::to_owned),
+            inputs: BTreeMap::new(),
             env,
         }
+    }
+
+    /// Set inputs which are passed to the action as they are, in addition to
+    /// those of the step.
+    pub(super) fn with_inputs(mut self, inputs: BTreeMap<String, RString>) -> Self {
+        self.inputs = inputs;
+        self
     }
 
     /// Get what this scheduled use is using.
@@ -363,12 +372,14 @@ impl ScheduleUse {
 
         let skipped = skip_reason(self.skipped, self.step.condition.as_deref(), eval)?;
 
-        let with = self
+        let mut with = self
             .step
             .with
             .iter()
             .map(|(k, v)| Ok((k.clone(), eval.eval(v)?.into_owned())))
             .collect::<Result<BTreeMap<_, _>>>()?;
+
+        with.extend(self.inputs);
 
         if builtin_action(&self.uses, id, &with, skipped.as_deref(), &mut main)? {
             return Ok(RunGroup {

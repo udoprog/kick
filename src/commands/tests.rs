@@ -28,7 +28,8 @@ use crate::workflows::{Matrix, Step};
 
 use super::host::Host;
 use super::{
-    ActionRunner, ActionRunners, Batch, Record, Run, RunOn, Session, SessionConfig, build_steps,
+    ActionConfig, ActionRunner, ActionRunners, Batch, Record, Run, RunOn, Session, SessionConfig,
+    build_steps,
 };
 
 /// Commands which end with the given exit codes after printing something, in
@@ -580,4 +581,63 @@ fn builtin_action_runs_if_its_condition_holds() {
     let (shown, ran) = run_use("dtolnay/rust-toolchain@stable", Some("false"));
     assert!(shown.contains(" · skipped: if: false\n"), "{shown}");
     assert!(ran.is_empty(), "{ran:?}");
+}
+
+/// Run a single action as `kick github-action` does.
+fn action(
+    name: &'static str,
+    inputs: &'static [(&'static str, &'static str)],
+) -> impl Fn(&SessionConfig<'_, '_>) -> Batch {
+    move |c| {
+        let name = RStr::new(name);
+
+        let inputs = inputs
+            .iter()
+            .map(|&(key, value)| (key.to_owned(), RString::from(value)))
+            .collect();
+
+        ActionConfig::new(&c.cx.os, name)
+            .with_inputs(inputs)
+            .repo_from_name()
+            .new_use_batch(c, name)
+            .unwrap()
+    }
+}
+
+#[test]
+fn single_action_gets_its_inputs() {
+    let host = Fake::new(&[(0, ""); 4]);
+    let batch = action("me/composite@v1", &[("who", "${{ you }}")]);
+    let (shown, _) = run(0, &["."], &host, |_| {}, batch);
+
+    assert_eq!(
+        shown,
+        "          $ echo ${{ you }}\n\
+         \x20         └ exit code 0 in 0.0s\n\
+         ✓   0.0s  me/composite@v1 · exit code 0\n\
+         ○         me/composite@v1 · skipped: if: inputs.who == 'you'\n\
+         ✓   0.0s  me/composite@v1 › me/node@v1 (pre) · exit code 0\n\
+         ✓   0.0s  me/composite@v1 › me/node@v1 · exit code 0\n\
+         ✓   0.0s  me/node@v1 (post) · exit code 0\n\
+         ✓   0.0s  run\n"
+    );
+
+    let host = Fake::new(&[(0, ""); 3]);
+    let batch = action("me/node@v1", &[("who", "you")]);
+    let (shown, _) = run(1, &["."], &host, |_| {}, batch);
+
+    assert_eq!(shown.matches("INPUT_WHO=you ").count(), 3, "{shown}");
+    assert_eq!(*host.ran.lock().unwrap(), ["node", "node", "node"]);
+}
+
+#[test]
+fn single_action_can_be_dry_run() {
+    let host = Fake::new(&[]);
+    let configure = |c: &mut SessionConfig<'_, '_>| c.dry_run = true;
+    let batch = action("me/node@v1", &[("who", "you")]);
+    let (shown, _) = run(0, &["."], &host, configure, batch);
+
+    assert_eq!(shown.matches(" · skipped: dry run\n").count(), 3, "{shown}");
+    assert!(shown.ends_with("○   0.0s  run · skipped\n"), "{shown}");
+    assert!(host.ran.lock().unwrap().is_empty());
 }

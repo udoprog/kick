@@ -25,8 +25,8 @@ use crate::workflows::{Matrix, Step};
 use super::report::{self, Presented};
 use super::scheduler::Next;
 use super::{
-    ActionConfig, Env, Record, Run, RunKind, RunOn, Schedule, ScheduleBasicCommand, ScheduleUse,
-    Scheduler, Session, SessionConfig,
+    ActionConfig, Env, Record, Run, RunKind, RunOn, Schedule, ScheduleBasicCommand, ScheduleGroup,
+    ScheduleUse, Scheduler, Session, SessionConfig,
 };
 use crate::tilde::Tilde;
 
@@ -84,17 +84,21 @@ impl Batch {
     ) -> Result<Self> {
         let env = Env::new(batch, None, Some(c))?;
 
-        let u = Schedule::Use(ScheduleUse::new(
-            id.as_ref().as_rc(),
-            Rc::new(Step::default()),
-            None,
-            env,
-        ));
+        let inputs = c
+            .inputs()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect();
+
+        let u = ScheduleUse::new(id.as_ref().as_rc(), Rc::new(Step::default()), None, env)
+            .with_inputs(inputs);
+
+        // What an action runs is added to the group which uses it.
+        let group = ScheduleGroup::new(None, None, Rc::from([Schedule::Use(u)]));
 
         Ok(Self {
             run_on: RunOn::Same,
             os: batch.cx.os.clone(),
-            commands: vec![u],
+            commands: vec![Schedule::Group(group)],
             matrix: None,
             kind: BatchKind::Workflow { label: None },
             prepare_system: true,
