@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use anyhow::{Result, bail};
+use crate::error::{Message, Result};
 use clap::Parser;
 use relative_path::RelativePathBuf;
 
@@ -34,7 +34,7 @@ pub(crate) async fn entry<'repo>(
     opts: &Opts,
     store: &ExecutionStore,
     global_repos: bool,
-) -> Result<()> {
+) -> anyhow::Result<()> {
     run_plan(with_repos, opts, store, None, global_repos).await
 }
 
@@ -43,7 +43,7 @@ pub(crate) async fn continue_plan<'repo>(
     spec: &GithubActionSpec,
     store: &ExecutionStore,
     execution: &mut Execution,
-) -> Result<()> {
+) -> anyhow::Result<()> {
     let opts = Opts {
         batch_opts: BatchOptions::from_spec(&spec.batch)?,
         id: spec.id.clone(),
@@ -59,7 +59,7 @@ async fn run_plan<'repo>(
     store: &ExecutionStore,
     existing: Option<&mut Execution>,
     global_repos: bool,
-) -> Result<()> {
+) -> anyhow::Result<()> {
     let repos_meta: Vec<(RelativePathBuf, String)> = with_repos
         .cx()
         .repos()
@@ -105,11 +105,11 @@ async fn run_plan<'repo>(
     let what = format!("action {}", opts.id);
     let hint = format!("for: {opts:?}");
 
-    let mut report = |(repo, record, duration_ms, result): Outcome| {
+    let mut report = |(repo, record, duration_ms, result): Outcome| -> anyhow::Result<()> {
         if let Some(exec) = execution.as_deref_mut() {
             let (status, error) = match &result {
                 Ok(()) => (ItemStatus::Succeeded, None),
-                Err(err) => (ItemStatus::Failed, Some(format!("{err:#}"))),
+                Err(err) => (ItemStatus::Failed, Some(err.display_chain().to_string())),
             };
 
             exec.record_outcome(
@@ -122,7 +122,7 @@ async fn run_plan<'repo>(
             );
         }
 
-        result
+        Ok(result?)
     };
 
     let alone = opts.batch_opts.is_interactive() || repo_count <= 1;
@@ -178,7 +178,7 @@ async fn action_with(
 
     for input in &opts.input {
         let Some((key, value)) = input.split_once('=') else {
-            bail!("Inputs must be in the form of `<key>=<value>`")
+            return Err(Message::GithubActionBadInput.into());
         };
 
         inputs.insert(key.to_string(), RString::from(value));

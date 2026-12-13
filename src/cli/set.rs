@@ -1,4 +1,5 @@
-use anyhow::{Result, bail};
+use crate::error::Message;
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 use relative_path::RelativePathBuf;
 
@@ -155,7 +156,10 @@ pub(crate) fn entry(cx: &mut Ctxt<'_>, opts: &Opts, parallelism: usize) -> Resul
                 validate_name(name)?;
 
                 let Some((_, set)) = cx.sets.load_with_kind(name)? else {
-                    bail!("Set `{name}` not found");
+                    return Err(crate::error::Error::from(Message::SetNotFound {
+                        name: name.to_owned(),
+                    })
+                    .into());
                 };
 
                 for repo in set.iter() {

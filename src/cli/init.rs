@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use crate::error::{Context, Message, Result};
 use chrono::Local;
 use clap::Parser;
 
@@ -51,48 +51,51 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
         }
     };
 
-    let git = cx
-        .git
-        .context("Git is not available, it is needed to clone the configuration")?;
+    let git = cx.git.context(Message::InitMissingGit)?;
 
     let mut backup = None;
 
     if !is_missing_or_empty(dir)? {
         if !opts.force {
-            bail!(
-                "{} already exists and is not empty, pass --force to move it aside and clone into it anyway",
-                dir.tilde()
-            );
+            return Err(Message::InitDirNotEmpty(dir.to_owned()).into());
         }
 
         let path = backup_path(dir, dir != cx.dir)?;
 
-        fs::rename(dir, &path)
-            .with_context(|| format!("Moving {} aside to {}", dir.tilde(), path.tilde()))?;
+        fs::rename(dir, &path).with_context(|| Message::MovingAside {
+            from: dir.to_owned(),
+            to: path.clone(),
+        })?;
 
         println!("Moved {} aside to {}", dir.tilde(), path.tilde());
         backup = Some(path);
     }
 
     let Some(parent) = dir.parent() else {
-        bail!("{} has no parent directory", dir.tilde());
+        return Err(Message::NoParentDir(dir.to_owned()).into());
     };
 
-    fs::create_dir_all(parent).with_context(|| format!("Creating {}", parent.tilde()))?;
+    fs::create_dir_all(parent).with_context(|| Message::CreatingDir(parent.to_owned()))?;
 
     if let Err(error) = git.clone_into(parent, &opts.url, dir) {
-        let error = anyhow::Error::from(error)
-            .context(format!("Cloning {} into {}", opts.url, dir.tilde()));
+        let error = Err::<(), _>(error)
+            .with_context(|| Message::CloningInto {
+                url: opts.url.clone(),
+                dir: dir.to_owned(),
+            })
+            .unwrap_err();
 
         if let Some(backup) = &backup
             && is_missing_or_empty(dir)?
         {
             if dir.exists() {
-                fs::remove_dir(dir).with_context(|| format!("Removing {}", dir.tilde()))?;
+                fs::remove_dir(dir).with_context(|| Message::RemovingFile(dir.to_owned()))?;
             }
 
-            fs::rename(backup, dir)
-                .with_context(|| format!("Moving {} back to {}", backup.tilde(), dir.tilde()))?;
+            fs::rename(backup, dir).with_context(|| Message::MovingBack {
+                from: backup.clone(),
+                to: dir.to_owned(),
+            })?;
 
             println!("Moved {} back to {}", backup.tilde(), dir.tilde());
         }
@@ -127,7 +130,7 @@ fn is_missing_or_empty(dir: &Path) -> Result<bool> {
         Ok(mut entries) => Ok(entries.next().is_none()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotADirectory => Ok(false),
-        Err(e) => Err(e).with_context(|| format!("Reading {}", dir.tilde())),
+        Err(e) => Err(e).with_context(|| Message::ReadingFile(dir.to_owned())),
     }
 }
 
@@ -135,7 +138,7 @@ fn is_missing_or_empty(dir: &Path) -> Result<bool> {
 /// `hidden` so that a configuration repo moved aside is not loaded.
 fn backup_path(dir: &Path, hidden: bool) -> Result<PathBuf> {
     let Some(name) = dir.file_name() else {
-        bail!("{} has no file name", dir.tilde());
+        return Err(Message::NoFileName(dir.to_owned()).into());
     };
 
     let stamp = Local::now().format("%Y%m%d%H%M%S");
@@ -156,10 +159,7 @@ fn backup_path(dir: &Path, hidden: bool) -> Result<PathBuf> {
         }
     }
 
-    bail!(
-        "Could not find a free path to move {} aside to",
-        dir.tilde()
-    );
+    Err(Message::NoFreeBackupPath(dir.to_owned()).into())
 }
 
 #[cfg(test)]
@@ -207,11 +207,11 @@ mod tests {
             self.dir.path().join("config/kick")
         }
 
-        fn run(&self, force: bool) -> anyhow::Result<()> {
+        fn run(&self, force: bool) -> crate::error::Result<()> {
             self.run_id(None, force)
         }
 
-        fn run_id(&self, id: Option<&str>, force: bool) -> anyhow::Result<()> {
+        fn run_id(&self, id: Option<&str>, force: bool) -> crate::error::Result<()> {
             let config = self.config();
 
             let cx = Cx {
@@ -274,9 +274,11 @@ mod tests {
         fs::create_dir_all(f.config()).unwrap();
         fs::write(f.config().join("Kick.toml"), "old\n").unwrap();
 
-        let error = f.run(false).unwrap_err().to_string();
-        assert!(error.contains("already exists"), "{error}");
-        assert!(error.contains("--force"), "{error}");
+        let error = f.run(false).unwrap_err();
+        let message = error.to_string();
+        let hints = error.hints().join("\n");
+        assert!(message.contains("already exists"), "{message}");
+        assert!(hints.contains("--force"), "{message} (hints: {hints})");
         assert_eq!(read(&f.config().join("Kick.toml")), "old\n");
         assert!(f.backups().is_empty());
     }

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, anyhow, bail};
+use crate::error::{Context, Message, Result};
 use clap::Parser;
 
 use crate::changes::{Change, ChangesFile};
@@ -45,7 +45,7 @@ pub(crate) fn entry(cx: &Ctxt<'_>, changes: &ChangesFile) -> Result<()> {
     for change in staged.changes {
         let what = change.change.to_string();
         cx.stage(change)
-            .with_context(|| anyhow!("Staging: {what}"))?;
+            .with_context(|| Message::StagingChange { what })?;
     }
 
     // NB: Every file the changes write was recorded when they were staged, a
@@ -61,10 +61,11 @@ pub(crate) fn entry(cx: &Ctxt<'_>, changes: &ChangesFile) -> Result<()> {
             .collect::<Vec<_>>()
             .join(", ");
 
-        bail!(
-            "{}: Changes were not staged against {files}, run `kick check` again",
-            changes.path.tilde()
-        );
+        return Err(Message::ChangesUnexpectedFiles {
+            path: changes.path.clone(),
+            files,
+        }
+        .into());
     }
 
     Ok(())
@@ -77,7 +78,7 @@ where
 {
     for write in cx.overlay.pending() {
         if !write.is_unchanged() {
-            writeln!(o, "{}", write.display.tilde())?;
+            writeln!(o, "{}", write.display.tilde()).context(Message::WritingOutput)?;
         }
     }
 
@@ -143,9 +144,9 @@ where
 
         let display = cx.display(repo.path()).to_string();
         if display.is_empty() {
-            writeln!(o, ".")?;
+            writeln!(o, ".").context(Message::WritingOutput)?;
         } else {
-            writeln!(o, "{display}")?;
+            writeln!(o, "{display}").context(Message::WritingOutput)?;
         }
     }
 

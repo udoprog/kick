@@ -3,7 +3,7 @@ use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, anyhow};
+use crate::error::{Context, Error, Message, Result};
 use clap::Parser;
 use clap::builder::{OsStringValueParser, TypedValueParser};
 use relative_path::{RelativePath, RelativePathBuf};
@@ -69,8 +69,7 @@ impl Output {
 
         // Rejects paths such as `C:dir` and `\dir` on Windows, which are
         // neither absolute nor relative to a repo.
-        let path = RelativePathBuf::from_path(&path)
-            .context("Path must be either absolute or relative")?;
+        let path = RelativePathBuf::from_path(&path).context(Message::OutputPathInvalid)?;
 
         Ok(Self::Relative(path))
     }
@@ -93,8 +92,7 @@ impl OutputDirectory<'_> {
         };
 
         if !path.is_dir() {
-            fs::create_dir_all(&path)
-                .with_context(|| anyhow!("Creating directory: {}", path.tilde()))?;
+            fs::create_dir_all(&path).with_context(|| Message::CreatingDir(path.clone()))?;
         }
 
         path.push(name.to_string());
@@ -112,15 +110,15 @@ impl OutputDirectory<'_> {
 
         let contents = tui::timed_step("compressing", || {
             let mut contents = Vec::new();
-            build(&mut contents).with_context(|| anyhow!("Building {name}"))?;
-            Ok::<_, anyhow::Error>(contents)
+            build(&mut contents).with_context(|| Message::BuildingPackage { name: name.clone() })?;
+            Ok::<_, Error>(contents)
         })?;
 
         let path = tui::timed_step("writing", || {
             let path = self.make_path(&name)?;
             tui::set_step(path.tilde().to_string());
-            fs::write(&path, &contents).with_context(|| anyhow!("Writing {}", path.tilde()))?;
-            Ok::<_, anyhow::Error>(path)
+            fs::write(&path, &contents).with_context(|| Message::WritingFile(path.clone()))?;
+            Ok::<_, Error>(path)
         })?;
 
         tui::set_result(format!(
@@ -222,7 +220,7 @@ mod tests {
 
         let (result, shown) = tui::capture(0, || {
             tui::task("compress zip", || {
-                output.write_package("b.zip", |_| anyhow::bail!("broken"))
+                output.write_package("b.zip", |_| Err(crate::error::Message::FinishingArchive.into()))
             })
         });
 

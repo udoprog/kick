@@ -1,7 +1,7 @@
 use std::env::consts::{self, EXE_SUFFIX};
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use crate::error::{Context, Message, Result};
 use clap::Parser;
 use kolli::msix;
 use relative_path::RelativePath;
@@ -37,9 +37,9 @@ pub(crate) fn entry<'repo>(
     with_repos: &mut WithRepos<'repo>,
     opts: &Opts,
     verbose: bool,
-) -> Result<()> {
+) -> anyhow::Result<()> {
     with_repos.run("build .msix", format_args!("msix: {opts:?}"), |cx, repo| {
-        msix(cx, repo, opts, verbose)
+        Ok(msix(cx, repo, opts, verbose)?)
     })?;
 
     Ok(())
@@ -57,7 +57,12 @@ fn msix(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) -> Result<()> {
         "x86_64" => msix::Architecture::X64,
         "x86" => msix::Architecture::X86,
         "aarch64" => msix::Architecture::Arm64,
-        arch => bail!("Unsupported arch: {arch}"),
+        arch => {
+            return Err(Message::UnsupportedArch {
+                arch: arch.to_owned(),
+            }
+            .into());
+        }
     };
 
     let msi_version = release.msi_version()?;
@@ -86,7 +91,7 @@ fn msix(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) -> Result<()> {
     let output = opts.output.make_directory(cx, repo, "msix");
     output.write_package(
         format_args!("{name}-{release}-{os}-{arch}.msix", os = consts::OS,),
-        |out| Ok(builder.write_to(out)?),
+        |out| builder.write_to(out).context(Message::MsixBuild),
     )
 }
 
@@ -98,7 +103,8 @@ impl Packager for MsixPackager<'_> {
     fn add_binary(&mut self, name: &str, path: &Path) -> Result<()> {
         self.builder
             .insert_binary(RelativePath::new("bin").join(format!("{name}{EXE_SUFFIX}")))
-            .from_path(path)?;
+            .from_path(path)
+            .context(Message::MsixAddFile)?;
         Ok(())
     }
 
@@ -106,7 +112,7 @@ impl Packager for MsixPackager<'_> {
         self.builder
             .insert_file(dest)
             .from_path(path)
-            .context("Adding file to msix package")?;
+            .context(Message::MsixAddFile)?;
         Ok(())
     }
 }

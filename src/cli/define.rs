@@ -5,7 +5,7 @@ use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Message, Result};
 use clap::{Parser, ValueEnum};
 
 use crate::cli::WithRepos;
@@ -103,11 +103,14 @@ pub(crate) struct Opts {
     github_action: bool,
 }
 
-pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
+pub(crate) fn entry<'repo>(
+    with_repos: &mut WithRepos<'repo>,
+    opts: &Opts,
+) -> anyhow::Result<()> {
     with_repos.run(
         "publish github release",
         format_args!("github-release: {opts:?}"),
-        |cx, repo| define(cx, repo, opts),
+        |cx, repo| Ok(define(cx, repo, opts)?),
     )?;
 
     Ok(())
@@ -134,10 +137,9 @@ fn define(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
         if let Some(env) = output_from_env
             && let Some(path) = env::var_os(env).map(PathBuf::from)
         {
-            ensure!(
-                opts.output.is_none(),
-                "Cannot use --output and --output-from-env together"
-            );
+            if opts.output.is_some() {
+                return Err(Message::DefineConflictingOutputFlags.into());
+            }
 
             env_path = path;
             break 'out Some((Name::Env(env), env_path.as_path()));
@@ -155,7 +157,7 @@ fn define(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
                 .append(true)
                 .create(true)
                 .open(path)
-                .with_context(|| path.tilde().to_string())?;
+                .with_context(|| Message::OpeningFile(path.to_owned()))?;
 
             tracing::info!("Writing information on version `{version}` to {name}",);
             &mut output_file
@@ -182,26 +184,34 @@ fn define(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
 
     match opts.format {
         Format::Text => {
-            writeln!(o, "{version_key}={version}")?;
-            writeln!(o, "{is_pre_key}={}", if is_pre { "yes" } else { "no" })?;
+            writeln!(o, "{version_key}={version}").context(Message::WritingOutput)?;
+            writeln!(o, "{is_pre_key}={}", if is_pre { "yes" } else { "no" })
+                .context(Message::WritingOutput)?;
 
             if let Some(key) = &opts.msi_version_to {
-                let msi_version = version.msi_version().context("Calculating MSI version")?;
-                writeln!(o, "{key}={msi_version}")?;
+                let msi_version = version
+                    .msi_version()
+                    .context(Message::CalculatingMsiVersion)?;
+                writeln!(o, "{key}={msi_version}").context(Message::WritingOutput)?;
             }
         }
         Format::Json => {
             let mut payload = serde_json::Map::new();
-            payload.insert(version_key.to_owned(), serde_json::to_value(&version)?);
+            payload.insert(
+                version_key.to_owned(),
+                serde_json::to_value(&version).context(Message::WritingOutput)?,
+            );
             payload.insert(is_pre_key.to_owned(), serde_json::Value::Bool(is_pre));
 
             if let Some(key) = &opts.msi_version_to {
-                let msi_version = version.msi_version().context("Calculating MSI version")?;
+                let msi_version = version
+                    .msi_version()
+                    .context(Message::CalculatingMsiVersion)?;
                 payload.insert(key.clone(), serde_json::Value::String(msi_version));
             }
 
-            serde_json::to_writer(&mut *o, &payload)?;
-            writeln!(o)?;
+            serde_json::to_writer(&mut *o, &payload).context(Message::WritingOutput)?;
+            writeln!(o).context(Message::WritingOutput)?;
         }
     };
 

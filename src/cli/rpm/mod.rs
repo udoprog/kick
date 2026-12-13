@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::env::consts::{ARCH, EXE_SUFFIX};
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Message, Result};
 use clap::Parser;
 use kolli::rpm;
 use relative_path::RelativePath;
@@ -33,9 +33,9 @@ pub(crate) fn entry<'repo>(
     with_repos: &mut WithRepos<'repo>,
     opts: &Opts,
     verbose: bool,
-) -> Result<()> {
+) -> anyhow::Result<()> {
     with_repos.run("build .rpm", format_args!("rpm: {opts:?}"), |cx, repo| {
-        rpm(cx, repo, opts, verbose)
+        Ok(rpm(cx, repo, opts, verbose)?)
     })?;
 
     Ok(())
@@ -115,7 +115,7 @@ fn rpm(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) -> Result<()> {
 
     let output = opts.output.make_directory(cx, repo, "rpm");
     output.write_package(format_args!("{name}-{release}-{ARCH}.rpm"), |out| {
-        Ok(builder.write_to(out)?)
+        builder.write_to(out).context(Message::RpmBuild)
     })
 }
 
@@ -128,10 +128,14 @@ impl Packager for RpmPackager<'_> {
     fn add_binary(&mut self, name: &str, path: &Path) -> Result<()> {
         self.builder
             .insert_file(RelativePath::new("usr/bin").join(format!("{name}{EXE_SUFFIX}")))
-            .from_path(path)?
+            .from_path(path)
+            .context(Message::RpmAddFile)?
             .mode(u32::from(Mode::EXECUTABLE.regular_file()));
 
-        self.requires.extend(dylib::find_rpm_requires(path)?);
+        self.requires.extend(
+            dylib::find_rpm_requires(path)
+                .with_context(|| Message::FindDylibRequires(path.to_owned()))?,
+        );
         Ok(())
     }
 
@@ -145,13 +149,16 @@ impl Packager for RpmPackager<'_> {
         };
 
         if is_exe {
-            self.requires.extend(dylib::find_rpm_requires(path)?);
+            self.requires.extend(
+                dylib::find_rpm_requires(path)
+                    .with_context(|| Message::FindDylibRequires(path.to_owned()))?,
+            );
         }
 
         self.builder
             .insert_file(dest)
             .from_path(path)
-            .context("Adding file to rpm package")?
+            .context(Message::RpmAddFile)?
             .mode(u32::from(mode.regular_file()));
 
         Ok(())

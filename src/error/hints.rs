@@ -315,6 +315,21 @@ pub(super) fn collect_hints(error: &Error) -> Vec<String> {
                     ),
                 );
             }
+            Message::InitDirNotEmpty(_) => {
+                push_unique(
+                    &mut hints,
+                    String::from("pass `--force` to move it aside and clone into it anyway"),
+                );
+            }
+            Message::InitMissingGit => {
+                push_unique(
+                    &mut hints,
+                    String::from("make sure `git` is installed and available on your PATH"),
+                );
+            }
+            Message::ChangesUnexpectedFiles { .. } => {
+                push_unique(&mut hints, String::from("run `kick check` again"));
+            }
             _ => {}
         }
     }

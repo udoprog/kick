@@ -5,7 +5,7 @@ use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use anyhow::{Context, Result, anyhow};
+use crate::error::{Context, Message, Result};
 use clap::Parser;
 use relative_path::RelativePath;
 use time::{OffsetDateTime, PrimitiveDateTime};
@@ -18,7 +18,6 @@ use crate::packaging::{self, Infer, Mode, Packager, infer};
 use crate::release::ReleaseOpts;
 
 use super::output::OutputOpts;
-use crate::tilde::Tilde;
 use crate::tui;
 
 #[derive(Debug, Clone, Copy)]
@@ -68,11 +67,11 @@ pub(crate) fn entry<'repo>(
     ty: Kind,
     opts: &Opts,
     verbose: bool,
-) -> Result<()> {
+) -> anyhow::Result<()> {
     with_repos.run(
         format!("compress {}", ty.extension()),
         format_args!("compress: {opts:?}"),
-        |cx, repo| compress(cx, ty, opts, repo, verbose),
+        |cx, repo| Ok(compress(cx, ty, opts, repo, verbose)?),
     )?;
 
     Ok(())
@@ -138,7 +137,7 @@ impl CompressPackager {
             tui::set_step(&file.name);
 
             File::open(&file.path)
-                .map_err(anyhow::Error::from)
+                .with_context(|| Message::OpeningFile(file.path.clone()))
                 .and_then(|input| {
                     archive.append_file(
                         input,
@@ -148,7 +147,7 @@ impl CompressPackager {
                         file.infer.mtime,
                     )
                 })
-                .with_context(|| file.path.tilde().to_string())?;
+                .with_context(|| Message::Path(file.path.clone()))?;
         }
 
         tui::clear_sub_progress();
@@ -223,7 +222,10 @@ impl Archive for GzipArchive {
         size: u64,
         mtime: Option<SystemTime>,
     ) -> Result<()> {
-        let builder = self.builder.as_mut().context("Archive already finished")?;
+        let builder = self
+            .builder
+            .as_mut()
+            .context(Message::ArchiveAlreadyFinished)?;
 
         let mut header = tar::Header::new_gnu();
         header.set_size(size);
@@ -237,15 +239,18 @@ impl Archive for GzipArchive {
 
         builder
             .append_data(&mut header, name, &mut input)
-            .context("Appending to archive")?;
+            .context(Message::AppendingToArchive)?;
 
         Ok(())
     }
 
     fn finish(&mut self) -> Result<Vec<u8>> {
-        let builder = self.builder.take().context("Archive already finished")?;
-        let encoder = builder.into_inner().context("Finishing archive")?;
-        let inner = encoder.finish().context("Finishing archive")?;
+        let builder = self
+            .builder
+            .take()
+            .context(Message::ArchiveAlreadyFinished)?;
+        let encoder = builder.into_inner().context(Message::FinishingArchive)?;
+        let inner = encoder.finish().context(Message::FinishingArchive)?;
         Ok(inner)
     }
 }
@@ -274,7 +279,7 @@ impl Archive for ZipArchive {
         use zip::write::FileOptions;
         use zip::{CompressionMethod, DateTime};
 
-        let zip = self.zip.as_mut().context("Archive already finished")?;
+        let zip = self.zip.as_mut().context(Message::ArchiveAlreadyFinished)?;
 
         let mut options = FileOptions::<()>::default();
 
@@ -284,17 +289,20 @@ impl Archive for ZipArchive {
         if let Some(mtime) = mtime {
             let from = OffsetDateTime::from(mtime);
             let from = PrimitiveDateTime::new(from.date(), from.time());
-            options = options.last_modified_time(DateTime::try_from(from)?);
+            options = options.last_modified_time(
+                DateTime::try_from(from).context(Message::ZipModificationTime)?,
+            );
         }
 
-        zip.start_file(name, options)?;
-        io::copy(&mut input, zip).context("Copying file")?;
+        zip.start_file(name, options)
+            .context(Message::WritingZipArchive)?;
+        io::copy(&mut input, zip).context(Message::CopyingFile)?;
         Ok(())
     }
 
     fn finish(&mut self) -> Result<Vec<u8>> {
-        let zip = self.zip.take().context("Archive already finished")?;
-        Ok(zip.finish()?.into_inner())
+        let zip = self.zip.take().context(Message::ArchiveAlreadyFinished)?;
+        Ok(zip.finish().context(Message::FinishingArchive)?.into_inner())
     }
 }
 
@@ -321,7 +329,7 @@ fn render_name(
             .block_delimiters("{%", "%}")
             .comment_delimiters("{#", "#}")
             .build()
-            .context("Building name template syntax")?,
+            .context(Message::ArchiveNameSyntax)?,
     );
     env.set_auto_escape_callback(|_| minijinja::AutoEscape::None);
     env.set_undefined_behavior(minijinja::UndefinedBehavior::Strict);
@@ -332,7 +340,9 @@ fn render_name(
 
     let compiled = env
         .template_from_str(&source)
-        .with_context(|| anyhow!("While parsing name template `{template}`"))?;
+        .with_context(|| Message::ArchiveNameParse {
+            template: template.to_owned(),
+        })?;
 
     compiled
         .render(minijinja::context! {
@@ -341,14 +351,16 @@ fn render_name(
             os,
             arch,
         })
-        .with_context(|| anyhow!("While rendering name template `{template}`"))
+        .with_context(|| Message::ArchiveNameRender {
+            template: template.to_owned(),
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{DEFAULT_NAME, render_name};
 
-    fn render(template: &str) -> anyhow::Result<String> {
+    fn render(template: &str) -> crate::error::Result<String> {
         render_name(template, "my_project", &"1.0.0", "linux", "x86_64")
     }
 
@@ -383,14 +395,17 @@ mod tests {
 
     #[test]
     fn errors() {
-        let error = format!("{:#}", render("{project}-{nope}").unwrap_err());
+        let error = render("{project}-{nope}")
+            .unwrap_err()
+            .display_chain()
+            .to_string();
         assert!(error.contains("While rendering name template"), "{error}");
         assert!(error.contains("undefined"), "{error}");
 
-        let error = format!("{:#}", render("{project").unwrap_err());
+        let error = render("{project").unwrap_err().display_chain().to_string();
         assert!(error.contains("While parsing name template"), "{error}");
 
-        let error = format!("{:#}", render("{}").unwrap_err());
+        let error = render("{}").unwrap_err().display_chain().to_string();
         assert!(error.contains("While parsing name template"), "{error}");
     }
 }

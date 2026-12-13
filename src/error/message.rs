@@ -938,4 +938,88 @@ pub(crate) enum Message {
     GhStatusNotOk,
     #[message("Fetching log of job `{job}`")]
     GhFetchingJobLog { job: String },
+
+    // --- Packaging & small CLI commands ---
+    #[message("Stopping due to {missing} error(s)")]
+    PackagingErrors { missing: usize },
+    #[message("file mode `{raw:o}` contains invalid bits")]
+    InvalidFileModeBits { raw: u32 },
+    #[message("not an octal mode string `{input}`")]
+    InvalidOctalMode { input: String },
+    #[message("not a file")]
+    NotAFile,
+    #[message("Path must be either absolute or relative")]
+    OutputPathInvalid,
+    #[message("Building {name}")]
+    BuildingPackage { name: String },
+    #[message("Archive already finished")]
+    ArchiveAlreadyFinished,
+    #[message("Appending to archive")]
+    AppendingToArchive,
+    #[message("Finishing archive")]
+    FinishingArchive,
+    #[message("Copying file")]
+    CopyingFile,
+    #[message("Writing zip archive")]
+    WritingZipArchive,
+    #[message("Converting modification time for zip archive")]
+    ZipModificationTime,
+    #[message("Building name template syntax")]
+    ArchiveNameSyntax,
+    #[message("While parsing name template `{template}`")]
+    ArchiveNameParse { template: String },
+    #[message("While rendering name template `{template}`")]
+    ArchiveNameRender { template: String },
+    #[message("Unsupported arch: {arch}")]
+    UnsupportedArch { arch: String },
+    #[message("Adding file to rpm package")]
+    RpmAddFile,
+    #[message("Building rpm package")]
+    RpmBuild,
+    #[message("Finding dynamic library requirements for {}", .0.tilde())]
+    FindDylibRequires(PathBuf),
+    #[message("Adding file to deb package")]
+    DebAddFile,
+    #[message("Building deb package")]
+    DebBuild,
+    #[message("Adding file to msi package")]
+    MsiAddFile,
+    #[message("Building msi package")]
+    MsiBuild,
+    #[message("Adding file to msix package")]
+    MsixAddFile,
+    #[message("Building msix package")]
+    MsixBuild,
+    #[message("Inputs must be in the form of `<key>=<value>`")]
+    GithubActionBadInput,
+    #[message("Git is not available, it is needed to clone the configuration")]
+    InitMissingGit,
+    #[message("{} already exists and is not empty", .0.tilde())]
+    InitDirNotEmpty(PathBuf),
+    #[message("Moving {from} aside to {to}", from = .from.tilde(), to = .to.tilde())]
+    MovingAside { from: PathBuf, to: PathBuf },
+    #[message("{} has no parent directory", .0.tilde())]
+    NoParentDir(PathBuf),
+    #[message("Cloning {url} into {dir}", dir = .dir.tilde())]
+    CloningInto { url: String, dir: PathBuf },
+    #[message("Moving {from} back to {to}", from = .from.tilde(), to = .to.tilde())]
+    MovingBack { from: PathBuf, to: PathBuf },
+    #[message("{} has no file name", .0.tilde())]
+    NoFileName(PathBuf),
+    #[message("Could not find a free path to move {} aside to", .0.tilde())]
+    NoFreeBackupPath(PathBuf),
+    #[message("missing config path")]
+    MissingConfigPath,
+    #[message("Cannot specify both --first-os and --each-os")]
+    RunConflictingOsFlags,
+    #[message("Staging: {what}")]
+    StagingChange { what: String },
+    #[message("{path}: Changes were not staged against {files}", path = .path.tilde())]
+    ChangesUnexpectedFiles { path: PathBuf, files: String },
+    #[message("Cannot use --output and --output-from-env together")]
+    DefineConflictingOutputFlags,
+    #[message("Calculating MSI version")]
+    CalculatingMsiVersion,
+    #[message("Invalid dependency specification `{spec}`: {reason}")]
+    InvalidDepSpec { spec: String, reason: String },
 }

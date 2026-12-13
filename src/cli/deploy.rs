@@ -1097,9 +1097,7 @@ fn collect_files(
 
             let mode = match file.mode {
                 Some(mode) => mode,
-                None => packaging::infer(&path)
-                    .map_err(|_| Error::from(ErrorMessage::ReadingMetadata(path.clone())))?
-                    .mode,
+                None => packaging::infer(&path)?.mode,
             };
 
             installs.push((file_name.to_owned(), dest, mode));

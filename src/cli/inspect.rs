@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::Result;
+use crate::error::{Context, Message, Result};
 use clap::Parser;
 use relative_path::RelativePath;
 use serde::Serialize;
@@ -74,10 +74,10 @@ pub(crate) fn entry(cx: &Inspect<'_>, opts: &Opts) -> Result<ExitCode> {
     let mut o = io::stdout().lock();
 
     if opts.json {
-        serde_json::to_writer_pretty(&mut o, &report)?;
-        writeln!(o)?;
+        serde_json::to_writer_pretty(&mut o, &report).context(Message::WritingOutput)?;
+        writeln!(o).context(Message::WritingOutput)?;
     } else {
-        write_text(&mut o, &report)?;
+        write_text(&mut o, &report).context(Message::WritingOutput)?;
     }
 
     if report.errors.is_empty() && report.selection.error.is_none() {

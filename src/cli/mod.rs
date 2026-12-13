@@ -1132,7 +1132,7 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
             collected: report,
         };
 
-        return self::inspect::entry(&cx, &inspect.action);
+        return Ok(self::inspect::entry(&cx, &inspect.action)?);
     }
 
     if let Some((repo, checkout)) = &worktree

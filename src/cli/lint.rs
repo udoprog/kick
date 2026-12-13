@@ -1,6 +1,4 @@
-use std::io::Write;
-
-use anyhow::{Result, bail};
+use crate::error::{Context, Message, Result};
 use clap::{Parser, Subcommand};
 use termcolor::{Color, ColorSpec, StandardStream, WriteColor};
 
@@ -27,6 +25,26 @@ enum Action {
 pub(crate) fn entry(opts: &Opts) -> Result<()> {
     let mut o = StandardStream::stdout(tui::color_choice());
 
+    let lint = match &opts.action {
+        Action::Ls => None,
+        Action::Show { id } => match lints::get(id) {
+            Some(lint) => Some(lint),
+            None => {
+                return Err(Message::UnknownLint {
+                    name: id.to_owned(),
+                }
+                .into());
+            }
+        },
+    };
+
+    write_lint(&mut o, lint).context(Message::WritingOutput)
+}
+
+fn write_lint<W>(o: &mut W, lint: Option<&lints::Lint>) -> std::io::Result<()>
+where
+    W: ?Sized + WriteColor,
+{
     let mut bold = ColorSpec::new();
     bold.set_bold(true);
 
@@ -39,8 +57,8 @@ pub(crate) fn entry(opts: &Opts) -> Result<()> {
     let mut dim = ColorSpec::new();
     dim.set_dimmed(true);
 
-    match &opts.action {
-        Action::Ls => {
+    match lint {
+        None => {
             let width = lints::ALL.iter().map(|l| l.id.len()).max().unwrap_or(0);
 
             for lint in lints::ALL {
@@ -61,10 +79,7 @@ pub(crate) fn entry(opts: &Opts) -> Result<()> {
                 writeln!(o, "  {}", lint.summary)?;
             }
         }
-        Action::Show { id } => {
-            let Some(lint) = lints::get(id) else {
-                bail!("Unknown lint `{id}`, run `kick lint ls` to list available lints");
-            };
+        Some(lint) => {
 
             o.set_color(&bold)?;
             write!(o, "{}", lint.id)?;

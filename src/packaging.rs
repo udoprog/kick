@@ -6,9 +6,7 @@ use std::fs::{self, Metadata};
 use std::path::Path;
 use std::time::SystemTime;
 
-#[cfg(unix)]
-use anyhow::ensure;
-use anyhow::{Context, Result, anyhow, bail};
+use crate::error::{Context, Error, Message, Result};
 use relative_path::{RelativePath, RelativePathBuf};
 
 use crate::config::PackageFile;
@@ -44,7 +42,7 @@ pub(crate) fn install_files(
         let (files, missing) = collect_files(packager, cx, repo, verbose)?;
 
         if missing > 0 {
-            bail!("Stopping due to {missing} error(s)");
+            return Err(Message::PackagingErrors { missing }.into());
         }
 
         tui::set_result(match files {
@@ -112,7 +110,7 @@ fn collect_files(
 
                     packager
                         .add_binary(&name, &path)
-                        .with_context(|| path.tilde().to_string())?;
+                        .with_context(|| Message::Path(path.clone()))?;
 
                     files = files.saturating_add(1);
                 }
@@ -128,10 +126,13 @@ fn collect_files(
         let dest = RelativePath::new(&file.dest);
 
         for source in glob.matcher() {
-            let relative = source?;
+            let relative = source.with_context(|| Message::ListingDir(from.clone()))?;
 
             let Some(file_name) = relative.file_name() else {
-                bail!("Missing file name: {relative}");
+                return Err(Message::DeployMissingFileName {
+                    path: relative.to_string(),
+                }
+                .into());
             };
 
             let path = cx.to_path(repo.path().join(&relative));
@@ -141,7 +142,7 @@ fn collect_files(
 
             packager
                 .add_file(file, &path, &dest)
-                .with_context(|| path.tilde().to_string())?;
+                .with_context(|| Message::Path(path.clone()))?;
 
             files = files.saturating_add(1);
         }
@@ -180,19 +181,21 @@ impl Mode {
 }
 
 impl FromStr for Mode {
-    type Err = anyhow::Error;
+    type Err = Error;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        match u16::from_str_radix(s, 8) {
-            Ok(raw) => {
-                if raw & 0o777 != raw {
-                    return Err(anyhow!("file mode `{raw:o}` contains invalid bits"));
-                }
+        let raw = u16::from_str_radix(s, 8).with_context(|| Message::InvalidOctalMode {
+            input: s.to_owned(),
+        })?;
 
-                Ok(Self { raw })
+        if raw & 0o777 != raw {
+            return Err(Message::InvalidFileModeBits {
+                raw: u32::from(raw),
             }
-            Err(err) => Err(anyhow!("not an octal mode string `{s}`: {err}")),
+            .into());
         }
+
+        Ok(Self { raw })
     }
 }
 
@@ -206,7 +209,9 @@ impl fmt::Debug for Mode {
 #[cfg(unix)]
 fn infer_mode_from_meta(m: &Metadata, _: &Path) -> Result<(Mode, bool)> {
     use std::os::unix::fs::PermissionsExt;
-    ensure!(m.is_file(), "not a file");
+    if !m.is_file() {
+        return Err(Message::NotAFile.into());
+    }
     let mode = m.permissions().mode() as u16;
     debug_assert!(mode & REGULAR_FILE == REGULAR_FILE);
     Ok((Mode { raw: mode & 0o777 }, mode & 0o111 != 0))
@@ -223,11 +228,11 @@ fn infer_mode_from_meta(_: &Metadata, path: &Path) -> Result<(Mode, bool)> {
 
 /// Infer mode from path.
 pub(crate) fn infer(path: &Path) -> Result<Infer> {
-    infer_mode_inner(path).with_context(|| path.tilde().to_string())
+    infer_mode_inner(path).with_context(|| Message::Path(path.to_owned()))
 }
 
 fn infer_mode_inner(path: &Path) -> Result<Infer> {
-    let m = fs::metadata(path)?;
+    let m = fs::metadata(path).with_context(|| Message::ReadingMetadata(path.to_owned()))?;
     let (mode, is_exe) = infer_mode_from_meta(&m, path)?;
 
     Ok(Infer {

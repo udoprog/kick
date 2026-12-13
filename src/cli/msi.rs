@@ -1,7 +1,7 @@
 use std::env::consts::{self, EXE_SUFFIX};
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use crate::error::{Context, Message, Result};
 use clap::Parser;
 use kolli::msi;
 use relative_path::RelativePath;
@@ -27,9 +27,9 @@ pub(crate) fn entry<'repo>(
     with_repos: &mut WithRepos<'repo>,
     opts: &Opts,
     verbose: bool,
-) -> Result<()> {
+) -> anyhow::Result<()> {
     with_repos.run("build .msi", format_args!("msi: {opts:?}"), |cx, repo| {
-        msi(cx, repo, opts, verbose)
+        Ok(msi(cx, repo, opts, verbose)?)
     })?;
 
     Ok(())
@@ -47,7 +47,12 @@ fn msi(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) -> Result<()> {
         "x86_64" => msi::Architecture::X64,
         "x86" => msi::Architecture::X86,
         "aarch64" => msi::Architecture::Arm64,
-        arch => bail!("Unsupported arch: {arch}"),
+        arch => {
+            return Err(Message::UnsupportedArch {
+                arch: arch.to_owned(),
+            }
+            .into());
+        }
     };
 
     let msi_version = release.msi_version()?;
@@ -68,7 +73,7 @@ fn msi(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) -> Result<()> {
     let output = opts.output.make_directory(cx, repo, "msi");
     output.write_package(
         format_args!("{name}-{release}-{os}-{arch}.msi", os = consts::OS,),
-        |out| Ok(builder.write_to(out)?),
+        |out| builder.write_to(out).context(Message::MsiBuild),
     )
 }
 
@@ -80,7 +85,8 @@ impl Packager for MsiPackager<'_> {
     fn add_binary(&mut self, name: &str, path: &Path) -> Result<()> {
         self.builder
             .insert_file(RelativePath::new("bin").join(format!("{name}{EXE_SUFFIX}")))
-            .from_path(path)?;
+            .from_path(path)
+            .context(Message::MsiAddFile)?;
         Ok(())
     }
 
@@ -88,7 +94,7 @@ impl Packager for MsiPackager<'_> {
         self.builder
             .insert_file(dest)
             .from_path(path)
-            .context("Adding file to msi package")?;
+            .context(Message::MsiAddFile)?;
         Ok(())
     }
 }

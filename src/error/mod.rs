@@ -253,6 +253,11 @@ pub(crate) enum Source {
     WorkflowExpr(crate::workflows::ExprError),
     TokioJoin(tokio::task::JoinError),
     Gix(gix::Error),
+    Dylib(dylib::Error),
+    Kolli(kolli::Error),
+    Zip(zip::result::ZipError),
+    ZipDateTime(zip::result::DateTimeRangeError),
+    RelativeFromPath(relative_path::FromPathError),
 }
 
 #[cfg(test)]

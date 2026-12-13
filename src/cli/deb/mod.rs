@@ -1,7 +1,7 @@
 use std::env::consts::EXE_SUFFIX;
 use std::path::Path;
 
-use anyhow::Result;
+use crate::error::{Context, Message, Result};
 use clap::Parser;
 use kolli::deb;
 use relative_path::RelativePath;
@@ -30,9 +30,9 @@ pub(crate) fn entry<'repo>(
     with_repos: &mut WithRepos<'repo>,
     opts: &Opts,
     verbose: bool,
-) -> Result<()> {
+) -> anyhow::Result<()> {
     with_repos.run("build .deb", format_args!("deb: {opts:?}"), |cx, repo| {
-        deb(cx, repo, opts, verbose)
+        Ok(deb(cx, repo, opts, verbose)?)
     })?;
 
     Ok(())
@@ -76,7 +76,7 @@ fn deb(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) -> Result<()> {
 
     let output = opts.output.make_directory(cx, repo, "deb");
     output.write_package(format_args!("{name}-{debian_version}-{arch}.deb"), |out| {
-        Ok(builder.write_to(out)?)
+        builder.write_to(out).context(Message::DebBuild)
     })
 }
 
@@ -102,11 +102,12 @@ impl Packager for DebianPackager<'_> {
         let file = self
             .builder
             .insert_file(RelativePath::new("usr/bin").join(format!("{name}{EXE_SUFFIX}")))
-            .from_path(path)?
+            .from_path(path)
+            .context(Message::DebAddFile)?
             .mode(u32::from(Mode::EXECUTABLE.regular_file()));
 
         if let Some(mtime) = infer.mtime {
-            file.mtime(mtime)?;
+            file.mtime(mtime).context(Message::DebAddFile)?;
         }
 
         Ok(())
@@ -119,11 +120,12 @@ impl Packager for DebianPackager<'_> {
         let file = self
             .builder
             .insert_file(dest)
-            .from_path(path)?
+            .from_path(path)
+            .context(Message::DebAddFile)?
             .mode(u32::from(mode.regular_file()));
 
         if let Some(mtime) = infer.mtime {
-            file.mtime(mtime)?;
+            file.mtime(mtime).context(Message::DebAddFile)?;
         }
 
         Ok(())
