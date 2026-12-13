@@ -9,6 +9,7 @@ use relative_path::RelativePath;
 
 use crate::cli::WithRepos;
 use crate::config::PackageFile;
+use crate::config::VersionConstraint;
 use crate::config::VersionRequirement;
 use crate::config::deb_depends;
 use crate::ctxt::Ctxt;
@@ -70,7 +71,8 @@ fn deb(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
         match &dep.version {
             VersionRequirement::Any => {}
             VersionRequirement::Constraint(constraint, version) => {
-                builder.version(format_args!("{constraint} {version}"));
+                let relation = relation(*constraint);
+                builder.version(format_args!("{relation} {version}"));
             }
         }
     }
@@ -81,6 +83,17 @@ fn deb(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
         .write_to(&mut f)
         .with_context(|| anyhow!("Writing deb to {}", f.path().tilde()))?;
     Ok(())
+}
+
+/// Debian spells the strict relations `<<` and `>>`.
+fn relation(constraint: VersionConstraint) -> &'static str {
+    match constraint {
+        VersionConstraint::Gt => ">>",
+        VersionConstraint::Ge => ">=",
+        VersionConstraint::Lt => "<<",
+        VersionConstraint::Le => "<=",
+        VersionConstraint::Eq => "=",
+    }
 }
 
 struct DebianPackager<'a> {
@@ -119,5 +132,28 @@ impl Packager for DebianPackager<'_> {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::relation;
+    use crate::config::VersionRequirement;
+
+    #[test]
+    fn debian_relations() {
+        for (input, expected) in [
+            ("> 1.0", ">>"),
+            (">= 1.0", ">="),
+            ("< 1.0", "<<"),
+            ("<= 1.0", "<="),
+            ("= 1.0", "="),
+        ] {
+            let requirement = input.parse::<VersionRequirement>();
+            assert!(
+                matches!(&requirement, Ok(VersionRequirement::Constraint(c, _)) if relation(*c) == expected),
+                "{input}: {requirement:?}"
+            );
+        }
     }
 }

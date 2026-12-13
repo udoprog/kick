@@ -704,18 +704,6 @@ pub(crate) enum VersionConstraint {
     Eq,
 }
 
-impl fmt::Display for VersionConstraint {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            VersionConstraint::Gt => write!(f, ">"),
-            VersionConstraint::Ge => write!(f, ">="),
-            VersionConstraint::Lt => write!(f, "<"),
-            VersionConstraint::Le => write!(f, "<="),
-            VersionConstraint::Eq => write!(f, "="),
-        }
-    }
-}
-
 #[derive(Default, Debug, Clone)]
 pub(crate) enum VersionRequirement {
     #[default]
