@@ -1259,3 +1259,48 @@ fn command_which_can_not_be_started() {
     );
     assert_eq!(lines.next(), None);
 }
+
+#[test]
+fn attached_command_and_output_print_with_completion_line() {
+    for mode in [Mode::Lines, Mode::Live] {
+        let (screen, out) = screen(mode, 0);
+        let progress = Progress::with_screen(&screen, "git status", 2);
+        progress.align(["repos/a", "repos/long"]);
+
+        let task_a = progress.start_task("repos/a");
+        let task_b = progress.start_task("repos/long");
+
+        {
+            let _current = task_a.enter();
+            super::attach_command(Some("Ubuntu (WSL)"), "git status");
+            super::attach_output(b" M Cargo.toml\n\n?? notes.txt\n");
+            super::set_completion(Some(String::from("Ubuntu (WSL) · exit code 0")));
+        }
+
+        {
+            let _current = task_b.enter();
+            super::attach_output(b"fatal: not a git repo\n");
+            super::set_completion(Some(String::from("exit code 128")));
+        }
+
+        task_a.finish_ok();
+        task_b.finish_err();
+        progress.finish();
+
+        let expected = "\
+✓ 0.0s repos/a 1/2 · Ubuntu (WSL) · exit code 0
+Ubuntu (WSL) $ git status
+ M Cargo.toml
+
+?? notes.txt
+✗ 0.0s repos/long 2/2 · exit code 128
+fatal: not a git repo
+";
+
+        match mode {
+            Mode::Lines => assert_eq!(out.text(), expected),
+            Mode::Live => assert_eq!(out.terminal(80), expected),
+            Mode::Off => unreachable!(),
+        }
+    }
+}

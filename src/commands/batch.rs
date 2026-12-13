@@ -128,7 +128,10 @@ impl Batch {
         c: &SessionConfig<'_, '_>,
         session: &mut Session,
     ) -> Result<()> {
-        for (run_on, os) in self.runners(&c.run_on) {
+        let runners = self.runners(&c.run_on);
+        let multiple_runners = runners.len() > 1;
+
+        for (run_on, os) in runners {
             // NB: Every system runs a job of its own, which doesn't see what
             // the steps on another one wrote to files such as `$GITHUB_ENV`.
             let mut scheduler = Scheduler::new();
@@ -151,13 +154,26 @@ impl Batch {
 
             // NB: Boxed since every task and step which a future is part of
             // makes it several times larger.
-            let commands =
-                Box::pin(self.commit_on(record, c, session, &mut scheduler, run_on, &os));
+            let commands = Box::pin(self.commit_on(
+                record,
+                c,
+                session,
+                &mut scheduler,
+                run_on,
+                &os,
+                multiple_runners,
+            ));
 
-            match self.job_name(run_on) {
+            match self.job_name(run_on, &os, multiple_runners) {
                 Some(name) => {
+                    let is_command = matches!(self.kind, BatchKind::Command);
                     tui::timed_step_async(&name, async {
-                        tui::set_result(commands.await?.to_string());
+                        let tally = commands.await?;
+
+                        if !is_command {
+                            tui::set_result(tally.to_string());
+                        }
+
                         Ok::<_, anyhow::Error>(())
                     })
                     .await?;
@@ -172,6 +188,7 @@ impl Batch {
     }
 
     /// Run everything which is scheduled.
+    #[allow(clippy::too_many_arguments)]
     async fn commit_on(
         &self,
         record: &mut Record,
@@ -180,8 +197,13 @@ impl Batch {
         scheduler: &mut Scheduler,
         run_on: RunOn,
         os: &Os,
+        multiple_runners: bool,
     ) -> Result<Tally> {
         let is_plain_command = matches!(self.kind, BatchKind::Command);
+        // Plain commands across several repos are kept in the live progress
+        // view while running and reported atomically on completion so output
+        // from parallel repos never interleaves.
+        let buffered = is_plain_command && !c.alone;
         let mut tally = Tally::default();
 
         while let Some(next) = scheduler.advance(c, session, os)? {
@@ -206,14 +228,33 @@ impl Batch {
             }
 
             let command = setup(c, session, scheduler, &run, run_on)?;
-            let name = step_label(name, &command.summary(c));
+            let summary = command.summary(c);
+            let name = step_label(name, &summary);
 
             if c.dry_run {
-                command.present(c).start(record);
+                let presented = command.present(c);
+
+                if buffered {
+                    presented.record(record);
+
+                    if c.verbose >= 1 {
+                        presented.attach();
+                    }
+                } else {
+                    presented.start(record);
+                }
 
                 record.skip(&name, "dry run");
                 tally.skipped = tally.skipped.saturating_add(1);
                 continue;
+            }
+
+            if buffered {
+                let step = match host_name(run_on) {
+                    Some(host) if !multiple_runners => format!("running {summary} on {host}"),
+                    _ => format!("running {summary}"),
+                };
+                tui::set_step(step);
             }
 
             // What the user asked for is shown by itself, and what kick or an
@@ -226,6 +267,9 @@ impl Batch {
             let show = Show {
                 command: is_shown.then(|| command.present(c)),
                 output: is_plain_command || c.verbose >= 1,
+                buffered,
+                verbose_command: c.verbose >= 1,
+                show_host: !multiple_runners,
             };
 
             if is_plain_command {
@@ -249,23 +293,30 @@ impl Batch {
 
     /// What the commands are run as a part of, or `None` if that is told by the
     /// task already.
-    fn job_name(&self, run_on: RunOn) -> Option<String> {
-        let BatchKind::Workflow { label } = &self.kind else {
-            return None;
-        };
+    fn job_name(&self, run_on: RunOn, os: &Os, multiple_runners: bool) -> Option<String> {
+        match &self.kind {
+            BatchKind::Command => {
+                if !multiple_runners {
+                    return None;
+                }
 
-        let mut name = label.clone().unwrap_or_default();
+                Some(host_name(run_on).unwrap_or_else(|| os.to_string()))
+            }
+            BatchKind::Workflow { label } => {
+                let mut name = label.clone().unwrap_or_default();
 
-        if let Some(matrix) = &self.matrix {
-            name.push_str(&format!(" {}", matrix.display()));
+                if let Some(matrix) = &self.matrix {
+                    name.push_str(&format!(" {}", matrix.display()));
+                }
+
+                if let Some(host) = host_name(run_on) {
+                    name.push_str(if name.is_empty() { "" } else { " on " });
+                    name.push_str(&host);
+                }
+
+                (!name.is_empty()).then_some(name)
+            }
         }
-
-        if let Some(host) = host_name(run_on) {
-            name.push_str(if name.is_empty() { "" } else { " on " });
-            name.push_str(&host);
-        }
-
-        (!name.is_empty()).then_some(name)
     }
 
     fn runners(&self, opts: &[(RunOn, Os)]) -> BTreeSet<(RunOn, Os)> {
@@ -303,6 +354,13 @@ impl fmt::Display for Tally {
 struct Show {
     command: Option<Presented>,
     output: bool,
+    /// Attach the command's exit status and merged output to the task so they
+    /// print atomically upon completion instead of emitting `$ ...` at start.
+    buffered: bool,
+    /// When `buffered` is set, also attach the presented `$ ...` command line.
+    verbose_command: bool,
+    /// When `buffered` is set, prefix output lines with the command's host.
+    show_host: bool,
 }
 
 fn host_name(run_on: RunOn) -> Option<String> {
@@ -596,9 +654,17 @@ async fn execute(
 
     host.prepare(run, script)?;
 
-    let log = match &show.command {
-        Some(command) => command.start(record),
-        None => CommandLog::default(),
+    let log = if show.buffered {
+        if let Some(presented) = &show.command {
+            presented.record(record);
+        }
+
+        CommandLog::default()
+    } else {
+        match &show.command {
+            Some(command) => command.start(record),
+            None => CommandLog::default(),
+        }
     };
 
     let result = if c.interactive {
@@ -623,8 +689,22 @@ async fn execute(
             .context("Command worker panicked")?
     };
 
-    let MergedOutput { status, output } =
-        result.inspect_err(|error| log.not_started(error.root_cause()))?;
+    let MergedOutput { status, output } = match result {
+        Ok(merged) => merged,
+        Err(error) => {
+            if show.buffered {
+                let verbose_cmd = show
+                    .verbose_command
+                    .then_some(())
+                    .and(show.command.as_ref());
+                report::not_started_attached(record, verbose_cmd, &error);
+                return Err(anyhow::Error::new(ReportedError::new(format!("{error:#}"))));
+            }
+
+            log.not_started(error.root_cause());
+            return Err(error);
+        }
+    };
 
     let shown = if show.output || !status.success() {
         &output[..]
@@ -632,8 +712,20 @@ async fn execute(
         &[]
     };
 
-    let streamed = c.alone && show.output;
-    report::finish(record, &log, status, shown, streamed);
+    if show.buffered {
+        let verbose_cmd = show
+            .verbose_command
+            .then_some(())
+            .and(show.command.as_ref());
+        let host = show
+            .show_host
+            .then(|| show.command.as_ref().and_then(|c| c.host.as_deref()))
+            .flatten();
+        report::finish_attached(record, verbose_cmd, host, status, shown);
+    } else {
+        let streamed = c.alone && show.output;
+        report::finish(record, &log, status, shown, streamed);
+    }
 
     if !status.success() {
         let status = tui::describe_status(status);

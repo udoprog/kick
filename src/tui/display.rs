@@ -52,10 +52,22 @@ impl Count {
     }
 }
 
-/// A command which failed, and what it printed unless that was already shown.
-struct Failure {
-    status: String,
-    output: Vec<u8>,
+/// Lines attached to a task or step, shown below it once it finishes.
+enum Attachment {
+    Command {
+        host: Option<String>,
+        command: String,
+    },
+    /// Output printed verbatim on its own lines below the completion line.
+    Output(Vec<u8>),
+    /// Failure output indented with a gutter below a failed step.
+    FailureOutput(Vec<u8>),
+}
+
+/// Compact completion line for a command run across repos:
+/// `✓ 0.0s repos/a 1/3 · exit code 0` or `✗ 0.0s repos/b 1/3 · exit code 2`.
+struct Completion {
+    detail: Option<String>,
 }
 
 /// A task, or a step of its parent.
@@ -69,7 +81,12 @@ pub(super) struct Node {
     pub(super) count: Option<Count>,
     /// What came out of it.
     pub(super) result: Option<String>,
-    failures: Vec<Failure>,
+    /// Compact completion header, replacing the padded task/step line.
+    completion: Option<Completion>,
+    /// Statuses of commands which failed.
+    failures: Vec<String>,
+    /// Commands and output to show below the line this leaves behind.
+    attachments: Vec<Attachment>,
     /// What to do about it if it fails.
     pub(super) hint: Option<String>,
     /// Whether any of its steps left a line.
@@ -90,7 +107,9 @@ impl Node {
             detail: None,
             count: None,
             result: None,
+            completion: None,
             failures: Vec::new(),
+            attachments: Vec::new(),
             hint: None,
             told: false,
             ran: false,
@@ -98,16 +117,39 @@ impl Node {
         }
     }
 
-    pub(super) fn fail(&mut self, status: String, output: &[u8]) {
-        self.failures.push(Failure {
-            status,
-            output: output.to_owned(),
+    pub(super) fn set_completion(&mut self, detail: Option<String>) {
+        self.completion = Some(Completion { detail });
+    }
+
+    pub(super) fn attach_command(&mut self, host: Option<&str>, command: String) {
+        self.attachments.push(Attachment::Command {
+            host: host.map(str::to_owned),
+            command,
         });
+    }
+
+    pub(super) fn attach_output(&mut self, output: &[u8]) {
+        if !output.is_empty() {
+            self.attachments.push(Attachment::Output(output.to_owned()));
+        }
+    }
+
+    pub(super) fn fail(&mut self, status: String, output: &[u8]) {
+        self.failures.push(status);
+
+        if !output.is_empty() {
+            self.attachments
+                .push(Attachment::FailureOutput(output.to_owned()));
+        }
     }
 
     /// Whether it had steps, none of which ran.
     fn only_skipped(&self) -> bool {
-        self.skipped && !self.ran && self.result.is_none() && self.failures.is_empty()
+        self.skipped
+            && !self.ran
+            && self.result.is_none()
+            && self.completion.is_none()
+            && self.failures.is_empty()
     }
 
     /// What is said about it once it is over.
@@ -115,7 +157,7 @@ impl Node {
         let mut out = self.result.clone();
 
         if !ok {
-            let status = self.failures.last().map_or("failed", |f| f.status.as_str());
+            let status = self.failures.last().map_or("failed", String::as_str);
 
             out = Some(match out {
                 Some(result) => format!("{result} · {status}"),
@@ -278,7 +320,13 @@ impl Display {
             self.mark(node.parent, |node| node.ran = true);
         }
 
-        if ok && quick && node.result.is_none() && node.failures.is_empty() {
+        if ok
+            && quick
+            && node.result.is_none()
+            && node.completion.is_none()
+            && node.failures.is_empty()
+            && node.attachments.is_empty()
+        {
             return Vec::new();
         }
 
@@ -287,13 +335,26 @@ impl Display {
         }
 
         let task = task.and_then(|id| self.get(id));
-        let mut line = finished(ok, took);
-        self.push_repo(&mut line, task, MAX_REPO_WIDTH);
-        line.push(if ok { Style::Plain } else { Style::Failure }, path);
-        push_outcome(&mut line, node.outcome(ok), ok);
+        let line = match &node.completion {
+            Some(completion) => self.render_completion(
+                task,
+                Some(&path),
+                ok,
+                took,
+                completion.detail.as_deref(),
+                false,
+            ),
+            None => {
+                let mut line = finished(ok, took);
+                self.push_repo(&mut line, task, MAX_REPO_WIDTH);
+                line.push(if ok { Style::Plain } else { Style::Failure }, path);
+                push_outcome(&mut line, node.outcome(ok), ok);
+                line
+            }
+        };
 
         let mut lines = vec![line];
-        self.push_failures(&mut lines, task, &node, ok);
+        self.push_attachments(&mut lines, task, &node, ok);
         lines
     }
 
@@ -331,59 +392,142 @@ impl Display {
             return Vec::new();
         };
 
-        if ok && !always && !node.told && node.result.is_none() && node.failures.is_empty() {
+        if ok
+            && !always
+            && !node.told
+            && node.result.is_none()
+            && node.completion.is_none()
+            && node.failures.is_empty()
+            && node.attachments.is_empty()
+        {
             return Vec::new();
         }
 
         let took = now.saturating_duration_since(node.started);
 
-        // Nothing which never ran is told as if it went well.
-        let skipped = ok && node.only_skipped();
+        let line = match &node.completion {
+            Some(completion) => self.render_completion(
+                Some(&node),
+                None,
+                ok,
+                took,
+                completion.detail.as_deref(),
+                true,
+            ),
+            None => {
+                // Nothing which never ran is told as if it went well.
+                let skipped = ok && node.only_skipped();
 
-        let mut line = if skipped {
-            let mut line = Line::default();
-            line.push(Style::Dim, "○");
-            push_time(&mut line, took);
-            line
-        } else {
-            finished(ok, took)
+                let mut line = if skipped {
+                    let mut line = Line::default();
+                    line.push(Style::Dim, "○");
+                    push_time(&mut line, took);
+                    line
+                } else {
+                    finished(ok, took)
+                };
+
+                self.push_repo(&mut line, Some(&node), MAX_REPO_WIDTH);
+                line.push(if ok { Style::Bold } else { Style::Failure }, &self.label);
+
+                if self.total > 1 {
+                    line.push(Style::Dim, format!("  {}/{}", self.completed, self.total));
+                }
+
+                if skipped {
+                    line.push(Style::Dim, " · skipped");
+                } else {
+                    push_outcome(&mut line, node.outcome(ok), ok);
+                }
+
+                line
+            }
         };
 
-        self.push_repo(&mut line, Some(&node), MAX_REPO_WIDTH);
-        line.push(if ok { Style::Bold } else { Style::Failure }, &self.label);
-
-        if self.total > 1 {
-            line.push(Style::Dim, format!("  {}/{}", self.completed, self.total));
-        }
-
-        if skipped {
-            line.push(Style::Dim, " · skipped");
-        } else {
-            push_outcome(&mut line, node.outcome(ok), ok);
-        }
-
         let mut lines = vec![line];
-        self.push_failures(&mut lines, Some(&node), &node, ok);
+        self.push_attachments(&mut lines, Some(&node), &node, ok);
         lines
     }
 
-    fn push_failures(&self, lines: &mut Vec<Line>, task: Option<&Node>, node: &Node, ok: bool) {
-        for failure in &node.failures {
-            let output = failure
-                .output
-                .strip_suffix(b"\n")
-                .unwrap_or(&failure.output);
+    fn render_completion(
+        &self,
+        task: Option<&Node>,
+        step: Option<&str>,
+        ok: bool,
+        took: Duration,
+        detail: Option<&str>,
+        count: bool,
+    ) -> Line {
+        let mut line = Line::default();
 
-            if output.is_empty() {
-                continue;
-            }
+        if ok {
+            line.push(Style::Success, "✓");
+        } else {
+            line.push(Style::Failure, "✗");
+        }
 
-            for text in output.split(|&b| b == b'\n') {
-                let mut line = Line::default();
-                line.pad_to(INDENT);
-                self.push_repo(&mut line, task, MAX_REPO_WIDTH);
-                push_gutter(&mut line, None, text);
-                lines.push(line);
+        line.push(Style::Dim, format!(" {}", format_duration(took)));
+
+        if let Some(repo) = task.and_then(|task| self.repo(&task.name)) {
+            line.push(Style::Plain, " ");
+            line.push(Style::Repo, repo);
+        }
+
+        if let Some(step) = step {
+            line.push(Style::Plain, " ");
+            line.push(if ok { Style::Plain } else { Style::Failure }, step);
+        }
+
+        if count && self.total > 1 {
+            line.push(Style::Dim, format!(" {}/{}", self.completed, self.total));
+        }
+
+        push_outcome(&mut line, detail.map(str::to_owned), ok);
+        line
+    }
+
+    fn push_attachments(&self, lines: &mut Vec<Line>, task: Option<&Node>, node: &Node, ok: bool) {
+        for attachment in &node.attachments {
+            match attachment {
+                Attachment::Command { host, command } => {
+                    let mut line = Line::default();
+
+                    if node.completion.is_none() {
+                        line.pad_to(INDENT);
+                        self.push_repo(&mut line, task, MAX_REPO_WIDTH);
+                    }
+
+                    push_command(&mut line, host.as_deref(), &CommandEvent::Started(command));
+                    lines.push(line);
+                }
+                Attachment::Output(output) => {
+                    let output = output.strip_suffix(b"\n").unwrap_or(output);
+
+                    if output.is_empty() {
+                        continue;
+                    }
+
+                    for text in output.split(|&b| b == b'\n') {
+                        let mut line = Line::default();
+                        line.push_output(text);
+                        lines.push(line);
+                    }
+                }
+                Attachment::FailureOutput(output) => {
+                    let output = output.strip_suffix(b"\n").unwrap_or(output);
+
+                    if output.is_empty() {
+                        continue;
+                    }
+
+                    for text in output.split(|&b| b == b'\n') {
+                        let mut line = Line::default();
+                        line.pad_to(INDENT);
+                        self.push_repo(&mut line, task, MAX_REPO_WIDTH);
+                        push_gutter(&mut line, None, text);
+                        lines.push(line);
+                    }
+                }
             }
         }
 

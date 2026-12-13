@@ -291,35 +291,45 @@ led
 
 #[test]
 fn command_over_several_repos() {
-    let results = &[("repos/b", 2, "two\n"), ("repos/a", 0, "one")];
-    let repos = &["repos/a", "repos/b"];
+    let results = &[
+        ("repos/b", 2, "two\n"),
+        ("repos/c", 0, ""),
+        ("repos/a", 0, "one\nsecond"),
+    ];
+    let repos = &["repos/a", "repos/b", "repos/c"];
     let (seen, left) = watch_several(80, repos, results, command(&["status"]));
 
-    let last = "          repos/a  $ git status
-          repos/b  $ git status
-          repos/b  │ two
-          repos/b  └ exit code 2 in 0.0s
-✗   0.0s  repos/b  run  1/2 · exit code 2
-          repos/a  │ one
-          repos/a  └ exit code 0 in 0.0s
+    let last = "\
+✗ 0.0s repos/b 1/3 · exit code 2
+two
+✓ 0.0s repos/c 2/3 · exit code 0
+✓ 0.0s repos/a 3/3 · exit code 0
+one
+second
 ";
 
     assert_eq!(
         seen,
         [
-            "          repos/a  $ git status
-          repos/b  $ git status
-▸   0.0s  repos/a
-▸   0.0s  repos/b
-⠋   0.0s  run  ────────────────────  0/2
+            "\
+▸   0.0s  repos/a  running git status
+▸   0.0s  repos/b  running git status
+▸   0.0s  repos/c  running git status
+⠋   0.0s  run  ────────────────────  0/3
 ",
-            "          repos/a  $ git status
-          repos/b  $ git status
-          repos/b  │ two
-          repos/b  └ exit code 2 in 0.0s
-✗   0.0s  repos/b  run  1/2 · exit code 2
-▸   0.0s  repos/a
-⠋   0.0s  run  ━━━━━━━━━━──────────  1/2 · 1 failed
+            "\
+✗ 0.0s repos/b 1/3 · exit code 2
+two
+▸   0.0s  repos/a  running git status
+▸   0.0s  repos/c  running git status
+⠋   0.0s  run  ━━━━━━──────────────  1/3 · 1 failed
+",
+            "\
+✗ 0.0s repos/b 1/3 · exit code 2
+two
+✓ 0.0s repos/c 2/3 · exit code 0
+▸   0.0s  repos/a  running git status
+⠋   0.0s  run  ━━━━━━━━━━━━━───────  2/3 · 1 failed
 ",
             last,
         ]

@@ -84,6 +84,31 @@ impl Presented {
 
         log
     }
+
+    /// Record the command in `record` without printing it immediately.
+    pub(super) fn record(&self, record: &mut Record) {
+        for line in &self.lines {
+            record.line(&format!("$ {line}"));
+        }
+
+        if let Some((shell, script)) = &self.script {
+            let script = format!("# {shell} script:\n{script}");
+            record.output(script.as_bytes());
+        }
+    }
+
+    /// Attach the command to the current task or step so it prints below the
+    /// completion line once the task finishes.
+    pub(super) fn attach(&self) {
+        for line in &self.lines {
+            tui::attach_command(self.host.as_deref(), line.clone());
+        }
+
+        if let Some((shell, script)) = &self.script {
+            let script = format!("# {shell} script:\n{script}");
+            tui::attach_output(script.as_bytes());
+        }
+    }
 }
 
 /// Show what a command printed and how it ended, under the current step if the
@@ -118,6 +143,50 @@ pub(super) fn finish(
     if !status.success() {
         tui::command_failed(described, &[]);
     }
+}
+
+/// Attach what a command printed and how it ended to the current task or step
+/// so its completion line and merged output are printed atomically together.
+pub(super) fn finish_attached(
+    record: &mut Record,
+    command: Option<&Presented>,
+    host: Option<&str>,
+    status: ExitStatus,
+    output: &[u8],
+) {
+    let described = tui::describe_status(status);
+    record.output(output);
+    record.line(&format!("└ {described}"));
+
+    if let Some(command) = command {
+        command.attach();
+    }
+
+    tui::attach_output(output);
+
+    let outcome = match host {
+        Some(host) => format!("{host} · {described}"),
+        None => described,
+    };
+
+    tui::set_completion(Some(outcome));
+}
+
+/// Attach a command-start failure to the current task or step so it prints
+/// atomically on completion.
+pub(super) fn not_started_attached(
+    record: &mut Record,
+    command: Option<&Presented>,
+    error: &anyhow::Error,
+) {
+    let reason = format!("not started: {}", error.root_cause());
+    record.line(&format!("└ {reason}"));
+
+    if let Some(command) = command {
+        command.attach();
+    }
+
+    tui::set_completion(Some(reason));
 }
 
 /// The lines of a script, ready to be shown.

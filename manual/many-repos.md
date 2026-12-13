@@ -362,19 +362,16 @@ kick run git status --short
 ```
 
 ```text
-          repos/alpha  $ git status --short
-          repos/beta   $ git status --short
-          repos/alpha  └ exit code 0 in 0.0s
-✓   0.0s  repos/alpha  git status --short  1/2
-          repos/beta   │ ?? notes.txt
-          repos/beta   └ exit code 0 in 0.0s
-✓   0.0s  repos/beta   git status --short  2/2
+✓ 0.0s repos/alpha 1/2 · exit code 0
+✓ 0.0s repos/beta 2/2 · exit code 0
+?? notes.txt
 ```
 
-The command runs in several repos at once, and every line tells which repo it is
-about. What the command prints follows a `│`, and is shown once it ends. In a
-single repo it is shown as it comes. All of this is written to stdout, so it can
-be piped to `less` or `grep`.
+The command runs in several repos at once. While repos are running they appear
+in the live progress view; as each repo finishes, its completion line and merged
+output are printed together on their own lines so output from parallel repos
+never interleaves. In a single repo output is streamed as it comes. All of this
+is written to stdout, so it can be piped to `less` or `grep`.
 
 Commands run with stdin closed, so a tool that prompts for input gets end of
 input instead of stalling the run, and with `PAGER` and `GIT_PAGER` set to

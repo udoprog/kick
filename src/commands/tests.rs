@@ -504,18 +504,97 @@ fn command_and_what_it_prints() {
 #[test]
 fn command_over_several_repos() {
     let host = Fake::new(&[(0, "one\n"), (2, "two")]);
+    let (shown, recorded) = run(0, &["a", "long"], &host, |_| {}, command(&["status"]));
+
+    assert_eq!(
+        shown,
+        "✓ 0.0s a 1/2 · exit code 0\n\
+         one\n\
+         ✗ 0.0s long 2/2 · exit code 2\n\
+         two\n"
+    );
+
+    assert_eq!(
+        recorded,
+        "$ git status\none\n└ exit code 0\n$ git status\ntwo\n└ exit code 2\n"
+    );
+}
+
+#[test]
+fn command_over_several_repos_with_empty_output() {
+    let host = Fake::new(&[(0, ""), (1, "")]);
     let (shown, _) = run(0, &["a", "long"], &host, |_| {}, command(&["status"]));
 
     assert_eq!(
         shown,
-        "          a     $ git status\n\
-         \x20         a     │ one\n\
-         \x20         a     └ exit code 0 in 0.0s\n\
-         ✓   0.0s  a     run  1/2\n\
-         \x20         long  $ git status\n\
-         \x20         long  │ two\n\
-         \x20         long  └ exit code 2 in 0.0s\n\
-         ✗   0.0s  long  run  2/2 · exit code 2\n"
+        "✓ 0.0s a 1/2 · exit code 0\n\
+         ✗ 0.0s long 2/2 · exit code 1\n"
+    );
+}
+
+#[test]
+fn verbose_command_over_several_repos() {
+    let host = Fake::new(&[(0, "one\n"), (2, "two\n")]);
+    let configure = |c: &mut SessionConfig<'_, '_>| c.set_env("KEY", "a b");
+    let (shown, _) = run(1, &["a", "long"], &host, configure, command(&["status"]));
+
+    assert_eq!(
+        shown,
+        "✓ 0.0s a 1/2 · exit code 0\n\
+         $ (cd a && KEY='a b' GIT_PAGER=cat PAGER=cat git status)\n\
+         one\n\
+         ✗ 0.0s long 2/2 · exit code 2\n\
+         $ (cd long && KEY='a b' GIT_PAGER=cat PAGER=cat git status)\n\
+         two\n"
+    );
+}
+
+#[test]
+fn command_over_several_repos_not_started() {
+    struct Missing;
+
+    impl Host for Missing {
+        fn prepare(&self, _: &Run, _: Option<(&Path, &RStr)>) -> Result<()> {
+            Ok(())
+        }
+
+        fn status(&self, _: &mut Command) -> Result<ExitStatus> {
+            unreachable!()
+        }
+
+        fn output(&self, _: &mut Command, _: Option<CommandOutput>) -> Result<MergedOutput> {
+            Err(anyhow!("No such file or directory"))
+        }
+
+        fn read(&self, _: &Path) -> Option<Vec<u8>> {
+            None
+        }
+
+        fn remove(&self, _: &Path) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let run = run_repos(
+        0,
+        &["a", "b"],
+        1,
+        Arc::new(Missing),
+        |_| {},
+        command(&["status"]),
+        |_| {},
+    );
+    let (recorded, shown) = block_on(tui::capture_async(0, run));
+
+    assert_eq!(
+        shown,
+        "✗ 0.0s a 1/2 · not started: No such file or directory\n\
+         ✗ 0.0s b 2/2 · not started: No such file or directory\n"
+    );
+    assert_eq!(
+        recorded,
+        "$ git status\n└ not started: No such file or directory\n\
+         $ git status\n└ not started: No such file or directory\n"
     );
 }
 
@@ -539,6 +618,11 @@ fn long_lines_are_left_whole() {
     let host = Fake::new(&[(0, line)]);
     let (shown, _) = run(0, &["a"], &host, |_| {}, command(&["show"]));
     let expected = format!("          a  │ {line}\n");
+    assert!(shown.contains(&expected), "{shown:?}");
+
+    let host = Fake::new(&[(0, line), (0, "")]);
+    let (shown, _) = run(0, &["a", "b"], &host, |_| {}, command(&["show"]));
+    let expected = format!("\n{line}\n");
     assert!(shown.contains(&expected), "{shown:?}");
 }
 

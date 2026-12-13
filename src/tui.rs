@@ -482,6 +482,33 @@ pub(crate) fn set_result(result: impl Into<String>) {
     update(|node| node.result = Some(result.into()));
 }
 
+/// Use a compact completion header (`✓ 0.0s <repo> 1/3 · exit code 0`) for the
+/// current task or step instead of repeating the command label with column padding.
+pub(crate) fn set_completion(detail: Option<String>) {
+    update(|node| node.set_completion(detail));
+}
+
+/// Show a command below the current task or step once it finishes, together
+/// with whatever else it leaves behind.
+pub(crate) fn attach_command(host: Option<&str>, command: impl Into<String>) {
+    let command = command.into();
+    update(|node| node.attach_command(host, command));
+}
+
+/// Show what a command printed on its own lines below the current task or step
+/// once it finishes, together with its completion line so output from parallel
+/// repos does not interleave.
+pub(crate) fn attach_output(output: &[u8]) {
+    if output.is_empty() {
+        return;
+    }
+
+    match current() {
+        Some(node) => node.update(|node| node.attach_output(output)),
+        None => write_stderr(&end_line(output)),
+    }
+}
+
 /// Show what a command printed below the current step once it ends, since the
 /// command failed with `status`. Leave `output` empty if it was already shown.
 ///
