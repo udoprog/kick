@@ -908,20 +908,56 @@ fn colors_only_add_to_the_text() {
 fn output_can_not_affect_the_terminal() {
     let clean = |text: &str| clean_output(text.as_bytes(), false, Some(2000));
 
-    assert_eq!(clean("\x1b[1;31merror\x1b[0m: no\r\n"), "error: no");
-    assert_eq!(clean("\x1b[2J\x1b[5Agone\x07\0"), "gone");
-    assert_eq!(clean(" 10%\r 50%\r100%\r"), "100%");
-    assert_eq!(
-        clean("see \x1b]8;;https://example.com\x1b\\this\x1b]8;;\x07"),
-        "see this"
-    );
-    assert_eq!(
-        clean_output(b"\x1b[32mok\x1b[0m\x1b[K", true, None),
-        "\x1b[32mok\x1b[0m"
-    );
+    for (text, expected) in [
+        ("\x1b[1;31merror\x1b[0m: no\r\n", "error: no"),
+        ("\x1b[2J\x1b[5Agone\x07\0\x08", "gone"),
+        (" 10%\r 50%\r100%\r", "100%"),
+        ("a\tb", "a\tb"),
+        // Links and titles, ended in each way there is or not at all.
+        (
+            "see \x1b]8;;https://example.com\x1b\\this\x1b]8;;\x07",
+            "see this",
+        ),
+        ("\x1b]0;title\u{9c}a\x1bPdata\x1b[31mb", "ab"),
+        ("a\x1b]0;title", "a"),
+        // Character sets, such as by `tput sgr0`.
+        ("a\x1b(B\x1b[mb", "ab"),
+        ("\x1b7a\x1b8b\x1bc", "ab"),
+        // The same as single characters.
+        ("\u{9b}2Ja\u{9d}0;title\x07b\u{85}", "ab"),
+        // Sequences which are cut off, or broken by another.
+        ("a\x1b", "a"),
+        ("a\x1b[3", "a"),
+        ("a\x1b[3\x1b[2Jb", "ab"),
+        ("a\x1b\x1b[2Jb", "ab"),
+    ] {
+        assert_eq!(clean(text), expected, "{text:?}");
+    }
 
     let long = clean(&"x".repeat(5000));
     assert!(long.ends_with("x… (5000 bytes)"), "{long}");
+}
+
+#[test]
+fn output_keeps_only_colors() {
+    for (text, expected) in [
+        ("\x1b[32mok\x1b[0m\x1b[K", "\x1b[32mok\x1b[0m"),
+        ("\x1b[32mok\x1b[m", "\x1b[32mok\x1b[m"),
+        ("\x1b[4:3mcurly\x1b[0m", "\x1b[4:3mcurly\x1b[0m"),
+        ("a\x1b(B\x1b[mb", "a\x1b[mb"),
+        ("\x1b]0;t\x1b[31mred", "\x1b[31mred"),
+        // These end like a color, but change how keys are sent and move the
+        // cursor.
+        ("\x1b[>4;2ma", "a"),
+        ("\x1b[\x1b8ma", "ma"),
+        ("\x1b[\x085ma", "5ma"),
+    ] {
+        assert_eq!(
+            clean_output(text.as_bytes(), true, None),
+            expected,
+            "{text:?}"
+        );
+    }
 }
 
 #[test]

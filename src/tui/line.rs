@@ -221,40 +221,54 @@ pub(super) fn clean_output(line: &[u8], colored: bool, max: Option<usize>) -> St
     let mut count = 0usize;
 
     while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            match chars.next() {
-                Some('[') => {
-                    let mut params = String::new();
+        // What follows an escape also exists as a single character.
+        let sequence = match c {
+            '\x1b' => chars.next_if(|c| ('0'..='~').contains(c)).or(Some('\x1b')),
+            '\u{9b}' => Some('['),
+            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => Some(']'),
+            _ => None,
+        };
 
-                    for c in chars.by_ref() {
-                        params.push(c);
+        match sequence {
+            Some('[') => {
+                let mut params = String::new();
 
-                        if ('@'..='~').contains(&c) {
-                            break;
-                        }
-                    }
-
-                    if colored && params.ends_with('m') {
-                        out.push_str("\x1b[");
-                        out.push_str(&params);
-                    }
+                while let Some(c) = chars.next_if(|c| (' '..='?').contains(c)) {
+                    params.push(c);
                 }
-                Some(']' | 'P' | 'X' | '^' | '_') => {
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' || c == '\u{9c}' {
-                            break;
-                        }
 
-                        if c == '\x1b' {
-                            chars.next_if_eq(&'\\');
-                            break;
-                        }
-                    }
+                let end = chars.next_if(|c| ('@'..='~').contains(c));
+
+                // NB: With anything else in it, it is something other than a
+                // color.
+                let is_color =
+                    end == Some('m') && params.chars().all(|c| matches!(c, '0'..='9' | ';' | ':'));
+
+                if colored && is_color {
+                    _ = write!(out, "\x1b[{params}m");
                 }
-                _ => {}
+
+                continue;
             }
+            // Text for the terminal itself, such as a title or a link.
+            Some(']' | 'P' | 'X' | '^' | '_') => {
+                // NB: An escape ends it, whatever that is the start of.
+                while let Some(c) = chars.next_if(|&c| c != '\x1b') {
+                    if matches!(c, '\x07' | '\u{9c}') {
+                        break;
+                    }
+                }
 
-            continue;
+                continue;
+            }
+            // Such as `ESC ( B`, which picks a character set.
+            Some('\x1b') => {
+                while chars.next_if(|c| (' '..='/').contains(c)).is_some() {}
+                chars.next_if(|c| ('0'..='~').contains(c));
+                continue;
+            }
+            Some(_) => continue,
+            None => {}
         }
 
         if c.is_control() && c != '\t' {
