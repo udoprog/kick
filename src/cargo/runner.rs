@@ -727,6 +727,8 @@ pub(crate) fn find_wasm_artifact(messages: &[Message], manifest: &Path) -> Optio
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+
     use super::*;
 
     #[test]
@@ -949,6 +951,44 @@ mod tests {
             [Message::BuildFinished(BuildFinished { success: true })]
         );
         assert_eq!(seen, ["   Compiling demo v0.1.0\n", "warning: test\n"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diagnostics_follow_the_step_which_failed() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let run = |code: i32, quiet| {
+            let warning = r#"{"reason":"compiler-message","message":{"rendered":"warning: unused\n\n","level":"warning"}}"#;
+
+            let ((), text) = tui::capture(0, || {
+                _ = tui::task("build", || {
+                    tui::set_result("ran");
+
+                    let printed = Printed::new(CommandLog::default(), quiet);
+                    let opts = RunOptions {
+                        quiet,
+                        ..Default::default()
+                    };
+
+                    read_output(warning.as_bytes(), io::empty(), true, opts, &printed).unwrap();
+                    printed.finish(ExitStatus::from_raw(code << 8));
+                    (code == 0).then_some(()).ok_or(())
+                });
+            });
+
+            text
+        };
+
+        assert_eq!(
+            run(0, false),
+            "          │ warning: unused\n✓   0.0s  build · ran\n"
+        );
+        assert_eq!(
+            run(101, false),
+            "✗   0.0s  build · ran · exit code 101\n          │ warning: unused\n"
+        );
+        assert_eq!(run(101, true), "✗   0.0s  build · ran · failed\n");
     }
 
     fn write_temp_crate(dir: &Path, main_rs: &str, build_rs: Option<&str>) {

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::display::{Count, Display};
 use super::line::{
-    Format, Line, Output, clean_output, format_bytes, format_duration, shorten_start,
+    Format, Line, Output, Style, clean_output, format_bytes, format_duration, shorten_start,
 };
 use super::screen::{Mode, Screen, Settings};
 use super::{
@@ -418,6 +418,104 @@ fn narrow_terminals() {
     let lines = plain(&display.render(now, 0, 48, 1));
     assert_eq!(lines[0], "          … and 2 more");
     assert_eq!(lines.len(), 2);
+}
+
+#[test]
+fn more_active_than_fits() {
+    let now = Instant::now();
+    let mut display = Display::new(1, String::from("Checking @outdated"), 10, now);
+
+    for ok in [true, true, true, false] {
+        let task = display.start_task("r", now);
+        display.finish_task(task, ok, false, now);
+    }
+
+    for i in 0..5 {
+        let task = display.start_task(&format!("repos/r{i}"), now);
+        let node = display.get_mut(task).unwrap();
+
+        match i {
+            0 => node.detail = Some(String::from("checking Cargo.toml")),
+            1 => node.count = Some(Count::Items(2, 5)),
+            _ => {}
+        }
+    }
+
+    assert_eq!(
+        plain(&display.render(now, 0, 80, 3)),
+        [
+            "▸   0.0s  repos/r0  checking Cargo.toml",
+            "▸   0.0s  repos/r1  2/5",
+            "          … and 3 more",
+            "⠋   0.0s  Checking @outdated  ━━━━━━━━────────────  4/10 · 1 failed",
+        ]
+    );
+
+    // All of them are shown if there is room for exactly as many.
+    assert_eq!(display.render(now, 0, 80, 5).len(), 6);
+    assert_eq!(display.render(now, 0, 80, 0).len(), 1);
+}
+
+#[test]
+fn one_task_has_no_bar() {
+    let now = Instant::now();
+    let mut display = Display::new(1, String::from("install"), 1, now);
+    let task = display.start_task(".", now);
+    display.finish_task(task, false, false, now);
+
+    assert_eq!(
+        plain(&display.render(now, 0, 80, 8)),
+        ["⠋   0.0s  install  1 failed"]
+    );
+}
+
+#[test]
+fn truncation_goes_by_columns() {
+    let truncate = |text: &str, max| {
+        let mut line = Line::default();
+        line.push(Style::Bold, "a ").push(Style::Plain, text);
+        line.truncate(max);
+        assert!(line.width() <= max);
+        plain(&[line]).remove(0)
+    };
+
+    assert_eq!(truncate("hello", 7), "a hello");
+    assert_eq!(truncate("hello", 6), "a hel…");
+    assert_eq!(truncate("hello", 2), "a…");
+    assert_eq!(truncate("hello", 1), "…");
+    assert_eq!(truncate("hello", 0), "");
+    // These are two columns each.
+    assert_eq!(truncate("日本語", 8), "a 日本語");
+    assert_eq!(truncate("日本語", 7), "a 日本…");
+    assert_eq!(truncate("日本語", 6), "a 日…");
+}
+
+#[test]
+fn live_lines_are_the_same_in_color() {
+    let now = Instant::now();
+    let mut display = Display::new(1, String::from("install"), 2, now);
+    let task = display.start_task("repos/a", now);
+    let step = display.start_step(task, "building", now);
+    display.get_mut(step).unwrap().detail = Some(String::from("compiling syn"));
+    display.get_mut(step).unwrap().count = Some(Count::Items(1, 2));
+
+    for width in [80, 30, 12] {
+        let lines = display.render(now, 0, width, 8);
+
+        let colored = lines.iter().map(|line| {
+            let format = Format {
+                colored: true,
+                output: Output::Short,
+            };
+
+            let mut out = Vec::new();
+            line.render(format, &mut out);
+            assert!(out.contains(&b'\x1b'));
+            clean_output(&out, false, None).trim_end().to_owned()
+        });
+
+        assert_eq!(colored.collect::<Vec<_>>(), plain(&lines), "{width}");
+    }
 }
 
 /// Everything a run leaves behind, with and without a terminal.

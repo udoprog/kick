@@ -421,13 +421,7 @@ impl Command {
 
         let secret_output = self.secret_output;
         let (merged, log) = self.merged_output()?;
-
-        if !merged.status.success() {
-            let shown = log.is_shown() || secret_output;
-            let output = if shown { &[][..] } else { &merged.output };
-            tui::command_failed(tui::describe_status(merged.status), output);
-        }
-
+        merged.report_failure(log.is_shown() || secret_output);
         Ok(merged.status)
     }
 
@@ -777,6 +771,17 @@ pub(crate) struct MergedOutput {
     pub(crate) output: Vec<u8>,
 }
 
+impl MergedOutput {
+    /// Have the current step show why the command failed, if it did, along with
+    /// its output unless that is `shown` already or never to be.
+    fn report_failure(&self, shown: bool) {
+        if !self.status.success() {
+            let output = if shown { &[][..] } else { &self.output };
+            tui::command_failed(tui::describe_status(self.status), output);
+        }
+    }
+}
+
 /// A pipe with one write end for stdout and one for stderr.
 fn merged_pipe() -> io::Result<(PipeReader, PipeWriter, PipeWriter)> {
     let (reader, stdout) = io::pipe()?;
@@ -880,9 +885,11 @@ mod tests {
 
     use super::{Command, read_tee};
     #[cfg(unix)]
-    use super::{merged_pipe, read_merged};
+    use super::{MergedOutput, merged_pipe, read_merged};
     use crate::rstr::RString;
     use crate::shell::Shell;
+    #[cfg(unix)]
+    use crate::tui;
 
     #[cfg(unix)]
     fn exit(code: i32) -> ExitStatus {
@@ -1020,6 +1027,43 @@ mod tests {
 
         assert_eq!(output, b"one\ntwo");
         assert_eq!(*seen.borrow(), output);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn captured_output_is_reported_only_on_failure() {
+        let report = |code, output: &[u8], shown| {
+            let merged = MergedOutput {
+                status: exit(code),
+                output: output.to_vec(),
+            };
+
+            let ((), text) = tui::capture(0, || {
+                _ = tui::task("install", || {
+                    merged.report_failure(shown);
+                    merged.status.success().then_some(()).ok_or(())
+                });
+            });
+
+            text
+        };
+
+        assert_eq!(
+            report(0, b"   Compiling demo v0.1.0\ndone\n", false),
+            "✓   0.0s  install\n"
+        );
+        assert_eq!(report(3, b"", false), "✗   0.0s  install · exit code 3\n");
+        assert_eq!(
+            report(3, b"out\nerr\ntail", false),
+            "✗   0.0s  install · exit code 3\n\
+             \x20         │ out\n\
+             \x20         │ err\n\
+             \x20         │ tail\n"
+        );
+        assert_eq!(
+            report(3, b"already\n", true),
+            "✗   0.0s  install · exit code 3\n"
+        );
     }
 
     #[cfg(unix)]

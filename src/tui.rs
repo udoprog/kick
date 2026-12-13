@@ -48,7 +48,6 @@ use std::time::{Duration, Instant};
 use termcolor::{Buffer, ColorChoice};
 
 use self::display::{CommandEvent, Count, Node};
-#[allow(unused_imports)]
 pub(crate) use self::line::format_bytes;
 use self::screen::{Lines, Mode, Screen, Settings};
 
@@ -419,7 +418,6 @@ pub(crate) fn timed_step<T, E>(name: &str, f: impl FnOnce() -> Result<T, E>) -> 
 }
 
 /// Like [`timed_step`], for a future.
-#[allow(dead_code)]
 pub(crate) async fn timed_step_async<T, E>(
     name: &str,
     f: impl Future<Output = Result<T, E>>,
@@ -465,7 +463,6 @@ pub(crate) fn set_sub_progress(done: usize, total: usize) {
 ///
 /// This is cheap enough to call for every chunk, since no more than some of
 /// them are drawn. See [`format_bytes`] to mention the total in a result.
-#[allow(dead_code)]
 pub(crate) fn set_byte_progress(done: u64, total: Option<u64>) {
     update(|node| node.count = Some(Count::Bytes(done, total)));
 }
@@ -896,7 +893,6 @@ pub(crate) fn task<T, E>(label: &str, f: impl FnOnce() -> Result<T, E>) -> Resul
 }
 
 /// Like [`task`], for a future.
-#[allow(dead_code)]
 pub(crate) async fn task_async<T, E>(
     label: &str,
     f: impl Future<Output = Result<T, E>>,
