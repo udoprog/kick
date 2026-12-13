@@ -7,7 +7,7 @@ use std::str;
 use std::sync::Mutex;
 use std::thread;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use bstr::BString;
 use gix::ObjectId;
 use relative_path::RelativePathBuf;
@@ -425,7 +425,8 @@ fn fetch(
 /// Load, export and register a single fetched action.
 ///
 /// If `remotes` is `None` or contains no action for `version`, the action is
-/// loaded from the id recorded in its cached workdir.
+/// loaded from the id recorded in its cached workdir. Without one, this fails
+/// with why it couldn't be loaded from `remotes`.
 #[allow(clippy::too_many_arguments)]
 fn load_action(
     runners: &mut ActionRunners,
@@ -452,6 +453,7 @@ fn load_action(
     let mut expected = version_refs(version).into_iter().collect::<HashSet<_>>();
 
     let mut found = None;
+    let mut not_loaded = None;
 
     for (remote_name, id) in remotes.into_iter().flatten() {
         if !expected.remove(remote_name) {
@@ -464,6 +466,7 @@ fn load_action(
             Ok(found) => found,
             Err(error) => {
                 tracing::debug!(?remote_name, ?id, ?error, "Not an action");
+                not_loaded.get_or_insert(error);
                 continue;
             }
         };
@@ -492,7 +495,11 @@ fn load_action(
     // Try to read out remaining versions from the workdir cache.
     if found.is_none() {
         let Some(meta) = load_meta(&meta_path)? else {
-            bail!("Could not find meta: {}", meta_path.tilde());
+            return Err(match (not_loaded, remotes) {
+                (Some(error), _) => error,
+                (None, Some(_)) => anyhow!("There is no branch or tag named `{version}`"),
+                (None, None) => anyhow!("It could not be fetched, and is not in the cache"),
+            });
         };
 
         // Load an action runner directly out of a repository without checking it out.
@@ -635,5 +642,81 @@ impl Use {
             name.to_owned(),
             version.to_owned(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DOCKER: &str = "runs:\n  using: docker\n";
+    const COMPOSITE: &str = "runs:\n  using: composite\n  steps: []\n";
+
+    /// Load `me/action@v1` from a repository where the given refs each contain
+    /// an `action.yml`, or which can't be fetched.
+    fn load(repo_dir: &Path, refs: Option<&[(&str, &str)]>) -> Result<(), String> {
+        let (r, _) = open_repo(repo_dir).unwrap();
+        let r = r.to_thread_local();
+
+        let remotes = refs.map(|refs| {
+            let refs = refs.iter().map(|&(name, action_yml)| {
+                let blob = r.write_blob(action_yml).unwrap();
+                let mut tree = r.empty_tree().edit().unwrap();
+                let kind = gix::objs::tree::EntryKind::Blob;
+                tree.upsert("action.yml", kind, blob).unwrap();
+                (BString::from(name), tree.write().unwrap().detach())
+            });
+
+            refs.collect::<Vec<_>>()
+        });
+
+        load_action(
+            &mut ActionRunners::default(),
+            Eval::empty(),
+            &r,
+            repo_dir,
+            "me",
+            "action",
+            "v1",
+            remotes.as_deref(),
+            &mut BTreeSet::new(),
+        )
+        .map_err(|error| format!("{error:#}"))
+    }
+
+    #[test]
+    fn action_which_cannot_be_loaded_tells_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = "runs:\n  using: composite\n  steps:\n  - env: {A: [1]}\n";
+
+        for (refs, expected) in [
+            (
+                Some(&[("refs/tags/v1", DOCKER)][..]),
+                "Processing action.yml: Unsupported .runs.using: docker",
+            ),
+            (
+                Some(&[("refs/tags/v1", list)]),
+                "Processing action.yml: .steps[0]: .env.A: \
+                 Expected text, a number or a boolean, but found a list",
+            ),
+            (
+                Some(&[("refs/tags/v2", COMPOSITE)]),
+                "There is no branch or tag named `v1`",
+            ),
+            (None, "It could not be fetched, and is not in the cache"),
+        ] {
+            assert_eq!(load(dir.path(), refs), Err(expected.to_owned()));
+        }
+    }
+
+    #[test]
+    fn action_is_loaded_from_the_ref_or_cache_which_has_it() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let refs = [("refs/heads/v1", DOCKER), ("refs/tags/v1", COMPOSITE)];
+        assert_eq!(load(dir.path(), Some(&refs)), Ok(()));
+
+        assert_eq!(load(dir.path(), Some(&refs[..1])), Ok(()));
+        assert_eq!(load(dir.path(), None), Ok(()));
     }
 }
