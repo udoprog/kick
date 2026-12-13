@@ -13,9 +13,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
-
 use crate::GITHUB_TOKEN;
+use crate::error::{Context, Error, Message, Result};
 use crate::global::{self, CONFIG_TOML, Global, REPOS_D, REPOS_TOML, TOP_LEVEL_ID};
 use crate::tilde::Tilde;
 
@@ -61,43 +60,36 @@ pub(super) fn entry(cx: &Cx<'_>, opts: &Options<'_>) -> Result<()> {
     let staging = repos_d.join(format!("{STAGING_PREFIX}{name}"));
 
     if !cx.config.is_file() {
-        bail!(
-            "There is no top-level {} to migrate, {} holds no legacy configuration checkout",
-            cx.config.tilde(),
-            top.tilde()
-        );
+        return Err(Error::new(Message::ConfigMigrateNoTopLevel {
+            config: cx.config.to_owned(),
+            top,
+        }));
     }
 
     if target.symlink_metadata().is_ok() {
-        bail!(
-            "{} already exists, so the top-level configuration can't be migrated into it, pick another name",
-            target.tilde()
-        );
+        return Err(Error::new(Message::ConfigMigrateTargetExists(target)));
     }
 
     if staging.symlink_metadata().is_ok() {
-        bail!(
-            "{} is left over from an interrupted migration, move its contents back to {} or remove it",
-            staging.tilde(),
-            top.tilde()
-        );
+        return Err(Error::new(Message::ConfigMigrateLeftoverStaging {
+            staging,
+            top,
+        }));
     }
 
     let dot_git = top.join(".git");
 
     match dot_git.symlink_metadata() {
         Ok(m) if m.is_dir() => {}
-        Ok(..) if !opts.force => bail!(
-            "{} is a linked git worktree or submodule, which a move would break, pass --force to move it anyway",
-            top.tilde()
-        ),
-        Err(e) if e.kind() == io::ErrorKind::NotFound && !opts.force => bail!(
-            "{} is not a git checkout of its own, so its files may be part of another checkout or exist only here, pass --force to move them anyway",
-            top.tilde()
-        ),
+        Ok(..) if !opts.force => {
+            return Err(Error::new(Message::ConfigMigrateLinkedWorktree(top)));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !opts.force => {
+            return Err(Error::new(Message::ConfigMigrateNotOwnCheckout(top)));
+        }
         Ok(..) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("Reading {}", dot_git.tilde())),
+        Err(e) => return Err(e).with_context(|| Message::ReadingFile(dot_git.clone())),
     }
 
     let (moves, kept) = plan(&top)?;
@@ -148,19 +140,23 @@ pub(super) fn entry(cx: &Cx<'_>, opts: &Options<'_>) -> Result<()> {
         return Ok(());
     }
 
-    fs::create_dir_all(&repos_d).with_context(|| format!("Creating {}", repos_d.tilde()))?;
-    fs::create_dir(&staging).with_context(|| format!("Creating {}", staging.tilde()))?;
+    fs::create_dir_all(&repos_d).with_context(|| Message::CreatingDir(repos_d.clone()))?;
+    fs::create_dir(&staging).with_context(|| Message::CreatingDir(staging.clone()))?;
 
     if let Err(error) = stage(&top, &staging, &moves) {
-        return Err(error.context(format!("Migrating {} into {}", top.tilde(), target.tilde())));
+        return Err(error).with_context(|| Message::ConfigMigrating {
+            top: top.clone(),
+            target: target.clone(),
+        });
     }
 
     if let Err(error) = fs::rename(&staging, &target) {
-        let error = anyhow::Error::from(error).context(format!(
-            "Renaming {} to {}",
-            staging.tilde(),
-            target.tilde()
-        ));
+        let error = Err::<(), _>(error)
+            .with_context(|| Message::RenamingPath {
+                from: staging.clone(),
+                to: target.clone(),
+            })
+            .unwrap_err();
         return Err(unstage(&top, &staging, &moves, error));
     }
 
@@ -190,8 +186,8 @@ fn plan(top: &Path) -> Result<(Vec<OsString>, Vec<OsString>)> {
     let mut moves = Vec::new();
     let mut kept = Vec::new();
 
-    for entry in fs::read_dir(top).with_context(|| format!("Reading {}", top.tilde()))? {
-        let entry = entry.with_context(|| format!("Reading {}", top.tilde()))?;
+    for entry in fs::read_dir(top).with_context(|| Message::ReadingFile(top.to_owned()))? {
+        let entry = entry.with_context(|| Message::ReadingFile(top.to_owned()))?;
         let name = entry.file_name();
 
         if MACHINE_LOCAL.iter().any(|m| name == *m) {
@@ -215,11 +211,9 @@ fn stage(top: &Path, staging: &Path, moves: &[OsString]) -> Result<()> {
         let to = staging.join(entry);
 
         if let Err(error) = fs::rename(&from, &to) {
-            let error = anyhow::Error::from(error).context(format!(
-                "Moving {} to {}",
-                from.tilde(),
-                to.tilde()
-            ));
+            let error = Err::<(), _>(error)
+                .with_context(|| Message::MovingFile { from, to })
+                .unwrap_err();
             return Err(unstage(top, staging, &moves[..n], error));
         }
     }
@@ -230,7 +224,7 @@ fn stage(top: &Path, staging: &Path, moves: &[OsString]) -> Result<()> {
 /// Move the entries in `moved` back from `staging` to `top` after `error`,
 /// then remove the then empty `staging`. Whatever can't be moved back is
 /// named in the returned error.
-fn unstage(top: &Path, staging: &Path, moved: &[OsString], error: anyhow::Error) -> anyhow::Error {
+fn unstage(top: &Path, staging: &Path, moved: &[OsString], error: Error) -> Error {
     let mut stuck = Vec::<PathBuf>::new();
 
     for entry in moved.iter().rev() {
@@ -241,7 +235,9 @@ fn unstage(top: &Path, staging: &Path, moved: &[OsString], error: anyhow::Error)
 
     if stuck.is_empty() {
         let _ = fs::remove_dir(staging);
-        return error.context("Nothing was moved");
+        return Err::<(), _>(error)
+            .context(Message::ConfigMigrateNothingMoved)
+            .unwrap_err();
     }
 
     let stuck = stuck
@@ -249,9 +245,10 @@ fn unstage(top: &Path, staging: &Path, moved: &[OsString], error: anyhow::Error)
         .map(|p| p.tilde().to_string())
         .collect::<Vec<_>>();
 
-    error.context(format!(
-        "These couldn't be moved back to {} and must be moved by hand: {}",
-        top.tilde(),
-        stuck.join(", ")
-    ))
+    Err::<(), _>(error)
+        .context(Message::ConfigMigrateUnstageFailed {
+            top: top.to_owned(),
+            stuck: stuck.join(", "),
+        })
+        .unwrap_err()
 }

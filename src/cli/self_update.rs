@@ -3,10 +3,9 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
-
 use super::SharedOptions;
 use crate::ctxt::Ctxt;
+use crate::error::{Context, Error, Message, Result};
 use crate::octokit::{Asset, Client};
 use crate::tilde::Tilde;
 use crate::tui;
@@ -28,7 +27,7 @@ pub(crate) async fn entry(cx: &mut Ctxt<'_>, _: &SharedOptions) -> Result<()> {
 async fn update(client: &Client, current: &str) -> Result<Option<String>> {
     let release = tui::timed_step_async("looking up the latest release", async {
         let release = client.latest_release(crate::OWNER, crate::REPO).await?;
-        release.context("No release found")
+        release.ok_or_else(|| Error::new(Message::SelfUpdateNoRelease))
     })
     .await?;
 
@@ -42,14 +41,14 @@ async fn update(client: &Client, current: &str) -> Result<Option<String>> {
 
     let exe = std::env::current_exe()
         .and_then(fs::canonicalize)
-        .context("Locating the current executable")?;
+        .context(Message::SelfUpdateLocateExe)?;
     let dir = exe
         .parent()
-        .context("Current executable has no directory")?;
+        .ok_or_else(|| Error::new(Message::SelfUpdateExeNoDir))?;
 
     let work = dir.join(format!(".kick-update{}", std::process::id()));
     _ = fs::remove_dir_all(&work);
-    fs::create_dir_all(&work).with_context(|| work.tilde().to_string())?;
+    fs::create_dir_all(&work).with_context(|| Message::Path(work.clone()))?;
 
     let result = async {
         let archive = work.join(&asset.name);
@@ -58,11 +57,13 @@ async fn update(client: &Client, current: &str) -> Result<Option<String>> {
             let bytes = client
                 .download(&asset.browser_download_url, tui::set_byte_progress)
                 .await
-                .with_context(|| asset.browser_download_url.clone())?;
+                .with_context(|| Message::DownloadingUrl {
+                    url: asset.browser_download_url.clone(),
+                })?;
 
-            fs::write(&archive, &bytes).with_context(|| archive.tilde().to_string())?;
+            fs::write(&archive, &bytes).with_context(|| Message::Path(archive.clone()))?;
             tui::set_result(tui::format_bytes(bytes.len() as u64));
-            anyhow::Ok(())
+            Ok::<_, Error>(())
         })
         .await?;
 
@@ -94,7 +95,9 @@ fn parse_version(version: &str) -> Result<Vec<u64>> {
         .collect::<Vec<_>>();
 
     if parts.is_empty() {
-        bail!("Bad version `{version}`");
+        return Err(Error::new(Message::SelfUpdateBadVersion {
+            version: version.to_owned(),
+        }));
     }
 
     while parts.len() > 1 && parts.last() == Some(&0) {
@@ -113,7 +116,10 @@ fn select_asset<'a>(assets: &'a [Asset], arch: &str, os: &str) -> Result<&'a Ass
         .iter()
         .find(|a| a.name.starts_with("kick-") && a.name.ends_with(&suffix))
     else {
-        bail!("No prebuilt kick for {arch}-{os} in the latest release");
+        return Err(Error::new(Message::SelfUpdateNoAsset {
+            arch: arch.to_owned(),
+            os: os.to_owned(),
+        }));
     };
 
     Ok(asset)
@@ -121,16 +127,17 @@ fn select_asset<'a>(assets: &'a [Asset], arch: &str, os: &str) -> Result<&'a Ass
 
 fn extract_binary(archive: &Path, to: &Path) -> Result<()> {
     let name = format!("kick{EXE_SUFFIX}");
-    let context = || archive.tilde().to_string();
+    let context = || Message::Path(archive.to_owned());
     let file = File::open(archive).with_context(context)?;
 
-    let out = || File::create(to).with_context(|| to.tilde().to_string());
+    let out = || File::create(to).with_context(|| Message::Path(to.to_owned()));
 
     if archive.extension().is_some_and(|e| e == "zip") {
         let mut zip = zip::ZipArchive::new(io::BufReader::new(file)).with_context(context)?;
-        let mut entry = zip
-            .by_name(&name)
-            .with_context(|| format!("{}: {name}", archive.tilde()))?;
+        let mut entry = zip.by_name(&name).with_context(|| Message::ArchiveEntry {
+            archive: archive.to_owned(),
+            name: name.clone(),
+        })?;
         io::copy(&mut entry, &mut out()?).with_context(context)?;
         return Ok(());
     }
@@ -147,7 +154,10 @@ fn extract_binary(archive: &Path, to: &Path) -> Result<()> {
         }
     }
 
-    bail!("{}: No {name} in the archive", archive.tilde())
+    Err(Error::new(Message::ArchiveMissingEntry {
+        archive: archive.to_owned(),
+        name,
+    }))
 }
 
 /// Renames `new` over `exe`. On Windows the running exe is first moved aside
@@ -157,10 +167,10 @@ fn replace(new: &Path, exe: &Path) -> Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(new, fs::Permissions::from_mode(0o755))
-            .with_context(|| new.tilde().to_string())?;
+            .with_context(|| Message::Path(new.to_owned()))?;
     }
 
-    let context = || format!("Replacing {}", exe.tilde());
+    let context = || Message::ReplacingFile(exe.to_owned());
 
     if cfg!(windows) {
         let old: PathBuf = exe.with_file_name("kick.old.exe");

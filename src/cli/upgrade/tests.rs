@@ -2,9 +2,8 @@ use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
-
 use super::run_staged;
+use crate::error::{Context, Error, Message, Result};
 use crate::overlay::Overlay;
 
 struct Files {
@@ -41,8 +40,10 @@ impl Files {
     }
 
     fn upgrade(&self) -> Result<()> {
-        fs::write(&self.toml, "serde = \"1.0.200\"\n")?;
-        fs::write(&self.lock, "serde 1.0.200\n")?;
+        fs::write(&self.toml, "serde = \"1.0.200\"\n")
+            .with_context(|| Message::Path(self.toml.clone()))?;
+        fs::write(&self.lock, "serde 1.0.200\n")
+            .with_context(|| Message::Path(self.lock.clone()))?;
         Ok(())
     }
 
@@ -57,16 +58,18 @@ impl Files {
 }
 
 #[test]
-fn upgrade_is_restored_and_returned() -> Result<()> {
+fn upgrade_is_restored_and_returned() {
     let files = Files::new();
     let overlay = Overlay::new();
 
     let changed = run_staged(&overlay, &files.paths(), || {
         files.upgrade()?;
         // A file which did not exist is created.
-        fs::write(&files.member_lock, "new\n")?;
+        fs::write(&files.member_lock, "new\n")
+            .with_context(|| Message::Path(files.member_lock.clone()))?;
         Ok(())
-    })?;
+    })
+    .unwrap();
 
     files.assert_original();
 
@@ -87,7 +90,9 @@ fn upgrade_is_restored_and_returned() -> Result<()> {
     // The files were read through the overlay, so writes staged from the
     // returned contents are verified against the originals.
     for (i, content) in changed {
-        overlay.write(&files.paths()[i], content.into_bytes(), 0)?;
+        overlay
+            .write(&files.paths()[i], content.into_bytes(), 0)
+            .unwrap();
     }
 
     let pending = overlay.pending();
@@ -99,16 +104,14 @@ fn upgrade_is_restored_and_returned() -> Result<()> {
         pending[0].path.display()
     );
     assert_eq!(pending[2].original, None);
-    Ok(())
 }
 
 #[test]
-fn nothing_changed() -> Result<()> {
+fn nothing_changed() {
     let files = Files::new();
-    let changed = run_staged(&Overlay::new(), &files.paths(), || Ok(()))?;
+    let changed = run_staged(&Overlay::new(), &files.paths(), || Ok(())).unwrap();
     assert!(changed.is_empty());
     files.assert_original();
-    Ok(())
 }
 
 #[test]
@@ -117,7 +120,9 @@ fn restored_on_error() {
 
     let result = run_staged(&Overlay::new(), &files.paths(), || {
         files.upgrade()?;
-        bail!("Command failed")
+        Err(Error::new(Message::ReportedStatus {
+            status: String::from("exit code 1"),
+        }))
     });
 
     assert!(result.is_err());
@@ -140,10 +145,10 @@ fn restored_on_panic() {
 }
 
 #[test]
-fn refused_with_pending_writes() -> Result<()> {
+fn refused_with_pending_writes() {
     let files = Files::new();
     let overlay = Overlay::new();
-    overlay.write(&files.toml, b"staged\n".to_vec(), 0)?;
+    overlay.write(&files.toml, b"staged\n".to_vec(), 0).unwrap();
 
     let mut ran = false;
 
@@ -152,19 +157,24 @@ fn refused_with_pending_writes() -> Result<()> {
         Ok(())
     });
 
-    let error = result.unwrap_err().to_string();
+    let err = result.unwrap_err();
+    let error = err.to_string();
     assert!(error.contains("unsaved changes"), "{error}");
+    assert!(
+        err.hints().iter().any(|h| h.contains("save")),
+        "{:?}",
+        err.hints()
+    );
     assert!(!ran);
     files.assert_original();
-    Ok(())
 }
 
 #[test]
-fn refused_if_changed_since_read() -> Result<()> {
+fn refused_if_changed_since_read() {
     let files = Files::new();
     let overlay = Overlay::new();
-    overlay.read(&files.lock)?;
-    fs::write(&files.lock, "edited\n")?;
+    overlay.read(&files.lock).unwrap();
+    fs::write(&files.lock, "edited\n").unwrap();
 
     let mut ran = false;
 
@@ -175,6 +185,5 @@ fn refused_if_changed_since_read() -> Result<()> {
 
     assert!(result.is_err());
     assert!(!ran);
-    assert_eq!(fs::read_to_string(&files.lock)?, "edited\n");
-    Ok(())
+    assert_eq!(fs::read_to_string(&files.lock).unwrap(), "edited\n");
 }

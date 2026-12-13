@@ -24,6 +24,14 @@ pub(crate) struct Error {
 }
 
 impl Error {
+    /// Construct an error with a message and no underlying source.
+    pub(crate) fn new(message: Message) -> Self {
+        Self {
+            message,
+            source: None,
+        }
+    }
+
     /// The outermost typed message of this error.
     #[allow(dead_code)]
     pub(crate) fn message(&self) -> &Message {
@@ -249,6 +257,7 @@ pub(crate) enum Source {
     TomlDe(toml::de::Error),
     SerdeJson(serde_json::Error),
     Persist(tempfile::PersistError),
+    PathPersist(tempfile::PathPersistError),
     BstrUtf8(bstr::Utf8Error),
     WorkflowExpr(crate::workflows::ExprError),
     TokioJoin(tokio::task::JoinError),

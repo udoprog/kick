@@ -1022,4 +1022,250 @@ pub(crate) enum Message {
     CalculatingMsiVersion,
     #[message("Invalid dependency specification `{spec}`: {reason}")]
     InvalidDepSpec { spec: String, reason: String },
+
+    // --- MSRV ---
+    #[message("Failed to install Rust {version}")]
+    MsrvInstallFailed { version: String },
+    #[message("Command through `rustup run`")]
+    MsrvRustupRun,
+    #[message("No MSRV found")]
+    MsrvNotFound,
+    #[message("{original}: Found what might be the original of {path} kept by an interrupted kick msrv", original = .original.tilde(), path = .path.tilde())]
+    MsrvLeftoverBackup { original: PathBuf, path: PathBuf },
+
+    // --- Self-update ---
+    #[message("No release found")]
+    SelfUpdateNoRelease,
+    #[message("Locating the current executable")]
+    SelfUpdateLocateExe,
+    #[message("Current executable has no directory")]
+    SelfUpdateExeNoDir,
+    #[message("Downloading {url}")]
+    DownloadingUrl { url: String },
+    #[message("Bad version `{version}`")]
+    SelfUpdateBadVersion { version: String },
+    #[message("No prebuilt kick for {arch}-{os} in the latest release")]
+    SelfUpdateNoAsset { arch: String, os: String },
+    #[message("{archive}: {name}", archive = .archive.tilde())]
+    ArchiveEntry { archive: PathBuf, name: String },
+    #[message("{archive}: No {name} in the archive", archive = .archive.tilde())]
+    ArchiveMissingEntry { archive: PathBuf, name: String },
+    #[message("Replacing {}", .0.tilde())]
+    ReplacingFile(PathBuf),
+
+    // --- Sync ---
+    #[message("unknown repository kind: {kind}")]
+    SyncUnknownKind { kind: String },
+    #[message("Sync worker panicked")]
+    SyncWorkerPanicked,
+    #[message("no branch configured")]
+    SyncNoBranch,
+    #[message("{repo}: no url configured")]
+    SyncNoUrl { repo: String },
+    #[message("Unknown repository kind, expected one of: {kinds}")]
+    SyncUnknownRepoKind { kinds: String },
+    #[message("left alone since the repository is dirty")]
+    SyncDirtyRepo,
+    #[message("failed to fast-forward branch `{branch}`, which is not checked out here")]
+    SyncFastForwardBranch { branch: String },
+
+    // --- Upgrade ---
+    #[message("{}: has unsaved changes", .0.tilde())]
+    UpgradeUnsavedChanges(PathBuf),
+    #[message("{}: changed while kick was running", .0.tilde())]
+    UpgradeFileChanged(PathBuf),
+
+    // --- Version ---
+    #[message("Only one level flag can be given without crates, but `{first}` and `{second}` both were")]
+    VersionMultipleBareLevels {
+        first: &'static str,
+        second: &'static str,
+    },
+    #[message("No level given for {crates}")]
+    VersionMissingLevelForCrates { crates: String, example: String },
+    #[message("`--verify` cannot be combined with `--major`, `--minor`, `--patch`, `--breaking`, `--feature`, `--fix`, `--pre`, `--exact`, `--commit` or `--dry-run`")]
+    VersionVerifyConflictingFlags,
+    #[message("`--commit` requires one of `--major`, `--minor`, `--patch`, `--breaking`, `--feature`, `--fix`, `--pre` or `--exact`")]
+    VersionCommitRequiresChange,
+    #[message("Invalid prerelease `{0}`")]
+    VersionInvalidPrerelease(String),
+    #[message("Invalid version `{0}`")]
+    VersionInvalid(String),
+    #[message("Invalid version requirement `{0}`")]
+    VersionInvalidReq(String),
+    #[message("`--exact <version>` cannot be combined with a level flag")]
+    VersionExactWithLevel,
+    #[message("Version `{tag}` is named `{name}`, which is not a crate or version group in the workspace")]
+    VersionVerifyUnknownTarget { tag: String, name: String },
+    #[message("Version `{tag}` ({version}) does not match Cargo.toml: {mismatches}")]
+    VersionVerifyMismatch {
+        tag: String,
+        version: String,
+        mismatches: String,
+    },
+    #[message("Conflicting version overrides for version group containing `{member}`: {other}={existing} and {name}={version}")]
+    VersionGroupConflictingOverrides {
+        member: String,
+        other: String,
+        existing: String,
+        name: String,
+        version: String,
+    },
+    #[message("`{name}` is given both `{first}` and `{second}`")]
+    VersionCrateMultipleLevels {
+        name: String,
+        first: &'static str,
+        second: &'static str,
+    },
+    #[message("Conflicting levels for version group containing `{member}`: `{first}` for `{other}` and `{second}` for `{name}`")]
+    VersionGroupConflictingLevels {
+        member: String,
+        first: &'static str,
+        other: String,
+        second: &'static str,
+        name: String,
+    },
+    #[message("A crate cannot be given both an exact version and a level: {conflicts}")]
+    VersionExactAndLevelConflict { conflicts: String },
+    #[message("{detail}")]
+    VersionZeroZeroBumpDisallowed { detail: String },
+    #[message("Crates `{first}` and `{second}` inherit their version from the workspace but would get different versions: {first_version} and {second_version}")]
+    VersionInheritedWorkspaceConflict {
+        first: String,
+        second: String,
+        first_version: String,
+        second_version: String,
+    },
+    #[message("`--verify` requires a version through `--version` or KICK_VERSION")]
+    VersionVerifyMissingVersion,
+    #[message("Failed to replace version string")]
+    VersionReplaceFailed,
+    #[message("Cannot set workspace version to {version}: no `[workspace.package] version` found")]
+    VersionMissingWorkspaceVersion { version: String },
+    #[message("Missing version for primary package")]
+    VersionMissingPrimaryVersion,
+    #[message("No crates to release")]
+    VersionNoCratesToRelease,
+    #[message("Checking with the changed versions")]
+    VersionCheckWithChanged,
+    #[message("lock file has no parent")]
+    LockFileNoParent,
+    #[message("Testing if {path} is tracked")]
+    TestingTracked { path: String },
+    #[message("Parsing lock file")]
+    ParsingLockFile,
+    #[message("`{flag}` has no compatible bump for version {version}")]
+    VersionNoCompatibleBump {
+        flag: &'static str,
+        version: String,
+    },
+    #[message("Bumping version {version} overflows")]
+    VersionBumpOverflow { version: String },
+    #[message("found version was not a string")]
+    LockVersionNotString,
+
+    // --- Config CLI (`kick config`) ---
+    #[message("--id doesn't apply to `kick config {subcommand}`")]
+    ConfigIdNotApplicable {
+        subcommand: &'static str,
+        hint: Option<&'static str>,
+    },
+    #[message("{path} is not a global configuration file", path = .path.tilde())]
+    ConfigNotGlobalFile {
+        path: PathBuf,
+        kick_toml: PathBuf,
+        user_d: PathBuf,
+        repos_d: PathBuf,
+    },
+    #[message("{path} is not a configuration file of {location}, given with --id", path = .path.tilde())]
+    ConfigFileNotInScope { path: PathBuf, location: String },
+    #[message("{dir} is registered in more than one global configuration file ({files})", dir = .dir.tilde())]
+    ConfigRegisteredInMultipleFiles { dir: PathBuf, files: String },
+    #[message("No project registered at {dir} in {searched}", dir = .dir.tilde())]
+    ConfigProjectNotRegistered { dir: PathBuf, searched: String },
+    #[message("{dir} is discovered by {source}, and has no [repo] section to change", dir = .dir.tilde())]
+    ConfigProjectDiscoveredOnly { dir: PathBuf, source: String },
+    #[message("Creating a temporary file")]
+    CreatingTempFilePlain,
+    #[message("Keeping the temporary file with the edits")]
+    KeepingTempFile,
+    #[message("Edits to {key} not saved, they are kept in {kept}", kept = .kept.tilde())]
+    ConfigEditsNotSaved { key: String, kept: PathBuf },
+    #[message("{key} is already in {dest}")]
+    ConfigAlreadyInDest { key: String, dest: String },
+    #[message("{} was written but not committed", .0.tilde())]
+    ConfigWrittenNotCommitted(PathBuf),
+    #[message("Git is not available, it is needed to sync the global configuration")]
+    ConfigSyncMissingGit,
+    #[message("None of {searched} is a git checkout")]
+    ConfigSyncNoCheckouts { searched: String },
+    #[message("Failed to sync {failed} of {total} configuration checkouts")]
+    ConfigSyncPartialFailure { failed: usize, total: usize },
+    #[message("{} is not a git checkout", .0.tilde())]
+    ConfigNotGitCheckout(PathBuf),
+    #[message("{} has uncommitted changes", .0.tilde())]
+    ConfigDirtyCheckout(PathBuf),
+    #[message("{} is not on a branch", .0.tilde())]
+    ConfigDetachedHead(PathBuf),
+    #[message("Branch `{branch}` in {dir} has no upstream branch", dir = .dir.tilde())]
+    ConfigNoUpstreamBranch { branch: String, dir: PathBuf },
+    #[message("Fetching {remote}")]
+    GitFetching { remote: String },
+    #[message("Fast-forwarding to {upstream}")]
+    GitFastForwarding { upstream: String },
+    #[message("Counting commits on `{ref_name}`")]
+    GitCountingCommits { ref_name: String },
+    #[message("Pushing `{branch}` to {upstream}")]
+    GitPushing { branch: String, upstream: String },
+    #[message("Comparing `{branch}` with {upstream}")]
+    GitComparing { branch: String, upstream: String },
+    #[message("Rebasing {commits} in {dir} onto {upstream} conflicts, the rebase was aborted and nothing was changed; resolve it by hand:\n{output}", dir = .dir.tilde())]
+    ConfigRebaseConflict {
+        commits: String,
+        dir: PathBuf,
+        upstream: String,
+        output: String,
+    },
+    #[message("Invalid TOML")]
+    InvalidToml,
+    #[message("Invalid settings:{details}")]
+    ConfigInvalidSettings { details: String },
+    #[message("Running editor `{editor}`")]
+    RunningEditor { editor: String },
+    #[message("Editor `{editor}` exited with {status}, no changes made")]
+    EditorFailed { editor: String, status: String },
+    #[message("No url specified with --url, and git is not available to detect one")]
+    ConfigNoUrlNoGit,
+    #[message("Detecting the url of the `origin` remote in {}", .0.tilde())]
+    ConfigDetectingOriginUrl(PathBuf),
+    #[message("There is no top-level {config} to migrate, {top} holds no legacy configuration checkout", config = .config.tilde(), top = .top.tilde())]
+    ConfigMigrateNoTopLevel { config: PathBuf, top: PathBuf },
+    #[message("{} already exists, so the top-level configuration can't be migrated into it", .0.tilde())]
+    ConfigMigrateTargetExists(PathBuf),
+    #[message("{staging} is left over from an interrupted migration", staging = .staging.tilde())]
+    ConfigMigrateLeftoverStaging { staging: PathBuf, top: PathBuf },
+    #[message("{} is a linked git worktree or submodule, which a move would break", .0.tilde())]
+    ConfigMigrateLinkedWorktree(PathBuf),
+    #[message("{} is not a git checkout of its own, so its files may be part of another checkout or exist only here", .0.tilde())]
+    ConfigMigrateNotOwnCheckout(PathBuf),
+    #[message("Migrating {top} into {target}", top = .top.tilde(), target = .target.tilde())]
+    ConfigMigrating { top: PathBuf, target: PathBuf },
+    #[message("Renaming {from} to {to}", from = .from.tilde(), to = .to.tilde())]
+    RenamingPath { from: PathBuf, to: PathBuf },
+    #[message("Moving {from} to {to}", from = .from.tilde(), to = .to.tilde())]
+    MovingFile { from: PathBuf, to: PathBuf },
+    #[message("Nothing was moved")]
+    ConfigMigrateNothingMoved,
+    #[message("These couldn't be moved back to {top} and must be moved by hand: {stuck}", top = .top.tilde())]
+    ConfigMigrateUnstageFailed { top: PathBuf, stuck: String },
+    #[message("{dir} already exists", dir = .dir.tilde())]
+    ConfigRepoAlreadyExists { dir: PathBuf, name: String },
+    #[message("Git is not available, it is needed to clone the repo")]
+    ConfigReposMissingGit,
+    #[message("Initializing a git repository in {}", .0.tilde())]
+    InitializingGitIn(PathBuf),
+    #[message("The top-level configuration can't be removed, only repos under {repos_d}/")]
+    ConfigRepoCannotRemoveTopLevel { repos_d: &'static str },
+    #[message("{dir} {reason}", dir = .dir.tilde())]
+    ConfigRepoNotSafeToRemove { dir: PathBuf, reason: String },
 }

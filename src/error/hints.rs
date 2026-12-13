@@ -330,6 +330,154 @@ pub(super) fn collect_hints(error: &Error) -> Vec<String> {
             Message::ChangesUnexpectedFiles { .. } => {
                 push_unique(&mut hints, String::from("run `kick check` again"));
             }
+            Message::MsrvLeftoverBackup { .. } => {
+                push_unique(
+                    &mut hints,
+                    String::from(
+                        "move the backup back, or remove it if it is stale, before running again",
+                    ),
+                );
+            }
+            Message::UpgradeUnsavedChanges(_) => {
+                push_unique(
+                    &mut hints,
+                    String::from("save pending changes with `kick changes --save` before upgrading"),
+                );
+            }
+            Message::VersionMissingLevelForCrates { example, .. } => {
+                push_unique(
+                    &mut hints,
+                    format!(
+                        "name them after a level flag, like `--patch {example}`, or give one level flag without crates"
+                    ),
+                );
+            }
+            Message::VersionExactWithLevel => {
+                push_unique(
+                    &mut hints,
+                    String::from("use `--exact <crate>=<version>` for the crates to set"),
+                );
+            }
+            Message::VersionGroupConflictingLevels { .. } => {
+                push_unique(
+                    &mut hints,
+                    String::from("use `--no-group` to bump them separately"),
+                );
+            }
+            Message::VersionZeroZeroBumpDisallowed { .. } => {
+                push_unique(
+                    &mut hints,
+                    String::from(
+                        "every bump of a 0.0.z version is breaking for Cargo, so use `--breaking`, or `--patch` to bump the patch version explicitly",
+                    ),
+                );
+            }
+            Message::ConfigIdNotApplicable {
+                hint: Some(hint), ..
+            } => {
+                push_unique(&mut hints, (*hint).to_owned());
+            }
+            Message::ConfigNotGlobalFile {
+                kick_toml,
+                user_d,
+                repos_d,
+                ..
+            } => {
+                push_unique(
+                    &mut hints,
+                    format!(
+                        "use {}, a `*.toml` file under {}, or the same files of a repo under {}",
+                        crate::tilde::Tilde::tilde(kick_toml.as_path()),
+                        crate::tilde::Tilde::tilde(user_d.as_path()),
+                        crate::tilde::Tilde::tilde(repos_d.as_path()),
+                    ),
+                );
+            }
+            Message::ConfigRegisteredInMultipleFiles { .. } => {
+                push_unique(
+                    &mut hints,
+                    String::from("pick one with `--id` or `--config`"),
+                );
+            }
+            Message::ConfigProjectNotRegistered { .. } => {
+                push_unique(
+                    &mut hints,
+                    String::from("register it with `kick config add`"),
+                );
+            }
+            Message::ConfigProjectDiscoveredOnly { .. } => {
+                push_unique(
+                    &mut hints,
+                    String::from("add a `[repo]` section with `kick config add`"),
+                );
+            }
+            Message::ConfigSyncMissingGit | Message::ConfigReposMissingGit => {
+                push_unique(
+                    &mut hints,
+                    String::from("make sure `git` is installed and available on your PATH"),
+                );
+            }
+            Message::ConfigSyncNoCheckouts { .. } | Message::ConfigNotGitCheckout(_) => {
+                push_unique(
+                    &mut hints,
+                    String::from("make it a git checkout to sync it"),
+                );
+            }
+            Message::ConfigDirtyCheckout(_) => {
+                push_unique(
+                    &mut hints,
+                    String::from("commit or discard uncommitted changes before syncing"),
+                );
+            }
+            Message::ConfigDetachedHead(_) => {
+                push_unique(
+                    &mut hints,
+                    String::from("check out a branch before syncing"),
+                );
+            }
+            Message::ConfigNoUpstreamBranch { .. } => {
+                push_unique(
+                    &mut hints,
+                    String::from(
+                        "set an upstream branch with `git branch --set-upstream-to <remote>/<branch>`",
+                    ),
+                );
+            }
+            Message::ConfigDetectingOriginUrl(_) => {
+                push_unique(&mut hints, String::from("specify a URL with `--url`"));
+            }
+            Message::ConfigMigrateTargetExists(_) => {
+                push_unique(&mut hints, String::from("pick another name"));
+            }
+            Message::ConfigMigrateLeftoverStaging { top, .. } => {
+                push_unique(
+                    &mut hints,
+                    format!(
+                        "move its contents back to {} or remove it",
+                        crate::tilde::Tilde::tilde(top.as_path())
+                    ),
+                );
+            }
+            Message::ConfigMigrateLinkedWorktree(_) | Message::ConfigMigrateNotOwnCheckout(_) => {
+                push_unique(
+                    &mut hints,
+                    String::from("pass `--force` to move it anyway"),
+                );
+            }
+            Message::ConfigRepoAlreadyExists { name, .. } => {
+                push_unique(
+                    &mut hints,
+                    format!(
+                        "remove it with `kick config repos rm {name}` or pick another name"
+                    ),
+                );
+            }
+            Message::ConfigRepoNotSafeToRemove { .. } => {
+                push_unique(
+                    &mut hints,
+                    String::from("pass `--force` to remove it anyway"),
+                );
+            }
             _ => {}
         }
     }

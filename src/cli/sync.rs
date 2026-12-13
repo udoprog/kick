@@ -6,7 +6,6 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::Parser;
 use relative_path::RelativePathBuf;
 
@@ -14,6 +13,7 @@ use crate::cli::WithRepos;
 use crate::cli::config::commits;
 use crate::cli::dangerous::{Affected, Dangerous};
 use crate::ctxt::Ctxt;
+use crate::error::{Context, Error, Message, Result};
 use crate::execution::{
     Execution, ExecutionItem, ExecutionSpec, ExecutionStore, ItemStatus, SyncSpec,
 };
@@ -30,12 +30,12 @@ enum Kind {
 }
 
 impl FromStr for Kind {
-    type Err = anyhow::Error;
+    type Err = Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "git" => Ok(Kind::Git),
-            _ => bail!("unknown repository kind: {s}"),
+            _ => Err(Error::new(Message::SyncUnknownKind { kind: s.to_owned() })),
         }
     }
 }
@@ -60,7 +60,7 @@ pub(crate) async fn entry<'repo>(
     opts: &Opts,
     store: &ExecutionStore,
     global_repos: bool,
-) -> Result<()> {
+) -> anyhow::Result<()> {
     run_plan(with_repos, opts, store, None, global_repos).await
 }
 
@@ -70,7 +70,7 @@ pub(crate) async fn continue_plan<'repo>(
     store: &ExecutionStore,
     execution: &mut Execution,
     allow_dangerous: Option<&str>,
-) -> Result<()> {
+) -> anyhow::Result<()> {
     let opts = Opts {
         init: spec.init_git.then_some(Kind::Git),
         allow_dangerous: allow_dangerous.map(str::to_owned),
@@ -85,7 +85,7 @@ async fn run_plan<'repo>(
     store: &ExecutionStore,
     existing: Option<&mut Execution>,
     global_repos: bool,
-) -> Result<()> {
+) -> anyhow::Result<()> {
     confirm(with_repos.cx(), opts)?;
 
     let repos_meta: Vec<(RelativePathBuf, String)> = with_repos
@@ -137,7 +137,7 @@ async fn run_plan<'repo>(
                 if let Some(exec) = execution.as_deref_mut() {
                     let (status, error) = match &result {
                         Ok(()) => (ItemStatus::Succeeded, None),
-                        Err(err) => (ItemStatus::Failed, Some(format!("{err:#}"))),
+                        Err(err) => (ItemStatus::Failed, Some(err.display_chain().to_string())),
                     };
                     exec.record_outcome(
                         &repo_path,
@@ -149,7 +149,7 @@ async fn run_plan<'repo>(
                     );
                 }
 
-                result
+                Ok(result?)
             },
         )
         .await?;
@@ -181,7 +181,7 @@ fn confirm(cx: &Ctxt<'_>, opts: &Opts) -> Result<()> {
 
     for repo in cx.repos() {
         let path = cx.to_path(repo.path());
-        let names = overwritable(&path).with_context(|| path.tilde().to_string())?;
+        let names = overwritable(&path).with_context(|| Message::Path(path.clone()))?;
 
         if !names.is_empty() {
             affected.push(Affected::repo(cx, repo, summarize(&names)));
@@ -203,7 +203,7 @@ fn confirm(cx: &Ctxt<'_>, opts: &Opts) -> Result<()> {
         affected,
     };
 
-    Ok(dangerous.check(opts.allow_dangerous.as_deref())?)
+    dangerous.check(opts.allow_dangerous.as_deref())
 }
 
 /// The sorted names of what is in the directory `path`, if initializing a
@@ -216,7 +216,7 @@ fn overwritable(path: &Path) -> Result<Vec<String>> {
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Ok(Vec::new());
         }
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(e).with_context(|| Message::Path(path.to_owned())),
     }
 
     if find_kind(path)?.is_some() {
@@ -225,8 +225,14 @@ fn overwritable(path: &Path) -> Result<Vec<String>> {
 
     let mut names = Vec::new();
 
-    for entry in fs::read_dir(path)? {
-        names.push(entry?.file_name().to_string_lossy().into_owned());
+    for entry in fs::read_dir(path).with_context(|| Message::Path(path.to_owned()))? {
+        names.push(
+            entry
+                .with_context(|| Message::Path(path.to_owned()))?
+                .file_name()
+                .to_string_lossy()
+                .into_owned(),
+        );
     }
 
     names.sort();
@@ -258,7 +264,7 @@ fn find_kind(path: &Path) -> Result<Option<Kind>> {
 
         if path
             .try_exists()
-            .with_context(|| path.tilde().to_string())?
+            .with_context(|| Message::Path(path.clone()))?
         {
             return Ok(Some(kind));
         }
@@ -282,7 +288,7 @@ async fn sync_async(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
         Ok(())
     }))
     .await
-    .context("Sync worker panicked")?
+    .context(Message::SyncWorkerPanicked)?
 }
 
 /// Returns what came out of it, in a few words.
@@ -303,15 +309,19 @@ fn sync_blocking(
         if let Some(kind) = init {
             match kind {
                 Kind::Git => {
-                    let branch = branch.as_deref().context("no branch configured")?;
-                    let url = url
+                    let branch = branch
                         .as_deref()
-                        .with_context(|| anyhow!("{repo_path}: no url configured"))?;
+                        .ok_or_else(|| Error::new(Message::SyncNoBranch))?;
+                    let url = url.as_deref().ok_or_else(|| {
+                        Error::new(Message::SyncNoUrl {
+                            repo: repo_path.to_string(),
+                        })
+                    })?;
 
                     let created = !path.is_dir();
 
                     if created {
-                        fs::create_dir_all(&path).with_context(|| path.tilde().to_string())?;
+                        fs::create_dir_all(&path).with_context(|| Message::Path(path.clone()))?;
                     }
 
                     let had_git = path.join(".git").symlink_metadata().is_ok();
@@ -337,16 +347,17 @@ fn sync_blocking(
             .collect::<Vec<_>>()
             .join(", ");
 
-        bail!("Unknown repository kind, expected one of: {kinds}");
+        return Err(Error::new(Message::SyncUnknownRepoKind { kinds }));
     };
 
     match kind {
         Kind::Git => {
-            ensure!(
-                !git.is_dirty(&path)?,
-                "left alone since the repository is dirty"
-            );
-            let branch = branch.as_deref().context("no branch configured")?;
+            if git.is_dirty(&path)? {
+                return Err(Error::new(Message::SyncDirtyRepo));
+            }
+            let branch = branch
+                .as_deref()
+                .ok_or_else(|| Error::new(Message::SyncNoBranch))?;
 
             tui::timed_step(&format!("fetching origin/{branch}"), || {
                 git.fetch(&path, "origin", branch)
@@ -490,8 +501,8 @@ fn update_branch(git: &Git, path: &Path, branch: &str, rev: &str) -> Result<()> 
     tui::timed_step(&format!("fast-forwarding `{branch}`"), || {
         git.fetch_branch(path, "origin", branch)
     })
-    .with_context(|| {
-        anyhow!("failed to fast-forward branch `{branch}`, which is not checked out here")
+    .with_context(|| Message::SyncFastForwardBranch {
+        branch: branch.to_owned(),
     })
 }
 
@@ -548,7 +559,7 @@ mod tests {
             }
         }
 
-        fn sync(&self) -> anyhow::Result<String> {
+        fn sync(&self) -> crate::error::Result<String> {
             sync_blocking(
                 self.local.clone(),
                 Git::new("git".into()),
@@ -561,7 +572,7 @@ mod tests {
         }
     }
 
-    fn sync_init(path: &Path, origin: &Path) -> anyhow::Result<String> {
+    fn sync_init(path: &Path, origin: &Path) -> crate::error::Result<String> {
         sync_blocking(
             path.to_owned(),
             Git::new("git".into()),
@@ -661,7 +672,7 @@ mod tests {
         let before = rev(&f.local, "main");
         git(&f.local, &["checkout", "-q", "-b", "feature"]);
 
-        let error = format!("{:#}", f.sync().unwrap_err());
+        let error = f.sync().unwrap_err().display_chain().to_string();
 
         assert!(
             error.contains("failed to fast-forward branch `main`"),
@@ -697,7 +708,7 @@ mod tests {
         git(&f.local, &["checkout", "-q", "-b", "feature"]);
         git(&f.local, &["worktree", "add", "-q", "../other", "main"]);
 
-        let error = format!("{:#}", f.sync().unwrap_err());
+        let error = f.sync().unwrap_err().display_chain().to_string();
 
         assert!(error.contains("checked out at"), "{error}");
         assert_eq!(rev(&f.local, "main"), before);
@@ -710,7 +721,7 @@ mod tests {
         let before = rev(&f.local, "main");
         fs::remove_dir_all(&f.origin).unwrap();
 
-        let error = format!("{:#}", f.sync().unwrap_err());
+        let error = f.sync().unwrap_err().display_chain().to_string();
 
         assert!(error.contains("git fetch origin main"), "{error}");
         assert!(
@@ -730,7 +741,7 @@ mod tests {
         git(&f.origin, &["checkout", "-q", "-b", "other"]);
         git(&f.origin, &["branch", "-q", "-D", "main"]);
 
-        let error = format!("{:#}", f.sync().unwrap_err());
+        let error = f.sync().unwrap_err().display_chain().to_string();
 
         assert!(error.contains("couldn't find remote ref main"), "{error}");
         assert_eq!(rev(&f.local, "main"), before);
@@ -784,7 +795,7 @@ mod tests {
             Some(Kind::Git),
         );
 
-        let error = format!("{:#}", result.unwrap_err());
+        let error = result.unwrap_err().display_chain().to_string();
         assert!(error.contains("no url configured"), "{error}");
         assert!(!path.exists());
     }

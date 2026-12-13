@@ -4,7 +4,6 @@ use std::fs;
 use std::path::Path;
 use std::process::Stdio;
 
-use anyhow::{Context, Result, bail};
 use clap::Parser;
 
 use crate::cargo::rust_version::NO_PUBLISH_VERSION_OMIT;
@@ -12,6 +11,7 @@ use crate::cargo::{self, RustVersion};
 use crate::changes::Change;
 use crate::cli::WithRepos;
 use crate::ctxt::Ctxt;
+use crate::error::{Context, Error, Message, Result};
 use crate::model::Repo;
 use crate::process::Command;
 use crate::restore::Restore;
@@ -75,10 +75,10 @@ pub(crate) struct Opts {
     command: Vec<String>,
 }
 
-pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
+pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> anyhow::Result<()> {
     with_repos.run("find msrv", format_args!("msrv: {opts:?}"), |cx, repo| {
         tui::set_step("probing toolchains");
-        msrv(cx, repo, opts)
+        Ok(msrv(cx, repo, opts)?)
     })?;
 
     Ok(())
@@ -149,7 +149,9 @@ fn msrv(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
                     .status_in_tui()?;
 
                 if !status.success() {
-                    bail!("Failed to install Rust {version}");
+                    return Err(Error::new(Message::MsrvInstallFailed {
+                        version: version.to_string(),
+                    }));
                 }
 
                 Ok(())
@@ -235,7 +237,7 @@ fn msrv(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
                     ..Default::default()
                 },
             )
-            .context("Command through `rustup run`")?
+            .context(Message::MsrvRustupRun)?
             .status;
 
             Ok((!status.success()).then(|| format!("{name} ({})", tui::describe_status(status))))
@@ -251,7 +253,7 @@ fn msrv(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
     }
 
     let Some(version) = candidates.get() else {
-        bail!("No MSRV found");
+        return Err(Error::new(Message::MsrvNotFound));
     };
 
     tui::set_result(format!("Rust {version}"));
@@ -327,10 +329,10 @@ fn replace_temporarily(
 
     if let Err(error) = fs::write(path, &content) {
         if let Err(e) = move_paths(original, path) {
-            tracing::error!("Failed to restore {}: {e:#}", path.tilde());
+            tracing::error!("Failed to restore {}: {}", path.tilde(), e.display_chain());
         }
 
-        return Err(error).with_context(|| path.tilde().to_string());
+        return Err(error).with_context(|| Message::Path(path.to_owned()));
     }
 
     restore.insert_written(original, path, content);
@@ -339,11 +341,10 @@ fn replace_temporarily(
 
 fn check_leftover(path: &Path, original: &Path) -> Result<()> {
     if original.exists() {
-        bail!(
-            "{}: Found what might be the original of {} kept by an interrupted kick msrv. Move it back, or remove it if it is stale, before running again",
-            original.tilde(),
-            path.tilde()
-        );
+        return Err(Error::new(Message::MsrvLeftoverBackup {
+            original: original.to_owned(),
+            path: path.to_owned(),
+        }));
     }
 
     Ok(())
@@ -361,7 +362,10 @@ fn parse_minor_version(
         Some("2024") => Some(cargo::rust_version::EDITION_2024),
         Some("workspace") => Some(cargo::rust_version::WORKSPACE),
         Some("rust-version") => rust_version.copied(),
-        Some(n) => Some(RustVersion::new(1, n.parse()?)),
+        Some(n) => Some(RustVersion::new(
+            1,
+            n.parse().context(Message::InvalidMinorVersion)?,
+        )),
         None => None,
     })
 }

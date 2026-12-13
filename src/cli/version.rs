@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use anyhow::{Context, Result, bail};
 use clap::Parser;
 use nondestructive::toml::{TableMut, Value};
 use semver::{Comparator, Op, Prerelease, Version, VersionReq};
@@ -10,6 +9,7 @@ use crate::changes::{Change, ReleasePackage};
 use crate::cli::WithRepos;
 use crate::cli::check;
 use crate::ctxt::Ctxt;
+use crate::error::{Context, Error, Message, Result};
 use crate::model::Repo;
 use crate::release::{Date, ReleaseOpts};
 use crate::urls::Urls;
@@ -143,11 +143,10 @@ impl Opts {
                 None => {}
                 Some([]) => {
                     if let Some(other) = bare.replace(level) {
-                        bail!(
-                            "Only one level flag can be given without crates, but `{}` and `{}` both were",
-                            other.flag(),
-                            level.flag()
-                        );
+                        return Err(Error::new(Message::VersionMultipleBareLevels {
+                            first: other.flag(),
+                            second: level.flag(),
+                        }));
                     }
                 }
                 Some(crates) => {
@@ -163,29 +162,24 @@ impl Opts {
                 .map(|c| format!("`{c}`"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let them = if self.crates.len() == 1 { "it" } else { "them" };
 
-            bail!(
-                "No level given for {crates}: name {them} after a level flag, like `--patch {}`, or give one level flag without crates to apply to {them}",
-                self.crates.join(" ")
-            );
+            return Err(Error::new(Message::VersionMissingLevelForCrates {
+                crates,
+                example: self.crates.join(" "),
+            }));
         }
 
         Ok((bare, named))
     }
 }
 
-pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
+pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> anyhow::Result<()> {
     if opts.verify && (opts.is_change() || opts.commit || opts.dry_run) {
-        bail!(
-            "`--verify` cannot be combined with `--major`, `--minor`, `--patch`, `--breaking`, `--feature`, `--fix`, `--pre`, `--exact`, `--commit` or `--dry-run`"
-        );
+        return Err(Error::new(Message::VersionVerifyConflictingFlags).into());
     }
 
     if opts.commit && !opts.is_change() {
-        bail!(
-            "`--commit` requires one of `--major`, `--minor`, `--patch`, `--breaking`, `--feature`, `--fix`, `--pre` or `--exact`"
-        );
+        return Err(Error::new(Message::VersionCommitRequiresChange).into());
     }
 
     let (level, levels) = opts.levels()?;
@@ -194,9 +188,9 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
         level,
         levels,
         pre: match &opts.pre {
-            Some(pre) if !pre.is_empty() => {
-                Some(Prerelease::new(pre).with_context(|| pre.clone())?)
-            }
+            Some(pre) if !pre.is_empty() => Some(
+                Prerelease::new(pre).with_context(|| Message::VersionInvalidPrerelease(pre.clone()))?,
+            ),
             Some(..) => Some(Prerelease::EMPTY),
             _ => None,
         },
@@ -206,18 +200,21 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
     // Parse explicit version upgrades.
     for version in &opts.exact {
         if let Some((id, version)) = version.split_once('=') {
-            version_set
-                .crates
-                .insert(id.to_string(), Version::parse(version)?);
+            version_set.crates.insert(
+                id.to_string(),
+                Version::parse(version)
+                    .with_context(|| Message::VersionInvalid(version.to_owned()))?,
+            );
         } else {
-            version_set.any = Some(Version::parse(version)?);
+            version_set.any = Some(
+                Version::parse(version)
+                    .with_context(|| Message::VersionInvalid(version.to_owned()))?,
+            );
         }
     }
 
     if version_set.any.is_some() && version_set.has_levels() {
-        bail!(
-            "`--exact <version>` cannot be combined with a level flag; use `--exact <crate>=<version>` for the crates to set"
-        );
+        return Err(Error::new(Message::VersionExactWithLevel).into());
     }
 
     let filter = opts
@@ -231,7 +228,7 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
         format_args!("version: {opts:?}"),
         |cx, repo| {
             crate::tui::set_step("processing versions");
-            version(cx, opts, repo, &version_set, &filter)
+            Ok(version(cx, opts, repo, &version_set, &filter)?)
         },
     )?;
 
@@ -260,10 +257,10 @@ fn verify(
         .collect::<Vec<_>>();
 
     if checked.is_empty() {
-        bail!(
-            "Version `{tag}` is named `{}`, which is not a crate or version group in the workspace",
-            name.unwrap_or_default()
-        );
+        return Err(Error::new(Message::VersionVerifyUnknownTarget {
+            tag: tag.to_owned(),
+            name: name.unwrap_or_default().to_owned(),
+        }));
     }
 
     let mut mismatches = Vec::new();
@@ -277,10 +274,11 @@ fn verify(
     }
 
     if !mismatches.is_empty() {
-        bail!(
-            "Version `{tag}` ({version}) does not match Cargo.toml: {}",
-            mismatches.join(", ")
-        );
+        return Err(Error::new(Message::VersionVerifyMismatch {
+            tag: tag.to_owned(),
+            version: version.to_string(),
+            mismatches: mismatches.join(", "),
+        }));
     }
 
     let names = checked
@@ -418,9 +416,13 @@ fn plan<'a>(
             if let Some((other, existing)) = overrides.insert(member, (name, version))
                 && existing != version
             {
-                bail!(
-                    "Conflicting version overrides for version group containing `{member}`: {other}={existing} and {name}={version}"
-                );
+                return Err(Error::new(Message::VersionGroupConflictingOverrides {
+                    member: member.to_owned(),
+                    other: other.to_owned(),
+                    existing: existing.to_string(),
+                    name: name.to_owned(),
+                    version: version.to_string(),
+                }));
             }
         }
     }
@@ -435,18 +437,20 @@ fn plan<'a>(
                 && existing != level
             {
                 if other == name {
-                    bail!(
-                        "`{name}` is given both `{}` and `{}`",
-                        existing.flag(),
-                        level.flag()
-                    );
+                    return Err(Error::new(Message::VersionCrateMultipleLevels {
+                        name: name.to_owned(),
+                        first: existing.flag(),
+                        second: level.flag(),
+                    }));
                 }
 
-                bail!(
-                    "Conflicting levels for version group containing `{member}`: `{}` for `{other}` and `{}` for `{name}`; use `--no-group` to bump them separately",
-                    existing.flag(),
-                    level.flag()
-                );
+                return Err(Error::new(Message::VersionGroupConflictingLevels {
+                    member: member.to_owned(),
+                    first: existing.flag(),
+                    other: other.to_owned(),
+                    second: level.flag(),
+                    name: name.to_owned(),
+                }));
             }
         }
 
@@ -498,10 +502,9 @@ fn plan<'a>(
     if !conflicts.is_empty() {
         conflicts.sort();
         conflicts.dedup();
-        bail!(
-            "A crate cannot be given both an exact version and a level: {}",
-            conflicts.join(", ")
-        );
+        return Err(Error::new(Message::VersionExactAndLevelConflict {
+            conflicts: conflicts.join(", "),
+        }));
     }
 
     let mut versions = HashMap::new();
@@ -608,9 +611,9 @@ fn plan<'a>(
             )
         };
 
-        bail!(
-            "{what}. Every bump of a 0.0.z version is breaking for Cargo, so use `--breaking`, or `--patch` to bump the patch version explicitly"
-        );
+        return Err(Error::new(Message::VersionZeroZeroBumpDisallowed {
+            detail: what,
+        }));
     }
 
     // Crates which inherit their version from the workspace all share one
@@ -628,11 +631,12 @@ fn plan<'a>(
 
         match &workspace {
             Some((other, version)) if *version != change.new => {
-                bail!(
-                    "Crates `{other}` and `{}` inherit their version from the workspace but would get different versions: {version} and {}",
-                    candidate.name,
-                    change.new
-                );
+                return Err(Error::new(Message::VersionInheritedWorkspaceConflict {
+                    first: (*other).to_owned(),
+                    second: candidate.name.clone(),
+                    first_version: version.to_string(),
+                    second_version: change.new.to_string(),
+                }));
             }
             Some(..) => {}
             None => {
@@ -711,7 +715,7 @@ fn version(
     if opts.verify {
         let release_opts = ReleaseOpts::with_version(opts.version.clone());
         let Some(version) = release_opts.try_env_argument(cx.env, Date::today()?)? else {
-            bail!("`--verify` requires a version through `--version` or KICK_VERSION");
+            return Err(Error::new(Message::VersionVerifyMissingVersion));
         };
 
         let primary = match version.name() {
@@ -774,7 +778,7 @@ fn version(
                     replaced.extend(
                         replacement
                             .replace_in(&cx.overlay, &root, "version", &old_string, &version_string)
-                            .context("Failed to replace version string")?,
+                            .context(Message::VersionReplaceFailed)?,
                     );
                 }
 
@@ -829,7 +833,9 @@ fn version(
     if let Some(new) = &new_workspace_version
         && !workspace_version_updated
     {
-        bail!("Cannot set workspace version to {new}: no `[workspace.package] version` found");
+        return Err(Error::new(Message::VersionMissingWorkspaceVersion {
+            version: new.to_string(),
+        }));
     }
 
     crate::tui::timed_step("updating Cargo.lock", || {
@@ -845,7 +851,7 @@ fn version(
 
             let version = versions
                 .get(primary.name()?)
-                .context("Missing version for primary package")?
+                .ok_or_else(|| Error::new(Message::VersionMissingPrimaryVersion))?
                 .new
                 .clone();
 
@@ -854,7 +860,7 @@ fn version(
             let packages = release_packages(&versions, &groups);
 
             let Some(first) = packages.first() else {
-                bail!("No crates to release");
+                return Err(Error::new(Message::VersionNoCratesToRelease));
             };
 
             (repo.path().to_owned(), first.version.clone(), packages)
@@ -876,7 +882,7 @@ fn version(
         // Actions are only upgraded by `kick check`, which looks up their
         // latest versions.
         check::check_crates(cx, repo, &crates, &mut urls, None)
-            .context("Checking with the changed versions")?;
+            .context(Message::VersionCheckWithChanged)?;
     }
 
     Ok(())
@@ -925,11 +931,15 @@ fn update_locks(
         let full = cx.to_path(&path);
 
         if let Some(git) = cx.system.git.first() {
-            let dir = full.parent().context("lock file has no parent")?;
+            let dir = full
+                .parent()
+                .ok_or_else(|| Error::new(Message::LockFileNoParent))?;
 
             if !git
                 .is_tracked(dir, std::path::Path::new(CARGO_LOCK))
-                .with_context(|| format!("Testing if {} is tracked", cx.display(&path)))?
+                .with_context(|| Message::TestingTracked {
+                    path: cx.display(&path).to_string(),
+                })?
             {
                 tracing::debug!(path = %cx.display(&path), "Leaving untracked lock file alone");
                 continue;
@@ -937,7 +947,7 @@ fn update_locks(
         }
 
         let Some((content, packages)) =
-            update_lock(&lock, versions).with_context(|| cx.display(&path).to_string())?
+            update_lock(&lock, versions).with_context(|| Message::Path(full.clone()))?
         else {
             continue;
         };
@@ -964,7 +974,7 @@ fn update_lock(
     lock: &str,
     versions: &HashMap<String, VersionChange>,
 ) -> Result<Option<(String, Vec<String>)>> {
-    let mut doc = nondestructive::toml::from_slice(lock).context("Parsing lock file")?;
+    let mut doc = nondestructive::toml::from_slice(lock).context(Message::ParsingLockFile)?;
 
     let Some(mut packages) = doc
         .as_mut()
@@ -1209,11 +1219,11 @@ impl VersionSet {
     /// one.
     fn bump(&self, level: Option<Level>, from: &Version) -> Result<Version> {
         let part = match level {
-            Some(level) => Some(level.part(from).with_context(|| {
-                format!(
-                    "`{}` has no compatible bump for version {from}",
-                    level.flag()
-                )
+            Some(level) => Some(level.part(from).ok_or_else(|| {
+                Error::new(Message::VersionNoCompatibleBump {
+                    flag: level.flag(),
+                    version: from.to_string(),
+                })
             })?),
             None => None,
         };
@@ -1221,20 +1231,24 @@ impl VersionSet {
         let mut to = from.clone();
 
         if let Some(part) = part {
-            let overflow = || format!("Bumping version {from} overflows");
+            let overflow = || {
+                Error::new(Message::VersionBumpOverflow {
+                    version: from.to_string(),
+                })
+            };
 
             match part {
                 Part::Major => {
-                    to.major = to.major.checked_add(1).with_context(overflow)?;
+                    to.major = to.major.checked_add(1).ok_or_else(overflow)?;
                     to.minor = 0;
                     to.patch = 0;
                 }
                 Part::Minor => {
-                    to.minor = to.minor.checked_add(1).with_context(overflow)?;
+                    to.minor = to.minor.checked_add(1).ok_or_else(overflow)?;
                     to.patch = 0;
                 }
                 Part::Patch => {
-                    to.patch = to.patch.checked_add(1).with_context(overflow)?;
+                    to.patch = to.patch.checked_add(1).ok_or_else(overflow)?;
                 }
             }
 
@@ -1332,7 +1346,7 @@ fn modify_dependencies(
 
         let existing = existing
             .as_str()
-            .context("found version was not a string")?
+            .ok_or_else(|| Error::new(Message::LockVersionNotString))?
             .to_owned();
 
         let new = modify_version_req(&existing, old, new)?;
@@ -1373,7 +1387,8 @@ fn find_version(dep: Value<'_>) -> Option<Value<'_>> {
 
 /// Parse and return a modified version requirement.
 fn modify_version_req(req: &str, o: &Version, n: &Version) -> Result<String> {
-    let mut req = VersionReq::parse(req)?;
+    let mut req = VersionReq::parse(req)
+        .with_context(|| Message::VersionInvalidReq(req.to_owned()))?;
 
     // Special case: we don't want to expand single caret requirements.
     if let &[
@@ -1440,7 +1455,7 @@ mod tests {
 
     impl VersionSet {
         /// Bump at the level given without crates.
-        fn bump_level(&self, from: &Version) -> anyhow::Result<Version> {
+        fn bump_level(&self, from: &Version) -> crate::error::Result<Version> {
             self.bump(self.level, from)
         }
     }
@@ -2323,14 +2338,15 @@ a = "^2.0.0" # Target.
         let filter = HashSet::new();
 
         for flag in [Intent::Feature, Intent::Fix] {
-            let error = plan(&candidates, &groups, &filter, &intent(flag)).unwrap_err();
-            let error = error.to_string();
+            let err = plan(&candidates, &groups, &filter, &intent(flag)).unwrap_err();
+            let error = err.to_string();
+            let hints = err.hints().join("\n");
             assert!(error.contains(flag.flag()), "{error}");
             assert!(error.contains("`bar` (0.0.3)"), "{error}");
             assert!(error.contains("version group `foo` (0.0.2)"), "{error}");
             assert!(!error.contains("baz"), "{error}");
-            assert!(error.contains("`--breaking`"), "{error}");
-            assert!(error.contains("`--patch`"), "{error}");
+            assert!(hints.contains("`--breaking`"), "{hints}");
+            assert!(hints.contains("`--patch`"), "{hints}");
         }
 
         // Only selected crates are considered.
@@ -2340,14 +2356,12 @@ a = "^2.0.0" # Target.
         assert_eq!(plan.versions["baz"], change("1.0.0", "1.0.1"));
     }
 
-    fn parse(args: &[&str]) -> anyhow::Result<Opts> {
-        Ok(Opts::try_parse_from(
-            std::iter::once("version").chain(args.iter().copied()),
-        )?)
+    fn parse(args: &[&str]) -> std::result::Result<Opts, clap::Error> {
+        Opts::try_parse_from(std::iter::once("version").chain(args.iter().copied()))
     }
 
-    fn levels(args: &[&str]) -> anyhow::Result<(Option<Level>, Vec<(String, Level)>)> {
-        parse(args)?.levels()
+    fn levels(args: &[&str]) -> crate::error::Result<(Option<Level>, Vec<(String, Level)>)> {
+        parse(args).unwrap().levels()
     }
 
     const PATCH: Level = Level::Part(Part::Patch);
@@ -2626,13 +2640,16 @@ a = "^2.0.0" # Target.
         let none = HashSet::new();
 
         let set = set(None, &[("foo", MINOR), ("foo-macros", PATCH)]);
-        let error = plan(&candidates, &groups, &none, &set)
-            .unwrap_err()
-            .to_string();
+        let err = plan(&candidates, &groups, &none, &set).unwrap_err();
+        let error = err.to_string();
         assert!(error.contains("version group containing"), "{error}");
         assert!(error.contains("`--minor` for `foo`"), "{error}");
         assert!(error.contains("`--patch` for `foo-macros`"), "{error}");
-        assert!(error.contains("--no-group"), "{error}");
+        assert!(
+            err.hints().iter().any(|h| h.contains("--no-group")),
+            "{:?}",
+            err.hints()
+        );
 
         // Without groups they are bumped separately.
         let plan = super::plan(&candidates, &ResolvedGroups::default(), &none, &set).unwrap();
@@ -2736,11 +2753,9 @@ a = "^2.0.0" # Target.
         let error = plan(&candidates, &groups, &HashSet::new(), &set)
             .unwrap_err()
             .to_string();
-        assert!(
-            error.starts_with(
-                "`--feature` and `--fix` have no compatible bump for a 0.0.z version: `a` (0.0.1) with `--feature`, `b` (0.0.2) with `--fix`."
-            ),
-            "{error}"
+        assert_eq!(
+            error,
+            "`--feature` and `--fix` have no compatible bump for a 0.0.z version: `a` (0.0.1) with `--feature`, `b` (0.0.2) with `--fix`"
         );
         assert!(!error.contains("`c`"), "{error}");
 
@@ -2749,11 +2764,9 @@ a = "^2.0.0" # Target.
         let error = super::plan(&candidates, &groups, &HashSet::new(), &set)
             .unwrap_err()
             .to_string();
-        assert!(
-            error.starts_with(
-                "`--fix` has no compatible bump for a 0.0.z version: `a` (0.0.1), `b` (0.0.2)."
-            ),
-            "{error}"
+        assert_eq!(
+            error,
+            "`--fix` has no compatible bump for a 0.0.z version: `a` (0.0.1), `b` (0.0.2)"
         );
     }
 }

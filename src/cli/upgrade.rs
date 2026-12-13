@@ -2,14 +2,13 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
 use clap::Parser;
 use relative_path::RelativePathBuf;
 
 use crate::changes::{Change, UpgradedFile};
 use crate::cli::WithRepos;
-use crate::cli::with_repos::ReportedError;
 use crate::ctxt::Ctxt;
+use crate::error::{Context, Error, Message, Result};
 use crate::model::Repo;
 use crate::overlay::{self, Overlay};
 use crate::process::Command;
@@ -31,9 +30,9 @@ pub(crate) struct Opts {
     extra: Vec<String>,
 }
 
-pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
+pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> anyhow::Result<()> {
     with_repos.run("upgrade", format_args!("upgrade: {opts:?}"), |cx, repo| {
-        upgrade(cx, opts, repo)
+        Ok(upgrade(cx, opts, repo)?)
     })
 }
 
@@ -56,7 +55,7 @@ fn upgrade(cx: &Ctxt<'_>, opts: &Opts, repo: &Repo) -> Result<()> {
             }
         }
 
-        anyhow::Ok(files)
+        Ok::<_, Error>(files)
     })?;
 
     let paths = files.iter().map(|p| cx.to_path(p)).collect::<Vec<_>>();
@@ -84,7 +83,9 @@ fn upgrade(cx: &Ctxt<'_>, opts: &Opts, repo: &Repo) -> Result<()> {
 
             // The step shows what cargo printed.
             if !status.success() {
-                return Err(ReportedError::new(tui::describe_status(status)).into());
+                return Err(Error::new(Message::ReportedStatus {
+                    status: tui::describe_status(status),
+                }));
             }
 
             Ok(())
@@ -96,7 +97,7 @@ fn upgrade(cx: &Ctxt<'_>, opts: &Opts, repo: &Repo) -> Result<()> {
             n => format!("{n} files changed"),
         });
 
-        anyhow::Ok(upgraded)
+        Ok::<_, Error>(upgraded)
     })?;
 
     if upgraded.is_empty() {
@@ -113,10 +114,10 @@ fn upgrade(cx: &Ctxt<'_>, opts: &Opts, repo: &Repo) -> Result<()> {
         })
         .collect();
 
-    Ok(cx.change(Change::Upgrade {
+    cx.change(Change::Upgrade {
         path: repo.path().to_owned(),
         files,
-    })?)
+    })
 }
 
 /// Run something which writes to the given files directly, then restore the
@@ -135,19 +136,16 @@ fn run_staged(
 
     for path in paths {
         if overlay.is_pending(path) {
-            bail!(
-                "{}: has unsaved changes, save them before upgrading",
-                path.tilde()
-            );
+            return Err(Error::new(Message::UpgradeUnsavedChanges(path.clone())));
         }
 
         let seen = overlay
             .read(path)
-            .with_context(|| path.tilde().to_string())?;
+            .with_context(|| Message::Path(path.clone()))?;
         let original = read(path)?;
 
         if seen != original {
-            bail!("{}: changed while kick was running", path.tilde());
+            return Err(Error::new(Message::UpgradeFileChanged(path.clone())));
         }
 
         snapshot.files.push((path.clone(), original));
@@ -193,7 +191,11 @@ impl Snapshot {
 
         for (path, original) in self.files.drain(..) {
             if let Err(error) = restore(&path, original.as_deref()) {
-                tracing::error!("{}: Failed to restore: {error:#}", path.tilde());
+                tracing::error!(
+                    "{}: Failed to restore: {}",
+                    path.tilde(),
+                    error.display_chain()
+                );
                 first.get_or_insert(error);
             }
         }
@@ -217,18 +219,18 @@ fn restore(path: &Path, original: Option<&[u8]>) -> Result<()> {
     }
 
     match original {
-        Some(original) => overlay::write_atomic(path, original).map_err(anyhow::Error::from),
+        Some(original) => overlay::write_atomic(path, original),
         None => match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(e).with_context(|| Message::Path(path.to_owned())),
         },
     }
-    .with_context(|| path.tilde().to_string())
+    .with_context(|| Message::Path(path.to_owned()))
 }
 
 fn read(path: &Path) -> Result<Option<Vec<u8>>> {
-    overlay::read_original(path).with_context(|| path.tilde().to_string())
+    overlay::read_original(path).with_context(|| Message::Path(path.to_owned()))
 }
 
 #[cfg(test)]

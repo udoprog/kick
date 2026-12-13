@@ -16,11 +16,11 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
 
-use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use termcolor::{Color, ColorSpec, WriteColor};
 
 use crate::config;
+use crate::error::{Context, Error, Message, Result};
 use crate::global::{self, Global, Location, Project, Projects, REPOS_D, USER_D};
 use crate::process::Command;
 use crate::system::Git;
@@ -210,9 +210,10 @@ pub(crate) struct Cx<'a> {
 pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
     if let Action::Repos(action) = &opts.action {
         if opts.id.is_some() {
-            bail!(
-                "--id doesn't apply to `kick config repos`, name the repo after the command instead"
-            );
+            return Err(Error::new(Message::ConfigIdNotApplicable {
+                subcommand: "repos",
+                hint: Some("name the repo after the command instead"),
+            }));
         }
 
         return repos::entry(cx, action);
@@ -225,9 +226,10 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
     } = &opts.action
     {
         if opts.id.is_some() {
-            bail!(
-                "--id doesn't apply to `kick config migrate`, name the repo after the command instead"
-            );
+            return Err(Error::new(Message::ConfigIdNotApplicable {
+                subcommand: "migrate",
+                hint: Some("name the repo after the command instead"),
+            }));
         }
 
         return migrate::entry(
@@ -277,12 +279,11 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
 
             for path in global.files().filter(|path| *path != file) {
                 if let Some(existing) = Projects::open_global(path, &global)?.find(None, &dir) {
-                    bail!(
-                        "{} is already registered as [repo.\"{}\"] in {}",
-                        dir.tilde(),
-                        existing.key,
-                        path.tilde()
-                    );
+                    return Err(Error::new(Message::ProjectAlreadyRegistered {
+                        path: dir,
+                        key: existing.key,
+                        config: path.to_owned(),
+                    }));
                 }
             }
 
@@ -335,12 +336,11 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
 
             for path in global.files() {
                 if let Some(existing) = Projects::open_global(path, &global)?.find(None, &new_dir) {
-                    bail!(
-                        "{} is already registered as [repo.\"{}\"] in {}",
-                        new_dir.tilde(),
-                        existing.key,
-                        path.tilde()
-                    );
+                    return Err(Error::new(Message::ProjectAlreadyRegistered {
+                        path: new_dir,
+                        key: existing.key,
+                        config: path.to_owned(),
+                    }));
                 }
             }
 
@@ -378,9 +378,10 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
             to_config,
         } => {
             if opts.id.is_some() {
-                bail!(
-                    "--id doesn't apply to `kick config transfer`, pass the source and destination ids as arguments instead"
-                );
+                return Err(Error::new(Message::ConfigIdNotApplicable {
+                    subcommand: "transfer",
+                    hint: Some("pass the source and destination ids as arguments instead"),
+                }));
             }
 
             transfer(
@@ -395,7 +396,10 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
         }
         Action::Root { path, clear } => {
             if opts.id.is_some() {
-                bail!("--id doesn't apply to `kick config root`");
+                return Err(Error::new(Message::ConfigIdNotApplicable {
+                    subcommand: "root",
+                    hint: None,
+                }));
             }
 
             root(cx, &global, path.as_deref(), *clear)?;
@@ -428,62 +432,66 @@ fn ls(
         .filter(|d| !d.has_section && files.contains(&d.file.as_path()))
         .collect::<Vec<_>>();
 
-    if list.is_empty() && discovered.is_empty() {
-        writeln!(o, "No projects registered in {}", searched(global, scope))?;
-        writeln!(o, "Register one with `kick config add <path>`")?;
-        return Ok(());
-    }
+    let write = || -> io::Result<()> {
+        if list.is_empty() && discovered.is_empty() {
+            writeln!(o, "No projects registered in {}", searched(global, scope))?;
+            writeln!(o, "Register one with `kick config add <path>`")?;
+            return Ok(());
+        }
 
-    for (file, project) in list {
-        let mut found = None;
+        for (file, project) in list {
+            let mut found = None;
 
-        match &project.path {
-            Ok(path) => {
-                let exists = if path.is_dir() { "" } else { " (missing)" };
+            match &project.path {
+                Ok(path) => {
+                    let exists = if path.is_dir() { "" } else { " (missing)" };
 
-                writeln!(o, "{}{exists}", project.key)?;
+                    writeln!(o, "{}{exists}", project.key)?;
 
-                if project.key != global::display(cx.home, path) {
-                    writeln!(o, "  path: {}", path.tilde())?;
+                    if project.key != global::display(cx.home, path) {
+                        writeln!(o, "  path: {}", path.tilde())?;
+                    }
+
+                    found = global.discovered_at(path);
                 }
-
-                found = global.discovered_at(path);
+                Err(error) => {
+                    writeln!(o, "{} (error)", project.key)?;
+                    writeln!(o, "  error: {error}")?;
+                }
             }
-            Err(error) => {
-                writeln!(o, "{} (error)", project.key)?;
-                writeln!(o, "  error: {error}")?;
+
+            match (&project.url, found) {
+                (Some(url), _) => writeln!(o, "  url: {url}")?,
+                (None, Some(..)) => writeln!(o, "  url: none, the one of `origin` is used")?,
+                (None, None) => writeln!(o, "  url: none, kick ignores projects without a url")?,
+            }
+
+            if let Some(found) = found {
+                writeln!(o, "  discovered by: {}", found.describe(cx.home))?;
+            }
+
+            if let Some(repo) = global.location_of(file).and_then(|l| l.repo()) {
+                writeln!(o, "  repo: {}", repo.name)?;
+            }
+
+            if file != cx.config {
+                writeln!(o, "  config: {}", global::display(cx.home, file))?;
             }
         }
 
-        match (&project.url, found) {
-            (Some(url), _) => writeln!(o, "  url: {url}")?,
-            (None, Some(..)) => writeln!(o, "  url: none, the one of `origin` is used")?,
-            (None, None) => writeln!(o, "  url: none, kick ignores projects without a url")?,
+        for project in discovered {
+            writeln!(o, "{}", global::display(cx.home, &project.dir))?;
+            writeln!(o, "  discovered by: {}", project.describe(cx.home))?;
+
+            if let Some(repo) = global.location_of(&project.file).and_then(|l| l.repo()) {
+                writeln!(o, "  repo: {}", repo.name)?;
+            }
         }
 
-        if let Some(found) = found {
-            writeln!(o, "  discovered by: {}", found.describe(cx.home))?;
-        }
+        Ok(())
+    };
 
-        if let Some(repo) = global.location_of(file).and_then(|l| l.repo()) {
-            writeln!(o, "  repo: {}", repo.name)?;
-        }
-
-        if file != cx.config {
-            writeln!(o, "  config: {}", global::display(cx.home, file))?;
-        }
-    }
-
-    for project in discovered {
-        writeln!(o, "{}", global::display(cx.home, &project.dir))?;
-        writeln!(o, "  discovered by: {}", project.describe(cx.home))?;
-
-        if let Some(repo) = global.location_of(&project.file).and_then(|l| l.repo()) {
-            writeln!(o, "  repo: {}", repo.name)?;
-        }
-    }
-
-    Ok(())
+    write().context(Message::WritingOutput)
 }
 
 /// Describe the locations searched for projects: the one in `scope`, or every
@@ -511,23 +519,21 @@ fn config_file(
     let path = resolve_arg(cx, &config.to_string_lossy());
 
     if !global.loads(&path) {
-        bail!(
-            "{} is not a global configuration file, use {}, a `*.toml` file under {}, or the same files of a repo under {}",
-            path.tilde(),
-            cx.config.tilde(),
-            global.dir().join(USER_D).tilde(),
-            global.dir().join(REPOS_D).tilde()
-        );
+        return Err(Error::new(Message::ConfigNotGlobalFile {
+            path,
+            kick_toml: cx.config.to_owned(),
+            user_d: global.dir().join(USER_D),
+            repos_d: global.dir().join(REPOS_D),
+        }));
     }
 
     if let Some(location) = scope
         && !location.owns(&path)
     {
-        bail!(
-            "{} is not a configuration file of {}, given with --id",
-            path.tilde(),
-            location.describe()
-        );
+        return Err(Error::new(Message::ConfigFileNotInScope {
+            path,
+            location: location.describe(),
+        }));
     }
 
     Ok(path)
@@ -572,11 +578,10 @@ fn declaring(
             .map(|(projects, _)| global::display(cx.home, projects.path()))
             .collect::<Vec<_>>();
 
-        bail!(
-            "{} is registered in more than one global configuration file ({}), pick one with --id or --config",
-            dir.tilde(),
-            files.join(", ")
-        );
+        return Err(Error::new(Message::ConfigRegisteredInMultipleFiles {
+            dir: dir.to_owned(),
+            files: files.join(", "),
+        }));
     }
 
     match found.pop() {
@@ -584,11 +589,10 @@ fn declaring(
         None => {
             refuse_discovered(cx, global, dir)?;
 
-            bail!(
-                "No project registered at {} in {}, register it with `kick config add`",
-                dir.tilde(),
-                searched(global, scope)
-            )
+            Err(Error::new(Message::ConfigProjectNotRegistered {
+                dir: dir.to_owned(),
+                searched: searched(global, scope),
+            }))
         }
     }
 }
@@ -599,11 +603,10 @@ fn refuse_discovered(cx: &Cx<'_>, global: &Global, dir: &Path) -> Result<()> {
     if let Some(discovered) = global.discovered_at(dir)
         && !discovered.has_section
     {
-        bail!(
-            "{} is discovered by {}, and has no [repo] section to change, add one with `kick config add`",
-            dir.tilde(),
-            discovered.describe(cx.home)
-        );
+        return Err(Error::new(Message::ConfigProjectDiscoveredOnly {
+            dir: dir.to_owned(),
+            source: discovered.describe(cx.home),
+        }));
     }
 
     Ok(())
@@ -618,14 +621,15 @@ fn edit(cx: &Cx<'_>, global: &Global, mut projects: Projects, project: Project) 
         .prefix("kick-config-")
         .suffix(".toml")
         .tempfile()
-        .context("Creating a temporary file")?
+        .context(Message::CreatingTempFilePlain)?
         .into_temp_path();
 
-    fs::write(&file, &original).with_context(|| format!("Writing {}", file.tilde()))?;
+    fs::write(&file, &original).with_context(|| Message::WritingFile(file.to_path_buf()))?;
 
     run_editor(&file)?;
 
-    let edited = fs::read_to_string(&file).with_context(|| format!("Reading {}", file.tilde()))?;
+    let edited =
+        fs::read_to_string(&file).with_context(|| Message::ReadingFile(file.to_path_buf()))?;
 
     if edited == original {
         println!("No changes made to {}", project.key);
@@ -640,15 +644,12 @@ fn edit(cx: &Cx<'_>, global: &Global, mut projects: Projects, project: Project) 
     let global = global.layer(projects.path());
 
     if let Err(error) = apply(&mut projects, &global, &project.key, &edited) {
-        let kept = file
-            .keep()
-            .context("Keeping the temporary file with the edits")?;
+        let kept = file.keep().context(Message::KeepingTempFile)?;
 
-        return Err(error.context(format!(
-            "Edits to {} not saved, they are kept in {}",
-            project.key,
-            kept.tilde()
-        )));
+        return Err(error).with_context(|| Message::ConfigEditsNotSaved {
+            key: project.key.clone(),
+            kept,
+        });
     }
 
     projects.save()?;
@@ -716,11 +717,10 @@ fn transfer(
     };
 
     if global::normalize(src_projects.path()) == global::normalize(&dest_file) {
-        bail!(
-            "{} is already in {}",
-            project.key,
-            global::display(cx.home, &dest_file)
-        );
+        return Err(Error::new(Message::ConfigAlreadyInDest {
+            key: project.key,
+            dest: global::display(cx.home, &dest_file),
+        }));
     }
 
     let target_dir = project.path.as_deref().unwrap_or(&dir);
@@ -729,12 +729,11 @@ fn transfer(
         if let Some(existing) =
             Projects::open_global(existing_file, global)?.find(Some(&project.key), target_dir)
         {
-            bail!(
-                "{} is already registered as [repo.\"{}\"] in {}",
-                target_dir.tilde(),
-                existing.key,
-                existing_file.tilde()
-            );
+            return Err(Error::new(Message::ProjectAlreadyRegistered {
+                path: target_dir.to_owned(),
+                key: existing.key,
+                config: existing_file.to_owned(),
+            }));
         }
     }
 
@@ -819,8 +818,7 @@ fn commit(cx: &Cx<'_>, file: &Path, command: &str) -> Result<()> {
         }
         Ok(false) => Ok(()),
         Err(error) => {
-            Err(anyhow::Error::from(error)
-                .context(format!("{} was written but not committed", file.tilde())))
+            Err(error).with_context(|| Message::ConfigWrittenNotCommitted(file.to_owned()))
         }
     }
 }
@@ -856,7 +854,7 @@ enum SyncOutcome {
 fn sync_locations(cx: &Cx<'_>, global: &Global, scope: Option<Location<'_>>) -> Result<()> {
     let git = cx
         .git
-        .context("Git is not available, it is needed to sync the global configuration")?;
+        .ok_or_else(|| Error::new(Message::ConfigSyncMissingGit))?;
 
     let targets: Vec<(String, PathBuf)> = if let Some(location) = scope {
         vec![(location.id().to_owned(), location.dir().to_owned())]
@@ -879,10 +877,9 @@ fn sync_locations(cx: &Cx<'_>, global: &Global, scope: Option<Location<'_>>) -> 
         }
 
         if dirs.is_empty() {
-            bail!(
-                "None of {} is a git checkout, make one to sync it",
-                searched(global, None)
-            );
+            return Err(Error::new(Message::ConfigSyncNoCheckouts {
+                searched: searched(global, None),
+            }));
         }
 
         dirs
@@ -931,10 +928,10 @@ fn sync_locations(cx: &Cx<'_>, global: &Global, scope: Option<Location<'_>>) -> 
     let failed = results.iter().filter(|(_, _, r)| r.is_err()).count();
 
     if failed > 0 {
-        bail!(
-            "Failed to sync {failed} of {} configuration checkouts",
-            results.len()
-        );
+        return Err(Error::new(Message::ConfigSyncPartialFailure {
+            failed,
+            total: results.len(),
+        }));
     }
 
     Ok(())
@@ -975,79 +972,95 @@ fn render_sync_results(
     let mut red_bold = ColorSpec::new();
     red_bold.set_fg(Some(Color::Red)).set_bold(true);
 
-    for (id, dir, result) in results {
-        let path = global::display(home, dir);
+    let mut blue_bold = ColorSpec::new();
+    blue_bold.set_fg(Some(Color::Blue)).set_bold(true);
 
-        match result {
-            Ok(outcome) => {
-                let (icon, icon_color, message) = match outcome {
-                    SyncOutcome::UpToDate { upstream } => {
-                        ("✓", &green, format!("up to date with {upstream}"))
-                    }
-                    SyncOutcome::Empty { upstream } => (
-                        "·",
-                        &cyan,
-                        format!("up to date with {upstream} (no commits yet)"),
-                    ),
-                    SyncOutcome::FastForwarded { upstream, behind } => (
-                        "↓",
-                        &green_bold,
-                        format!("fast-forwarded {} from {upstream}", commits(*behind)),
-                    ),
-                    SyncOutcome::Pushed { upstream, ahead } => (
-                        "↑",
-                        &cyan_bold,
-                        format!("pushed {} to {upstream}", commits(*ahead)),
-                    ),
-                    SyncOutcome::Rebased {
-                        upstream,
-                        ahead,
-                        behind,
-                    } => (
-                        "⇅",
-                        &yellow_bold,
-                        format!(
-                            "rebased {} onto {} from {upstream} and pushed",
-                            commits(*ahead),
-                            commits(*behind),
+    let write = |buf: &mut termcolor::Buffer| -> io::Result<()> {
+        for (id, dir, result) in results {
+            let path = global::display(home, dir);
+
+            match result {
+                Ok(outcome) => {
+                    let (icon, icon_color, message) = match outcome {
+                        SyncOutcome::UpToDate { upstream } => {
+                            ("✓", &green, format!("up to date with {upstream}"))
+                        }
+                        SyncOutcome::Empty { upstream } => (
+                            "·",
+                            &cyan,
+                            format!("up to date with {upstream} (no commits yet)"),
                         ),
-                    ),
-                };
+                        SyncOutcome::FastForwarded { upstream, behind } => (
+                            "↓",
+                            &green_bold,
+                            format!("fast-forwarded {} from {upstream}", commits(*behind)),
+                        ),
+                        SyncOutcome::Pushed { upstream, ahead } => (
+                            "↑",
+                            &cyan_bold,
+                            format!("pushed {} to {upstream}", commits(*ahead)),
+                        ),
+                        SyncOutcome::Rebased {
+                            upstream,
+                            ahead,
+                            behind,
+                        } => (
+                            "⇅",
+                            &yellow_bold,
+                            format!(
+                                "rebased {} onto {} from {upstream} and pushed",
+                                commits(*ahead),
+                                commits(*behind),
+                            ),
+                        ),
+                    };
 
-                write!(buf, "  ")?;
-                buf.set_color(icon_color)?;
-                write!(buf, "{icon}")?;
-                buf.reset()?;
-                write!(buf, "  ")?;
-                buf.set_color(&bold)?;
-                write!(buf, "{id:<id_width$}")?;
-                buf.reset()?;
-                write!(buf, "  {message}  ")?;
-                buf.set_color(&dim)?;
-                writeln!(buf, "({path})")?;
-                buf.reset()?;
-            }
-            Err(error) => {
-                write!(buf, "  ")?;
-                buf.set_color(&red_bold)?;
-                write!(buf, "✗")?;
-                buf.reset()?;
-                write!(buf, "  ")?;
-                buf.set_color(&bold)?;
-                write!(buf, "{id:<id_width$}")?;
-                buf.reset()?;
-                write!(buf, "  ")?;
-                buf.set_color(&red)?;
-                write!(buf, "{error:#}")?;
-                buf.reset()?;
-                write!(buf, "  ")?;
-                buf.set_color(&dim)?;
-                writeln!(buf, "({path})")?;
-                buf.reset()?;
+                    write!(buf, "  ")?;
+                    buf.set_color(icon_color)?;
+                    write!(buf, "{icon}")?;
+                    buf.reset()?;
+                    write!(buf, "  ")?;
+                    buf.set_color(&bold)?;
+                    write!(buf, "{id:<id_width$}")?;
+                    buf.reset()?;
+                    write!(buf, "  {message}  ")?;
+                    buf.set_color(&dim)?;
+                    writeln!(buf, "({path})")?;
+                    buf.reset()?;
+                }
+                Err(error) => {
+                    write!(buf, "  ")?;
+                    buf.set_color(&red_bold)?;
+                    write!(buf, "✗")?;
+                    buf.reset()?;
+                    write!(buf, "  ")?;
+                    buf.set_color(&bold)?;
+                    write!(buf, "{id:<id_width$}")?;
+                    buf.reset()?;
+                    write!(buf, "  ")?;
+                    buf.set_color(&red)?;
+                    write!(buf, "{}", error.display_chain())?;
+                    buf.reset()?;
+                    write!(buf, "  ")?;
+                    buf.set_color(&dim)?;
+                    writeln!(buf, "({path})")?;
+                    buf.reset()?;
+
+                    for hint in error.hints() {
+                        write!(buf, "     ")?;
+                        buf.set_color(&blue_bold)?;
+                        write!(buf, "Hint:")?;
+                        buf.reset()?;
+                        writeln!(buf, " {hint}")?;
+                    }
+                }
             }
         }
-    }
 
+        Ok(())
+    };
+
+    write(&mut buf).context(Message::WritingOutput)?;
     tui::write_output(buf.as_slice(), &[]);
     Ok(())
 }
@@ -1056,24 +1069,15 @@ fn render_sync_results(
 /// upstream branch.
 fn sync_checkout(git: &Git, dir: &Path) -> Result<SyncOutcome> {
     if !dir.is_dir() || !git.is_work_tree(dir)? {
-        bail!(
-            "{} is not a git checkout, make it one to sync it",
-            dir.tilde()
-        );
+        return Err(Error::new(Message::ConfigNotGitCheckout(dir.to_owned())));
     }
 
     if git.is_dirty(dir)? {
-        bail!(
-            "{} has uncommitted changes, commit or discard them before syncing",
-            dir.tilde()
-        );
+        return Err(Error::new(Message::ConfigDirtyCheckout(dir.to_owned())));
     }
 
     let Some(tracking) = git.tracking(dir)? else {
-        bail!(
-            "{} is not on a branch, check one out to sync it",
-            dir.tilde()
-        );
+        return Err(Error::new(Message::ConfigDetachedHead(dir.to_owned())));
     };
 
     let (remote, merge, already_fetched, set_upstream) = match tracking.upstream {
@@ -1089,24 +1093,24 @@ fn sync_checkout(git: &Git, dir: &Path) -> Result<SyncOutcome> {
                 .or_else(|| (remotes.len() == 1).then(|| &remotes[0]));
 
             let Some(remote) = candidate else {
-                bail!(
-                    "Branch `{}` in {} has no upstream branch, set one with `git branch --set-upstream-to <remote>/<branch>`",
-                    tracking.branch,
-                    dir.tilde()
-                );
+                return Err(Error::new(Message::ConfigNoUpstreamBranch {
+                    branch: tracking.branch,
+                    dir: dir.to_owned(),
+                }));
             };
 
             tui::timed_step(&format!("fetching {remote}"), || {
                 git.fetch_remote(dir, remote)
             })
-            .with_context(|| format!("Fetching {remote}"))?;
+            .with_context(|| Message::GitFetching {
+                remote: remote.clone(),
+            })?;
 
             if git.has_remote_refs(dir, remote)? {
-                bail!(
-                    "Branch `{}` in {} has no upstream branch, set one with `git branch --set-upstream-to <remote>/<branch>`",
-                    tracking.branch,
-                    dir.tilde()
-                );
+                return Err(Error::new(Message::ConfigNoUpstreamBranch {
+                    branch: tracking.branch,
+                    dir: dir.to_owned(),
+                }));
             }
 
             (
@@ -1127,7 +1131,9 @@ fn sync_checkout(git: &Git, dir: &Path) -> Result<SyncOutcome> {
         tui::timed_step(&format!("fetching {upstream}"), || {
             git.fetch_remote(dir, &remote)
         })
-        .with_context(|| format!("Fetching {upstream}"))?;
+        .with_context(|| Message::GitFetching {
+            remote: upstream.clone(),
+        })?;
     }
 
     let has_head = git.rev_exists(dir, "HEAD")?;
@@ -1137,7 +1143,9 @@ fn sync_checkout(git: &Git, dir: &Path) -> Result<SyncOutcome> {
         tui::timed_step(&format!("fast-forwarding to {upstream}"), || {
             git.fast_forward_upstream(dir)
         })
-        .with_context(|| format!("Fast-forwarding to {upstream}"))
+        .with_context(|| Message::GitFastForwarding {
+            upstream: upstream.clone(),
+        })
     };
 
     match (has_head, has_upstream) {
@@ -1145,30 +1153,43 @@ fn sync_checkout(git: &Git, dir: &Path) -> Result<SyncOutcome> {
         (true, false) => {
             let ahead = git
                 .commit_count(dir, "HEAD")
-                .with_context(|| format!("Counting commits on `{}`", tracking.branch))?;
+                .with_context(|| Message::GitCountingCommits {
+                    ref_name: tracking.branch.clone(),
+                })?;
             tui::timed_step(&format!("pushing {} to {upstream}", commits(ahead)), || {
                 git.push_head_set_upstream(dir, &remote, &merge)
             })
-            .with_context(|| format!("Pushing `{}` to {upstream}", tracking.branch))?;
+            .with_context(|| Message::GitPushing {
+                branch: tracking.branch.clone(),
+                upstream: upstream.clone(),
+            })?;
             Ok(SyncOutcome::Pushed { upstream, ahead })
         }
         (false, true) => {
             let behind = git
                 .commit_count(dir, "@{upstream}")
-                .with_context(|| format!("Counting commits on {upstream}"))?;
+                .with_context(|| Message::GitCountingCommits {
+                    ref_name: upstream.clone(),
+                })?;
             fast_forward()?;
             Ok(SyncOutcome::FastForwarded { upstream, behind })
         }
         (true, true) => {
-            let (ahead, behind) = git
-                .ahead_behind(dir)
-                .with_context(|| format!("Comparing `{}` with {upstream}", tracking.branch))?;
+            let (ahead, behind) =
+                git.ahead_behind(dir)
+                    .with_context(|| Message::GitComparing {
+                        branch: tracking.branch.clone(),
+                        upstream: upstream.clone(),
+                    })?;
 
             let push = || {
                 tui::timed_step(&format!("pushing {} to {upstream}", commits(ahead)), || {
                     git.push_head(dir, &remote, &merge)
                 })
-                .with_context(|| format!("Pushing `{}` to {upstream}", tracking.branch))
+                .with_context(|| Message::GitPushing {
+                    branch: tracking.branch.clone(),
+                    upstream: upstream.clone(),
+                })
             };
 
             match (ahead, behind) {
@@ -1184,11 +1205,12 @@ fn sync_checkout(git: &Git, dir: &Path) -> Result<SyncOutcome> {
                 (ahead, behind) => {
                     tui::timed_step(&format!("rebasing onto {upstream}"), || {
                         if let Some(output) = git.rebase_upstream(dir)? {
-                            bail!(
-                                "Rebasing {} in {} onto {upstream} conflicts, the rebase was aborted and nothing was changed; resolve it by hand:\n{output}",
-                                commits(ahead),
-                                dir.tilde()
-                            );
+                            return Err(Error::new(Message::ConfigRebaseConflict {
+                                commits: commits(ahead),
+                                dir: dir.to_owned(),
+                                upstream: upstream.clone(),
+                                output,
+                            }));
                         }
 
                         Ok(())
@@ -1218,21 +1240,23 @@ pub(super) fn commits(n: usize) -> String {
 /// Validate the edited settings of the project registered under `key` and
 /// replace its settings with them.
 fn apply(projects: &mut Projects, global: &Global, key: &str, edited: &str) -> Result<()> {
-    let table = toml::from_str::<toml::Table>(edited).context("Invalid TOML")?;
+    let table = toml::from_str::<toml::Table>(edited).context(Message::InvalidToml)?;
     let errors = config::validate_global_repo(global, table)?;
 
     if !errors.is_empty() {
-        let mut message = String::from("Invalid settings:");
+        let mut details = String::new();
 
         for error in errors {
-            message.push_str("\n  ");
-            message.push_str(&error);
+            details.push_str("\n  ");
+            details.push_str(&error);
         }
 
-        bail!(message);
+        return Err(Error::new(Message::ConfigInvalidSettings { details }));
     }
 
-    projects.set_settings(key, edited).context("Invalid TOML")?;
+    projects
+        .set_settings(key, edited)
+        .context(Message::InvalidToml)?;
     Ok(())
 }
 
@@ -1258,10 +1282,15 @@ pub(crate) fn run_editor(path: &Path) -> Result<()> {
     let status = command
         .arg(path)
         .status()
-        .with_context(|| format!("Running editor `{display}`"))?;
+        .with_context(|| Message::RunningEditor {
+            editor: display.clone(),
+        })?;
 
     if !status.success() {
-        bail!("Editor `{display}` exited with {status}, no changes made");
+        return Err(Error::new(Message::EditorFailed {
+            editor: display,
+            status: status.to_string(),
+        }));
     }
 
     Ok(())
@@ -1310,14 +1339,11 @@ fn checkout_root(dir: &Path) -> PathBuf {
 }
 
 fn detect_url(git: Option<&Git>, dir: &Path) -> Result<String> {
-    let git = git.context("No url specified with --url, and git is not available to detect one")?;
+    let git = git.ok_or_else(|| Error::new(Message::ConfigNoUrlNoGit))?;
 
-    let mut url = git.get_url(dir, "origin").with_context(|| {
-        format!(
-            "Detecting the url of the `origin` remote in {}, specify one with --url",
-            dir.tilde()
-        )
-    })?;
+    let mut url = git
+        .get_url(dir, "origin")
+        .with_context(|| Message::ConfigDetectingOriginUrl(dir.to_owned()))?;
 
     // The registered url is also used for fetching, and other hosts might need
     // the suffix.
@@ -1367,7 +1393,7 @@ mod tests {
             self.config.parent().unwrap()
         }
 
-        fn run(&self, git: Option<&Git>, action: Action) -> anyhow::Result<()> {
+        fn run(&self, git: Option<&Git>, action: Action) -> crate::error::Result<()> {
             let cx = Cx {
                 config: &self.config,
                 home: &self.home,
@@ -1378,11 +1404,11 @@ mod tests {
             entry(&cx, &Opts { id: None, action })
         }
 
-        fn mv(&self, old: &str, new: &str) -> anyhow::Result<()> {
+        fn mv(&self, old: &str, new: &str) -> crate::error::Result<()> {
             self.run(None, mv(old, new))
         }
 
-        fn run_id(&self, git: Option<&Git>, id: &str, action: Action) -> anyhow::Result<()> {
+        fn run_id(&self, git: Option<&Git>, id: &str, action: Action) -> crate::error::Result<()> {
             let cx = Cx {
                 config: &self.config,
                 home: &self.home,
@@ -1517,7 +1543,7 @@ mod tests {
             }
         }
 
-        fn sync(&self) -> anyhow::Result<()> {
+        fn sync(&self) -> crate::error::Result<()> {
             self.f.run(Some(&self.git), Action::Sync)
         }
 
@@ -1728,7 +1754,7 @@ mod tests {
         let local = s.head(s.f.dir());
         let remote = s.remote_head();
 
-        let error = format!("{:#}", s.sync().unwrap_err());
+        let error = s.sync().unwrap_err().display_chain().to_string();
         assert!(error.contains("conflicts"), "{error}");
 
         let dir = s.f.dir();
@@ -1746,19 +1772,23 @@ mod tests {
 
         // Dirty.
         fs::write(dir.join("Kick.toml"), "# dirty\n").unwrap();
-        let error = format!("{:#}", s.sync().unwrap_err());
+        let error = s.sync().unwrap_err().display_chain().to_string();
         assert!(error.contains("uncommitted changes"), "{error}");
         git(dir, &["checkout", "--", "Kick.toml"]);
 
         // No upstream.
         git(dir, &["checkout", "-q", "-b", "local"]);
-        let error = format!("{:#}", s.sync().unwrap_err());
+        let error = s.sync().unwrap_err().display_chain().to_string();
         assert!(error.contains("Branch `local`"), "{error}");
         assert!(error.contains("no upstream"), "{error}");
 
         // Not a git checkout.
         let f = Fixture::new();
-        let error = format!("{:#}", f.run(Some(&s.git), Action::Sync).unwrap_err());
+        let error = f
+            .run(Some(&s.git), Action::Sync)
+            .unwrap_err()
+            .display_chain()
+            .to_string();
         assert!(error.contains("not a git checkout"), "{error}");
     }
 
@@ -1972,7 +2002,11 @@ mod tests {
         f.run_id(None, ".", add("~/c")).unwrap();
         assert!(read(&f.config).contains("[repo.\"~/c\"]"));
 
-        let error = format!("{:#}", f.run_id(None, "missing", add("~/d")).unwrap_err());
+        let error = f
+            .run_id(None, "missing", add("~/d"))
+            .unwrap_err()
+            .display_chain()
+            .to_string();
         assert!(
             error.contains("No configuration repo named `missing`"),
             "{error}"
@@ -2021,7 +2055,11 @@ mod tests {
 
         // Declared in the top-level and a repo.
         let error = f.run(None, remove("~/a")).unwrap_err();
-        assert!(error.to_string().contains("--id"), "{error}");
+        assert!(
+            error.hints().iter().any(|h| h.contains("--id")),
+            "{:?}",
+            error.hints()
+        );
 
         f.run_id(None, "work", remove("~/a")).unwrap();
         assert_eq!(read(&work), "");
@@ -2136,8 +2174,8 @@ mod tests {
         })
     }
 
-    fn error(result: anyhow::Result<()>) -> String {
-        format!("{:#}", result.unwrap_err())
+    fn error(result: crate::error::Result<()>) -> String {
+        result.unwrap_err().display_chain().to_string()
     }
 
     #[test]
@@ -2197,9 +2235,14 @@ mod tests {
 
         // Uncommitted changes.
         fs::write(repo.join("Kick.toml"), "priority = 6\n").unwrap();
-        let e = error(f.run(Some(&g), repos_remove("shared", false)));
+        let err = f.run(Some(&g), repos_remove("shared", false)).unwrap_err();
+        let e = err.display_chain().to_string();
         assert!(e.contains("uncommitted changes"), "{e}");
-        assert!(e.contains("--force"), "{e}");
+        assert!(
+            err.hints().iter().any(|h| h.contains("--force")),
+            "{:?}",
+            err.hints()
+        );
 
         // Unpushed commits.
         commit_all(&repo, "local");
@@ -2464,10 +2507,15 @@ mod tests {
 
         // Not a checkout.
         fs::write(&f.config, "# top\n").unwrap();
-        let e = error(f.run(Some(&g), migrate("default", false, false)));
+        let err = f
+            .run(Some(&g), migrate("default", false, false))
+            .unwrap_err();
+        let e = err.display_chain().to_string();
+        assert!(e.contains("not a git checkout"), "{e}");
         assert!(
-            e.contains("not a git checkout") && e.contains("--force"),
-            "{e}"
+            err.hints().iter().any(|h| h.contains("--force")),
+            "{:?}",
+            err.hints()
         );
 
         // The repo exists.

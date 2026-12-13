@@ -6,10 +6,10 @@
 use std::fs;
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 
 use crate::KICK_TOML;
+use crate::error::{Context, Error, Message, Result};
 use crate::global::{self, Global, Location, REPOS_D, TOP_LEVEL_ID};
 use crate::system::Git;
 use crate::system::git::Tracking;
@@ -106,7 +106,7 @@ fn list(cx: &Cx<'_>, global: &Global) -> Result<()> {
     }
 
     if let Err(error) = default {
-        println!("No default: {error:#}");
+        println!("No default: {}", error.display_chain());
     }
 
     Ok(())
@@ -150,22 +150,25 @@ fn add(cx: &Cx<'_>, global: &Global, name: &str, url: Option<&str>) -> Result<()
     let dir = repos_d.join(name);
 
     if dir.symlink_metadata().is_ok() {
-        bail!(
-            "{} already exists, remove it with `kick config repos rm {name}` or pick another name",
-            dir.tilde()
-        );
+        return Err(Error::new(Message::ConfigRepoAlreadyExists {
+            dir,
+            name: name.to_owned(),
+        }));
     }
 
-    fs::create_dir_all(&repos_d).with_context(|| format!("Creating {}", repos_d.tilde()))?;
+    fs::create_dir_all(&repos_d).with_context(|| Message::CreatingDir(repos_d.clone()))?;
 
     match url {
         Some(url) => {
             let git = cx
                 .git
-                .context("Git is not available, it is needed to clone the repo")?;
+                .ok_or_else(|| Error::new(Message::ConfigReposMissingGit))?;
 
             git.clone_into(&repos_d, url, &dir)
-                .with_context(|| format!("Cloning {url} into {}", dir.tilde()))?;
+                .with_context(|| Message::CloningInto {
+                    url: url.to_owned(),
+                    dir: dir.clone(),
+                })?;
 
             println!("Cloned {url} into {}", dir.tilde());
 
@@ -177,18 +180,17 @@ fn add(cx: &Cx<'_>, global: &Global, name: &str, url: Option<&str>) -> Result<()
             }
         }
         None => {
-            fs::create_dir(&dir).with_context(|| format!("Creating {}", dir.tilde()))?;
+            fs::create_dir(&dir).with_context(|| Message::CreatingDir(dir.clone()))?;
 
             let kick_toml = dir.join(KICK_TOML);
 
             fs::write(&kick_toml, new_kick_toml(name))
-                .with_context(|| format!("Writing {}", kick_toml.tilde()))?;
+                .with_context(|| Message::WritingFile(kick_toml.clone()))?;
 
             match cx.git {
                 Some(git) => {
-                    git.init(&dir).with_context(|| {
-                        format!("Initializing a git repository in {}", dir.tilde())
-                    })?;
+                    git.init(&dir)
+                        .with_context(|| Message::InitializingGitIn(dir.clone()))?;
                     println!("Created {} as a new git repository", dir.tilde());
                     println!(
                         "Commit it and add a remote with `git remote add origin <url>` to share it"
@@ -238,24 +240,29 @@ fn ignore_hint(cx: &Cx<'_>, global: &Global, dir: &Path) -> Result<()> {
 
 fn remove(cx: &Cx<'_>, global: &Global, name: &str, force: bool) -> Result<()> {
     if name == TOP_LEVEL_ID {
-        bail!("The top-level configuration can't be removed, only repos under {REPOS_D}/");
+        return Err(Error::new(Message::ConfigRepoCannotRemoveTopLevel {
+            repos_d: REPOS_D,
+        }));
     }
 
     let location = global.location(name)?;
     let dir = location.dir();
 
     if !force && let Some(reason) = keep_reason(cx, global, location)? {
-        bail!("{} {reason}, pass --force to remove it anyway", dir.tilde());
+        return Err(Error::new(Message::ConfigRepoNotSafeToRemove {
+            dir: dir.to_owned(),
+            reason,
+        }));
     }
 
     let metadata = dir
         .symlink_metadata()
-        .with_context(|| format!("Reading {}", dir.tilde()))?;
+        .with_context(|| Message::ReadingFile(dir.to_owned()))?;
 
     if metadata.is_symlink() {
-        fs::remove_file(dir).with_context(|| format!("Removing {}", dir.tilde()))?;
+        fs::remove_file(dir).with_context(|| Message::RemovingFile(dir.to_owned()))?;
     } else {
-        fs::remove_dir_all(dir).with_context(|| format!("Removing {}", dir.tilde()))?;
+        fs::remove_dir_all(dir).with_context(|| Message::RemovingFile(dir.to_owned()))?;
     }
 
     println!("Removed {}", dir.tilde());
