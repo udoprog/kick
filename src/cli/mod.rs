@@ -719,6 +719,18 @@ fn update_removed() -> anyhow::Error {
     )
 }
 
+/// Whether the Ctrl-C handler was installed.
+///
+/// A shell without job control starts background jobs with SIGINT ignored, which
+/// is reported as [`ctrlc::Error::MultipleHandlers`] and should stay that way.
+fn is_handler_installed(result: Result<(), ctrlc::Error>) -> Result<bool, ctrlc::Error> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(ctrlc::Error::MultipleHandlers) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 async fn entry(opts: Opts) -> Result<ExitCode> {
     if let Command::Update(..) = opts.action {
         return Err(update_removed());
@@ -729,13 +741,17 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
     let shared = opts.action.shared();
 
     if opts.action.needs_ctrlc_handler() {
-        ctrlc::try_set_handler({
+        let result = ctrlc::try_set_handler({
             let term = term.clone();
 
             move || {
                 term.store(true, Ordering::SeqCst);
             }
-        })?;
+        });
+
+        if !is_handler_installed(result)? {
+            tracing::debug!("Ctrl-C is already handled or ignored, leaving it as it is");
+        }
     }
 
     let repo_opts = opts.action.repo();
@@ -2540,8 +2556,9 @@ mod tests {
     use relative_path::RelativePath;
 
     use super::{
-        PathFilter, RepoOptions, collect_repos, nested_worktree, selects_global_repos,
-        unmatched_path_filters_message, unregistered_checkout_message, unregistered_git_checkout,
+        PathFilter, RepoOptions, collect_repos, is_handler_installed, nested_worktree,
+        selects_global_repos, unmatched_path_filters_message, unregistered_checkout_message,
+        unregistered_git_checkout,
     };
     use crate::config;
     use crate::ctxt::{Paths, Redirect};
@@ -5234,5 +5251,17 @@ license = \"private\"\n",
             nested_worktree(paths, Some(&with_set), false, &repos, false).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn ignored_ctrlc_is_not_an_error() {
+        assert!(is_handler_installed(Ok(())).unwrap());
+        assert!(!is_handler_installed(Err(ctrlc::Error::MultipleHandlers)).unwrap());
+
+        let error = ctrlc::Error::System(std::io::Error::other("broken"));
+        assert!(matches!(
+            is_handler_installed(Err(error)),
+            Err(ctrlc::Error::System(..))
+        ));
     }
 }
