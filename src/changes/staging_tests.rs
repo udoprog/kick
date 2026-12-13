@@ -1224,6 +1224,33 @@ fn staged_publishes_in_unknown_repos_are_counted() {
     assert!(error.contains("publish-2-repos"), "{error}");
 }
 
+#[test]
+fn staged_publishes_are_not_counted_as_an_enclosing_repo() {
+    let project = Project::new();
+    project.add_workspace("ws", &["a"]);
+    let index = tempfile::tempdir().unwrap();
+    let file = project.changes_file(false);
+
+    let cx = publish(&project, index.path(), &[]);
+    file.save(&cx.changes(), &cx.overlay.expected()).unwrap();
+
+    // Only the directory holding both repos is still configured.
+    let config = project.dir.path().join("config/kick/Kick.toml");
+    fs::write(
+        &config,
+        "[repo.\"~\"]\nurl = \"https://github.com/example/home\"\n",
+    )
+    .unwrap();
+
+    let ((), cx) = project.with_cx(|r| crate::cli::changes::entry(&r.cx, &file));
+    assert_eq!(cx.repos().count(), 1);
+
+    let error = confirm(&cx, true, None).unwrap_err().to_string();
+    assert!(error.contains("proj: proj\n"), "{error}");
+    assert!(error.contains("ws/a: a\n"), "{error}");
+    assert!(error.contains("publish-2-repos"), "{error}");
+}
+
 /// Commit the project to a git repo of its own, along with the files
 /// `notes.txt` and `other.txt`.
 fn init_git(project: &Project) {

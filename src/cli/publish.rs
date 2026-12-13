@@ -237,29 +237,38 @@ pub(crate) fn confirm(cx: &Ctxt<'_>, save: bool, allow: Option<&str>) -> Result<
 /// Describe publishing the given crates, grouped by the repo they are in.
 ///
 /// A staged crate whose repo is no longer configured counts as a repo of its
-/// own.
+/// own, even if it is inside of another repo.
 fn dangerous(cx: &Ctxt<'_>, crates: &[(String, RelativePathBuf, bool)]) -> Dangerous {
     let matcher = RepoMatcher::new(cx);
     let repos = cx.repos().collect::<Vec<_>>();
-    let mut groups = BTreeMap::<_, (Option<&Repo>, Vec<_>)>::new();
+    let mut groups = BTreeMap::<_, (Option<&Crates>, Vec<_>)>::new();
 
     for (name, dir, _) in crates {
-        let index = matcher.match_rel(cx, dir);
-        let repo = index.and_then(|index| repos.get(index).copied());
-        let path = repo.map_or(dir.as_relative_path(), |repo| repo.path());
+        // NB: The project root stands in for its repos when none are
+        // configured, so being inside of a repo doesn't mean the crate belongs
+        // to it.
+        let found = matcher.match_rel(cx, dir).and_then(|index| {
+            let repo = repos.get(index).copied()?;
+            let workspace = repo.try_workspace(cx).ok().flatten()?;
+            workspace.packages().find(|m| m.dir() == dir)?;
+            Some((index, repo, workspace))
+        });
+
+        let (key, workspace) = match found {
+            Some((index, repo, workspace)) => ((Some(index), repo.path()), Some(workspace)),
+            None => ((None, dir.as_relative_path()), None),
+        };
 
         groups
-            .entry((index, path))
-            .or_insert_with(|| (repo, Vec::new()))
+            .entry(key)
+            .or_insert_with(|| (workspace, Vec::new()))
             .1
             .push((name, dir));
     }
 
     let affected = groups
         .into_iter()
-        .map(|((_, path), (repo, crates))| {
-            let workspace = repo.and_then(|repo| repo.try_workspace(cx).ok().flatten());
-
+        .map(|((_, path), (workspace, crates))| {
             let details = crates
                 .into_iter()
                 .map(
