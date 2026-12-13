@@ -101,7 +101,7 @@ impl Line {
             let width = text.width();
 
             if width <= left {
-                left -= width;
+                left = left.saturating_sub(width);
                 spans.push((style, text));
                 continue;
             }
@@ -131,6 +131,10 @@ impl Line {
         if let Some(output) = &self.output {
             let output = clean_output(output, colored);
             out.push_str(&output);
+
+            if output.is_empty() {
+                out.truncate(out.trim_end_matches(' ').len());
+            }
 
             if output.contains('\x1b') {
                 out.push_str("\x1b[0m");

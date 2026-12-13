@@ -8,11 +8,13 @@ use relative_path::RelativePathBuf;
 
 use crate::changes::{Change, UpgradedFile};
 use crate::cli::WithRepos;
+use crate::cli::with_repos::ReportedError;
 use crate::ctxt::Ctxt;
 use crate::model::Repo;
 use crate::overlay::{self, Overlay};
 use crate::process::Command;
 use crate::tilde::Tilde;
+use crate::tui::{self, timed_step};
 use crate::workspace::CARGO_TOML;
 
 const CARGO_LOCK: &str = "Cargo.lock";
@@ -32,29 +34,30 @@ pub(crate) struct Opts {
 pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
     with_repos.run("upgrade", format_args!("upgrade: {opts:?}"), |cx, repo| {
         upgrade(cx, opts, repo)
-    })?;
-
-    Ok(())
+    })
 }
 
 #[tracing::instrument(skip_all)]
 fn upgrade(cx: &Ctxt<'_>, opts: &Opts, repo: &Repo) -> Result<()> {
     let current_dir = cx.to_path(repo.path());
     let upgrade = cx.config.upgrade(repo);
-    let crates = repo.workspace(cx)?;
 
-    let mut files = Vec::<RelativePathBuf>::new();
+    let files = timed_step("reading manifests", || {
+        let mut files = Vec::<RelativePathBuf>::new();
 
-    for manifest in crates.manifests() {
-        for path in [
-            manifest.dir().join(CARGO_TOML),
-            manifest.dir().join(CARGO_LOCK),
-        ] {
-            if !files.contains(&path) {
-                files.push(path);
+        for manifest in repo.workspace(cx)?.manifests() {
+            for path in [
+                manifest.dir().join(CARGO_TOML),
+                manifest.dir().join(CARGO_LOCK),
+            ] {
+                if !files.contains(&path) {
+                    files.push(path);
+                }
             }
         }
-    }
+
+        anyhow::Ok(files)
+    })?;
 
     let paths = files.iter().map(|p| cx.to_path(p)).collect::<Vec<_>>();
 
@@ -75,24 +78,38 @@ fn upgrade(cx: &Ctxt<'_>, opts: &Opts, repo: &Repo) -> Result<()> {
 
     command.current_dir(&current_dir);
 
-    let upgraded = run_staged(&cx.overlay, &paths, || {
-        if !crate::cargo::runner::run(&mut command)?.status.success() {
-            bail!("Command failed");
-        }
+    let upgraded = timed_step("cargo upgrade", || {
+        let upgraded = run_staged(&cx.overlay, &paths, || {
+            let status = crate::cargo::runner::run(&mut command)?.status;
 
-        Ok(())
+            // The step shows what cargo printed.
+            if !status.success() {
+                return Err(ReportedError::new(tui::describe_status(status)).into());
+            }
+
+            Ok(())
+        })?;
+
+        tui::set_result(match upgraded.len() {
+            0 => String::from("nothing to upgrade"),
+            1 => String::from("1 file changed"),
+            n => format!("{n} files changed"),
+        });
+
+        anyhow::Ok(upgraded)
     })?;
 
     if upgraded.is_empty() {
-        tracing::info!("{}: Nothing to upgrade", cx.display(repo.path()));
         return Ok(());
     }
 
     let files = upgraded
         .into_iter()
-        .map(|(index, content)| UpgradedFile {
-            path: files[index].clone(),
-            content,
+        .filter_map(|(index, content)| {
+            Some(UpgradedFile {
+                path: files.get(index)?.clone(),
+                content,
+            })
         })
         .collect();
 

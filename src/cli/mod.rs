@@ -700,6 +700,7 @@ pub(crate) async fn main() -> Result<ExitCode> {
 
     tracing_subscriber::fmt()
         .with_writer(tui::LogWriter)
+        .with_ansi(tui::is_stderr_colored())
         .with_env_filter(filter)
         .try_init()
         .map_err(|e| anyhow::anyhow!("{e}"))?;

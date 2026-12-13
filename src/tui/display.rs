@@ -24,8 +24,9 @@ const INDENT: usize = 1 + 1 + TIME_WIDTH + 2;
 /// Longer names of repos are not padded for.
 const MAX_REPO_WIDTH: usize = 32;
 
-/// Steps which complete faster than this leave no line of their own.
-const QUICK_STEP: Duration = Duration::from_millis(50);
+/// Steps which complete faster than this leave no line of their own, since it
+/// would only say that they took no time.
+const QUICK_STEP: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Count {
@@ -219,13 +220,21 @@ impl Display {
             return;
         };
 
-        let end = INDENT + self.repo_width.min(width);
+        let end = INDENT.saturating_add(self.repo_width.min(width));
         line.push(Style::Repo, repo).pad_to(end);
         line.push(Style::Plain, "  ");
     }
 
     /// End a step, returning the lines it leaves behind.
-    pub(super) fn finish_step(&mut self, id: u64, ok: bool, took: Option<Duration>) -> Vec<Line> {
+    ///
+    /// It took `took` if that is known, or else until `now`.
+    pub(super) fn finish_step(
+        &mut self,
+        id: u64,
+        ok: bool,
+        took: Option<Duration>,
+        now: Instant,
+    ) -> Vec<Line> {
         let (task, names) = self.path(id);
         let path = names.join(" › ");
 
@@ -233,7 +242,7 @@ impl Display {
             return Vec::new();
         };
 
-        let took = took.unwrap_or_else(|| node.started.elapsed());
+        let took = took.unwrap_or_else(|| now.saturating_duration_since(node.started));
 
         if ok && took < QUICK_STEP && node.result.is_none() && node.failures.is_empty() {
             return Vec::new();
@@ -256,7 +265,13 @@ impl Display {
 
     /// End a task, returning the lines it leaves behind. One which went well
     /// only leaves a line if `always` is set or if its steps did.
-    pub(super) fn finish_task(&mut self, id: u64, ok: bool, always: bool) -> Vec<Line> {
+    pub(super) fn finish_task(
+        &mut self,
+        id: u64,
+        ok: bool,
+        always: bool,
+        now: Instant,
+    ) -> Vec<Line> {
         self.completed = self.completed.saturating_add(1);
 
         if !ok {
@@ -271,7 +286,7 @@ impl Display {
             return Vec::new();
         }
 
-        let mut line = finished(ok, node.started.elapsed());
+        let mut line = finished(ok, now.saturating_duration_since(node.started));
         self.push_repo(&mut line, Some(&node), MAX_REPO_WIDTH);
         line.push(if ok { Style::Bold } else { Style::Failure }, &self.label);
 
@@ -288,10 +303,7 @@ impl Display {
 
     fn push_failures(&self, lines: &mut Vec<Line>, task: Option<&Node>, node: &Node) {
         for failure in &node.failures {
-            let output = failure
-                .output
-                .strip_suffix(b"\n")
-                .unwrap_or(&failure.output);
+            let output = failure.output.trim_ascii_end();
 
             if output.is_empty() {
                 continue;
@@ -362,7 +374,7 @@ impl Display {
         if let Some(repo) = task.and_then(|task| self.repo(&task.name)) {
             let max = MAX_REPO_WIDTH.min(width / 3).max(1);
             line.push(Style::Repo, shorten_start(repo, max));
-            line.pad_to(INDENT + self.repo_width.min(max));
+            line.pad_to(INDENT.saturating_add(self.repo_width.min(max)));
             line.push(Style::Plain, "  ");
         }
 

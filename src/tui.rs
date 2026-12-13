@@ -282,7 +282,7 @@ impl NodeRef {
 
     fn finish_step(&self, ok: bool, took: Option<Duration>) {
         self.screen.finish(self.display, |display, _| {
-            display.finish_step(self.node, ok, took)
+            display.finish_step(self.node, ok, took, Instant::now())
         });
     }
 
@@ -438,6 +438,9 @@ pub(crate) fn set_sub_progress(done: usize, total: usize) {
 }
 
 /// Show how many bytes of the current step are done, such as of a download.
+///
+/// This is cheap enough to call for every chunk, since no more than some of
+/// them are drawn. See [`format_bytes`] to mention the total in a result.
 #[allow(dead_code)]
 pub(crate) fn set_byte_progress(done: u64, total: Option<u64>) {
     update(|node| node.count = Some(Count::Bytes(done, total)));
@@ -450,7 +453,6 @@ pub(crate) fn clear_sub_progress() {
 
 /// Say what came out of the current step in a few words, such as `3 files
 /// changed`, which is added to the line it leaves behind.
-#[allow(dead_code)]
 pub(crate) fn set_result(result: impl Into<String>) {
     update(|node| node.result = Some(result.into()));
 }
@@ -471,7 +473,7 @@ pub(crate) fn command_failed(status: impl fmt::Display, output: &[u8]) {
 /// Show something a command printed, which is worth it even if the command went
 /// well, such as a warning.
 pub(crate) fn show_output(output: &[u8]) {
-    let output = output.strip_suffix(b"\n").unwrap_or(output);
+    let output = output.trim_ascii_end();
 
     if output.is_empty() {
         return;
@@ -831,7 +833,7 @@ impl TaskGuard {
     fn finish(mut self, ok: bool) {
         if let Some(node) = self.node.take() {
             node.screen.finish(node.display, |display, mode| {
-                display.finish_task(node.node, ok, mode == Mode::Lines)
+                display.finish_task(node.node, ok, mode == Mode::Lines, Instant::now())
             });
         }
     }

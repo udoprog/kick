@@ -118,7 +118,10 @@ impl<'repo, 'a> GitCache<'repo, 'a> {
                                 if matched {
                                     let mut guard =
                                         matches.lock().unwrap_or_else(|e| e.into_inner());
-                                    guard[idx] = true;
+
+                                    if let Some(entry) = guard.get_mut(idx) {
+                                        *entry = true;
+                                    }
                                 }
                                 task.finish_ok();
                             }

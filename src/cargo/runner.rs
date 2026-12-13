@@ -244,7 +244,7 @@ impl Printed {
 /// Run a `cargo` command with stdout and stderr piped so output never
 /// interleaves with kick's TUI, decoding Cargo's JSON messages via `musli::json`.
 pub(crate) fn run_with(command: &mut Command, opts: RunOptions<'_>) -> Result<RunOutput> {
-    let colored = tui::is_colored();
+    let colored = tui::is_stderr_colored();
     let (mut cmd, json_mode) = prepare_command(command, colored);
 
     if let Some(stdin) = command.take_stdin() {

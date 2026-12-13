@@ -304,7 +304,7 @@ fn with_repos<'repo, T>(
 
     // Any repos not reached due to termination are recorded in `bad`.
     let reached = next.load(Ordering::Relaxed).min(total);
-    for &repo in &repos[reached..] {
+    for &repo in repos.get(reached..).unwrap_or_default() {
         repo.set_error();
         bad.insert(repo);
     }

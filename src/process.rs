@@ -870,16 +870,18 @@ fn output_of(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    use std::io::Write;
+    use std::cell::RefCell;
+    use std::io::{self, Read, Write};
     #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
+    use std::path::Path;
     #[cfg(unix)]
     use std::process::ExitStatus;
 
-    use super::Command;
+    use super::{Command, read_tee};
     #[cfg(unix)]
     use super::{merged_pipe, read_merged};
+    use crate::rstr::RString;
     use crate::shell::Shell;
 
     #[cfg(unix)]
@@ -918,6 +920,106 @@ mod tests {
                 "x".repeat(100)
             )
         );
+    }
+
+    fn line(command: &Command) -> String {
+        command.command_line_from(Shell::Bash, Some(Path::new("/work/repo")))
+    }
+
+    #[test]
+    fn command_lines_can_be_pasted() {
+        let mut command = Command::new("git");
+        command.args(["commit", "-m", "it's $HOME", ""]);
+        assert_eq!(line(&command), r"git commit -m 'it'\''s $HOME' ''");
+
+        for dir in ["/work/repo", "/work/repo/", "", ".", "./"] {
+            command.current_dir(dir);
+            assert!(line(&command).starts_with("git "), "{dir}");
+        }
+
+        let mut command = Command::new("cargo");
+        command.arg("build").current_dir("/work/other repo");
+        command.env("RUSTFLAGS", "-C debuginfo=0").env("JOBS", "4");
+        assert_eq!(
+            line(&command),
+            "(cd '/work/other repo' && RUSTFLAGS='-C debuginfo=0' JOBS=4 cargo build)"
+        );
+
+        command.env_remove("RUSTC").current_dir(".");
+        assert_eq!(
+            line(&command),
+            "env -u RUSTC 'RUSTFLAGS=-C debuginfo=0' JOBS=4 cargo build"
+        );
+
+        let mut command = Command::new("node");
+        command.env("INPUT_WHO-TO-GREET", "you").arg("\x1b[1m'\\");
+        assert_eq!(
+            line(&command),
+            r"env INPUT_WHO-TO-GREET=you node $'\u001b[1m\'\\'"
+        );
+    }
+
+    #[test]
+    fn command_lines_for_powershell() {
+        let mut command = Command::new(r"C:\Program Files\git.exe");
+        command.arg("status").current_dir(r"C:\repo").env("A", "b");
+
+        assert_eq!(
+            command.command_line_from(Shell::Powershell, None),
+            r#"cd C:\repo; ${env:A} = "b"; & "C:\Program Files\git.exe" status"#
+        );
+    }
+
+    #[test]
+    fn command_lines_are_redacted() {
+        let mut command = Command::new("curl");
+        command.arg(RString::redacted("hunter2").unwrap());
+        command.env("TOKEN", RString::redacted("hunter3").unwrap());
+
+        let line = line(&command);
+        assert!(!line.contains("hunter"), "{line}");
+        assert!(line.contains("TOKEN="), "{line}");
+    }
+
+    #[test]
+    fn output_is_passed_on_as_it_comes() {
+        struct Chunks<'a>(Vec<&'a [u8]>, &'a RefCell<Vec<u8>>, usize);
+
+        impl Read for Chunks<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                // Everything read before is already passed on.
+                assert_eq!(self.1.borrow().len(), self.2);
+
+                if self.0.is_empty() {
+                    return Ok(0);
+                }
+
+                let chunk = self.0.remove(0);
+                buf[..chunk.len()].copy_from_slice(chunk);
+                self.2 += chunk.len();
+                Ok(chunk.len())
+            }
+        }
+
+        struct Tee<'a>(&'a RefCell<Vec<u8>>);
+
+        impl Write for Tee<'_> {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.borrow_mut().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let seen = RefCell::new(Vec::new());
+        let chunks = Chunks(vec![b"on", b"e\n", b"two"], &seen, 0);
+        let output = read_tee(chunks, Some(Tee(&seen))).unwrap();
+
+        assert_eq!(output, b"one\ntwo");
+        assert_eq!(*seen.borrow(), output);
     }
 
     #[cfg(unix)]

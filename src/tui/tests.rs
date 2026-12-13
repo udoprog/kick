@@ -4,9 +4,16 @@ use std::io::{self, Write};
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
+use super::display::{Count, Display};
+use super::line::{Line, clean_output, format_bytes, format_duration, shorten_start};
 use super::screen::{Mode, Screen, Settings};
-use super::{CommandLog, Progress, inherit, set_result, set_step, timed_step, timed_step_async};
+use super::{
+    CommandLog, Progress, TaskHandle, clear_sub_progress, command_failed, inherit, is_env_truthy,
+    select_mode, set_byte_progress, set_result, set_step, show_output, suspend_screen, timed_step,
+    timed_step_async,
+};
 
 #[derive(Clone, Default)]
 struct Buf(Arc<Mutex<Vec<u8>>>);
@@ -14,6 +21,48 @@ struct Buf(Arc<Mutex<Vec<u8>>>);
 impl Buf {
     fn text(&self) -> String {
         String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+
+    /// What a terminal shows, which wraps lines that are too long for it.
+    fn terminal(&self, columns: usize) -> String {
+        let text = self.text();
+        let mut chars = text.chars();
+        let mut rows = vec![String::new()];
+        let mut row = 0;
+
+        while let Some(c) = chars.next() {
+            match c {
+                '\n' => {
+                    row += 1;
+                    rows.resize(rows.len().max(row + 1), String::new());
+                }
+                '\r' => rows[row].clear(),
+                '\x1b' => {
+                    assert_eq!(chars.next(), Some('['));
+                    let sequence = chars.by_ref().take_while(|c| !c.is_alphabetic());
+                    let mut sequence = sequence.collect::<String>();
+
+                    // NB: The letter is consumed, and only these are used.
+                    if sequence.is_empty() {
+                        rows.truncate(row + 1);
+                        rows[row].clear();
+                    } else {
+                        sequence.retain(|c| c.is_ascii_digit());
+                        row -= sequence.parse::<usize>().unwrap();
+                    }
+                }
+                c => {
+                    if rows[row].chars().count() == columns {
+                        row += 1;
+                        rows.insert(row, String::new());
+                    }
+
+                    rows[row].push(c);
+                }
+            }
+        }
+
+        rows.join("\n")
     }
 }
 
@@ -28,14 +77,14 @@ impl Write for Buf {
     }
 }
 
-fn screen(mode: Mode, verbose: u8) -> (Arc<Screen>, Buf) {
+fn screen_with(mode: Mode, verbose: u8, columns: u16, colored: bool) -> (Arc<Screen>, Buf) {
     let buf = Buf::default();
 
     let settings = Settings {
         mode,
-        colored: false,
+        colored,
         verbose,
-        size: Some((80, 24)),
+        size: Some((columns, 24)),
     };
 
     (Screen::new(settings, buf.clone()), buf)
@@ -145,6 +194,528 @@ async fn captures_what_a_future_shows() {
 
     assert_eq!(result, Ok(1));
     assert_eq!(text, "✓   0.0s  fetch · got 12.3 MB\n");
+}
+
+fn screen(mode: Mode, verbose: u8) -> (Arc<Screen>, Buf) {
+    screen_with(mode, verbose, 80, false)
+}
+
+fn plain(lines: &[Line]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| {
+            let mut out = String::new();
+            line.render(false, &mut out);
+            out
+        })
+        .collect()
+}
+
+fn secs(secs: u64) -> Duration {
+    Duration::from_secs(secs)
+}
+
+#[test]
+fn lines_of_several_repos() {
+    let start = Instant::now();
+    let mut display = Display::new(1, String::from("upgrade"), 3, start);
+
+    for repo in ["repos/alpha", "repos/b", "."] {
+        display.align(repo);
+    }
+
+    let a = display.start_task("repos/alpha", start);
+    let b = display.start_task("repos/b", start);
+
+    let step_a = display.start_step(a, "cargo upgrade", start);
+    let step_b = display.start_step(b, "reading manifests", start);
+
+    display.get_mut(step_a).unwrap().detail = Some(String::from("updating index"));
+    display.get_mut(step_b).unwrap().count = Some(Count::Items(2, 5));
+
+    let now = start + secs(65);
+
+    assert_eq!(
+        plain(&display.render(now, 0, 80, 8)),
+        [
+            "▸  1m05s  repos/alpha  cargo upgrade · updating index",
+            "▸  1m05s  repos/b      reading manifests 2/5",
+            "⠋  1m05s  upgrade  ────────────────────  0/3",
+        ]
+    );
+
+    display.get_mut(step_a).unwrap().result = Some(String::from("2 files changed"));
+
+    assert_eq!(
+        plain(&display.finish_step(step_a, true, None, now)),
+        ["✓  1m05s  repos/alpha  cargo upgrade · 2 files changed"]
+    );
+
+    display
+        .get_mut(step_b)
+        .unwrap()
+        .fail(String::from("exit code 101"), b"error: no\n\n  help\n");
+
+    assert_eq!(
+        plain(&display.finish_step(step_b, false, None, now)),
+        [
+            "✗  1m05s  repos/b      reading manifests · exit code 101",
+            "          repos/b      │ error: no",
+            "          repos/b      │",
+            "          repos/b      │   help",
+        ]
+    );
+
+    assert_eq!(
+        plain(&display.finish_task(b, false, false, now)),
+        ["✗  1m05s  repos/b      upgrade  1/3 · failed"]
+    );
+
+    assert_eq!(
+        plain(&display.render(now, 1, 80, 8)),
+        [
+            "▸  1m05s  repos/alpha",
+            "⠙  1m05s  upgrade  ━━━━━━──────────────  1/3 · 1 failed",
+        ]
+    );
+
+    assert_eq!(
+        plain(&display.finish_task(a, true, false, now)),
+        ["✓  1m05s  repos/alpha  upgrade  2/3"]
+    );
+
+    // Even the current directory is named among several.
+    let c = display.start_task(".", now);
+    let step = display.start_step(c, "building", now);
+
+    assert_eq!(
+        plain(&display.finish_step(step, true, Some(secs(3)), now)),
+        ["✓   3.0s  .            building"]
+    );
+}
+
+#[test]
+fn lines_of_one_project() {
+    let start = Instant::now();
+    let mut display = Display::new(1, String::from("install"), 1, start);
+    let task = display.start_task(".", start);
+
+    // There is nothing to say about it yet.
+    assert_eq!(
+        plain(&display.render(start, 0, 80, 8)),
+        ["⠋   0.0s  install"]
+    );
+
+    let step = display.start_step(task, "building", start);
+    let part = display.start_step(step, "trug", start);
+    let other = display.start_step(step, "cargo", start + secs(1));
+    display.get_mut(part).unwrap().count = Some(Count::Bytes(1_500_000, Some(12_000_000)));
+
+    let now = start + secs(4);
+
+    assert_eq!(
+        plain(&display.render(now, 0, 80, 8)),
+        [
+            "▸   4.0s  building › trug 1.5 MB/12.0 MB",
+            "▸   3.0s  building › cargo",
+            "⠋   4.0s  install",
+        ]
+    );
+
+    assert_eq!(
+        plain(&display.finish_step(part, true, None, now)),
+        ["✓   4.0s  building › trug"]
+    );
+
+    // Whatever was still running in it is gone with it.
+    assert_eq!(
+        plain(&display.finish_step(step, false, None, now)),
+        ["✗   4.0s  building · failed"]
+    );
+    assert!(display.get_mut(other).is_none());
+
+    assert_eq!(
+        plain(&display.finish_task(task, false, false, now)),
+        ["✗   4.0s  install · failed"]
+    );
+}
+
+#[test]
+fn quick_steps_are_only_told_if_worth_it() {
+    let now = Instant::now();
+    let mut display = Display::new(1, String::from("check"), 1, now);
+    let task = display.start_task(".", now);
+    let took = Some(Duration::from_millis(99));
+
+    let step = display.start_step(task, "reading", now);
+    assert!(display.finish_step(step, true, took, now).is_empty());
+
+    // Nor is the task, unless every one of them is to be told.
+    let quiet = display.start_task(".", now);
+    assert!(display.finish_task(quiet, true, false, now).is_empty());
+    let told = display.start_task(".", now);
+    assert_eq!(
+        plain(&display.finish_task(told, true, true, now)),
+        ["✓   0.0s  check"]
+    );
+
+    let step = display.start_step(task, "reading", now);
+    assert_eq!(
+        plain(&display.finish_step(step, false, took, now)),
+        ["✗   0.0s  reading · failed"]
+    );
+
+    let step = display.start_step(task, "reading", now);
+    display.get_mut(step).unwrap().result = Some(String::from("3 files"));
+    assert_eq!(
+        plain(&display.finish_step(step, true, took, now)),
+        ["✓   0.0s  reading · 3 files"]
+    );
+}
+
+#[test]
+fn narrow_terminals() {
+    let now = Instant::now();
+    let mut display = Display::new(1, String::from("upgrade"), 12, now);
+    let long = "repos/some-organization/with-a-long-name";
+
+    for repo in [long, "a"] {
+        let task = display.start_task(repo, now);
+        let step = display.start_step(task, "cargo upgrade", now);
+        display.get_mut(step).unwrap().detail = Some(String::from("updating crates.io"));
+    }
+
+    assert_eq!(
+        plain(&display.render(now, 0, 48, 8)),
+        [
+            "▸   0.0s  …ith-a-long-name  cargo upgrade · upd…",
+            "▸   0.0s  a                 cargo upgrade · upd…",
+            "⠋   0.0s  upgrade  ────────────────────  0/12",
+        ]
+    );
+
+    assert_eq!(
+        plain(&display.render(now, 0, 28, 8))[2],
+        "⠋   0.0s  upgrade  0/12"
+    );
+
+    for width in 1..60 {
+        for line in display.render(now, 0, width, 8) {
+            assert!(line.width() <= width, "{width}: {line:?}");
+        }
+    }
+
+    // Only what doesn't fit is told as a number.
+    let lines = plain(&display.render(now, 0, 48, 1));
+    assert_eq!(lines[0], "          … and 2 more");
+    assert_eq!(lines.len(), 2);
+}
+
+/// Everything a run leaves behind, with and without a terminal.
+fn upgrade_two_repos(mode: Mode, verbose: u8, columns: u16) -> (Arc<Screen>, Buf) {
+    let (screen, out) = screen_with(mode, verbose, columns, false);
+    let progress = Progress::with_screen(&screen, "upgrade", 2);
+    progress.align(["repos/alpha", "repos/b"]);
+
+    for (repo, code) in [("repos/alpha", 0), ("repos/b", 101)] {
+        let task = progress.start_task(repo);
+
+        let result = {
+            let _current = task.enter();
+
+            timed_step("cargo upgrade", || {
+                let log = CommandLog::start(1, None, || String::from("cargo upgrade"));
+                set_step("updating index");
+                log.output().write_all(b"Updating index\n").unwrap();
+                log.finish_code(code);
+
+                if code != 0 {
+                    let output: &[u8] = if log.is_shown() {
+                        b""
+                    } else {
+                        b"Updating index\n"
+                    };
+                    command_failed(format_args!("exit code {code}"), output);
+                    return Err(());
+                }
+
+                set_result("1 file changed");
+                Ok(())
+            })
+        };
+
+        match result {
+            Ok(()) => task.finish_ok(),
+            Err(()) => task.finish_err(),
+        }
+    }
+
+    progress.finish();
+    (screen, out)
+}
+
+#[test]
+fn the_same_is_left_behind_with_and_without_a_terminal() {
+    let expected = "\
+✓   0.0s  repos/alpha  cargo upgrade · 1 file changed
+✓   0.0s  repos/alpha  upgrade  1/2
+✗   0.0s  repos/b      cargo upgrade · exit code 101
+          repos/b      │ Updating index
+✗   0.0s  repos/b      upgrade  2/2 · failed
+";
+
+    let (_, out) = upgrade_two_repos(Mode::Lines, 0, 80);
+    assert_eq!(out.text(), expected);
+
+    for columns in [80, 60] {
+        let (_, out) = upgrade_two_repos(Mode::Live, 0, columns);
+        assert_eq!(out.terminal(columns.into()), expected);
+    }
+}
+
+#[test]
+fn verbose_shows_commands_in_place() {
+    let expected = "          repos/alpha  $ cargo upgrade
+          repos/alpha  │ Updating index
+          repos/alpha  └ exit code 0 in 0.0s
+✓   0.0s  repos/alpha  cargo upgrade · 1 file changed
+✓   0.0s  repos/alpha  upgrade  1/2
+          repos/b      $ cargo upgrade
+          repos/b      │ Updating index
+          repos/b      └ exit code 101 in 0.0s
+✗   0.0s  repos/b      cargo upgrade · exit code 101
+✗   0.0s  repos/b      upgrade  2/2 · failed
+";
+
+    let (_, out) = upgrade_two_repos(Mode::Lines, 1, 80);
+    assert_eq!(out.text(), expected);
+
+    let (_, out) = upgrade_two_repos(Mode::Live, 1, 80);
+    assert_eq!(out.terminal(80), expected);
+}
+
+#[test]
+fn lookups_need_more_verbose() {
+    for (verbose, shown) in [(0, false), (1, false), (2, true)] {
+        let (screen, out) = screen(Mode::Lines, verbose);
+        let progress = Progress::with_screen(&screen, "check", 1);
+        let task = progress.start_task(".");
+        let _current = task.enter();
+
+        let log = CommandLog::start(2, None, || String::from("git rev-parse HEAD"));
+        assert_eq!(log.is_shown(), shown);
+        assert_eq!(out.text().contains("git rev-parse"), shown);
+    }
+}
+
+#[test]
+fn nothing_is_drawn_while_suspended() {
+    let (screen, out) = screen(Mode::Live, 0);
+    let progress = Progress::with_screen(&screen, "deploy", 1);
+    let task = progress.start_task(".");
+    let _current = task.enter();
+
+    _ = timed_step("checking access", || {
+        assert!(out.terminal(80).contains("▸   0.0s  checking access\n"));
+
+        suspend_screen(&screen, || {
+            assert_eq!(out.terminal(80), "");
+
+            // Another one finishing first doesn't resume drawing.
+            suspend_screen(&screen, || ());
+            set_step("not drawn");
+            screen.tick();
+            assert_eq!(out.terminal(80), "");
+
+            // While lines are still left behind.
+            out.clone().write_all(b"Password: \n").unwrap();
+            show_output(b"note\n");
+            assert_eq!(out.terminal(80), "Password: \n          │ note\n");
+        });
+
+        assert!(out.terminal(80).contains("checking access · not drawn"));
+        Ok::<_, ()>(())
+    });
+}
+
+#[test]
+fn fast_progress_is_not_drawn_every_time() {
+    let (screen, out) = screen(Mode::Live, 0);
+    let progress = Progress::with_screen(&screen, "fetch", 1);
+    let task = progress.start_task(".");
+
+    let drawn = || out.text().matches("\u{1b}[J").count();
+
+    {
+        let _current = task.enter();
+
+        _ = timed_step("downloading", || {
+            let started = Instant::now();
+            let before = drawn();
+
+            for done in 1..=10_000 {
+                set_byte_progress(done * 1000, Some(10_000_000));
+            }
+
+            let drawn = drawn() - before;
+            let most = started.elapsed().as_millis() as usize / 50 + 2;
+            // NB: Ticks come on top, which are fewer.
+            assert!(drawn <= most * 2, "{drawn} > {most} * 2");
+
+            screen.tick();
+            assert!(out.terminal(80).contains("downloading 10.0 MB/10.0 MB"));
+
+            // Nothing is stale once anything else happens.
+            set_byte_progress(1, None);
+            show_output(b"note");
+            assert!(out.terminal(80).contains("downloading 1 B"));
+
+            clear_sub_progress();
+            show_output(b"note");
+            assert!(!out.terminal(80).contains("1 B"));
+            Ok::<_, ()>(())
+        });
+    }
+}
+
+#[test]
+fn steps_which_never_end_are_removed() {
+    let (screen, out) = screen(Mode::Live, 0);
+    let progress = Progress::with_screen(&screen, "sync", 1);
+    let task = progress.start_task(".");
+
+    let mut step = Box::pin(task.scope(timed_step_async("fetching", async {
+        future::pending::<Result<(), ()>>().await
+    })));
+
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(step.as_mut().poll(&mut cx).is_pending());
+    assert!(out.terminal(80).contains("fetching"));
+
+    drop(step);
+    assert!(!out.terminal(80).contains("fetching"));
+}
+
+#[test]
+fn parts_reported_by_a_reader() {
+    let (screen, out) = screen(Mode::Live, 0);
+    let progress = Progress::with_screen(&screen, "install", 1);
+    let task = progress.start_task(".");
+
+    {
+        let _current = task.enter();
+
+        _ = timed_step("trug", || {
+            let handle = TaskHandle::current();
+            handle.start_sub_step("cargo");
+            handle.clone().set_step("compiling syn");
+            screen.tick();
+            assert!(out.terminal(80).contains("trug › cargo · compiling syn"));
+            handle.finish_sub_step("cargo", true, secs(62));
+            handle.set_step("idle");
+            screen.tick();
+            assert!(out.terminal(80).contains("trug · idle"));
+            handle.finish_sub_step("never-started", false, secs(1));
+            Err::<(), _>(())
+        });
+    }
+
+    task.finish_err();
+    drop(progress);
+
+    assert_eq!(
+        out.terminal(80),
+        "✓  1m02s  trug › cargo\n\
+         ✗   1.0s  trug › never-started · failed\n\
+         ✗   0.0s  trug · failed\n\
+         ✗   0.0s  install · failed\n"
+    );
+}
+
+#[test]
+fn colors_only_add_to_the_text() {
+    let (colored, out) = screen_with(Mode::Lines, 1, 80, true);
+    let progress = Progress::with_screen(&colored, "upgrade", 2);
+    let task = progress.start_task("a");
+
+    {
+        let _current = task.enter();
+        show_output(b"\x1b[33mwarning\x1b[0m: \x1b[2Kunused\n");
+    }
+
+    task.finish_err();
+
+    assert_eq!(
+        out.text(),
+        "          \x1b[36ma\x1b[0m  \x1b[90m│ \x1b[0m\x1b[33mwarning\x1b[0m: unused\x1b[0m\n\
+         \x1b[1;31m✗\x1b[0m\x1b[90m   0.0s  \x1b[0m\x1b[36ma\x1b[0m  \x1b[1;31mupgrade\x1b[0m\
+         \x1b[90m  1/2\x1b[0m\x1b[90m · \x1b[0m\x1b[1;31mfailed\x1b[0m\n"
+    );
+}
+
+#[test]
+fn output_can_not_affect_the_terminal() {
+    let clean = |text: &str| clean_output(text.as_bytes(), false);
+
+    assert_eq!(clean("\x1b[1;31merror\x1b[0m: no\r\n"), "error: no");
+    assert_eq!(clean("\x1b[2J\x1b[5Agone\x07\0"), "gone");
+    assert_eq!(clean(" 10%\r 50%\r100%\r"), "100%");
+    assert_eq!(
+        clean("see \x1b]8;;https://example.com\x1b\\this\x1b]8;;\x07"),
+        "see this"
+    );
+    assert_eq!(
+        clean_output(b"\x1b[32mok\x1b[0m\x1b[K", true),
+        "\x1b[32mok\x1b[0m"
+    );
+
+    let long = clean(&"x".repeat(5000));
+    assert!(long.ends_with("x… (5000 bytes)"), "{long}");
+}
+
+#[test]
+fn text_stays_on_its_line() {
+    let now = Instant::now();
+    let mut display = Display::new(1, String::from("check"), 1, now);
+    let task = display.start_task(".", now);
+    display.get_mut(task).unwrap().detail = Some(String::from("a\nb\x1b[2J"));
+
+    assert_eq!(
+        plain(&display.render(now, 0, 80, 8))[0],
+        "▸   0.0s  a b [2J"
+    );
+}
+
+#[test]
+fn amounts() {
+    assert_eq!(format_duration(Duration::from_millis(250)), "0.2s");
+    assert_eq!(format_duration(Duration::from_millis(59_990)), "59.9s");
+    assert_eq!(format_duration(secs(65)), "1m05s");
+    assert_eq!(format_duration(secs(3600 + 125)), "1h02m");
+
+    assert_eq!(format_bytes(999), "999 B");
+    assert_eq!(format_bytes(1_000), "1.0 kB");
+    assert_eq!(format_bytes(999_999), "1.0 MB");
+    assert_eq!(format_bytes(2_340_000_000), "2.3 GB");
+
+    assert_eq!(shorten_start("repos/alpha", 11), "repos/alpha");
+    assert_eq!(shorten_start("repos/alpha", 6), "…alpha");
+}
+
+#[test]
+fn what_turns_live_progress_off() {
+    assert_eq!(select_mode(false, false, false, true), Mode::Live);
+    assert_eq!(select_mode(true, false, false, true), Mode::Lines);
+    assert_eq!(select_mode(false, true, false, true), Mode::Lines);
+    assert_eq!(select_mode(false, false, true, true), Mode::Lines);
+    assert_eq!(select_mode(false, false, false, false), Mode::Lines);
+
+    for (value, truthy) in [("", false), (" ", false), ("0", false), ("FALSE", false)] {
+        assert_eq!(is_env_truthy(value), truthy);
+    }
+
+    assert!(is_env_truthy("1"));
+    assert!(is_env_truthy("yes"));
 }
 
 #[test]

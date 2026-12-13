@@ -2,7 +2,7 @@
 
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use prodash::render::line;
 
@@ -11,6 +11,10 @@ use super::line::Line;
 
 /// Most lines shown for what a display has running.
 const MAX_ACTIVE_LINES: usize = 8;
+
+/// What a step is on is drawn no more often than this. The latest is drawn with
+/// the next tick, or whatever else is drawn before that.
+const REDRAW_INTERVAL: Duration = Duration::from_millis(50);
 
 /// How progress is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +50,7 @@ struct Inner {
     /// drawn.
     suspended: usize,
     tick: usize,
+    last_drawn: Option<Instant>,
 }
 
 impl Screen {
@@ -59,6 +64,7 @@ impl Screen {
                 drawn: 0,
                 suspended: 0,
                 tick: 0,
+                last_drawn: None,
             }),
         })
     }
@@ -110,9 +116,20 @@ impl Screen {
         result
     }
 
-    /// Change a task or step.
+    /// Change a task or step, which can be done at any rate.
     pub(super) fn update_node(&self, id: u64, node: u64, f: impl FnOnce(&mut Node)) {
-        self.update(id, |display| display.get_mut(node).map(f));
+        let mut inner = self.lock();
+
+        if let Some(node) = inner.display(id).and_then(|d| d.get_mut(node)) {
+            f(node);
+        }
+
+        if inner
+            .last_drawn
+            .is_none_or(|last| last.elapsed() >= REDRAW_INTERVAL)
+        {
+            inner.print(&[]);
+        }
     }
 
     /// Change what is shown, leaving the returned lines behind.
@@ -231,6 +248,7 @@ impl Inner {
             let width = usize::from(columns).saturating_sub(1).max(1);
             let max = MAX_ACTIVE_LINES.min(usize::from(rows).saturating_sub(3));
             let now = Instant::now();
+            self.last_drawn = Some(now);
 
             for display in &self.displays {
                 for line in display.render(now, self.tick, width, max) {
