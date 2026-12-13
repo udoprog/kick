@@ -60,6 +60,7 @@ kick version --minor --commit --save
 ```
 
 ```text
+✓   0.0s bump version
 ✓   0.0s saving files · 1 file saved
 ✓   0.0s committing · `Release 0.2.0`, 1 file
 ✓   0.0s tagging · `0.2.0`

@@ -345,7 +345,9 @@ struct SharedOptions {
     /// Don't draw what is running, only print lines as steps complete.
     ///
     /// Can also be set through the `KICK_NO_TUI` environment variable, and is
-    /// the default when stdout or stderr is not a terminal.
+    /// the default when stdout or stderr is not a terminal, or `TERM` is
+    /// `dumb`. Colors are not affected, see the `KICK_COLOR` and `NO_COLOR`
+    /// environment variables.
     #[arg(long, global = true)]
     no_tui: bool,
 }

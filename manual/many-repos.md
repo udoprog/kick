@@ -434,18 +434,42 @@ Small things kick looks up for itself, such as `git rev-parse` or `rustc
 
 ### Without a terminal
 
-When the output of kick goes to a file or another program, as it does on CI,
-only the lines which are left behind are printed, in order and without colors.
-The same goes if `TERM` is `dumb`. To get that on a terminal, pass `--no-tui`
-or set `KICK_NO_TUI=1`:
+When stdout or stderr is not a terminal, as on CI or when either is redirected,
+kick draws nothing that is running. Only the lines which are left behind are
+printed, in order. The same goes if `TERM` is `dumb`. To get that on a terminal,
+pass `--no-tui` or set `KICK_NO_TUI=1`:
 
 ```sh
 kick upgrade --no-tui
 ```
 
-Set `KICK_COLOR=never` or `NO_COLOR=1` to disable colors, or `KICK_COLOR=always`
-(`CLICOLOR_FORCE=1` / `FORCE_COLOR=1`) to force colors when output is not a
-terminal. `KICK_COLOR=auto` uses terminal detection.
+Any value of `KICK_NO_TUI` other than an empty one, `0` or `false` counts.
+`--no-tui` leaves the colors as they are.
+
+### Colors
+
+kick colors what it writes to a terminal, and decides this for stdout and stderr
+separately. The first of these which applies changes that:
+
+1. `KICK_COLOR` set to `always`, `1`, `true` or `yes` turns colors on, and
+   `never`, `0`, `false` or `no` turns them off. `auto` colors terminals only,
+   and nothing if `TERM` is `dumb`, whatever the variables below say. Case does
+   not matter, and any other value is ignored.
+2. `NO_COLOR` set to anything but an empty value turns colors off.
+3. `CLICOLOR_FORCE` or `FORCE_COLOR`, set to anything but an empty value, `0` or
+   `false`, turns colors on.
+4. `TERM` set to `dumb` turns colors off.
+
+For example, to keep the colors of the lines left behind on the way to a pager:
+
+```sh
+KICK_COLOR=always kick upgrade 2>&1 | less -R
+```
+
+The changes and warnings which kick reports, as from `kick check` and `kick
+changes`, and what `kick lint`, `kick gh status` and `kick execution` print
+don't check for a terminal. They are colored when piped too, unless one of the
+above turns colors off, so set `KICK_COLOR=never` to get them as plain text.
 
 ## Pick the repos to run over
 
