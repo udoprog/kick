@@ -1,9 +1,8 @@
 use std::fmt::Write;
 
-use anyhow::{Result, bail};
-
 use crate::cli::with_repos::repo_label;
 use crate::ctxt::Ctxt;
+use crate::error::{Message, Result};
 use crate::model::{Repo, RepoSource};
 
 /// An action which needs `--allow-dangerous <phrase>` when it affects more
@@ -60,32 +59,41 @@ impl Dangerous {
 
         let required = self.required();
 
-        let mut message = match given {
-            Some(given) => format!(
-                "`--allow-dangerous {given}` is not the phrase needed to {}:",
-                self.action
-            ),
-            None if required.is_some() => format!("Refusing to {}:", self.action),
-            None => return Ok(()),
-        };
+        if given.is_none() && required.is_none() {
+            return Ok(());
+        }
+
+        let mut affected_lines = String::new();
 
         for affected in &self.affected {
-            write!(
-                message,
+            let _ = write!(
+                affected_lines,
                 "\n  {}: {}",
                 affected.name,
                 affected.details.join(", ")
-            )?;
+            );
         }
 
-        write!(message, "\nPass `--allow-dangerous {}`", self.phrase)?;
-
-        if required.is_none() {
-            message.push_str(", or leave the option out,");
+        match given {
+            Some(given) => Err(Message::DangerousWrongPhrase {
+                given: given.to_owned(),
+                action: self.action.clone(),
+                affected: affected_lines,
+                phrase: self.phrase.clone(),
+                optional: if required.is_none() {
+                    ", or leave the option out,"
+                } else {
+                    ""
+                },
+            }
+            .into()),
+            None => Err(Message::DangerousRefused {
+                action: self.action.clone(),
+                affected: affected_lines,
+                phrase: self.phrase.clone(),
+            }
+            .into()),
         }
-
-        message.push_str(" to go ahead");
-        bail!("{message}");
     }
 }
 

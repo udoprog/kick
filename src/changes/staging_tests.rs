@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
+use crate::error::Result;
 use clap::Parser;
 use relative_path::RelativePath;
 use termcolor::NoColor;
@@ -128,7 +128,10 @@ impl Project {
     }
 
     /// Run with a context for the project.
-    fn with_cx<T>(&self, f: impl FnOnce(&mut WithRepos<'_>) -> Result<T>) -> (T, Ctxt<'_>) {
+    fn with_cx<T, E: std::fmt::Debug>(
+        &self,
+        f: impl FnOnce(&mut WithRepos<'_>) -> std::result::Result<T, E>,
+    ) -> (T, Ctxt<'_>) {
         self.with_cx_in(None, f)
     }
 
@@ -162,10 +165,10 @@ impl Project {
 
     /// Run with a context for the project, with the project redirected to
     /// its worktree `wt` if `worktree` is set.
-    fn with_cx_in<T>(
+    fn with_cx_in<T, E: std::fmt::Debug>(
         &self,
         worktree: Option<&'static str>,
-        f: impl FnOnce(&mut WithRepos<'_>) -> Result<T>,
+        f: impl FnOnce(&mut WithRepos<'_>) -> std::result::Result<T, E>,
     ) -> (T, Ctxt<'_>) {
         // Leaked so the context can outlive this function in tests.
         let templating = Box::leak(Box::new(Templating::new().unwrap()));
@@ -624,7 +627,9 @@ fn save_staged(
 ) -> Result<String, String> {
     let worktree = worktree.then_some("wt");
     let (result, cx) = project.with_cx_in(worktree, |r| {
-        Ok(crate::cli::changes::entry(&r.cx, changes_file).map_err(|e| format!("{e:#}")))
+        Ok::<_, crate::error::Error>(
+            crate::cli::changes::entry(&r.cx, changes_file).map_err(|e| format!("{e:#}")),
+        )
     });
 
     result?;
@@ -855,7 +860,7 @@ fn report_warnings_groups_by_feature_with_deduplicated_note() {
             path,
             command: "check",
         });
-        Ok(())
+        Ok::<_, crate::error::Error>(())
     });
 
     let mut out = NoColor::new(Vec::new());
@@ -957,7 +962,7 @@ fn apply_changes_emits_per_repo_not_grouped_by_kind() {
             readme: Arc::new(crate::file::File::from_string(String::from("# repo-b\n"))),
         })?;
 
-        Ok(())
+        Ok::<_, crate::error::Error>(())
     });
 
     let (output, failed) = apply(&cx, false, false);
@@ -1056,7 +1061,7 @@ fn bad_workflow_edits_report_feature_and_note() {
             edits,
             errors: Vec::new(),
         })?;
-        Ok(())
+        Ok::<_, crate::error::Error>(())
     });
 
     let (output, failed) = apply(&cx, false, false);

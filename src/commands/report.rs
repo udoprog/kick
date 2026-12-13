@@ -177,7 +177,7 @@ pub(super) fn finish_attached(
 pub(super) fn not_started_attached(
     record: &mut Record,
     command: Option<&Presented>,
-    error: &anyhow::Error,
+    error: &crate::error::Error,
 ) {
     let reason = format!("not started: {}", error.root_cause());
     record.line(&format!("└ {reason}"));

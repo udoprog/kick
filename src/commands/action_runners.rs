@@ -1,12 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
-use std::error::Error;
-use std::fmt;
 use std::path::Path;
 use std::rc::Rc;
 use std::str;
-use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use crate::error::{Message, Result, SharedError};
 
 use crate::action::ActionKind;
 use crate::rstr::{RString, rformat};
@@ -71,26 +68,7 @@ impl ActionRunner {
 }
 
 /// Why an action can't be used, which is the same for every step using it.
-#[derive(Debug, Clone)]
-pub(super) struct ActionError(Arc<anyhow::Error>);
-
-impl From<anyhow::Error> for ActionError {
-    fn from(error: anyhow::Error) -> Self {
-        Self(Arc::new(error))
-    }
-}
-
-impl fmt::Display for ActionError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl Error for ActionError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        self.0.source()
-    }
-}
+pub(super) type ActionError = SharedError;
 
 #[derive(Default, Debug)]
 pub(crate) struct ActionRunners {
@@ -130,7 +108,10 @@ impl ActionRunners {
         let exposed = c.action_name().to_exposed();
 
         let Some(action) = self.runners.get(&*exposed) else {
-            bail!("Could not find action runner for {}", c.action_name());
+            return Err(Message::MissingActionRunner {
+                action: c.action_name().to_string(),
+            }
+            .into());
         };
 
         let mut pre = None;

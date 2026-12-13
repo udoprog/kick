@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Result, anyhow};
+use crate::error::{Context, Error, Message, Result};
 use relative_path::RelativePath;
 
 use crate::action::ActionKind;
@@ -154,7 +154,7 @@ impl Host for Fake {
         let output = self.run(command);
 
         if let Some(mut tee) = tee {
-            tee.write_all(&output.output)?;
+            tee.write_all(&output.output).unwrap();
         }
 
         Ok(output)
@@ -309,7 +309,11 @@ fn actions() -> ActionRunners {
         runners.insert(name.to_owned(), runner);
     }
 
-    let error = anyhow!("Unsupported .runs.using: docker").context("Processing action.yml");
+    let error = Err::<(), _>(Error::from(Message::ActionUnsupportedRunsUsing {
+        using: String::from("docker"),
+    }))
+    .context(Message::ProcessingActionPath(String::from("action.yml")))
+    .unwrap_err();
     runners.insert_error(String::from("me/docker@v1"), error);
     runners
 }
@@ -325,7 +329,10 @@ fn run(
 ) -> (String, String) {
     let reported = |result: &Result<()>| {
         if let Err(error) = result {
-            host.errors.lock().unwrap().push(format!("{error:#}"));
+            host.errors
+                .lock()
+                .unwrap()
+                .push(error.display_chain().to_string());
         }
     };
 
@@ -429,7 +436,7 @@ async fn run_repos(
     let mut report = |(record, result): (Record, Result<()>)| {
         recorded.extend(record.into_bytes());
         reported(&result);
-        result
+        result.map_err(anyhow::Error::from)
     };
 
     tui::lines_to_stdout();
@@ -563,7 +570,14 @@ fn command_over_several_repos_not_started() {
         }
 
         fn output(&self, _: &mut Command, _: Option<CommandOutput>) -> Result<MergedOutput> {
-            Err(anyhow!("No such file or directory"))
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "No such file or directory",
+            ))
+            .context(Message::Executing {
+                program: String::from("status"),
+                command: String::from("status"),
+            })
         }
 
         fn read(&self, _: &Path) -> Option<Vec<u8>> {

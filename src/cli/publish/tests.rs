@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 
-use anyhow::Result;
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 use std::path::{Path, PathBuf};
 
@@ -573,7 +573,7 @@ wasm = "x.wasm"
 
 fn module_wasm(toml: &str) -> Result<Option<RelativePathBuf>> {
     let manifest = Manifest::parse_for_test("Cargo.toml", toml)?;
-    trug_module_wasm(manifest.ensure_package()?)
+    Ok(trug_module_wasm(manifest.ensure_package()?)?)
 }
 
 fn with_wasm(wasm: &str) -> String {
@@ -756,8 +756,12 @@ fn clean_except_trug_wasm() -> Result<()> {
         "{error}"
     );
     assert!(
-        error.to_string().contains("--allow-dirty module"),
-        "{error}"
+        error
+            .hints()
+            .iter()
+            .any(|h| h.contains("--allow-dirty module")),
+        "{error} (hints: {:?})",
+        error.hints()
     );
     fs::remove_file(crate_dir.join("trug/other.wasm"))?;
 

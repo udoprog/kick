@@ -4,7 +4,7 @@ use std::process::Stdio;
 use std::str;
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use crate::error::{Message, Result};
 use semver::Version;
 
 use crate::config::{Distribution, Os};
@@ -122,7 +122,7 @@ impl Session {
         suggestions: &mut Remediations,
     ) -> Result<()> {
         let Some(wsl) = config.cx.system.wsl.first() else {
-            bail!("WSL not available");
+            return Err(Message::WslNotAvailable.into());
         };
 
         let available = wsl.list()?;
@@ -259,7 +259,7 @@ impl Session {
         match config.cx.os {
             Os::Windows => {
                 let Some(wsl) = config.cx.system.wsl.first() else {
-                    bail!("WSL not available");
+                    return Err(Message::WslNotAvailable.into());
                 };
 
                 let available = wsl.list()?;

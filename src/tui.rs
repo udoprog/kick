@@ -614,6 +614,17 @@ pub(crate) fn set_hint(hint: impl Into<String>) {
     update(|node| node.hint = Some(hint.into()));
 }
 
+/// Print a standalone `Hint: <hint>` line to stderr (through the live TUI when
+/// active) using distinct blue hint styling when stderr is colored.
+pub(crate) fn show_hint(hint: &str) {
+    let line = if is_stderr_colored() {
+        format!("\x1b[1;34mHint:\x1b[0m {hint}")
+    } else {
+        format!("Hint: {hint}")
+    };
+    show_output(line.as_bytes());
+}
+
 /// Show something a command printed, which is worth it even if the command went
 /// well, such as a warning.
 pub(crate) fn show_output(output: &[u8]) {

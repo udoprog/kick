@@ -1,6 +1,5 @@
 use crate::config::{Distribution, Os};
-
-use anyhow::{Result, bail};
+use crate::error::{Message, Result};
 
 use super::SessionConfig;
 
@@ -29,10 +28,12 @@ impl RunOn {
             return Ok(RunOn::Wsl(dist));
         }
 
-        bail!(
-            "No support for {os}/{dist} on current system {}/{}",
-            batch.cx.os,
-            batch.cx.dist
-        );
+        Err(Message::UnsupportedPlatform {
+            target_os: os.to_string(),
+            target_dist: dist.to_string(),
+            current_os: batch.cx.os.to_string(),
+            current_dist: batch.cx.dist.to_string(),
+        }
+        .into())
     }
 }

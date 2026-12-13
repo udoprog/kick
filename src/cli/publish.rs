@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 
-use anyhow::{Context, Result, anyhow, bail};
+use crate::error::{Context, Message, Result};
 use clap::Parser;
 use musli::{Decode, Encode};
 
@@ -96,14 +96,17 @@ pub(crate) struct Opts {
     crates: Vec<String>,
 }
 
-pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
+pub(crate) async fn entry<'repo>(
+    with_repos: &mut WithRepos<'repo>,
+    opts: &Opts,
+) -> anyhow::Result<()> {
     let index = Index::open(&opts.index)?.without_missing_warning();
 
     with_repos
         .run_async(
             "planning publish",
             format_args!("publish: {opts:?}"),
-            async |cx, repo| publish(cx, opts, repo, &index).await,
+            async |cx, repo| Ok(publish(cx, opts, repo, &index).await?),
             |()| Ok(()),
         )
         .await?;
@@ -184,7 +187,9 @@ async fn publish(cx: &Ctxt<'_>, opts: &Opts, repo: &Repo, index: &Index) -> Resu
 
         let trug_wasm = match planned.manifest.as_package() {
             Some(package) => trug_module_wasm(package)
-                .with_context(|| anyhow!("{}", cx.display(planned.manifest.path())))?,
+                .with_context(|| {
+                    Message::RelativePath(cx.display(planned.manifest.path()).to_string())
+                })?,
             None => None,
         };
 
@@ -626,10 +631,11 @@ fn plan(workspace: &Crates) -> Result<Vec<Planned<'_>>> {
 
             let ordered = ordered.iter().map(|&i| nodes[i].name).collect::<Vec<_>>();
 
-            bail!(
-                "Failed to order packages for publishing, since they have cyclic dependencies which are not dev-dependencies:\nPending: {}\nOrdered: {ordered:?}",
-                pending.join(", ")
-            );
+            return Err(Message::PublishCyclicDependencies {
+                pending: pending.join(", "),
+                ordered: format!("{ordered:?}"),
+            }
+            .into());
         };
 
         tracing::trace!("Breaking dev-dependencies of: {}", nodes[i].name);
@@ -814,11 +820,11 @@ pub(crate) fn check_leftover_backup(dir: &Path) -> Result<()> {
         dir.join(LEGACY_BACKUP_NAME),
     ] {
         if path.exists() {
-            bail!(
-                "{}: Found the original manifest of an interrupted publish, so {} might be modified. Move it back over {CARGO_TOML}, or remove it if it is stale, before publishing again",
-                path.tilde(),
-                dir.join(CARGO_TOML).tilde(),
-            );
+            return Err(Message::PublishLeftoverBackup {
+                backup: path,
+                manifest: dir.join(CARGO_TOML),
+            }
+            .into());
         }
     }
 
@@ -865,23 +871,20 @@ impl ManifestBackup {
 
             if !current.is_dir() {
                 fs::create_dir(&current)
-                    .with_context(|| anyhow!("Creating {}", current.tilde()))?;
+                    .with_context(|| Message::CreatingDir(current.clone()))?;
                 this.created.push(current.clone());
             }
         }
 
-        fs::copy(&this.manifest, &this.backup).with_context(|| {
-            anyhow!(
-                "Copying {} to {}",
-                this.manifest.tilde(),
-                this.backup.tilde()
-            )
+        fs::copy(&this.manifest, &this.backup).with_context(|| Message::CopyingPath {
+            from: this.manifest.clone(),
+            to: this.backup.clone(),
         })?;
 
         this.armed = true;
 
         fs::write(&this.manifest, &this.written)
-            .with_context(|| anyhow!("Writing {}", this.manifest.tilde()))?;
+            .with_context(|| Message::WritingFile(this.manifest.clone()))?;
 
         Ok(this)
     }
@@ -908,9 +911,10 @@ impl Drop for ManifestBackup {
     fn drop(&mut self) {
         if let Err(error) = self.restore() {
             tracing::error!(
-                "Failed to restore {} from {}: {error:#}",
+                "Failed to restore {} from {}: {}",
                 self.manifest.tilde(),
-                self.backup.tilde()
+                self.backup.tilde(),
+                error.display_chain()
             );
         }
     }
@@ -930,7 +934,7 @@ pub(crate) fn trug_module_wasm(package: Package<'_>) -> Result<Option<RelativePa
     };
 
     let Some(wasm) = wasm.as_str() else {
-        bail!("[package.metadata.trug.module] wasm: must be a string");
+        return Err(Message::TrugWasmNotString.into());
     };
 
     let mut path = RelativePathBuf::new();
@@ -939,22 +943,29 @@ pub(crate) fn trug_module_wasm(package: Package<'_>) -> Result<Option<RelativePa
         match c {
             std::path::Component::Normal(c) => {
                 let Some(c) = c.to_str() else {
-                    bail!("[package.metadata.trug.module] wasm: `{wasm}` is not valid UTF-8");
+                    return Err(Message::TrugWasmInvalidUtf8 {
+                        wasm: wasm.to_owned(),
+                    }
+                    .into());
                 };
 
                 path.push(c);
             }
             std::path::Component::CurDir => {}
             _ => {
-                bail!(
-                    "[package.metadata.trug.module] wasm: `{wasm}` must be a path inside the crate root"
-                );
+                return Err(Message::TrugWasmOutsideCrate {
+                    wasm: wasm.to_owned(),
+                }
+                .into());
             }
         }
     }
 
     if path.as_str().is_empty() {
-        bail!("[package.metadata.trug.module] wasm: `{wasm}` must name a file");
+        return Err(Message::TrugWasmMustNameFile {
+            wasm: wasm.to_owned(),
+        }
+        .into());
     }
 
     Ok(Some(path))
@@ -1011,7 +1022,10 @@ fn check_wasm_target(dir: &Path) -> Result<()> {
         .output()?;
 
     if !output.status.success() {
-        bail!("Failed to find the sysroot of rustc: {}", output.status);
+        return Err(Message::RustcSysrootFailed {
+            status: output.status.to_string(),
+        }
+        .into());
     }
 
     let sysroot = String::from_utf8_lossy(&output.stdout);
@@ -1021,9 +1035,10 @@ fn check_wasm_target(dir: &Path) -> Result<()> {
         .join(WASM_TARGET);
 
     if !target.is_dir() {
-        bail!(
-            "The `{WASM_TARGET}` target is not installed, which is needed to build the trug module. Add it with `rustup target add {WASM_TARGET}`"
-        );
+        return Err(Message::MissingWasmTarget {
+            target: WASM_TARGET,
+        }
+        .into());
     }
 
     Ok(())
@@ -1043,15 +1058,16 @@ pub(crate) fn build_trug_module(dir: &Path, name: &str, wasm: &RelativePathBuf) 
     let output = crate::cargo::runner::run(&mut command)?;
 
     if !output.status.success() {
-        bail!("Failed to build the trug module: {}", output.status);
+        return Err(Message::TrugBuildFailed {
+            status: output.status.to_string(),
+        }
+        .into());
     }
 
     let Some(artifact) =
         crate::cargo::runner::find_wasm_artifact(&output.messages, &dir.join(CARGO_TOML))
     else {
-        bail!(
-            "Building the trug module produced no `.wasm`, the crate needs `crate-type = [\"cdylib\", \"rlib\"]` in `[lib]`"
-        );
+        return Err(Message::TrugNoWasmProduced.into());
     };
 
     copy_wasm(&artifact, dir, wasm)?;
@@ -1064,11 +1080,13 @@ fn copy_wasm(artifact: &Path, dir: &Path, wasm: &RelativePath) -> Result<PathBuf
     let to = wasm.to_path(dir);
 
     if let Some(parent) = to.parent() {
-        fs::create_dir_all(parent).with_context(|| anyhow!("Creating {}", parent.tilde()))?;
+        fs::create_dir_all(parent).with_context(|| Message::CreatingDir(parent.to_owned()))?;
     }
 
-    fs::copy(artifact, &to)
-        .with_context(|| anyhow!("Copying {} to {}", artifact.tilde(), to.tilde()))?;
+    fs::copy(artifact, &to).with_context(|| Message::CopyingPath {
+        from: artifact.to_owned(),
+        to: to.clone(),
+    })?;
 
     Ok(to)
 }
@@ -1091,15 +1109,20 @@ pub(crate) fn check_trug_packaged(dir: &Path, name: &str, wasm: &RelativePathBuf
         .output()?;
 
     if !output.status.success() {
-        bail!(
-            "Failed to list the files of the package: {}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim_end()
-        );
+        return Err(Message::CargoPackageListFailed {
+            status: output.status.to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr)
+                .trim_end()
+                .to_owned(),
+        }
+        .into());
     }
 
     if !is_packaged(&String::from_utf8_lossy(&output.stdout), wasm) {
-        bail!("The trug module `{wasm}` is not in the package, add it to `include` in `[package]`");
+        return Err(Message::TrugNotInPackage {
+            wasm: wasm.to_string(),
+        }
+        .into());
     }
 
     Ok(())
@@ -1116,11 +1139,12 @@ pub(crate) fn check_clean_except(
     let dirty = git.dirty_paths(dir, &[wasm.as_str()])?;
 
     if !dirty.is_empty() {
-        bail!(
-            "{} files in the crate contain changes that were not yet committed into git:\n\n{}\n\nCommit them, or pass `--allow-dirty {name}` to publish anyway",
-            dirty.len(),
-            dirty.join("\n"),
-        );
+        return Err(Message::CrateDirtyFiles {
+            count: dirty.len(),
+            files: dirty.join("\n"),
+            name: name.to_owned(),
+        }
+        .into());
     }
 
     Ok(())

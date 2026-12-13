@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
 
-use anyhow::{Result, bail};
+use crate::error::{Context, Error, Message, Result};
 
 use crate::config::Os;
 use crate::process::OsArg;
@@ -276,7 +276,9 @@ impl ScheduleRun {
 
         // The shell of a step which is skipped might not be supported.
         let shell = match &self.step.shell {
-            Some(shell) if !is_skipped => to_shell(&eval.eval(shell)?)?,
+            Some(shell) if !is_skipped => {
+                to_shell(&eval.eval(shell).context(Message::WorkflowEvalExpr)?)?
+            }
             _ => Shell::Bash,
         };
 
@@ -291,7 +293,7 @@ impl ScheduleRun {
             .step
             .working_directory
             .as_ref()
-            .map(|v| Ok::<_, anyhow::Error>(eval_step(eval, v, is_skipped)?.into_owned()))
+            .map(|v| Ok::<_, Error>(eval_step(eval, v, is_skipped)?.into_owned()))
             .transpose()?;
 
         let run = Run::script(script.as_ref(), shell)
@@ -309,7 +311,10 @@ fn to_shell(shell: &RStr) -> Result<Shell> {
     match shell.to_exposed().as_ref() {
         "bash" => Ok(Shell::Bash),
         "powershell" => Ok(Shell::Powershell),
-        _ => bail!("Unsupported shell: {shell}"),
+        _ => Err(Message::UnsupportedShell {
+            shell: shell.to_string(),
+        }
+        .into()),
     }
 }
 
@@ -338,7 +343,7 @@ fn enter_step(
     if let Some((_, error)) = errors.into_iter().next()
         && (is_needed || !matches!(skipped, Ok(Some(_))))
     {
-        return Err(error.into());
+        return Err(error).context(Message::WorkflowEvalExpr);
     }
 
     Ok((env, skipped?))
@@ -361,7 +366,7 @@ fn skip_reason(
         return Ok(None);
     };
 
-    Ok((!eval.test(condition)?).then(|| format!("if: {condition}")))
+    Ok((!eval.test(condition).context(Message::WorkflowEvalExpr)?).then(|| format!("if: {condition}")))
 }
 
 /// Why a use should be skipped, if it should.

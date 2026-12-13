@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use crate::tilde::Tilde;
 
 /// Typed error messages used across `kick`.
-#[derive(because::Message)]
+#[derive(Debug, Clone, because::Message)]
 pub(crate) enum Message {
     // --- Filesystem & paths ---
     #[message("{}", .0.tilde())]
@@ -542,4 +542,197 @@ pub(crate) enum Message {
     InitializingGitRepo(PathBuf),
     #[message("Lookup did not run")]
     ActionLookupDidNotRun,
+
+    // --- Changes & publishing ---
+    #[message("{path}: Changes were staged for {staged} but this is {current}", path = .path.tilde(), staged = .staged.tilde(), current = .current.tilde())]
+    ChangesStagedForOtherCheckout {
+        path: PathBuf,
+        staged: PathBuf,
+        current: PathBuf,
+    },
+    #[message("Reading staged changes from {}", .0.tilde())]
+    ReadingChanges(PathBuf),
+    #[message("Writing staged changes to {}", .0.tilde())]
+    WritingChanges(PathBuf),
+    #[message("Decoding staged changes from {}", .0.tilde())]
+    DecodingChanges(PathBuf),
+    #[message("Encoding staged changes to {}", .0.tilde())]
+    EncodingChanges(PathBuf),
+    #[message("{path}: failed to remove key `{key}`", path = .path.tilde())]
+    RemovingYamlKey { path: PathBuf, key: String },
+    #[message("{}: Reparsing edited YAML file", .0.tilde())]
+    ReparsingYaml(PathBuf),
+    #[message("{change}: not one of the changes to apply")]
+    ChangeNotToApply { change: String },
+    #[message("{change}: not an action")]
+    ChangeNotAnAction { change: String },
+    #[message("{change}: not a publish")]
+    ChangeNotAPublish { change: String },
+    #[message("{dir}: not making commit `{message}` since kick wrote no changes to commit")]
+    ReleaseNoChangesToCommit { dir: String, message: String },
+    #[message("{dir}: not publishing `{name}`")]
+    PublishNotPublishing { dir: String, name: String },
+    #[message("{dir}: failed to restore Cargo.toml")]
+    PublishRestoreManifestFailed { dir: String },
+    #[message("Missing {0}")]
+    MissingPath(String),
+    #[message("{name}: {reason}")]
+    ReportedPublishSkipped { name: String, reason: String },
+    #[message("{status}")]
+    ReportedStatus { status: String },
+    #[message("{name}: {status}")]
+    ReportedStepStatus { name: String, status: String },
+    #[message("{detail}")]
+    ReportedCommandError { detail: String },
+    #[message("Failed to order packages for publishing, since they have cyclic dependencies which are not dev-dependencies:\nPending: {pending}\nOrdered: {ordered}")]
+    PublishCyclicDependencies { pending: String, ordered: String },
+    #[message("{backup}: Found the original manifest of an interrupted publish, so {manifest} might be modified", backup = .backup.tilde(), manifest = .manifest.tilde())]
+    PublishLeftoverBackup { backup: PathBuf, manifest: PathBuf },
+    #[message("Copying {from} to {to}", from = .from.tilde(), to = .to.tilde())]
+    CopyingPath { from: PathBuf, to: PathBuf },
+    #[message("[package.metadata.trug.module] wasm: must be a string")]
+    TrugWasmNotString,
+    #[message("[package.metadata.trug.module] wasm: `{wasm}` is not valid UTF-8")]
+    TrugWasmInvalidUtf8 { wasm: String },
+    #[message("[package.metadata.trug.module] wasm: `{wasm}` must be a path inside the crate root")]
+    TrugWasmOutsideCrate { wasm: String },
+    #[message("[package.metadata.trug.module] wasm: `{wasm}` must name a file")]
+    TrugWasmMustNameFile { wasm: String },
+    #[message("Failed to find the sysroot of rustc: {status}")]
+    RustcSysrootFailed { status: String },
+    #[message("The `{target}` target is not installed, which is needed to build the trug module")]
+    MissingWasmTarget { target: &'static str },
+    #[message("Failed to build the trug module: {status}")]
+    TrugBuildFailed { status: String },
+    #[message("Building the trug module produced no `.wasm`")]
+    TrugNoWasmProduced,
+    #[message("Failed to list the files of the package: {status}\n{stderr}")]
+    CargoPackageListFailed { status: String, stderr: String },
+    #[message("The trug module `{wasm}` is not in the package")]
+    TrugNotInPackage { wasm: String },
+    #[message("{count} files in the crate contain changes that were not yet committed into git:\n\n{files}")]
+    CrateDirtyFiles {
+        count: usize,
+        files: String,
+        name: String,
+    },
+
+    // --- Commands & workflow execution ---
+    #[message("Could not find action runner for {action}")]
+    MissingActionRunner { action: String },
+    #[message("WSL not available")]
+    WslNotAvailable,
+    #[message("Unsupported runs-on directive: {runs_on}")]
+    UnsupportedRunsOn { runs_on: String },
+    #[message("Failed to truncate temporary file: {}", .0.tilde())]
+    TruncatingTempFile(PathBuf),
+    #[message("Failed to write script file: {}", .0.tilde())]
+    WritingScriptFile(PathBuf),
+    #[message("Failed to remove directory: {}", .0.tilde())]
+    RemovingDir(PathBuf),
+    #[message("Bad action `{id}`")]
+    BadActionUse { id: String },
+    #[message("Failed to sync GitHub action {action}")]
+    SyncingGithubAction { action: String },
+    #[message("Failed to create repo directory: {}", .0.tilde())]
+    CreatingRepoDir(PathBuf),
+    #[message("Failed to open or initialize cache repository")]
+    OpeningCacheRepo,
+    #[message("Failed to open lock file: {}", .0.tilde())]
+    OpeningLockFile(PathBuf),
+    #[message("Failed to lock: {}", .0.tilde())]
+    LockingFile(PathBuf),
+    #[message("Failed to create work directory: {}", .0.tilde())]
+    CreatingWorkDir(PathBuf),
+    #[message("Failed to clear work directory: {}", .0.tilde())]
+    ClearingWorkDir(PathBuf),
+    #[message("There is no branch or tag named `{version}`")]
+    ActionNoBranchOrTag { version: String },
+    #[message("It could not be fetched, and is not in the cache")]
+    ActionNotFetchedOrCached,
+    #[message("No action found")]
+    NoActionFound,
+    #[message("{}: Failed to parse JSON", .0.tilde())]
+    ParsingJson(PathBuf),
+    #[message("{}: Failed to create kick meta", .0.tilde())]
+    CreatingKickMeta(PathBuf),
+    #[message("{}: Failed to write kick meta", .0.tilde())]
+    WritingKickMeta(PathBuf),
+    #[message("Expected <repo>/<name>@<version>")]
+    ExpectedActionFormat,
+    #[message("Command worker panicked")]
+    CommandWorkerPanicked,
+    #[message("What was written to `{name}`")]
+    StepWrittenFile { name: String },
+    #[message("PowerShell not available")]
+    PowershellNotAvailable,
+    #[message("Bash is not available")]
+    BashNotAvailable,
+    #[message("Path does not start with `mnt`")]
+    WslPathMissingMnt,
+    #[message("Missing drive letter")]
+    WslPathMissingDrive,
+    #[message("Missing cache directory")]
+    MissingCacheDir,
+    #[message("{status}")]
+    RemediationFailed { status: String },
+    #[message("Missing stack entry")]
+    MissingStackEntry,
+    #[message("Output `{key}` of step `{id}`")]
+    StepOutputEval { key: String, id: String },
+    #[message("Missing scheduler tree")]
+    MissingSchedulerTree,
+    #[message("Failed to prepare commands")]
+    PrepareCommandsNeedsFix,
+    #[message("Missing stack entry to incorporate use")]
+    MissingStackEntryForUse,
+    #[message("Unknown run-on option `{option}` in execution plan")]
+    UnknownRunOnOption { option: String },
+    #[message("Unknown shell `{shell}` in execution plan")]
+    UnknownShellOption { shell: String },
+    #[message("Expected `KEY=value` or `KEY<<DELIMITER`, got `{line}`")]
+    InvalidKeyValueLine { line: String },
+    #[message("Missing the delimiter `{delimiter}`")]
+    MissingDelimiter { delimiter: String },
+    #[message("No support for {target_os}/{target_dist} on current system {current_os}/{current_dist}")]
+    UnsupportedPlatform {
+        target_os: String,
+        target_dist: String,
+        current_os: String,
+        current_dist: String,
+    },
+    #[message("Unsupported shell: {shell}")]
+    UnsupportedShell { shell: String },
+
+    // --- Output & crate index ---
+    #[message("Writing output")]
+    WritingOutput,
+    #[message("Invalid index `{index}`")]
+    InvalidIndex { index: String },
+    #[message("Invalid index `{index}`: not a local path")]
+    IndexNotLocalPath { index: String },
+    #[message("Unsupported index `{index}`, expected `sparse+<url>`, `file://<path>` or a directory")]
+    UnsupportedIndex { index: String },
+    #[message("Building HTTP client")]
+    BuildingHttpClient,
+    #[message("Fetching {url}")]
+    FetchingUrl { url: String },
+    #[message("Parsing index entry for `{name}`")]
+    ParsingIndexEntry { name: String },
+    #[message("Joining PATH entries")]
+    JoiningPaths,
+    #[message("Refusing to {action}:{affected}\nPass `--allow-dangerous {phrase}` to go ahead")]
+    DangerousRefused {
+        action: String,
+        affected: String,
+        phrase: String,
+    },
+    #[message("`--allow-dangerous {given}` is not the phrase needed to {action}:{affected}\nPass `--allow-dangerous {phrase}`{optional} to go ahead")]
+    DangerousWrongPhrase {
+        given: String,
+        action: String,
+        affected: String,
+        phrase: String,
+        optional: &'static str,
+    },
 }

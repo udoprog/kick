@@ -1,7 +1,7 @@
 use std::rc::Rc;
 use std::str;
 
-use anyhow::{Result, bail};
+use crate::error::{Message, Result};
 
 use crate::config::{Distribution, Os};
 use crate::rstr::RStr;
@@ -144,7 +144,12 @@ impl<'a, 'cx> LoadedWorkflows<'a, 'cx> {
             Some("ubuntu") => (Os::Linux, Distribution::Ubuntu),
             Some("windows") => (Os::Windows, Distribution::Other),
             Some("macos") => (Os::Mac, Distribution::Other),
-            _ => bail!("Unsupported runs-on directive: {}", steps.runs_on),
+            _ => {
+                return Err(Message::UnsupportedRunsOn {
+                    runs_on: steps.runs_on.to_string(),
+                }
+                .into());
+            }
         };
 
         let (run_on, os) = if same_os {

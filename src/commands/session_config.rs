@@ -3,7 +3,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::str;
 
-use anyhow::{Context, Result, bail};
+use crate::error::{Context, Message, Result};
 
 use crate::config::{Distribution, Os};
 use crate::ctxt::Ctxt;
@@ -80,7 +80,7 @@ impl<'a, 'cx> SessionConfig<'a, 'cx> {
     }
 
     pub(super) fn cache_dir(&self) -> Result<&'cx Path> {
-        self.cx.paths.cache.context("Missing cache directory")
+        self.cx.paths.cache.context(Message::MissingCacheDir)
     }
 
     /// Get the configured github server.
@@ -150,7 +150,7 @@ impl<'a, 'cx> SessionConfig<'a, 'cx> {
         if let RunOn::Wsl(..) = run_on
             && self.cx.system.wsl.is_empty()
         {
-            bail!("WSL is not available");
+            return Err(Message::WslNotAvailable.into());
         }
 
         self.run_on.push((run_on, os));

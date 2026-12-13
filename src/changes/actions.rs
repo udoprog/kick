@@ -7,7 +7,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use anyhow::{Context, Result, anyhow, bail};
 use relative_path::{RelativePath, RelativePathBuf};
 use semver::Version;
 
@@ -15,9 +14,9 @@ use super::{
     AllowDirty, Change, ChangeWrapper, NoVerify, ReleaseFiles, ReleasePackage, RepoMatcher,
     log_error, release_message, release_tags,
 };
-use crate::cli::ReportedError;
 use crate::cli::publish::{self, CargoPublish, CircularDev, ManifestBackup};
 use crate::ctxt::Ctxt;
+use crate::error::{Context, Error, Message, Result};
 use crate::overlay;
 use crate::process::Command;
 use crate::tui::{self, Progress, TaskGuard};
@@ -104,7 +103,7 @@ impl Summary {
     }
 
     /// Write what became of every crate, starting with those which did go out.
-    pub(super) fn write<W>(&self, o: &mut W) -> Result<()>
+    pub(super) fn write<W>(&self, o: &mut W) -> std::io::Result<()>
     where
         W: ?Sized + Write,
     {
@@ -272,7 +271,10 @@ where
         let label = self.matcher.label(self.cx, change);
 
         let Some(mut repo) = self.repos.remove(&label) else {
-            bail!("{change}: not one of the changes to apply");
+            return Err(Message::ChangeNotToApply {
+                change: change.to_string(),
+            }
+            .into());
         };
 
         let task = repo
@@ -298,7 +300,10 @@ where
                     let name = publish::crate_label(self.cx, self.matcher, name, manifest_dir);
                     self.publish(&label, &name, change, blocked, count, done)
                 }
-                _ => Err(anyhow!("{change}: not an action")),
+                _ => Err(Message::ChangeNotAnAction {
+                    change: change.to_string(),
+                }
+                .into()),
             }
         };
 
@@ -347,7 +352,11 @@ where
             release.warn_left_out(&dir);
 
             if release.commit.is_empty() {
-                bail!("{dir}: not making commit `{message}` since kick wrote no changes to commit");
+                return Err(Message::ReleaseNoChangesToCommit {
+                    dir: dir.to_string(),
+                    message,
+                }
+                .into());
             }
 
             git.intend_to_add(&path, &release.untracked)?;
@@ -355,7 +364,7 @@ where
 
             let count = release.commit.len();
             tui::set_result(format!("`{message}`, {}", super::files(count)));
-            Ok(())
+            Ok::<_, Error>(())
         })?;
 
         for tag in release_tags(version, packages) {
@@ -411,9 +420,11 @@ where
             if let Some((skipped, reason)) = skipped {
                 tui::command_failed(&reason, &[]);
                 outcome = Some(skipped);
-                return Err(anyhow::Error::new(ReportedError::new(format!(
-                    "{name}: {reason}"
-                ))));
+                return Err(Message::ReportedPublishSkipped {
+                    name: name.to_owned(),
+                    reason,
+                }
+                .into());
             }
 
             let published = publish_crate(self.cx, &mut self.cargo, change, count)?;
@@ -425,7 +436,7 @@ where
             }));
 
             outcome = Some(published);
-            Ok(())
+            Ok::<_, Error>(())
         });
 
         let outcome = match (&result, outcome) {
@@ -459,7 +470,10 @@ fn publish_crate(
         trug_wasm,
     } = change
     else {
-        bail!("{change}: not a publish");
+        return Err(Message::ChangeNotAPublish {
+            change: change.to_string(),
+        }
+        .into());
     };
 
     let dir = cx.display(manifest_dir);
@@ -479,7 +493,10 @@ fn publish_crate(
             tui::set_result(wasm.as_str());
             Ok(())
         })
-        .with_context(|| anyhow!("{dir}: not publishing `{name}`"))?;
+        .with_context(|| Message::PublishNotPublishing {
+            dir: dir.to_string(),
+            name: name.clone(),
+        })?;
 
         if allow_dirty.is_none() {
             tracing::info!("{dir}: With `--allow-dirty` since the trug module {wasm} is rebuilt.");
@@ -502,7 +519,7 @@ fn publish_crate(
 
     if let Some(mut backup) = backup {
         part("restoring Cargo.toml", count, || backup.restore())
-            .with_context(|| anyhow!("{dir}: failed to restore Cargo.toml"))?;
+            .with_context(|| Message::PublishRestoreManifestFailed { dir: dir.to_string() })?;
     }
 
     let published = result?;
@@ -519,9 +536,10 @@ fn publish_crate(
     }
 
     if !published.status.success() {
-        return Err(anyhow::Error::new(ReportedError::new(
-            tui::describe_status(published.status),
-        )));
+        return Err(Message::ReportedStatus {
+            status: tui::describe_status(published.status),
+        }
+        .into());
     }
 
     Ok(if *dry_run {
@@ -567,7 +585,7 @@ fn remove_dev_dependencies(
     let cargo_toml = manifest_dir.join("Cargo.toml");
 
     let mut manifest = crate::cargo::open(cx, &cargo_toml)?
-        .with_context(|| anyhow!("Missing {}", cx.display(&cargo_toml)))?;
+        .with_context(|| Message::MissingPath(cx.display(&cargo_toml).to_string()))?;
 
     let removed = publish::strip_dev_dependencies(cx.paths, &mut manifest, all, circular);
 
@@ -581,8 +599,8 @@ fn remove_dev_dependencies(
 }
 
 /// Log a failure, unless the step it happened in already tells.
-pub(super) fn log_action_error(error: &anyhow::Error) {
-    if error.downcast_ref::<ReportedError>().is_some() {
+pub(super) fn log_action_error(error: &Error) {
+    if error.is_reported() {
         tracing::debug!("{error}");
     } else {
         log_error("Failed to apply change", error);

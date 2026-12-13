@@ -7,7 +7,7 @@ use std::str;
 use std::sync::Mutex;
 use std::thread;
 
-use anyhow::{Context, Result, anyhow};
+use crate::error::{Context, Message, Result};
 use bstr::BString;
 use gix::ObjectId;
 use relative_path::RelativePathBuf;
@@ -21,7 +21,6 @@ use crate::rstr::RStr;
 use crate::workflows::Eval;
 
 use super::{ActionError, ActionRunner, ActionRunners};
-use crate::tilde::Tilde;
 
 const GITHUB_BASE: &str = "https://github.com";
 const WORKDIR: &str = "workdir";
@@ -91,7 +90,9 @@ impl Actions {
     /// Add an action by id.
     pub(super) fn insert_action(&mut self, id: impl AsRef<RStr>) -> Result<()> {
         let id = id.as_ref().to_exposed();
-        let u = Use::parse(id.as_ref()).with_context(|| anyhow!("Bad action `{id}`"))?;
+        let u = Use::parse(id.as_ref()).with_context(|| Message::BadActionUse {
+            id: id.to_string(),
+        })?;
 
         match u {
             Use::Github(repo, name, version) => {
@@ -130,10 +131,7 @@ impl Actions {
             return Ok(());
         }
 
-        let cache_dir = cx
-            .paths
-            .cache
-            .context("Kick does not have project directories")?;
+        let cache_dir = cx.paths.cache.context(Message::MissingProjectDirs)?;
 
         let actions_dir = cache_dir.join("actions");
 
@@ -165,7 +163,8 @@ impl Actions {
             match open_repo(&group.repo_dir) {
                 Ok(repo) => opened.push(Some(repo)),
                 Err(error) => {
-                    let error = ActionError::from(error.context(group.context()));
+                    let error =
+                        ActionError::from(Err::<(), _>(error).context(group.context()).unwrap_err());
 
                     for key in group.keys() {
                         runners.insert_error(key, error.clone());
@@ -200,7 +199,11 @@ impl Actions {
 
             if let Err(error) = result {
                 let key = format!("{repo}/{name}@{version}");
-                let error = error.context(format!("Failed to sync GitHub action {key}"));
+                let error = Err::<(), _>(error)
+                    .context(Message::SyncingGithubAction {
+                        action: key.clone(),
+                    })
+                    .unwrap_err();
                 runners.insert_error(key, error);
             }
         }
@@ -225,8 +228,10 @@ struct RepoGroup<'a> {
 }
 
 impl RepoGroup<'_> {
-    fn context(&self) -> String {
-        format!("Failed to sync GitHub action {}", self.label())
+    fn context(&self) -> Message {
+        Message::SyncingGithubAction {
+            action: self.label(),
+        }
     }
 
     /// Every pending action of the group, like `owner/name@v1, owner/name@v2`.
@@ -271,15 +276,18 @@ fn open_repo(repo_dir: &Path) -> Result<(gix::ThreadSafeRepository, bool)> {
 
     if !git_dir.is_dir() {
         fs::create_dir_all(&git_dir)
-            .with_context(|| anyhow!("Failed to create repo directory: {}", git_dir.tilde()))?;
+            .with_context(|| Message::CreatingRepoDir(git_dir.clone()))?;
     }
 
     let _lock = lock_repo(repo_dir)?;
 
     let (r, open) = match gix::open(&git_dir) {
         Ok(r) => (r, true),
-        Err(error) if error.is_not_found() => (gix::init_bare(&git_dir)?, false),
-        Err(error) => return Err(error).context("Failed to open or initialize cache repository"),
+        Err(error) if error.is_not_found() => (
+            gix::init_bare(&git_dir).context(Message::OpeningCacheRepo)?,
+            false,
+        ),
+        Err(error) => return Err(error).context(Message::OpeningCacheRepo),
     };
 
     Ok((r.into_sync(), open))
@@ -294,7 +302,7 @@ fn lock_repo(repo_dir: &Path) -> Result<Option<File>> {
         .truncate(false)
         .write(true)
         .open(&path)
-        .with_context(|| anyhow!("Failed to open lock file: {}", path.tilde()))?;
+        .with_context(|| Message::OpeningLockFile(path.clone()))?;
 
     match file.lock() {
         Ok(()) => Ok(Some(file)),
@@ -302,7 +310,7 @@ fn lock_repo(repo_dir: &Path) -> Result<Option<File>> {
             tracing::warn!(?path, "File locking is not supported");
             Ok(None)
         }
-        Err(error) => Err(error).with_context(|| anyhow!("Failed to lock: {}", path.tilde())),
+        Err(error) => Err(error).with_context(|| Message::LockingFile(path)),
     }
 }
 
@@ -474,7 +482,7 @@ fn load_action(
         tracing::debug!(?remote_name, ?id, ?kind, "Found action");
 
         fs::create_dir_all(&work_dir)
-            .with_context(|| anyhow!("Failed to create work directory: {}", work_dir.tilde()))?;
+            .with_context(|| Message::CreatingWorkDir(work_dir.clone()))?;
 
         let meta = match load_meta(&meta_path)? {
             Some(meta) => KickMeta {
@@ -496,9 +504,12 @@ fn load_action(
     if found.is_none() {
         let Some(meta) = load_meta(&meta_path)? else {
             return Err(match (not_loaded, remotes) {
-                (Some(error), _) => error.into(),
-                (None, Some(_)) => anyhow!("There is no branch or tag named `{version}`"),
-                (None, None) => anyhow!("It could not be fetched, and is not in the cache"),
+                (Some(error), _) => error,
+                (None, Some(_)) => Message::ActionNoBranchOrTag {
+                    version: version.to_owned(),
+                }
+                .into(),
+                (None, None) => Message::ActionNotFetchedOrCached.into(),
             });
         };
 
@@ -508,7 +519,7 @@ fn load_action(
         found = Some((kind, action, files, meta));
     }
 
-    let (kind, action, repo_files, meta) = found.context("No action found")?;
+    let (kind, action, repo_files, meta) = found.context(Message::NoActionFound)?;
 
     let mut current = meta
         .files
@@ -545,14 +556,12 @@ fn load_action(
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => {
-                return Err(e).with_context(|| {
-                    anyhow!("Failed to clear work directory: {}", work_dir.tilde())
-                });
+                return Err(e).with_context(|| Message::ClearingWorkDir(work_dir.clone()));
             }
         }
 
         fs::create_dir_all(&work_dir)
-            .with_context(|| anyhow!("Failed to create work directory: {}", work_dir.tilde()))?;
+            .with_context(|| Message::CreatingWorkDir(work_dir.clone()))?;
     }
 
     let action = action.load(kind, &work_dir, export)?;
@@ -588,11 +597,11 @@ fn load_meta(path: &Path) -> Result<Option<KickMeta>> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).context(path.tilde().to_string()),
+        Err(e) => return Err(e).with_context(|| Message::Path(path.to_owned())),
     };
 
     let value: serde_json::Value = serde_json::from_slice(&bytes)
-        .with_context(|| anyhow!("{}: Failed to parse JSON", path.tilde()))?;
+        .with_context(|| Message::ParsingJson(path.to_owned()))?;
 
     let Some(version) = value.get("version").and_then(|version| version.as_str()) else {
         _ = fs::remove_file(path);
@@ -617,11 +626,10 @@ fn load_meta(path: &Path) -> Result<Option<KickMeta>> {
 }
 
 fn write_meta(path: &Path, value: KickMetaRef<'_>) -> Result<()> {
-    let w = File::create(path)
-        .with_context(|| anyhow!("{}: Failed to create kick meta", path.tilde()))?;
+    let w = File::create(path).with_context(|| Message::CreatingKickMeta(path.to_owned()))?;
 
     serde_json::to_writer_pretty(w, &value)
-        .with_context(|| anyhow!("{}: Failed to write kick meta", path.tilde()))?;
+        .with_context(|| Message::WritingKickMeta(path.to_owned()))?;
 
     Ok(())
 }
@@ -635,7 +643,7 @@ impl Use {
         let ((repo, name), version) = uses
             .split_once('@')
             .and_then(|(k, v)| Some((k.split_once('/')?, v)))
-            .context("Expected <repo>/<name>@<version>")?;
+            .context(Message::ExpectedActionFormat)?;
 
         Ok(Self::Github(
             repo.to_owned(),
@@ -681,7 +689,7 @@ mod tests {
             remotes.as_deref(),
             &mut BTreeSet::new(),
         )
-        .map_err(|error| format!("{error:#}"))
+        .map_err(|error| error.display_chain().to_string())
     }
 
     #[test]

@@ -155,6 +155,52 @@ pub(super) fn collect_hints(error: &Error) -> Vec<String> {
                     String::from("register it with `kick config add`"),
                 );
             }
+            Message::ChangesStagedForOtherCheckout { staged, .. } => {
+                push_unique(
+                    &mut hints,
+                    format!(
+                        "run `kick changes` from {} or `kick check` again here",
+                        crate::tilde::Tilde::tilde(staged.as_path())
+                    ),
+                );
+            }
+            Message::PublishLeftoverBackup { .. } => {
+                push_unique(
+                    &mut hints,
+                    String::from(
+                        "move the backup back over `Cargo.toml`, or remove it if it is stale, before publishing again",
+                    ),
+                );
+            }
+            Message::MissingWasmTarget { target } => {
+                push_unique(&mut hints, format!("add it with `rustup target add {target}`"));
+            }
+            Message::TrugNoWasmProduced => {
+                push_unique(
+                    &mut hints,
+                    String::from(
+                        "the crate needs `crate-type = [\"cdylib\", \"rlib\"]` in `[lib]`",
+                    ),
+                );
+            }
+            Message::TrugNotInPackage { .. } => {
+                push_unique(
+                    &mut hints,
+                    String::from("add it to `include` in `[package]`"),
+                );
+            }
+            Message::CrateDirtyFiles { name, .. } => {
+                push_unique(
+                    &mut hints,
+                    format!("commit them, or pass `--allow-dirty {name}` to publish anyway"),
+                );
+            }
+            Message::PrepareCommandsNeedsFix => {
+                push_unique(
+                    &mut hints,
+                    String::from("use `--fix` to try and fix the system"),
+                );
+            }
             _ => {}
         }
     }

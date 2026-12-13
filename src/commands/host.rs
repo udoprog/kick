@@ -3,11 +3,9 @@ use std::io;
 use std::path::Path;
 use std::process::ExitStatus;
 
-use anyhow::{Context, Result, anyhow};
-
+use crate::error::{Context, Message, Result};
 use crate::process::{Command, MergedOutput};
 use crate::rstr::RStr;
-use crate::tilde::Tilde;
 use crate::tui::CommandOutput;
 
 use super::Run;
@@ -43,7 +41,7 @@ impl Host for System {
             }
 
             File::create(path)
-                .with_context(|| anyhow!("Failed to truncate temporary file: {}", path.tilde()))?;
+                .with_context(|| Message::TruncatingTempFile(path.to_owned()))?;
         }
 
         for path in run.dirs() {
@@ -58,18 +56,18 @@ impl Host for System {
             tracing::trace!(?path, "Writing temporary script");
 
             fs::write(path, contents.to_exposed().as_bytes())
-                .with_context(|| anyhow!("Failed to write script file: {}", path.tilde()))?;
+                .with_context(|| Message::WritingScriptFile(path.to_owned()))?;
         }
 
         Ok(())
     }
 
     fn status(&self, command: &mut Command) -> Result<ExitStatus> {
-        Ok(command.status()?)
+        command.status()
     }
 
     fn output(&self, command: &mut Command, tee: Option<CommandOutput>) -> Result<MergedOutput> {
-        Ok(command.merged_output_to(tee)?)
+        command.merged_output_to(tee)
     }
 
     fn read(&self, path: &Path) -> Option<Vec<u8>> {
@@ -83,14 +81,11 @@ impl Host for System {
                 Ok(())
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => {
-                Err(error).with_context(|| anyhow!("Failed to remove directory: {}", path.tilde()))
-            }
+            Err(error) => Err(error).with_context(|| Message::RemovingDir(path.to_owned())),
         }
     }
 }
 
 fn make_dir(path: &Path) -> Result<()> {
-    fs::create_dir_all(path)
-        .with_context(|| anyhow!("Failed to create directory: {}", path.tilde()))
+    fs::create_dir_all(path).with_context(|| Message::CreatingDir(path.to_owned()))
 }

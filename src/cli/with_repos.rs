@@ -33,7 +33,11 @@ impl fmt::Display for ReportedError {
 impl std::error::Error for ReportedError {}
 
 fn log_repo_error(error: &anyhow::Error) {
-    if error.downcast_ref::<ReportedError>().is_some() {
+    if error.downcast_ref::<ReportedError>().is_some()
+        || error
+            .chain()
+            .any(|e| e.downcast_ref::<crate::error::Error>().is_some_and(crate::error::Error::is_reported))
+    {
         tracing::debug!("{error}");
         return;
     }

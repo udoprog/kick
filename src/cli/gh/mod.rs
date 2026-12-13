@@ -103,7 +103,7 @@ fn confirm(
         affected,
     };
 
-    dangerous.check(allow)
+    Ok(dangerous.check(allow)?)
 }
 
 /// Every workflow of a repo, mapping its identifier to the file name the

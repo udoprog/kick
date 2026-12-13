@@ -1,7 +1,6 @@
 //! What steps write to files such as `$GITHUB_ENV`.
 
-use anyhow::{Result, bail};
-
+use crate::error::{Message, Result};
 use crate::rstr::{RString, Secrets};
 
 /// Parse what is written to `$GITHUB_ENV` and `$GITHUB_OUTPUT`, where every
@@ -40,10 +39,10 @@ pub(super) fn parse_key_values(
         };
 
         if key.is_empty() {
-            bail!(
-                "Expected `KEY=value` or `KEY<<DELIMITER`, got `{}`",
-                secrets.redact(line)
-            );
+            return Err(Message::InvalidKeyValueLine {
+                line: secrets.redact(line).to_string(),
+            }
+            .into());
         }
 
         out.push((key.to_owned(), secrets.redact(value)));
@@ -71,7 +70,10 @@ fn until<'a>(
         let len = start.len().saturating_sub(rest.len());
 
         let Some(line) = next_line(rest, crlf) else {
-            bail!("Missing the delimiter `{}`", secrets.redact(delimiter));
+            return Err(Message::MissingDelimiter {
+                delimiter: secrets.redact(delimiter).to_string(),
+            }
+            .into());
         };
 
         if line == delimiter {

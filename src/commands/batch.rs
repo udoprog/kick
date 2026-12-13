@@ -7,12 +7,11 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::rc::Rc;
 
-use anyhow::{Context, Result, anyhow, bail};
 use relative_path::{Component, RelativePath};
 
-use crate::cli::ReportedError;
 use crate::config::Distribution;
 use crate::config::Os;
+use crate::error::{Context, Error, Message, Result};
 use crate::process::{Command, MergedOutput, OsArg};
 use crate::rstr::{RStr, RString};
 use crate::shell::Shell;
@@ -174,7 +173,7 @@ impl Batch {
                             tui::set_result(tally.to_string());
                         }
 
-                        Ok::<_, anyhow::Error>(())
+                        Ok::<_, Error>(())
                     })
                     .await?;
                 }
@@ -280,7 +279,7 @@ impl Batch {
                         execute(record, c, session, command, &run, show, Some(&name)).await?;
                     incorporate(c, &*session.host, scheduler, &run, run_on)?;
                     tui::set_result(tui::describe_status(status));
-                    Ok::<_, anyhow::Error>(())
+                    Ok::<_, Error>(())
                 })
                 .await?;
             }
@@ -510,7 +509,7 @@ fn setup<'run>(
         }
         RunOn::Wsl(dist) => {
             let Some(wsl) = c.cx.system.wsl.first() else {
-                bail!("WSL not available");
+                return Err(Message::WslNotAvailable.into());
             };
 
             let mut wsl_command;
@@ -591,7 +590,8 @@ fn setup<'run>(
             written
                 .chain(paths.iter().cloned())
                 .chain(current_path.into_iter().flatten()),
-        )?;
+        )
+        .context(Message::JoiningPaths)?;
 
         command.env("PATH", paths);
     } else if matches!(run_on, RunOn::Wsl(..)) {
@@ -686,7 +686,7 @@ async fn execute(
     } else {
         tokio::task::spawn_blocking(move || host.output(&mut command, None))
             .await
-            .context("Command worker panicked")?
+            .context(Message::CommandWorkerPanicked)?
     };
 
     let MergedOutput { status, output } = match result {
@@ -698,7 +698,10 @@ async fn execute(
                     .then_some(())
                     .and(show.command.as_ref());
                 report::not_started_attached(record, verbose_cmd, &error);
-                return Err(anyhow::Error::new(ReportedError::new(format!("{error:#}"))));
+                return Err(Message::ReportedCommandError {
+                    detail: error.display_chain().to_string(),
+                }
+                .into());
             }
 
             log.not_started(error.root_cause());
@@ -730,10 +733,14 @@ async fn execute(
     if !status.success() {
         let status = tui::describe_status(status);
 
-        return Err(anyhow::Error::new(ReportedError::new(match name {
-            Some(name) => format!("{name}: {status}"),
-            None => status,
-        })));
+        return Err(match name {
+            Some(name) => Message::ReportedStepStatus {
+                name: name.to_owned(),
+                status,
+            },
+            None => Message::ReportedStatus { status },
+        }
+        .into());
     }
 
     Ok(status)
@@ -763,8 +770,9 @@ fn incorporate(
     let key_values = |file, name: &str| {
         let contents = read(file).unwrap_or_default();
 
-        parse_key_values(&contents, crlf, &c.secrets)
-            .with_context(|| anyhow!("What was written to `{name}`"))
+        parse_key_values(&contents, crlf, &c.secrets).with_context(|| Message::StepWrittenFile {
+            name: name.to_owned(),
+        })
     };
 
     let new_env = key_values(&run.env_file, "$GITHUB_ENV")?;
@@ -888,7 +896,7 @@ fn setup_same<'a>(
         RunKind::Shell { script, shell } => match shell {
             Shell::Powershell => {
                 let Some(powershell) = c.cx.system.powershell.first() else {
-                    bail!("PowerShell not available");
+                    return Err(Message::PowershellNotAvailable.into());
                 };
 
                 let mut c = powershell.command_in(path);
@@ -902,7 +910,7 @@ fn setup_same<'a>(
                         tracing::warn!("{WINDOWS_BASH_MESSAGE}");
                     };
 
-                    bail!("Bash is not available");
+                    return Err(Message::BashNotAvailable.into());
                 };
 
                 let mut c = bash.command_in(path);
@@ -1026,10 +1034,10 @@ fn translate_path_to_windows(path: &str) -> Result<String> {
         .filter(|c| !c.as_str().is_empty());
 
     if !matches!(it.next(), Some(Component::Normal("mnt"))) {
-        bail!("Path does not start with `mnt`");
+        return Err(Message::WslPathMissingMnt.into());
     }
 
-    let drive = it.next().context("Missing drive letter")?;
+    let drive = it.next().context(Message::WslPathMissingDrive)?;
 
     let mut out = String::with_capacity(path.len());
 

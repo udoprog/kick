@@ -203,7 +203,7 @@ fn confirm(cx: &Ctxt<'_>, opts: &Opts) -> Result<()> {
         affected,
     };
 
-    dangerous.check(opts.allow_dangerous.as_deref())
+    Ok(dangerous.check(opts.allow_dangerous.as_deref())?)
 }
 
 /// The sorted names of what is in the directory `path`, if initializing a

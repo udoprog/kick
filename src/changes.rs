@@ -7,7 +7,6 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow, bail};
 use musli::storage::Encoding;
 use musli::{Decode, Encode};
 use nondestructive::yaml;
@@ -25,6 +24,7 @@ use crate::commands::Colors;
 use crate::config::Replaced;
 use crate::ctxt::Ctxt;
 use crate::edits::{self, Edits};
+use crate::error::{Context, Error, Message, Result};
 use crate::file::{File, LineColumn};
 use crate::model::RepoRef;
 use crate::overlay::{self, Expected, PendingWrite};
@@ -170,19 +170,20 @@ impl ChangesFile {
             _ => &self.path,
         };
 
-        let Some(staged) = load_changes(path).with_context(|| anyhow!("{}", path.tilde()))? else {
+        let Some(staged) = load_changes(path).with_context(|| Message::Path(path.to_owned()))?
+        else {
             return Ok(None);
         };
 
         if let Some(target) = &staged.target
             && *target != self.target
         {
-            bail!(
-                "{}: Changes were staged for {} but this is {}, run `kick changes` from there or `kick check` again here",
-                path.tilde(),
-                target.checkout().tilde(),
-                self.target.checkout().tilde()
-            );
+            return Err(Message::ChangesStagedForOtherCheckout {
+                path: path.to_owned(),
+                staged: target.checkout().to_owned(),
+                current: self.target.checkout().to_owned(),
+            }
+            .into());
         }
 
         Ok(Some(staged))
@@ -191,11 +192,11 @@ impl ChangesFile {
     /// Save staged changes, removing the legacy file.
     pub(crate) fn save(&self, changes: &[ChangeWrapper], expected: &[Expected]) -> Result<()> {
         if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).with_context(|| anyhow!("{}", parent.tilde()))?;
+            fs::create_dir_all(parent).with_context(|| Message::CreatingDir(parent.to_owned()))?;
         }
 
         save_changes(changes, expected, &self.target, &self.path)
-            .with_context(|| anyhow!("{}", self.path.tilde()))?;
+            .with_context(|| Message::Path(self.path.clone()))?;
         self.remove_legacy()
     }
 
@@ -217,7 +218,7 @@ fn remove_if_exists(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).context(path.tilde().to_string()),
+        Err(e) => Err(e).with_context(|| Message::RemovingFile(path.to_owned())),
     }
 }
 
@@ -249,20 +250,24 @@ pub(crate) fn load_changes(path: &Path) -> Result<Option<Staged>> {
     let f = match fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).context(path.tilde().to_string()),
+        Err(e) => return Err(e).with_context(|| Message::ReadingChanges(path.to_owned())),
     };
 
     let mut encoder = GzDecoder::new(f);
 
     let mut buf = Vec::new();
-    encoder.read_to_end(&mut buf)?;
+    encoder
+        .read_to_end(&mut buf)
+        .with_context(|| Message::ReadingChanges(path.to_owned()))?;
 
     if let Some(rest) = buf.strip_prefix(MAGIC) {
         let StagedV3 {
             changes,
             expected,
             target,
-        } = ENCODING.from_slice_traced(rest)?;
+        } = ENCODING
+            .from_slice_traced(rest)
+            .with_context(|| Message::DecodingChanges(path.to_owned()))?;
 
         return Ok(Some(Staged {
             changes,
@@ -273,7 +278,9 @@ pub(crate) fn load_changes(path: &Path) -> Result<Option<Staged>> {
     }
 
     if let Some(rest) = buf.strip_prefix(MAGIC_V2) {
-        let StagedV2 { changes, expected } = ENCODING.from_slice_traced(rest)?;
+        let StagedV2 { changes, expected } = ENCODING
+            .from_slice_traced(rest)
+            .with_context(|| Message::DecodingChanges(path.to_owned()))?;
 
         return Ok(Some(Staged {
             changes,
@@ -283,7 +290,9 @@ pub(crate) fn load_changes(path: &Path) -> Result<Option<Staged>> {
         }));
     }
 
-    let changes: Vec<ChangeWrapper> = ENCODING.from_slice_traced(&buf)?;
+    let changes: Vec<ChangeWrapper> = ENCODING
+        .from_slice_traced(&buf)
+        .with_context(|| Message::DecodingChanges(path.to_owned()))?;
 
     tracing::warn!(
         "{}: staged by an older version of kick, files are not verified to be unchanged since then",
@@ -330,19 +339,25 @@ pub(crate) fn save_changes(
         target: &'a Target,
     }
 
-    let f = fs::File::create(path)?;
+    let f = fs::File::create(path).with_context(|| Message::WritingChanges(path.to_owned()))?;
     let mut w = GzEncoder::new(f, Compression::default());
-    w.write_all(MAGIC)?;
-    ENCODING.to_writer(
-        &mut w,
-        &StagedRef {
-            changes,
-            expected,
-            target,
-        },
-    )?;
-    let mut f = w.finish()?;
-    f.flush()?;
+    w.write_all(MAGIC)
+        .with_context(|| Message::WritingChanges(path.to_owned()))?;
+    ENCODING
+        .to_writer(
+            &mut w,
+            &StagedRef {
+                changes,
+                expected,
+                target,
+            },
+        )
+        .with_context(|| Message::EncodingChanges(path.to_owned()))?;
+    let mut f = w
+        .finish()
+        .with_context(|| Message::WritingChanges(path.to_owned()))?;
+    f.flush()
+        .with_context(|| Message::WritingChanges(path.to_owned()))?;
     Ok(())
 }
 
@@ -363,10 +378,17 @@ pub(crate) fn save_changes_v2(
         expected: &'a [Expected],
     }
 
-    let mut w = GzEncoder::new(fs::File::create(path)?, Compression::default());
-    w.write_all(MAGIC_V2)?;
-    ENCODING.to_writer(&mut w, &StagedRef { changes, expected })?;
-    w.finish()?;
+    let mut w = GzEncoder::new(
+        fs::File::create(path).with_context(|| Message::WritingChanges(path.to_owned()))?,
+        Compression::default(),
+    );
+    w.write_all(MAGIC_V2)
+        .with_context(|| Message::WritingChanges(path.to_owned()))?;
+    ENCODING
+        .to_writer(&mut w, &StagedRef { changes, expected })
+        .with_context(|| Message::EncodingChanges(path.to_owned()))?;
+    w.finish()
+        .with_context(|| Message::WritingChanges(path.to_owned()))?;
     Ok(())
 }
 
@@ -467,7 +489,7 @@ where
         }
 
         if emitted {
-            writeln!(o)?;
+            writeln!(o).context(Message::WritingOutput)?;
         }
 
         report_warning_slice(o, cx, &repo_warnings)?;
@@ -477,7 +499,7 @@ where
     Ok(())
 }
 
-fn write_lint_note<W>(o: &mut W, lint_id: &str) -> Result<()>
+fn write_lint_note<W>(o: &mut W, lint_id: &str) -> io::Result<()>
 where
     W: ?Sized + WriteColor,
 {
@@ -524,14 +546,14 @@ where
 
     for (idx, (lint_id, group)) in groups.into_iter().enumerate() {
         if idx > 0 {
-            writeln!(o)?;
+            writeln!(o).context(Message::WritingOutput)?;
         }
 
         for warning in group {
             report_warning(o, cx, warning)?;
         }
 
-        write_lint_note(o, lint_id)?;
+        write_lint_note(o, lint_id).context(Message::WritingOutput)?;
     }
 
     Ok(())
@@ -541,7 +563,7 @@ fn write_warning_head<W>(
     o: &mut W,
     message: std::fmt::Arguments<'_>,
     location: std::fmt::Arguments<'_>,
-) -> Result<()>
+) -> io::Result<()>
 where
     W: ?Sized + WriteColor,
 {
@@ -568,7 +590,7 @@ where
     Ok(())
 }
 
-fn write_snippet<W>(o: &mut W, text: &str) -> Result<()>
+fn write_snippet<W>(o: &mut W, text: &str) -> io::Result<()>
 where
     W: ?Sized + WriteColor,
 {
@@ -585,7 +607,7 @@ where
     Ok(())
 }
 
-fn write_help<W>(o: &mut W, help: std::fmt::Arguments<'_>) -> Result<()>
+fn write_help<W>(o: &mut W, help: std::fmt::Arguments<'_>) -> io::Result<()>
 where
     W: ?Sized + WriteColor,
 {
@@ -606,6 +628,34 @@ where
 
 /// Report a single warning.
 fn report_warning<W>(o: &mut W, cx: &Ctxt<'_>, warning: &Warning) -> Result<()>
+where
+    W: ?Sized + WriteColor,
+{
+    let loc = match warning {
+        Warning::ToplevelHeadings {
+            file,
+            range,
+            line_offset,
+            ..
+        }
+        | Warning::MissingPreceedingBr {
+            file,
+            range,
+            line_offset,
+            ..
+        } => Some(temporary_line_fix(file, range.start, *line_offset)?),
+        _ => None,
+    };
+
+    write_warning(o, cx, warning, loc).context(Message::WritingOutput)
+}
+
+fn write_warning<W>(
+    o: &mut W,
+    cx: &Ctxt<'_>,
+    warning: &Warning,
+    loc: Option<(usize, usize, &str)>,
+) -> io::Result<()>
 where
     W: ?Sized + WriteColor,
 {
@@ -630,13 +680,8 @@ where
                 format_args!("{}", path.tilde()),
             )?;
         }
-        Warning::ToplevelHeadings {
-            path,
-            file,
-            range,
-            line_offset,
-        } => {
-            let (line, column, string) = temporary_line_fix(file, range.start, *line_offset)?;
+        Warning::ToplevelHeadings { path, .. } => {
+            let (line, column, string) = loc.unwrap();
             let path = cx.to_path(path);
             write_warning_head(
                 o,
@@ -645,13 +690,8 @@ where
             )?;
             write_snippet(o, string)?;
         }
-        Warning::MissingPreceedingBr {
-            path,
-            file,
-            range,
-            line_offset,
-        } => {
-            let (line, column, string) = temporary_line_fix(file, range.start, *line_offset)?;
+        Warning::MissingPreceedingBr { path, .. } => {
+            let (line, column, string) = loc.unwrap();
             let path = cx.to_path(path);
             write_warning_head(
                 o,
@@ -956,19 +996,15 @@ pub(crate) fn apply_all(
     failed
 }
 
-fn log_error(what: impl fmt::Display, error: &anyhow::Error) {
+fn log_error(what: impl fmt::Display, error: &Error) {
     tracing::error!("{what}: {error}");
 
     for cause in error.chain().skip(1) {
         tracing::error!("Caused by: {cause}");
     }
-}
 
-fn log_typed_error(what: impl fmt::Display, error: &crate::error::Error) {
-    tracing::error!("{what}: {error}");
-
-    for cause in error.chain().skip(1) {
-        tracing::error!("Caused by: {cause}");
+    for hint in error.hints() {
+        tui::show_hint(&hint);
     }
 }
 
@@ -1030,7 +1066,7 @@ where
         }
 
         if emitted_repo && !repo_warnings.is_empty() {
-            writeln!(o)?;
+            writeln!(o).context(Message::WritingOutput)?;
         }
 
         report_warning_slice(o, cx, &repo_warnings)?;
@@ -1045,19 +1081,19 @@ where
 
         let mut change_lints: Vec<&str> = Vec::new();
         for change in &repo_changes {
-            apply(o, cx, change, save)?;
+            apply(o, cx, change, save).context(Message::WritingOutput)?;
             change.collect_lints(&mut change_lints);
         }
 
         for lint_id in change_lints {
             if !noted_lints.contains(&lint_id) {
                 noted_lints.push(lint_id);
-                write_lint_note(o, lint_id)?;
+                write_lint_note(o, lint_id).context(Message::WritingOutput)?;
             }
         }
 
         for write in repo_writes {
-            write_diff(o, &col, write)?;
+            write_diff(o, &col, write).context(Message::WritingOutput)?;
         }
 
         emitted_repo = true;
@@ -1075,11 +1111,11 @@ where
         }
 
         for (path, error) in &commit.errors {
-            log_typed_error(format_args!("{}: Failed to save", path.tilde()), error);
+            log_error(format_args!("{}: Failed to save", path.tilde()), error);
         }
 
         for (path, error) in &commit.rollback_errors {
-            log_typed_error(
+            log_error(
                 format_args!("{}: Failed to restore after a failed save", path.tilde()),
                 error,
             );
@@ -1146,7 +1182,7 @@ where
             });
 
             // NB: What was applied still has to be recorded after this.
-            if let Err(error) = actions.finish().write(o) {
+            if let Err(error) = actions.finish().write(o).context(Message::WritingOutput) {
                 log_error("Failed to tell what was published", &error);
             }
         } else {
@@ -1400,7 +1436,11 @@ pub(crate) fn edited_workflow(
                 if let Some(mut m) = doc.value_mut(*mapping).into_mapping_mut()
                     && !m.remove(key)
                 {
-                    bail!("{}: failed to remove key `{key}`", path.tilde());
+                    return Err(Message::RemovingYamlKey {
+                        path: path.to_owned(),
+                        key: key.to_owned(),
+                    }
+                    .into());
                 }
             }
             edits::Change::Push { at, value, .. } => {
@@ -1436,7 +1476,7 @@ pub(crate) fn edited_workflow(
 
         if changed {
             doc = yaml::from_slice(text)
-                .with_context(|| anyhow!("{}: Reparsing edited YAML file", path.tilde()))?;
+                .with_context(|| Message::ReparsingYaml(path.to_owned()))?;
         }
     }
 
@@ -1474,7 +1514,7 @@ fn ensure_blank_line_before_top_level_key(text: &mut String, key: &str) -> bool 
 ///
 /// The files changes write are saved by [`apply_changes`], so for those this
 /// only reports what they are about.
-fn apply<W>(o: &mut W, cx: &Ctxt<'_>, change: &Change, save: bool) -> Result<()>
+fn apply<W>(o: &mut W, cx: &Ctxt<'_>, change: &Change, save: bool) -> io::Result<()>
 where
     W: ?Sized + WriteColor,
 {
@@ -1598,14 +1638,14 @@ fn preview_action(cx: &Ctxt<'_>, change: &Change, files: &[PathBuf]) -> Result<(
 
             let release = cx
                 .require_git()
-                .map_err(anyhow::Error::from)
                 .and_then(|git| ReleaseFiles::find(git, &path, files));
 
             match release {
                 Ok(release) => release.warn_left_out(&dir),
                 Err(error) => {
                     tracing::warn!(
-                        "{dir}: Could not tell what would be left out of the commit: {error:#}"
+                        "{dir}: Could not tell what would be left out of the commit: {}",
+                        error.display_chain()
                     );
                 }
             }
@@ -2310,7 +2350,7 @@ impl fmt::Display for Change {
 }
 
 /// Write the diff of a pending file write.
-fn write_diff<W>(o: &mut W, col: &Colors, write: &PendingWrite) -> Result<()>
+fn write_diff<W>(o: &mut W, col: &Colors, write: &PendingWrite) -> io::Result<()>
 where
     W: ?Sized + WriteColor,
 {
@@ -2328,7 +2368,7 @@ where
     Ok(())
 }
 
-fn diff<W>(o: &mut W, source: &str, val: &str, col: &Colors) -> Result<()>
+fn diff<W>(o: &mut W, source: &str, val: &str, col: &Colors) -> io::Result<()>
 where
     W: ?Sized + WriteColor,
 {
@@ -2389,7 +2429,7 @@ mod tests {
     use std::io::Write;
     use std::path::Path;
 
-    use anyhow::bail;
+    use crate::error::Message;
     use relative_path::RelativePathBuf;
     use semver::Version;
 
@@ -2537,7 +2577,7 @@ mod tests {
             seen.push(path.to_owned());
 
             if path == "readonly" {
-                bail!("{path}: Permission denied");
+                return Err(Message::WritingFile(std::path::PathBuf::from(path)).into());
             }
 
             Ok(())
@@ -2590,13 +2630,21 @@ mod tests {
 
             if let Some(dep) = blocked {
                 skipped.push((name.clone(), dep.to_owned()));
-                bail!("{name}: skipped");
+                return Err(Message::ReportedPublishSkipped {
+                    name: name.clone(),
+                    reason: String::from("skipped"),
+                }
+                .into());
             }
 
             seen.push(name.clone());
 
             if name == "core" {
-                bail!("{name}: failed to publish");
+                return Err(Message::ReportedPublishSkipped {
+                    name: name.clone(),
+                    reason: String::from("failed to publish"),
+                }
+                .into());
             }
 
             Ok(())
@@ -2974,8 +3022,9 @@ mod tests {
         let path = dir.path().join("changes.gz");
         write_gz(&path, &FIXTURE[..FIXTURE.len() - 4]);
 
-        let error = load_changes(&path).err().unwrap().to_string();
-        assert!(error.starts_with("[2].change"), "{error}");
-        assert!(error.contains("(at byte"), "{error}");
+        let error = load_changes(&path).err().unwrap();
+        let cause = error.root_cause().to_string();
+        assert!(cause.starts_with("[2].change"), "{cause}");
+        assert!(cause.contains("(at byte"), "{cause}");
     }
 }

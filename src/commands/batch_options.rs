@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use crate::error::{Message, Result};
 use clap::{Parser, ValueEnum};
 
 use crate::config::{Distribution, Os};
@@ -109,14 +109,24 @@ impl BatchOptions {
             match r.as_str() {
                 "same" => run_on.push(RunOnOption::Same),
                 "wsl" => run_on.push(RunOnOption::Wsl),
-                other => bail!("Unknown run-on option `{other}` in execution plan"),
+                other => {
+                    return Err(Message::UnknownRunOnOption {
+                        option: other.to_owned(),
+                    }
+                    .into());
+                }
             }
         }
 
         let shell = match spec.shell.as_deref() {
             Some("bash") => Some(Shell::Bash),
             Some("powershell") => Some(Shell::Powershell),
-            Some(other) => bail!("Unknown shell `{other}` in execution plan"),
+            Some(other) => {
+                return Err(Message::UnknownShellOption {
+                    shell: other.to_owned(),
+                }
+                .into());
+            }
             None => None,
         };
 

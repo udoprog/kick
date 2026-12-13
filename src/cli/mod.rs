@@ -32,7 +32,7 @@ mod upgrade;
 mod variables;
 pub(crate) mod version;
 mod with_repos;
-pub(crate) use self::with_repos::{ReportedError, WithRepos};
+pub(crate) use self::with_repos::WithRepos;
 
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;

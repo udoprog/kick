@@ -301,7 +301,7 @@ impl<'a> Ctxt<'a> {
     }
 
     /// Stage a change, adding the files it writes to the overlay.
-    pub(crate) fn change(&self, change: Change) -> anyhow::Result<()> {
+    pub(crate) fn change(&self, change: Change) -> Result<()> {
         self.stage(ChangeWrapper {
             change,
             written: false,
@@ -310,7 +310,7 @@ impl<'a> Ctxt<'a> {
 
     /// Stage a change, adding the files it writes to the overlay unless it
     /// has been written.
-    pub(crate) fn stage(&self, change: ChangeWrapper) -> anyhow::Result<()> {
+    pub(crate) fn stage(&self, change: ChangeWrapper) -> Result<()> {
         let writes = if change.written {
             Vec::new()
         } else {

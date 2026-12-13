@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use anyhow::Result;
+use crate::error::Result;
 
 use crate::config::Os;
 use crate::rstr::{RStr, RString};

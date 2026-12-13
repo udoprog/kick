@@ -7,6 +7,7 @@ use std::io;
 use std::num::ParseIntError;
 use std::str::Utf8Error;
 use std::string::FromUtf8Error;
+use std::sync::Arc;
 
 pub(crate) use because::Context;
 
@@ -42,10 +43,7 @@ impl Error {
 
         std::iter::from_fn(move || {
             let current = next?;
-            next = match current.source.as_deref() {
-                Some(Source::Error(inner)) => Some(inner),
-                _ => None,
-            };
+            next = next_error(current);
             Some(&current.message)
         })
     }
@@ -57,9 +55,25 @@ impl Error {
         loop {
             match current.source.as_deref() {
                 Some(Source::Error(inner)) => current = inner,
+                Some(Source::Shared(shared)) => current = shared.0.as_ref(),
                 other => return other,
             }
         }
+    }
+
+    /// Whether this failure has already been rendered cleanly to the user, so
+    /// callers should record the failure without logging a duplicate `ERROR`
+    /// line.
+    pub(crate) fn is_reported(&self) -> bool {
+        self.messages().any(|message| {
+            matches!(
+                message,
+                Message::ReportedPublishSkipped { .. }
+                    | Message::ReportedStatus { .. }
+                    | Message::ReportedStepStatus { .. }
+                    | Message::ReportedCommandError { .. }
+            )
+        })
     }
 
     /// Iterate over every `std::error::Error` in the chain, starting with `self`.
@@ -157,11 +171,67 @@ impl fmt::Display for DisplayChain<'_> {
     }
 }
 
+fn next_error(error: &Error) -> Option<&Error> {
+    match error.source.as_deref()? {
+        Source::Error(inner) => Some(inner),
+        Source::Shared(shared) => next_error(shared.0.as_ref()),
+        _ => None,
+    }
+}
+
+/// A cloneable [`Error`] whose underlying cause chain is shared via [`Arc`].
+#[derive(Debug, Clone)]
+pub(crate) struct SharedError(Arc<Error>);
+
+impl From<Error> for SharedError {
+    fn from(error: Error) -> Self {
+        Self(Arc::new(error))
+    }
+}
+
+impl From<SharedError> for Error {
+    fn from(error: SharedError) -> Self {
+        let source = error
+            .0
+            .source
+            .is_some()
+            .then(|| Box::new(Source::Shared(SharedCause(Arc::clone(&error.0)))));
+
+        Self {
+            message: error.0.message.clone(),
+            source,
+        }
+    }
+}
+
+/// Wrapper exposing the cause of a shared [`Error`] without repeating its
+/// outermost message.
+#[derive(Debug, Clone)]
+pub(crate) struct SharedCause(Arc<Error>);
+
+impl fmt::Display for SharedCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(source) = std::error::Error::source(self.0.as_ref()) {
+            fmt::Display::fmt(source, f)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl std::error::Error for SharedCause {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        std::error::Error::source(self.0.as_ref()).and_then(std::error::Error::source)
+    }
+}
+
 /// Underlying causes wrapped by [`Error`].
 #[derive(Debug, because::Source)]
 pub(crate) enum Source {
     Error(Error),
+    Shared(SharedCause),
     Io(io::Error),
+    JoinPaths(std::env::JoinPathsError),
     Utf8(Utf8Error),
     FromUtf8(FromUtf8Error),
     DecodeUtf16(DecodeUtf16Error),
@@ -181,6 +251,7 @@ pub(crate) enum Source {
     Persist(tempfile::PersistError),
     BstrUtf8(bstr::Utf8Error),
     WorkflowExpr(crate::workflows::ExprError),
+    TokioJoin(tokio::task::JoinError),
     Gix(gix::Error),
 }
 

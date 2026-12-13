@@ -80,7 +80,7 @@ impl Host for Held {
         let result = self.results.lock().unwrap().remove(&repo).unwrap();
 
         self.started.send(()).unwrap();
-        let (code, output) = result.recv()?;
+        let (code, output) = result.recv().unwrap();
 
         Ok(MergedOutput {
             status: ExitStatus::from_raw(code << 8),

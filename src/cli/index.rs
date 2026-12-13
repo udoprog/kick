@@ -8,12 +8,10 @@ use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use anyhow::{Context, Result, anyhow, bail};
+use crate::error::{Context, Error, Message, Result};
 use reqwest::{StatusCode, Url};
 use semver::Version;
 use tokio::sync::OnceCell;
-
-use crate::tilde::Tilde;
 
 /// The crates.io sparse index.
 pub(crate) const CRATES_IO: &str = "sparse+https://index.crates.io/";
@@ -45,7 +43,7 @@ fn index_path(name: &str) -> String {
 }
 
 /// Parse the JSON lines of an index file.
-fn parse_releases(input: &str) -> Result<Vec<Release>> {
+fn parse_releases(input: &str) -> std::result::Result<Vec<Release>, serde_json::Error> {
     #[derive(serde::Deserialize)]
     struct Line {
         vers: String,
@@ -96,7 +94,9 @@ pub(crate) struct Index {
 impl Index {
     pub(crate) fn open(index: &str) -> Result<Self> {
         let source = if let Some(url) = index.strip_prefix("sparse+") {
-            let mut base = Url::parse(url).with_context(|| anyhow!("Invalid index `{index}`"))?;
+            let mut base = Url::parse(url).with_context(|| Message::InvalidIndex {
+                index: index.to_owned(),
+            })?;
 
             if !base.path().ends_with('/') {
                 base.set_path(&format!("{}/", base.path()));
@@ -104,21 +104,27 @@ impl Index {
 
             let client = reqwest::Client::builder()
                 .user_agent(crate::USER_AGENT.clone())
-                .build()?;
+                .build()
+                .context(Message::BuildingHttpClient)?;
 
             Source::Sparse { client, base }
         } else if index.starts_with("file://") {
-            let url = Url::parse(index).with_context(|| anyhow!("Invalid index `{index}`"))?;
+            let url = Url::parse(index).with_context(|| Message::InvalidIndex {
+                index: index.to_owned(),
+            })?;
 
-            let path = url
-                .to_file_path()
-                .map_err(|()| anyhow!("Invalid index `{index}`: not a local path"))?;
+            let path = url.to_file_path().map_err(|()| {
+                Error::from(Message::IndexNotLocalPath {
+                    index: index.to_owned(),
+                })
+            })?;
 
             Source::Local(path)
         } else if index.contains("://") {
-            bail!(
-                "Unsupported index `{index}`, expected `sparse+<url>`, `file://<path>` or a directory"
-            );
+            return Err(Message::UnsupportedIndex {
+                index: index.to_owned(),
+            }
+            .into());
         } else {
             Source::Local(PathBuf::from(index))
         };
@@ -178,7 +184,7 @@ impl Index {
                     tracing::warn!("Crate `{name}` was not found on the index");
                 }
 
-                Ok::<_, anyhow::Error>(releases.map(Rc::from))
+                Ok::<_, Error>(releases.map(Rc::from))
             })
             .await?;
 
@@ -190,13 +196,17 @@ impl Index {
 
         let input = match &self.source {
             Source::Sparse { client, base } => {
-                let url = base.join(&path)?;
+                let url = base.join(&path).with_context(|| Message::InvalidUrl {
+                    url: format!("{base}{path}"),
+                })?;
 
                 let response = client
                     .get(url.clone())
                     .send()
                     .await
-                    .with_context(|| anyhow!("Fetching {url}"))?;
+                    .with_context(|| Message::FetchingUrl {
+                        url: url.to_string(),
+                    })?;
 
                 if matches!(
                     response.status(),
@@ -209,12 +219,16 @@ impl Index {
 
                 let response = response
                     .error_for_status()
-                    .with_context(|| anyhow!("Fetching {url}"))?;
+                    .with_context(|| Message::FetchingUrl {
+                        url: url.to_string(),
+                    })?;
 
                 response
                     .text()
                     .await
-                    .with_context(|| anyhow!("Fetching {url}"))?
+                    .with_context(|| Message::FetchingUrl {
+                        url: url.to_string(),
+                    })?
             }
             Source::Local(root) => {
                 let path = root.join(&path);
@@ -223,14 +237,16 @@ impl Index {
                     Ok(input) => input,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
                     Err(e) => {
-                        return Err(e).with_context(|| anyhow!("Reading {}", path.tilde()));
+                        return Err(e).with_context(|| Message::ReadingFile(path));
                     }
                 }
             }
         };
 
         let releases =
-            parse_releases(&input).with_context(|| anyhow!("Parsing index entry for `{name}`"))?;
+            parse_releases(&input).with_context(|| Message::ParsingIndexEntry {
+                name: name.to_owned(),
+            })?;
         Ok(Some(releases))
     }
 }

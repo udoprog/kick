@@ -113,10 +113,10 @@ fn upgrade(cx: &Ctxt<'_>, opts: &Opts, repo: &Repo) -> Result<()> {
         })
         .collect();
 
-    cx.change(Change::Upgrade {
+    Ok(cx.change(Change::Upgrade {
         path: repo.path().to_owned(),
         files,
-    })
+    })?)
 }
 
 /// Run something which writes to the given files directly, then restore the

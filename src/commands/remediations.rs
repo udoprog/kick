@@ -1,7 +1,6 @@
 use std::fmt;
 
-use anyhow::{Result, ensure};
-
+use crate::error::{Message, Result};
 use crate::process::Command;
 use crate::tui::{self, CommandLog};
 
@@ -39,7 +38,12 @@ impl Remediations {
                         .inspect_err(|error| log.not_started(error.root_cause()))?;
 
                     log.finish(status);
-                    ensure!(status.success(), status);
+                    if !status.success() {
+                        return Err(Message::RemediationFailed {
+                            status: status.to_string(),
+                        }
+                        .into());
+                    }
                 }
             }
         }

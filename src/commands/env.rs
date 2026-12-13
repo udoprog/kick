@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
 
-use anyhow::Result;
+use crate::error::{Context, Message, Result};
 
 use crate::process::OsArg;
 use crate::rstr::{RStr, RString};
@@ -20,10 +20,10 @@ pub(super) fn eval_step<'s>(
     eval: &Eval,
     source: &'s str,
     skipped: bool,
-) -> Result<Cow<'s, RStr>, ExprError> {
+) -> Result<Cow<'s, RStr>> {
     match eval.eval(source) {
         Err(_) if skipped => Ok(Cow::Borrowed(RStr::new(source))),
-        result => result,
+        result => result.context(Message::WorkflowEvalExpr),
     }
 }
 

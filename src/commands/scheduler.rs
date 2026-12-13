@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::rc::Rc;
 
-use anyhow::{Context, Result, anyhow, bail};
+use crate::error::{Context, Message, Result};
 
 use crate::config::Os;
 use crate::rstr::{RStr, RString};
@@ -136,7 +136,7 @@ impl Scheduler {
                 continue;
             };
 
-            let e = self.stack.pop().context("Missing stack entry")?;
+            let e = self.stack.pop().context(Message::MissingStackEntry)?;
 
             // Without an id there is nothing which can refer to the outputs.
             if let (Some(o), Some(id)) = (e.outputs, e.id) {
@@ -151,11 +151,14 @@ impl Scheduler {
 
                 for (key, value) in o.outputs.as_ref() {
                     let value = eval.eval(value);
-                    let value = value.with_context(|| anyhow!("Output `{key}` of step `{id}`"))?;
+                    let value = value.with_context(|| Message::StepOutputEval {
+                        key: key.clone(),
+                        id: id.to_string(),
+                    })?;
                     values.insert(key.clone(), value.into_owned());
                 }
 
-                let tree = self.tree_mut().context("Missing scheduler tree")?;
+                let tree = self.tree_mut().context(Message::MissingSchedulerTree)?;
                 tree.insert_prefix(["steps", id.as_ref(), "outputs"], values);
             }
         }
@@ -177,7 +180,7 @@ impl Scheduler {
             if !remediations.is_empty() {
                 if !config.fix {
                     remediations.print(config);
-                    bail!("Failed to prepare commands, use `--fix` to try and fix the system");
+                    return Err(Message::PrepareCommandsNeedsFix.into());
                 }
 
                 remediations.apply(config)?;
@@ -224,7 +227,7 @@ impl Scheduler {
                     let e = self
                         .stack
                         .last_mut()
-                        .context("Missing stack entry to incorporate use")?;
+                        .context(Message::MissingStackEntryForUse)?;
 
                     for run in group.pre {
                         e.pre.push_back(run);
@@ -250,7 +253,7 @@ impl Scheduler {
         id: &str,
         values: impl IntoIterator<Item = (String, RString)>,
     ) -> Result<()> {
-        let tree = self.tree_mut().context("Missing scheduler tree")?;
+        let tree = self.tree_mut().context(Message::MissingSchedulerTree)?;
         tree.insert_prefix(["steps", id, "outputs"], values);
         Ok(())
     }
