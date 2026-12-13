@@ -122,10 +122,16 @@ fn run(repos: &[Repo], args: &[&str], server: Option<&Server>) -> Result<()> {
     })
 }
 
+struct Request {
+    /// The method, path and size of the body.
+    line: String,
+    body: Vec<u8>,
+}
+
 /// Answers each request with the next of the given responses.
 struct Server {
     url: String,
-    handle: JoinHandle<Vec<String>>,
+    handle: JoinHandle<Vec<Request>>,
 }
 
 impl Server {
@@ -143,13 +149,12 @@ impl Server {
         Self { url, handle }
     }
 
-    /// The method, path and size of the body of each request.
-    fn requests(self) -> Vec<String> {
+    fn requests(self) -> Vec<Request> {
         self.handle.join().unwrap()
     }
 }
 
-fn respond(listener: &TcpListener, status: u16, body: &str) -> String {
+fn respond(listener: &TcpListener, status: u16, body: &str) -> Request {
     let (stream, _) = listener.accept().unwrap();
     let mut stream = BufReader::new(stream);
     let mut request = String::new();
@@ -170,7 +175,8 @@ fn respond(listener: &TcpListener, status: u16, body: &str) -> String {
         }
     }
 
-    stream.read_exact(&mut vec![0; len]).unwrap();
+    let mut sent = vec![0; len];
+    stream.read_exact(&mut sent).unwrap();
 
     write!(
         stream.get_mut(),
@@ -180,7 +186,11 @@ fn respond(listener: &TcpListener, status: u16, body: &str) -> String {
     .unwrap();
 
     let request = request.trim_end().trim_end_matches(" HTTP/1.1");
-    format!("{request} {len}")
+
+    Request {
+        line: format!("{request} {len}"),
+        body: sent,
+    }
 }
 
 /// What is shown without the times.
@@ -238,8 +248,54 @@ fn release_shows_uploads() {
     assert_eq!(requests.len(), expected.len());
 
     for (request, expected) in requests.iter().zip(&expected) {
-        assert!(request.starts_with(expected), "{request} != {expected}");
+        let line = &request.line;
+        assert!(line.starts_with(expected), "{line} != {expected}");
     }
+
+    assert_release_request(&requests[3]);
+}
+
+/// GitHub refuses a `target_commitish` whose workflows differ from the default
+/// branch unless the token may modify workflows, which `GITHUB_TOKEN` can't.
+fn assert_release_request(request: &Request) {
+    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+    assert_eq!(body["tag_name"], "0.1.0");
+    assert_eq!(body.get("target_commitish"), None);
+}
+
+const RELEASES: &str = r#"[{
+    "id": 1, "tag_name": "0.1.0", "draft": false, "prerelease": false,
+    "target_commitish": "main", "assets": []
+}]"#;
+
+#[test]
+fn unchanged_release_is_not_updated() {
+    let server = Server::new(&[(200, r#"{"object": {"sha": "abc"}}"#), (200, RELEASES)]);
+
+    let repos = [github("alpha")];
+    run(&repos, &["release", "--sha", "abc"], Some(&server)).unwrap();
+
+    let requests = server.requests();
+    assert!(requests.iter().all(|r| r.line.starts_with("GET ")));
+}
+
+#[test]
+fn changed_release_is_updated() {
+    let server = Server::new(&[
+        (200, r#"{"object": {"sha": "abc"}}"#),
+        (200, RELEASES),
+        (200, RELEASE),
+    ]);
+
+    let repos = [github("alpha")];
+    let args = ["release", "--sha", "abc", "--draft"];
+    run(&repos, &args, Some(&server)).unwrap();
+
+    let requests = server.requests();
+    let update = &requests[2];
+    let expected = "PATCH /repos/example/alpha/releases/1 ";
+    assert!(update.line.starts_with(expected), "{}", update.line);
+    assert_release_request(update);
 }
 
 #[test]

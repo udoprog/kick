@@ -194,10 +194,7 @@ async fn run(
     }
 
     let release = if let Some(release) = release {
-        if release.draft != opts.draft
-            || release.prerelease != prerelease
-            || release.target_commitish != sha
-        {
+        if release.draft != opts.draft || release.prerelease != prerelease {
             tui::timed_step_async(
                 "updating the release",
                 client.update_release(
@@ -205,7 +202,6 @@ async fn run(
                     path.name,
                     release.id,
                     &name,
-                    sha,
                     &name,
                     opts.body.as_deref(),
                     prerelease,
@@ -223,7 +219,6 @@ async fn run(
                 path.owner,
                 path.name,
                 &name,
-                sha,
                 &name,
                 opts.body.as_deref(),
                 prerelease,

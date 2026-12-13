@@ -385,13 +385,16 @@ impl Client {
         Ok(())
     }
 
-    /// Create a GitHub release.
+    /// Create a GitHub release for a tag which already exists.
+    ///
+    /// This leaves out `target_commitish`, since GitHub refuses one whose
+    /// workflows differ from the default branch unless the token may modify
+    /// workflows, which `GITHUB_TOKEN` can't.
     pub(crate) async fn create_release(
         &self,
         owner: &str,
         repo: &str,
         tag_name: &str,
-        target_commitish: &str,
         name: &str,
         body: Option<&str>,
         prerelease: bool,
@@ -400,7 +403,6 @@ impl Client {
         #[derive(Serialize)]
         struct Request<'a> {
             tag_name: &'a str,
-            target_commitish: &'a str,
             name: &'a str,
             #[serde(skip_serializing_if = "Option::is_none")]
             body: Option<&'a str>,
@@ -413,7 +415,6 @@ impl Client {
 
         let request = Request {
             tag_name,
-            target_commitish,
             name,
             body,
             prerelease,
@@ -429,14 +430,14 @@ impl Client {
         decode_json(res).await
     }
 
-    /// Create a GitHub release.
+    /// Update a GitHub release, without `target_commitish` as for
+    /// [`Client::create_release`].
     pub(crate) async fn update_release(
         &self,
         owner: &str,
         repo: &str,
         id: u64,
         tag_name: &str,
-        target_commitish: &str,
         name: &str,
         body: Option<&str>,
         prerelease: bool,
@@ -445,7 +446,6 @@ impl Client {
         #[derive(Serialize)]
         struct Request<'a> {
             tag_name: &'a str,
-            target_commitish: &'a str,
             name: &'a str,
             #[serde(skip_serializing_if = "Option::is_none")]
             body: Option<&'a str>,
@@ -459,7 +459,6 @@ impl Client {
 
         let request = Request {
             tag_name,
-            target_commitish,
             name,
             body,
             prerelease,
@@ -525,7 +524,10 @@ impl Client {
         id: u64,
     ) -> Result<()> {
         let id = id.to_string();
-        let url = url_path(&self.url, &["repos", owner, repo, "releases", "assets", &id])?;
+        let url = url_path(
+            &self.url,
+            &["repos", owner, repo, "releases", "assets", &id],
+        )?;
 
         let res = self.send(self.request(Method::DELETE, url)?).await?;
         let _ = ensure(res).await?;
@@ -670,7 +672,6 @@ pub(crate) struct Release {
     pub(crate) prerelease: bool,
     #[serde(default)]
     pub(crate) assets: Vec<Asset>,
-    pub(crate) target_commitish: String,
 }
 
 #[derive(Debug, Deserialize)]
