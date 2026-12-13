@@ -1,11 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::env::consts::EXE_EXTENSION;
-use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::{IsTerminal as _, Write as _};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Output, Stdio};
 use std::sync::Mutex;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -1733,9 +1732,9 @@ fn run_remote(
     // NB: Without a shared connection ssh logs in again, for which it might
     // prompt on the terminal even while its output is captured.
     if ssh.is_connected(index) {
-        run_with_payload(o, opts, &mut command, &repr, uploads)
+        ssh.client.send_files(o, opts, &mut command, &repr, uploads)
     } else {
-        crate::tui::suspend(|| run_with_payload(o, opts, &mut command, &repr, uploads))
+        crate::tui::suspend(|| ssh.client.send_files(o, opts, &mut command, &repr, uploads))
     }
 }
 
@@ -2641,6 +2640,56 @@ fn profile_dir(profile: &str) -> &str {
 /// costs the deployment a second login.
 const CONTROL_PERSIST: &str = "1h";
 
+/// How [`Ssh`] runs its commands and looks for control sockets.
+trait Client {
+    /// Run a command to completion, returning what it captured.
+    fn output(&self, command: &mut Command) -> Result<Output>;
+
+    /// Run a command with files streamed to it, see [`run_with_payload`].
+    fn send_files(
+        &self,
+        o: &mut dyn WriteColor,
+        opts: &Opts,
+        command: &mut Command,
+        repr: &str,
+        files: &[(PathBuf, String)],
+    ) -> Result<()>;
+
+    /// Run a command to completion without capturing anything.
+    fn status(&self, command: &mut Command) -> Result<ExitStatus>;
+
+    /// Whether there is a control socket at the given path.
+    fn has_socket(&self, path: &Path) -> bool;
+}
+
+/// The client which runs commands as processes.
+struct ProcessClient;
+
+impl Client for ProcessClient {
+    fn output(&self, command: &mut Command) -> Result<Output> {
+        command.output()
+    }
+
+    fn send_files(
+        &self,
+        o: &mut dyn WriteColor,
+        opts: &Opts,
+        command: &mut Command,
+        repr: &str,
+        files: &[(PathBuf, String)],
+    ) -> Result<()> {
+        run_with_payload(o, opts, command, repr, files)
+    }
+
+    fn status(&self, command: &mut Command) -> Result<ExitStatus> {
+        command.status()
+    }
+
+    fn has_socket(&self, path: &Path) -> bool {
+        path.exists()
+    }
+}
+
 /// The `ssh` connections of a deployment.
 ///
 /// Where OpenSSH connection multiplexing can be used, the access check of each
@@ -2653,14 +2702,11 @@ const CONTROL_PERSIST: &str = "1h";
 /// `--no-check` where there is only one connection per host anyway, or when the
 /// configured `options` set up multiplexing of their own.
 struct Ssh {
-    program: OsString,
+    client: Box<dyn Client>,
     /// The directory holding the control sockets, if connections are shared.
     control: Option<tempfile::TempDir>,
     /// The masters which have been opened, as `(destination, control path)`.
     masters: Vec<(String, PathBuf)>,
-    /// Environment variables for the stand-in `ssh` of tests.
-    #[cfg(test)]
-    env: Vec<(String, PathBuf)>,
 }
 
 impl Ssh {
@@ -2670,10 +2716,10 @@ impl Ssh {
             && !opts.no_check
             && !configures_multiplexing(&plan.config.options);
 
-        Self::with_program("ssh", multiplex)
+        Self::with_client(Box::new(ProcessClient), multiplex)
     }
 
-    fn with_program(program: impl Into<OsString>, multiplex: bool) -> Result<Self> {
+    fn with_client(client: Box<dyn Client>, multiplex: bool) -> Result<Self> {
         let control = if multiplex {
             // NB: Control sockets are unix sockets, whose paths are limited to
             // around a hundred bytes, so they are kept short.
@@ -2687,11 +2733,9 @@ impl Ssh {
         };
 
         Ok(Self {
-            program: program.into(),
+            client,
             control,
             masters: Vec::new(),
-            #[cfg(test)]
-            env: Vec::new(),
         })
     }
 
@@ -2701,23 +2745,12 @@ impl Ssh {
 
     /// Whether the shared connection to the given host is open.
     fn is_connected(&self, index: usize) -> bool {
-        self.control_path(index).is_some_and(|path| path.exists())
-    }
-
-    fn program(&self) -> Command {
-        #[allow(unused_mut)]
-        let mut command = Command::new(&self.program);
-
-        #[cfg(test)]
-        for (key, value) in &self.env {
-            command.env(key, value);
-        }
-
-        command
+        self.control_path(index)
+            .is_some_and(|path| self.client.has_socket(&path))
     }
 
     fn base(&self, opts: &Opts, config: &Deploy) -> Command {
-        let mut command = self.program();
+        let mut command = Command::new("ssh");
 
         if let Some(port) = config.port {
             command.arg("-p");
@@ -2764,11 +2797,11 @@ impl Drop for Ssh {
         for (destination, path) in std::mem::take(&mut self.masters) {
             // NB: A master which never came up, since logging in failed, has no
             // socket to close.
-            if !path.exists() {
+            if !self.client.has_socket(&path) {
                 continue;
             }
 
-            let mut command = self.program();
+            let mut command = Command::new("ssh");
             command.arg("-o");
             command.arg(control_path_option(&path));
             command.args(["-O", "exit"]);
@@ -2778,7 +2811,7 @@ impl Drop for Ssh {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
 
-            if let Err(error) = command.status() {
+            if let Err(error) = self.client.status(&mut command) {
                 tracing::warn!("Failed to close the ssh connection to `{destination}`: {error}");
             }
         }
@@ -3085,7 +3118,7 @@ fn check(
     // NB: Only stdout is captured, since ssh reports failures to authenticate
     // and any prompts it needs to make over stderr.
     command.stdout(Stdio::piped()).stderr(Stdio::inherit());
-    let output = crate::tui::suspend(|| command.output())?;
+    let output = crate::tui::suspend(|| ssh.client.output(&mut command))?;
 
     if !output.status.success() {
         bail!(
@@ -5021,193 +5054,220 @@ systemd = { scope = "user", sysusers = {} }
         assert_eq!(super::quote_portable(""), "''");
     }
 
-    /// Scripts reach the remote end intact whichever of these shells the
-    /// remote user logs in with.
-    #[cfg(unix)]
     #[test]
-    fn quote_portable_round_trips() {
-        use std::process::Command;
-
-        let values = [
-            "",
-            "plain",
-            "it's",
-            "back\\slash \\\\ and \\' quote",
-            "$HOME `x` $(y) \"z\" !1 * ? ~ # ; & | < >",
-            "new\nline\ttab",
-            "''\\\\''",
+    fn quote_portable_escapes_outside_of_quotes() {
+        let cases = [
+            ("", "''"),
+            ("plain", "'plain'"),
+            ("it's", r"'it'\''s'"),
+            (
+                r"back\slash \\ and \' quote",
+                r"'back'\\'slash '\\\\' and '\\\'' quote'",
+            ),
+            (
+                "$HOME `x` $(y) \"z\" !1 * ? ~ # ; & | < >",
+                "'$HOME `x` $(y) \"z\" !1 * ? ~ # ; & | < >'",
+            ),
+            ("new\nline\ttab", "'new\nline\ttab'"),
+            (r"''\\''", r"\'\'\\\\\'\'"),
         ];
 
-        let mut tested = 0;
-
-        for shell in ["sh", "dash", "bash", "zsh", "fish"] {
-            let Ok(probe) = Command::new(shell).arg("-c").arg("true").output() else {
-                continue;
-            };
-
-            if !probe.status.success() {
-                continue;
-            }
-
-            tested += 1;
-
-            for value in values {
-                let line = format!("printf %s {}", super::quote_portable(value));
-                let output = Command::new(shell).arg("-c").arg(&line).output().unwrap();
-                assert!(output.status.success(), "{shell}: {line}");
-                assert_eq!(
-                    String::from_utf8_lossy(&output.stdout),
-                    value,
-                    "{shell}: {line}"
-                );
-            }
+        for (value, expected) in cases {
+            assert_eq!(super::quote_portable(value), expected, "{value:?}");
         }
-
-        assert!(tested > 0);
     }
 
-    /// Deploys over a stand-in for `ssh` which records how it is called and
-    /// runs the remote command locally, to check how connections are shared.
-    #[cfg(target_os = "linux")]
     mod ssh {
-        use std::fs;
-        use std::os::unix::fs::PermissionsExt;
+        use std::cell::RefCell;
+        use std::collections::HashSet;
         use std::path::{Path, PathBuf};
+        use std::process::{ExitStatus, Output};
+        use std::rc::Rc;
 
-        use termcolor::{ColorChoice, StandardStream};
+        use anyhow::Result;
+        use termcolor::{NoColor, WriteColor};
 
         use crate::config::Deploy;
+        use crate::process::Command;
 
-        use super::super::{Opts, Ssh, Target, check, run_remote};
+        use super::super::{Client, Opts, REQUIRED_COMMANDS, Ssh, Target, check, run_remote};
 
-        /// Records each call as `<what> <destination> <control path>`, where
-        /// what is `master` for a call which opens a shared connection,
-        /// `reuse` for one which runs over it, `login` for one which logs in
-        /// on its own and `exit` for one which closes it. A master leaves a
-        /// file in place of its socket, which `exit` removes.
-        const FAKE: &str = r#"#!/bin/sh
-path= master= op= dest= cmd=
-while [ $# -gt 0 ]; do
-    case "$1" in
-        -o)
-            case "$2" in
-                ControlPath=*) path=${2#ControlPath=} ;;
-                ControlMaster=yes) master=1 ;;
-            esac
-            shift 2 ;;
-        -O) op=$2; shift 2 ;;
-        -p|-i) shift 2 ;;
-        -*) shift ;;
-        *) if [ -z "$dest" ]; then dest=$1; else cmd=$1; fi; shift ;;
-    esac
-done
-if [ -n "$op" ]; then
-    echo "$op $dest $path" >> "$KICK_TEST_LOG"
-    rm -f "$path"
-    exit 0
-fi
-case "$cmd" in
-    "exec /bin/sh -c "*) ;;
-    *) echo "not run with /bin/sh: $cmd" >&2; exit 1 ;;
-esac
-if [ -n "$master" ]; then
-    echo "master $dest $path" >> "$KICK_TEST_LOG"
-    : > "$path"
-elif [ -n "$path" ] && [ -e "$path" ]; then
-    echo "reuse $dest $path" >> "$KICK_TEST_LOG"
-else
-    echo "login $dest $path" >> "$KICK_TEST_LOG"
-fi
-exec sh -c "$cmd"
-"#;
-
-        struct Fixture {
-            dir: tempfile::TempDir,
+        /// Records each command as `<what> <destination> <control path>`, where
+        /// what is `master` for one which opens a shared connection, `reuse`
+        /// for one which runs over it, `login` for one which logs in on its own
+        /// and `exit` for one which closes it.
+        #[derive(Default)]
+        struct State {
+            log: Vec<String>,
+            sockets: HashSet<PathBuf>,
+            sent: Vec<(PathBuf, String)>,
         }
 
-        impl Fixture {
-            fn new() -> Self {
-                let dir = tempfile::TempDir::new().unwrap();
-                let ssh = dir.path().join("ssh");
-                fs::write(&ssh, FAKE).unwrap();
-                fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
-                fs::write(dir.path().join("payload"), "deployed\n").unwrap();
-                Self { dir }
+        #[derive(Default, Clone)]
+        struct FakeClient {
+            state: Rc<RefCell<State>>,
+        }
+
+        impl FakeClient {
+            fn call(&self, command: &Command) {
+                assert_eq!(command.command.to_string_lossy(), "ssh");
+
+                let mut path = String::new();
+                let mut master = false;
+                let mut operation = None;
+                let mut rest = Vec::new();
+
+                let mut args = command.args.iter().map(|arg| arg.to_string_lossy());
+
+                while let Some(arg) = args.next() {
+                    match arg.as_ref() {
+                        "-o" => {
+                            let option = args.next().unwrap();
+
+                            match option.split_once('=').unwrap() {
+                                ("ControlPath", value) => path = value.to_owned(),
+                                ("ControlMaster", value) => master = value == "yes",
+                                ("ControlPersist", _) => {}
+                                _ => panic!("unexpected option: {option}"),
+                            }
+                        }
+                        "-O" => operation = Some(args.next().unwrap().into_owned()),
+                        _ => rest.push(arg.into_owned()),
+                    }
+                }
+
+                let mut state = self.state.borrow_mut();
+                let socket = PathBuf::from(&path);
+
+                let (what, destination) = match (operation, &rest[..]) {
+                    (Some(operation), [destination]) => {
+                        assert_eq!(operation, "exit");
+                        assert!(state.sockets.remove(&socket), "not open: {path}");
+                        ("exit", destination)
+                    }
+                    (None, [destination, script]) => {
+                        assert!(script.starts_with("exec /bin/sh -c "), "{script}");
+
+                        let what = if master {
+                            assert!(state.sockets.insert(socket), "already open: {path}");
+                            "master"
+                        } else if state.sockets.contains(&socket) {
+                            "reuse"
+                        } else {
+                            "login"
+                        };
+
+                        (what, destination)
+                    }
+                    (_, rest) => panic!("unexpected arguments: {rest:?}"),
+                };
+
+                state.log.push(format!("{what} {destination} {path}"));
             }
+        }
 
-            fn path(&self, name: &str) -> PathBuf {
-                self.dir.path().join(name)
-            }
+        impl Client for FakeClient {
+            fn output(&self, command: &mut Command) -> Result<Output> {
+                self.call(command);
 
-            /// Check access to and deploy to each host over the fake ssh,
-            /// returning what it recorded and the control paths used.
-            fn deploy(&self, hosts: &[&str], multiplex: bool) -> (Vec<String>, Vec<PathBuf>) {
-                let log = self.path("ssh.log");
-                let _ = fs::remove_file(&log);
-
-                let mut ssh = Ssh::with_program(self.path("ssh"), multiplex).unwrap();
-                ssh.env = vec![(String::from("KICK_TEST_LOG"), log.clone())];
-
-                let mut o = StandardStream::stdout(ColorChoice::Never);
-                let opts = Opts::default();
-                let config = Deploy::default();
-
-                let targets = hosts
+                let stdout = REQUIRED_COMMANDS
                     .iter()
-                    .map(|host| Target::new(None, host))
-                    .collect::<Vec<_>>();
+                    .map(|command| format!("command={command}\n"))
+                    .collect::<String>();
 
-                for (index, target) in targets.iter().enumerate() {
-                    check(
-                        &mut o,
-                        &opts,
-                        &config,
-                        &mut ssh,
-                        index,
-                        target,
-                        false,
-                        super::super::REQUIRED_COMMANDS,
-                    )
-                    .unwrap();
-                }
+                Ok(Output {
+                    status: ExitStatus::default(),
+                    stdout: stdout.into_bytes(),
+                    stderr: Vec::new(),
+                })
+            }
 
-                let paths = (0..targets.len())
-                    .filter_map(|index| ssh.control_path(index))
-                    .collect::<Vec<_>>();
+            fn send_files(
+                &self,
+                _: &mut dyn WriteColor,
+                _: &Opts,
+                command: &mut Command,
+                _: &str,
+                files: &[(PathBuf, String)],
+            ) -> Result<()> {
+                self.call(command);
+                self.state.borrow_mut().sent.extend_from_slice(files);
+                Ok(())
+            }
 
-                for (index, target) in targets.iter().enumerate() {
-                    let out = self.path(&format!("out-{index}"));
-                    let script = format!("tar -xOf - > '{}'", out.display());
-                    let uploads = [(self.path("payload"), String::from("payload"))];
+            fn status(&self, command: &mut Command) -> Result<ExitStatus> {
+                self.call(command);
+                Ok(ExitStatus::default())
+            }
 
-                    run_remote(
-                        &mut o, &opts, &config, &ssh, index, target, &script, &uploads,
-                    )
-                    .unwrap();
-
-                    assert_eq!(fs::read_to_string(&out).unwrap(), "deployed\n");
-                }
-
-                drop(ssh);
-
-                let log = fs::read_to_string(&log)
-                    .unwrap()
-                    .lines()
-                    .map(str::to_owned)
-                    .collect();
-
-                (log, paths)
+            fn has_socket(&self, path: &Path) -> bool {
+                self.state.borrow().sockets.contains(path)
             }
         }
 
-        fn display(path: &Path) -> String {
-            path.display().to_string()
+        /// Check access to and deploy to each host, returning what was recorded
+        /// and the control paths used.
+        fn deploy(hosts: &[&str], multiplex: bool) -> (Vec<String>, Vec<PathBuf>) {
+            let client = FakeClient::default();
+            let mut ssh = Ssh::with_client(Box::new(client.clone()), multiplex).unwrap();
+
+            let mut o = NoColor::new(Vec::new());
+            let opts = Opts::default();
+            let config = Deploy::default();
+
+            let targets = hosts
+                .iter()
+                .map(|host| Target::new(None, host))
+                .collect::<Vec<_>>();
+
+            for (index, target) in targets.iter().enumerate() {
+                check(
+                    &mut o,
+                    &opts,
+                    &config,
+                    &mut ssh,
+                    index,
+                    target,
+                    false,
+                    REQUIRED_COMMANDS,
+                )
+                .unwrap();
+            }
+
+            let paths = (0..targets.len())
+                .filter_map(|index| ssh.control_path(index))
+                .collect::<Vec<_>>();
+
+            let uploads = targets
+                .iter()
+                .map(|target| (PathBuf::from("payload"), target.host.clone()))
+                .collect::<Vec<_>>();
+
+            for (index, (target, upload)) in targets.iter().zip(&uploads).enumerate() {
+                run_remote(
+                    &mut o,
+                    &opts,
+                    &config,
+                    &ssh,
+                    index,
+                    target,
+                    "true",
+                    std::slice::from_ref(upload),
+                )
+                .unwrap();
+            }
+
+            drop(ssh);
+
+            let state = client.state.take();
+            assert_eq!(state.sent, uploads);
+            assert!(state.sockets.is_empty(), "{:?}", state.sockets);
+            (state.log, paths)
         }
 
         #[test]
         fn shares_one_connection_per_host() {
-            let f = Fixture::new();
-            let (log, paths) = f.deploy(&["moore", "deploy@dahl"], true);
+            let (log, paths) = deploy(&["moore", "deploy@dahl"], true);
 
             let [moore, dahl] = &paths[..] else {
                 panic!("{paths:?}");
@@ -5215,8 +5275,13 @@ exec sh -c "$cmd"
 
             assert_ne!(moore, dahl);
 
-            let moore = display(moore);
-            let dahl = display(dahl);
+            // The directory holding the sockets is gone.
+            for path in &paths {
+                assert!(!path.parent().unwrap().exists(), "{}", path.display());
+            }
+
+            let moore = moore.display();
+            let dahl = dahl.display();
 
             assert_eq!(
                 log,
@@ -5229,18 +5294,11 @@ exec sh -c "$cmd"
                     format!("exit deploy@dahl {dahl}"),
                 ]
             );
-
-            // The sockets and the directory holding them are gone.
-            for path in &paths {
-                assert!(!path.exists(), "{}", path.display());
-                assert!(!path.parent().unwrap().exists(), "{}", path.display());
-            }
         }
 
         #[test]
         fn logs_in_twice_without_multiplexing() {
-            let f = Fixture::new();
-            let (log, paths) = f.deploy(&["moore"], false);
+            let (log, paths) = deploy(&["moore"], false);
             assert!(paths.is_empty());
             assert_eq!(log, ["login moore ", "login moore "]);
         }

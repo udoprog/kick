@@ -1406,26 +1406,22 @@ fn release_commit_of_workspace_has_lock() {
 
 /// The files saved by an attempt whose commit failed are in the commit once
 /// it is made from the staged changes.
-#[cfg(unix)]
 #[test]
 fn release_commit_is_retried_with_saved_files() {
-    use std::os::unix::fs::PermissionsExt;
-
     let project = Project::new();
     init_git(&project);
     fs::write(project.path("notes.txt"), "edited\n").unwrap();
 
-    let hook = project.path(".git/hooks/pre-commit");
-    fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    fs::write(&hook, "#!/bin/sh\necho refused by hook >&2\nexit 1\n").unwrap();
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    // Git refuses to commit while something else holds the lock on its index.
+    let lock = project.path(".git/index.lock");
+    fs::write(&lock, "").unwrap();
 
     let changes_file = project.changes_file(false);
 
     let ((), cx) = project.with_cx(|r| crate::cli::version::entry(r, &version(RELEASE)));
     let (log, failed) = apply_logged(&cx, true, false);
     assert_eq!(failed, 1, "{log}");
-    assert!(log.contains("refused by hook"), "{log}");
+    assert!(log.contains("index.lock"), "{log}");
     assert!(project.read("Cargo.toml").contains("version = \"0.2.0\""));
     assert_eq!(last_commit(&project).0, "initial");
     changes_file
@@ -1433,7 +1429,7 @@ fn release_commit_is_retried_with_saved_files() {
         .unwrap();
     drop(cx);
 
-    fs::remove_file(&hook).unwrap();
+    fs::remove_file(&lock).unwrap();
 
     let ((), cx) = project.with_cx(|r| crate::cli::changes::entry(&r.cx, &changes_file));
     let (log, failed) = apply_logged(&cx, true, false);
