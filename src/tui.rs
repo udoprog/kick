@@ -9,6 +9,9 @@
 //! When the live TUI is disabled (via `--no-tui`, `KICK_NO_TUI`, `TERM=dumb`,
 //! or non-terminal stdio), completed tasks print one line each to stderr as
 //! they finish, colored when stderr is a color-capable terminal.
+//!
+//! In both modes a command can time a step of its task with [`timed_step`],
+//! which leaves a line behind as the step completes.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -256,15 +259,67 @@ impl Drop for LogBuffer {
 struct ActiveTask {
     id: u64,
     label: String,
+    step: Option<ActiveStep>,
     detail: Option<String>,
     sub_progress: Option<(usize, usize)>,
+    started: Instant,
+    /// Whether a timed step has been started, in which case the task leaves a
+    /// line with its total time.
+    timed: bool,
+}
+
+struct ActiveStep {
+    name: String,
     started: Instant,
 }
 
 #[derive(Clone)]
-struct TaskRef {
-    state: Arc<Mutex<State>>,
-    id: u64,
+enum TaskRef {
+    Live {
+        state: Arc<Mutex<State>>,
+        id: u64,
+    },
+    Lines {
+        state: Arc<Mutex<LineState>>,
+        label: String,
+    },
+}
+
+impl TaskRef {
+    /// Update the task in the live region, which is a no-op in line mode.
+    fn update(&self, f: impl FnOnce(&mut ActiveTask)) {
+        let TaskRef::Live { state, id } = self else {
+            return;
+        };
+
+        let _guard = lock(output_lock());
+        let mut state = lock(state);
+        if let Some(task) = state.active.iter_mut().find(|t| t.id == *id) {
+            f(task);
+        }
+        state.draw();
+    }
+
+    fn start_step(&self, name: &str, started: Instant) {
+        self.update(|task| task.start_step(name, started));
+    }
+
+    fn finish_step(&self, name: &str, ok: bool, started: Instant) {
+        match self {
+            TaskRef::Live { state, id } => {
+                let _guard = lock(output_lock());
+                let mut state = lock(state);
+                if let Some(line) = state.finish_step(*id, ok) {
+                    state.print_line(&line);
+                }
+            }
+            TaskRef::Lines { state, label } => {
+                let elapsed = format_duration(started.elapsed());
+                let line = lock(state).render_step(label, name, ok, &elapsed);
+                write_stderr(format!("{line}\n").as_bytes());
+            }
+        }
+    }
 }
 
 /// A cloneable handle to the current thread's active TUI task, allowing helper
@@ -275,13 +330,14 @@ pub(crate) struct TaskHandle(Option<TaskRef>);
 impl TaskHandle {
     /// Capture the current thread's active task handle.
     pub(crate) fn current() -> Self {
-        Self(CURRENT_TASK.with(|cell| cell.borrow().clone()))
+        Self(current_task())
     }
 
     /// Update this task's active step description in the live TUI.
     pub(crate) fn set_step(&self, step: impl Into<String>) {
         if let Some(task) = &self.0 {
-            update_task_step(&task.state, task.id, Some(step.into()));
+            let step = step.into();
+            task.update(|task| task.detail = Some(step));
         }
     }
 }
@@ -290,53 +346,71 @@ thread_local! {
     static CURRENT_TASK: RefCell<Option<TaskRef>> = const { RefCell::new(None) };
 }
 
+fn current_task() -> Option<TaskRef> {
+    CURRENT_TASK.with(|cell| cell.borrow().clone())
+}
+
+/// Run `f` as a timed step of the current task, leaving a line with how long it
+/// took once it completes or fails.
+///
+/// Anything reported through [`set_step`] while it runs is shown as a detail of
+/// the step, without affecting its time.
+pub(crate) fn timed_step<T, E>(name: &str, f: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let Some(task) = current_task() else {
+        return f();
+    };
+
+    let started = Instant::now();
+    task.start_step(name, started);
+    let result = f();
+    task.finish_step(name, result.is_ok(), started);
+    result
+}
+
 /// Update the current repo's active step description in the live TUI.
 ///
 /// No-op when the TUI is disabled or called outside of a tracked task.
 pub(crate) fn set_step(step: impl Into<String>) {
-    let task = CURRENT_TASK.with(|cell| cell.borrow().clone());
-    if let Some(task) = task {
-        update_task_step(&task.state, task.id, Some(step.into()));
-    }
+    TaskHandle::current().set_step(step);
 }
 
 /// Update the current repo's incremental sub-progress `(done, total)` in the
 /// live TUI (for example, crate `2/5` or toolchain `3/6`).
 pub(crate) fn set_sub_progress(done: usize, total: usize) {
-    let task = CURRENT_TASK.with(|cell| cell.borrow().clone());
-    if let Some(task) = task {
-        update_task_progress(&task.state, task.id, Some((done, total)));
+    if let Some(task) = current_task() {
+        task.update(|task| task.sub_progress = Some((done, total)));
     }
 }
 
 /// Clear the current repo's incremental sub-progress indicator.
 pub(crate) fn clear_sub_progress() {
-    let task = CURRENT_TASK.with(|cell| cell.borrow().clone());
-    if let Some(task) = task {
-        update_task_progress(&task.state, task.id, None);
+    if let Some(task) = current_task() {
+        task.update(|task| task.sub_progress = None);
     }
 }
 
-fn update_task_step(state_arc: &Arc<Mutex<State>>, id: u64, detail: Option<String>) {
-    let _guard = lock(output_lock());
-    let mut state = lock(state_arc);
-    if let Some(task) = state.active.iter_mut().find(|t| t.id == id) {
-        task.detail = detail;
+impl ActiveTask {
+    fn new(id: u64, label: String) -> Self {
+        Self {
+            id,
+            label,
+            step: None,
+            detail: None,
+            sub_progress: None,
+            started: Instant::now(),
+            timed: false,
+        }
     }
-    state.draw();
-}
 
-fn update_task_progress(
-    state_arc: &Arc<Mutex<State>>,
-    id: u64,
-    sub_progress: Option<(usize, usize)>,
-) {
-    let _guard = lock(output_lock());
-    let mut state = lock(state_arc);
-    if let Some(task) = state.active.iter_mut().find(|t| t.id == id) {
-        task.sub_progress = sub_progress;
+    fn start_step(&mut self, name: &str, started: Instant) {
+        self.step = Some(ActiveStep {
+            name: name.to_owned(),
+            started,
+        });
+        self.detail = None;
+        self.sub_progress = None;
+        self.timed = true;
     }
-    state.draw();
 }
 
 struct State {
@@ -409,6 +483,55 @@ impl State {
         self.drawn_lines = lines.len();
     }
 
+    /// Write a permanent line above the live region.
+    fn print_line(&mut self, line: &str) {
+        self.erase();
+        write_stderr_line(line);
+        self.draw();
+    }
+
+    /// End the timed step of a task, returning the line it leaves behind.
+    fn finish_step(&mut self, id: u64, ok: bool) -> Option<String> {
+        let task = self.active.iter_mut().find(|t| t.id == id)?;
+        let step = task.step.take()?;
+        task.detail = None;
+        task.sub_progress = None;
+
+        Some(render_completed(
+            ok,
+            None,
+            &step.name,
+            step_target(&task.label, self.total),
+            &format_duration(step.started.elapsed()),
+            self.colored,
+        ))
+    }
+
+    /// Complete a task, returning the line it leaves behind if any of its steps
+    /// were timed.
+    fn complete(&mut self, id: u64, ok: bool) -> Option<String> {
+        self.completed += 1;
+        if !ok {
+            self.failed += 1;
+        }
+
+        let index = self.active.iter().position(|t| t.id == id)?;
+        let task = self.active.remove(index)?;
+
+        if !task.timed {
+            return None;
+        }
+
+        Some(render_completed(
+            ok,
+            (self.total > 1).then_some((self.completed, self.total)),
+            &self.label,
+            task_label(&task.label),
+            &format_duration(task.started.elapsed()),
+            self.colored,
+        ))
+    }
+
     fn render_lines(&self, max_width: usize, max_tasks: usize) -> Vec<String> {
         let mut lines = Vec::new();
         let spinner = SPINNER[self.tick % SPINNER.len()];
@@ -431,7 +554,8 @@ impl State {
         for (idx, task) in self.active.iter().take(show_count).enumerate() {
             let is_last = !overflow && idx + 1 == show_count;
             let connector = if is_last { "└─" } else { "├─" };
-            let task_elapsed = format_duration(task.started.elapsed());
+            let started = task.step.as_ref().map_or(task.started, |s| s.started);
+            let task_elapsed = format_duration(started.elapsed());
 
             lines.push(self.render_task(task, connector, &task_elapsed, max_width));
         }
@@ -511,7 +635,8 @@ impl State {
     /// Render one active task line.
     ///
     /// A task for the current directory (labelled `.` or nothing) carries no
-    /// useful label, so its detail is shown directly after the connector.
+    /// useful label, so its detail is shown directly after the connector. While
+    /// a timed step is running, the elapsed time is that of the step.
     fn render_task(
         &self,
         task: &ActiveTask,
@@ -520,7 +645,12 @@ impl State {
         max_width: usize,
     ) -> String {
         let label = task_label(&task.label);
-        let detail = task.detail.as_deref();
+        let detail = match (&task.step, &task.detail) {
+            (Some(step), Some(detail)) => Some(format!("{} · {detail}", step.name)),
+            (Some(step), None) => Some(step.name.clone()),
+            (None, detail) => detail.clone(),
+        };
+        let detail = detail.as_deref();
 
         let mut plain = format!("  {connector}");
 
@@ -639,53 +769,82 @@ impl LineState {
     }
 
     fn render_completion(&self, raw_task_label: &str, ok: bool, elapsed: &str) -> String {
-        let icon = if ok { "✓" } else { "✗" };
-        let show_count = self.total > 1;
-        let label = &self.label;
-        let target = task_label(raw_task_label);
+        render_completed(
+            ok,
+            (self.total > 1).then_some((self.completed, self.total)),
+            &self.label,
+            task_label(raw_task_label),
+            elapsed,
+            self.colored,
+        )
+    }
 
-        if !self.colored {
-            let mut out = String::from(icon);
+    fn render_step(&self, raw_task_label: &str, name: &str, ok: bool, elapsed: &str) -> String {
+        let target = step_target(raw_task_label, self.total);
+        render_completed(ok, None, name, target, elapsed, self.colored)
+    }
+}
 
-            if show_count {
-                out.push_str(&format!(" [{}/{}]", self.completed, self.total));
-            }
+/// The repo named by the line of a completed step.
+///
+/// Steps of several repos can be interleaved, so then even the current
+/// directory is named.
+fn step_target(label: &str, total: usize) -> Option<&str> {
+    task_label(label).or((total > 1).then_some("."))
+}
 
-            out.push_str(&format!(" {label}"));
+/// Render the line left behind by a completed task or step.
+fn render_completed(
+    ok: bool,
+    count: Option<(usize, usize)>,
+    label: &str,
+    target: Option<&str>,
+    elapsed: &str,
+    colored: bool,
+) -> String {
+    let icon = if ok { "✓" } else { "✗" };
 
-            if let Some(target) = target {
-                out.push_str(&format!(" · {target}"));
-            }
+    if !colored {
+        let mut out = String::from(icon);
 
-            out.push_str(&format!(" ({elapsed})"));
-            return out;
+        if let Some((completed, total)) = count {
+            out.push_str(&format!(" [{completed}/{total}]"));
         }
 
-        let icon_color = if ok { "\x1b[1;32m" } else { "\x1b[1;31m" };
-        let mut out = format!("{icon_color}{icon}\x1b[0m");
-
-        if show_count {
-            out.push_str(&format!(
-                " \x1b[90m[\x1b[0m{icon_color}{}\x1b[0m/\x1b[1m{}\x1b[0m\x1b[90m]\x1b[0m",
-                self.completed, self.total
-            ));
-        }
-
-        out.push_str(&format!(" \x1b[1m{label}\x1b[0m"));
+        out.push_str(&format!(" {label}"));
 
         if let Some(target) = target {
-            out.push_str(&format!(" \x1b[90m·\x1b[0m \x1b[36m{target}\x1b[0m"));
+            out.push_str(&format!(" · {target}"));
         }
 
-        out.push_str(&format!(" \x1b[90m({elapsed})\x1b[0m"));
-        out
+        out.push_str(&format!(" ({elapsed})"));
+        return out;
     }
+
+    let icon_color = if ok { "\x1b[1;32m" } else { "\x1b[1;31m" };
+    let mut out = format!("{icon_color}{icon}\x1b[0m");
+
+    if let Some((completed, total)) = count {
+        out.push_str(&format!(
+            " \x1b[90m[\x1b[0m{icon_color}{completed}\x1b[0m/\x1b[1m{total}\x1b[0m\x1b[90m]\x1b[0m"
+        ));
+    }
+
+    out.push_str(&format!(" \x1b[1m{label}\x1b[0m"));
+
+    if let Some(target) = target {
+        out.push_str(&format!(" \x1b[90m·\x1b[0m \x1b[36m{target}\x1b[0m"));
+    }
+
+    out.push_str(&format!(" \x1b[90m({elapsed})\x1b[0m"));
+    out
 }
 
 /// Progress display for a batch of parallel or sequential tasks.
 ///
 /// In live TUI mode, dropping `Progress` cleanly stops the background renderer
-/// and clears the live progress region. In line mode (`--no-tui`, non-TTY,
+/// and clears the live progress region, leaving only the lines of timed steps
+/// and the tasks they belong to. In line mode (`--no-tui`, non-TTY,
 /// etc.), each completed task prints a status line to stderr.
 pub(crate) struct Progress {
     inner: ProgressKind,
@@ -794,13 +953,7 @@ impl Progress {
             },
             ProgressKind::Live(live) => {
                 let id = live.next_id.fetch_add(1, Ordering::Relaxed);
-                let task = ActiveTask {
-                    id,
-                    label: label.into(),
-                    detail: None,
-                    sub_progress: None,
-                    started: Instant::now(),
-                };
+                let task = ActiveTask::new(id, label.into());
 
                 {
                     let _guard = lock(output_lock());
@@ -925,14 +1078,19 @@ impl Drop for CurrentTaskGuard {
 
 impl TaskGuard {
     /// Bind this task as the current thread's active task so nested code can
-    /// report incremental progress via [`set_step`] and [`set_sub_progress`].
+    /// report incremental progress via [`set_step`] and [`set_sub_progress`], and
+    /// time its steps with [`timed_step`].
     pub(crate) fn enter(&self) -> CurrentTaskGuard {
         let next = match &self.kind {
-            TaskGuardKind::Live { state, id } => Some(TaskRef {
+            TaskGuardKind::Live { state, id } => Some(TaskRef::Live {
                 state: state.clone(),
                 id: *id,
             }),
-            TaskGuardKind::None | TaskGuardKind::Lines { .. } => None,
+            TaskGuardKind::Lines { state, label, .. } => Some(TaskRef::Lines {
+                state: state.clone(),
+                label: label.clone(),
+            }),
+            TaskGuardKind::None => None,
         };
         let previous = CURRENT_TASK.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), next));
         CurrentTaskGuard { previous }
@@ -959,12 +1117,10 @@ impl TaskGuard {
             TaskGuardKind::Live { state, id } => {
                 let _guard = lock(output_lock());
                 let mut state = lock(&state);
-                state.active.retain(|t| t.id != id);
-                state.completed += 1;
-                if !ok {
-                    state.failed += 1;
+                match state.complete(id, ok) {
+                    Some(line) => state.print_line(&line),
+                    None => state.draw(),
                 }
-                state.draw();
             }
             TaskGuardKind::Lines {
                 state,
@@ -976,10 +1132,7 @@ impl TaskGuard {
                 let line = lock(&state).complete(&label, ok, &elapsed);
 
                 if let Some(active) = guard.as_ref() {
-                    let mut active_state = lock(active);
-                    active_state.erase();
-                    write_stderr_line(&line);
-                    active_state.draw();
+                    lock(active).print_line(&line);
                 } else {
                     write_stderr_line(&line);
                 }
@@ -1021,11 +1174,9 @@ mod tests {
 
     fn task(id: u64, label: &str, detail: Option<&str>, sub: Option<(usize, usize)>) -> ActiveTask {
         ActiveTask {
-            id,
-            label: label.to_owned(),
             detail: detail.map(str::to_owned),
             sub_progress: sub,
-            started: Instant::now(),
+            ..ActiveTask::new(id, label.to_owned())
         }
     }
 
@@ -1062,13 +1213,12 @@ mod tests {
         state.failed = 1;
 
         for i in 0..5 {
-            state.active.push_back(ActiveTask {
-                id: i,
-                label: format!("repos/r{i}"),
-                detail: (i == 0).then(|| String::from("checking Cargo.toml")),
-                sub_progress: (i == 1).then_some((2, 5)),
-                started: Instant::now(),
-            });
+            state.active.push_back(task(
+                i,
+                &format!("repos/r{i}"),
+                (i == 0).then_some("checking Cargo.toml"),
+                (i == 1).then_some((2, 5)),
+            ));
         }
 
         let lines = state.render_lines(100, 3);
@@ -1235,5 +1385,119 @@ mod tests {
         assert!(!single_line.contains("1/1"), "{single_line}");
         assert!(!single_line.contains(']'), "{single_line}");
         assert!(!single_line.contains('·'), "{single_line}");
+    }
+
+    fn ago(secs: u64) -> Instant {
+        Instant::now()
+            .checked_sub(Duration::from_secs(secs))
+            .unwrap()
+    }
+
+    #[test]
+    fn live_step_leaves_line_and_total() {
+        let mut state = State::new(String::from("deploy"), 1, false);
+        let mut active = task(1, ".", None, None);
+        active.started = ago(125);
+        active.start_step("building", ago(65));
+        state.active.push_back(active);
+
+        let lines = state.render_lines(200, 8);
+        assert_eq!(lines[1], "  └─ building (1m05s)");
+
+        state.active[0].detail = Some(String::from("Compiling kick"));
+        let lines = state.render_lines(200, 8);
+        assert_eq!(lines[1], "  └─ building · Compiling kick (1m05s)");
+
+        assert_eq!(
+            state.finish_step(1, true).as_deref(),
+            Some("✓ building (1m05s)")
+        );
+        assert_eq!(state.finish_step(1, true), None);
+        assert!(state.active[0].detail.is_none());
+
+        assert_eq!(state.complete(1, true).as_deref(), Some("✓ deploy (2m05s)"));
+        assert!(state.active.is_empty());
+    }
+
+    #[test]
+    fn live_failed_step() {
+        let mut state = State::new(String::from("deploy"), 1, false);
+        let mut active = task(1, ".", None, None);
+        active.started = ago(125);
+        active.start_step("building", ago(65));
+        state.active.push_back(active);
+
+        assert_eq!(
+            state.finish_step(1, false).as_deref(),
+            Some("✗ building (1m05s)")
+        );
+        assert_eq!(
+            state.complete(1, false).as_deref(),
+            Some("✗ deploy (2m05s)")
+        );
+        assert_eq!(state.failed, 1);
+    }
+
+    #[test]
+    fn live_steps_name_the_repo_among_several() {
+        let mut state = State::new(String::from("deploy"), 2, false);
+
+        for (id, label) in [(1, "repos/a"), (2, ".")] {
+            let mut active = task(id, label, None, None);
+            active.started = ago(125);
+            active.start_step("building", ago(65));
+            state.active.push_back(active);
+        }
+
+        assert_eq!(
+            state.finish_step(2, true).as_deref(),
+            Some("✓ building · . (1m05s)")
+        );
+        assert_eq!(
+            state.finish_step(1, false).as_deref(),
+            Some("✗ building · repos/a (1m05s)")
+        );
+        assert_eq!(
+            state.complete(1, false).as_deref(),
+            Some("✗ [1/2] deploy · repos/a (2m05s)")
+        );
+    }
+
+    #[test]
+    fn live_task_without_timed_steps_leaves_no_line() {
+        let mut state = State::new(String::from("check"), 2, false);
+        state
+            .active
+            .push_back(task(1, "repos/a", Some("checking README.md"), None));
+
+        assert_eq!(state.finish_step(1, true), None);
+        assert_eq!(state.complete(1, true), None);
+        assert_eq!(state.completed, 1);
+    }
+
+    #[test]
+    fn line_step() {
+        let single = LineState::new(String::from("install"), 1, false);
+        assert_eq!(
+            single.render_step(".", "building", true, "1.2s"),
+            "✓ building (1.2s)"
+        );
+        assert_eq!(
+            single.render_step(".", "building", false, "1.2s"),
+            "✗ building (1.2s)"
+        );
+
+        let several = LineState::new(String::from("install"), 2, false);
+        assert_eq!(
+            several.render_step("repos/a", "building", true, "1.2s"),
+            "✓ building · repos/a (1.2s)"
+        );
+
+        let colored = LineState::new(String::from("install"), 2, true);
+        assert_eq!(
+            colored.render_step("repos/a", "building", false, "1.2s"),
+            "\x1b[1;31m✗\x1b[0m \x1b[1mbuilding\x1b[0m \x1b[90m·\x1b[0m \
+             \x1b[36mrepos/a\x1b[0m \x1b[90m(1.2s)\x1b[0m"
+        );
     }
 }

@@ -41,6 +41,18 @@ cargo build --release
 The binary is only replaced when it differs from the installed one, and the
 script it runs is printed in full.
 
+Run it for real and each step leaves a line with how long it took as it
+completes, followed by the total. A step which fails is marked with `✗`:
+
+```text
+✓ building (48.1s)
+✓ installing (0.1s)
+✓ install (48.2s)
+```
+
+`kick deploy` does the same, with a step for each host it checks access to and
+deploys to. Run over several repos, each line names the repo it belongs to.
+
 ## Describe the build
 
 Most projects need a little more than `cargo build --release`. Suppose the

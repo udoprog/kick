@@ -550,6 +550,16 @@ impl Planned {
     }
 }
 
+/// Run a timed step, unless this is a dry run in which case there is nothing
+/// worth timing.
+fn step<T>(opts: &Opts, name: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    if opts.dry_run {
+        return f();
+    }
+
+    crate::tui::timed_step(name, f)
+}
+
 /// Run a planned install or deployment.
 #[tracing::instrument(skip_all)]
 pub(crate) fn deploy(
@@ -703,7 +713,14 @@ pub(crate) fn deploy(
             print_details(o, plan, binary.as_deref(), &host, &script)?;
         }
 
-        run_script(o, opts, plan, &ssh, index, &host, &root, &script)?;
+        let name = match plan.section {
+            Section::Install => String::from("installing"),
+            Section::Deploy => format!("deploying to {}", target.host),
+        };
+
+        step(opts, &name, || {
+            run_script(o, opts, plan, &ssh, index, &host, &root, &script)
+        })?;
     }
 
     Ok(())
@@ -879,16 +896,20 @@ fn check_access(
                 if opts.no_check {
                     homes.push(None);
                 } else {
-                    homes.push(check(
-                        o,
-                        opts,
-                        &plan.config,
-                        ssh,
-                        index,
-                        target,
-                        plan.sudo,
-                        &commands,
-                    )?);
+                    let name = format!("checking access to {}", target.host);
+
+                    homes.push(step(opts, &name, || {
+                        check(
+                            o,
+                            opts,
+                            &plan.config,
+                            ssh,
+                            index,
+                            target,
+                            plan.sudo,
+                            &commands,
+                        )
+                    })?);
                 }
             }
         }
@@ -910,13 +931,15 @@ fn build_project(
 ) -> Result<()> {
     pre_build(o, opts, &plan.build, root)?;
 
-    if plan.custom {
-        crate::tui::set_step("building");
+    step(opts, "building", || {
+        if plan.custom {
+            for command in &plan.config.commands {
+                run(o, opts, &mut command.to_command(root))?;
+            }
 
-        for command in &plan.config.commands {
-            run(o, opts, &mut command.to_command(root))?;
+            return Ok(());
         }
-    } else {
+
         cargo_build(
             o,
             opts,
@@ -925,10 +948,8 @@ fn build_project(
             manifest_dir,
             &plan.cargo_profile,
             plan.package.as_deref(),
-        )?;
-    }
-
-    Ok(())
+        )
+    })
 }
 
 /// The path of the built binary which is installed.
@@ -2441,12 +2462,24 @@ fn pre_build(o: &mut dyn WriteColor, opts: &Opts, build: &Build, root: &Path) ->
         .iter()
         .filter_map(|c| ConfigCommand::split(c));
 
-    for pre_build in build.pre_build.iter().cloned().chain(extra) {
-        crate::tui::set_step("pre-build");
-        run(o, opts, &mut pre_build.to_command(root))?;
+    let commands = build
+        .pre_build
+        .iter()
+        .cloned()
+        .chain(extra)
+        .collect::<Vec<_>>();
+
+    if commands.is_empty() {
+        return Ok(());
     }
 
-    Ok(())
+    step(opts, "pre-build", || {
+        for command in &commands {
+            run(o, opts, &mut command.to_command(root))?;
+        }
+
+        Ok(())
+    })
 }
 
 /// Build the project.
@@ -2478,16 +2511,12 @@ fn cargo_build(
             );
         }
 
-        crate::tui::set_step("building");
-
         for command in &build.commands {
             run(o, opts, &mut command.to_command(root))?;
         }
 
         return Ok(());
     }
-
-    crate::tui::set_step("building");
 
     let mut command = Command::new("cargo");
     command.arg("build");
