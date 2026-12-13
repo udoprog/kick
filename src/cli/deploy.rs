@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::env::consts::EXE_EXTENSION;
 use std::fmt::Write as _;
-use std::io::{IsTerminal as _, Write as _};
-use std::ops::Deref;
+use std::io::{IsTerminal as _, Read, Write as _};
+use std::ops::{ControlFlow, Deref};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output, Stdio};
 use std::sync::Mutex;
@@ -21,15 +21,20 @@ use crate::glob::Glob;
 use crate::model::Repo;
 use crate::packaging::{self, Mode};
 use crate::process::Command;
-use crate::shell::Shell;
 use crate::systemd::{self, UnitKind};
 
+use self::events::{Console, Marker, Report};
 #[cfg(test)]
 use self::plan::expand_home;
 use self::plan::{Builtins, Dirs, Plan, local_home};
+use self::state::{Checksum, State};
+use self::steps::{Install, Sources, Steps, SysusersInstall};
 use crate::tilde::Tilde;
 
+mod events;
 pub(crate) mod plan;
+mod state;
+mod steps;
 pub(crate) mod trug;
 
 /// The host a local deployment is reported as deploying to.
@@ -39,9 +44,11 @@ pub(crate) const LOCAL_HOST: &str = "localhost";
 /// `tar` unpacks the files being deployed, which are streamed to the remote
 /// host over the same ssh connection which installs them.
 ///
-/// `cmp` and `stat` compare what is being deployed with what is installed, so
-/// that only what differs is installed.
-const REQUIRED_COMMANDS: &[&str] = &["install", "tar", "cmp", "stat"];
+/// `stat` is used along with one of [`CHECKSUM_COMMANDS`] to find out what is
+/// installed, so that only what differs is installed.
+const REQUIRED_COMMANDS: &[&str] = &["install", "tar", "stat"];
+/// Remote commands which calculate checksums, one of which is needed.
+const CHECKSUM_COMMANDS: &[&str] = &["sha256sum", "shasum"];
 /// Remote commands which are needed to install a systemd unit.
 const SYSTEMD_COMMANDS: &[&str] = &["systemctl"];
 /// Remote commands which are needed to install a sysusers.d file.
@@ -150,10 +157,10 @@ pub(crate) struct Common {
     pub(crate) dry_run: bool,
     /// The level of the global `--verbose` flag.
     ///
-    /// One level `-V` prints the plan, the systemd unit and the install
-    /// script, and traces the script as it executes. Two levels `-VV`
-    /// additionally prints the access check of a deployment and passes `-v`
-    /// to `ssh`.
+    /// One level `-V` prints the plan, the systemd unit and the commands which
+    /// are run, and traces the script which runs them as it executes. Two levels `-VV`
+    /// additionally prints the access check of a deployment and the script
+    /// which finds out what is installed, and passes `-v` to `ssh`.
     #[arg(skip)]
     pub(crate) verbose: u8,
 }
@@ -616,6 +623,26 @@ pub(crate) fn deploy(
     // directory, since the unit is rendered for the host it belongs to.
     let temp = tempfile::TempDir::new().context("Creating temporary directory")?;
 
+    let mut checksums = HashMap::new();
+
+    // NB: A dry run compares nothing, and the binary might not be built.
+    if !opts.dry_run {
+        for (path, name) in &files.uploads {
+            let checksum = std::fs::File::open(path)
+                .and_then(Checksum::of)
+                .with_context(|| anyhow!("Reading {}", path.tilde()))?;
+
+            checksums.insert(name.clone(), checksum);
+        }
+    }
+
+    let session = Session {
+        opts,
+        plan,
+        ssh: &ssh,
+        root: &root,
+    };
+
     // NB: The global variables are visible to a custom unit template,
     // underneath the variables of the systemd section.
     let globals = cx.config.variables(repo);
@@ -639,7 +666,7 @@ pub(crate) fn deploy(
             .collect::<Result<Vec<_>>>()?;
 
         let mut uploads = files.uploads.clone();
-
+        let mut checksums = checksums.clone();
         let mut sysusers = None;
 
         let units = match (&unit_name, &binary) {
@@ -667,6 +694,10 @@ pub(crate) fn deploy(
                     std::fs::write(&path, &unit.contents)
                         .with_context(|| anyhow!("Writing {}", path.tilde()))?;
 
+                    checksums.insert(
+                        unit.file_name.clone(),
+                        Checksum::of(unit.contents.as_bytes())?,
+                    );
                     uploads.push((path, unit.file_name.clone()));
                 }
 
@@ -677,6 +708,10 @@ pub(crate) fn deploy(
                     std::fs::write(&path, &conf.contents)
                         .with_context(|| anyhow!("Writing {}", path.tilde()))?;
 
+                    checksums.insert(
+                        conf.file_name.clone(),
+                        Checksum::of(conf.contents.as_bytes())?,
+                    );
                     uploads.push((path, conf.file_name.clone()));
                     sysusers = Some(conf);
                 }
@@ -692,12 +727,13 @@ pub(crate) fn deploy(
             binary: installed.as_ref().map(|(_, binary)| *binary),
             installs,
             uploads,
+            checksums,
             units,
             sysusers,
         };
 
         // NB: With `commands` installing the binary there might be nothing
-        // left for the script to do.
+        // left to do.
         if host.binary.is_none()
             && host.installs.is_empty()
             && host.units.is_none()
@@ -707,19 +743,20 @@ pub(crate) fn deploy(
             continue;
         }
 
-        let script = host_script(plan, opts, &host)?;
-
-        if opts.details() {
-            print_details(o, plan, binary.as_deref(), &host, &script)?;
-        }
-
         let name = match plan.section {
             Section::Install => String::from("installing"),
             Section::Deploy => format!("deploying to {}", target.host),
         };
 
         step(opts, &name, || {
-            run_script(o, opts, plan, &ssh, index, &host, &root, &script)
+            let console = Console::new(crate::tui::is_active());
+            let result = session.deploy(o, &console, index, binary.as_deref(), &host);
+
+            if result.is_err() {
+                crate::tui::write_stderr(&console.take());
+            }
+
+            result
         })?;
     }
 
@@ -1318,7 +1355,7 @@ pub(crate) struct SysusersConf {
     pub(crate) file_name: String,
     /// The contents of the file.
     pub(crate) contents: String,
-    /// The users the file creates, which the script checks exist.
+    /// The users the file creates, which are checked to exist.
     pub(crate) users: Vec<String>,
 }
 
@@ -1455,9 +1492,12 @@ struct HostDeployment<'a> {
     binary: Option<&'a str>,
     /// Files to install, as `(staged file name, destination, mode)`.
     installs: Vec<(String, String, Mode)>,
-    /// Files to upload, as `(local path, staged file name)`, including the
-    /// rendered units.
+    /// Files which can be uploaded, as `(local path, staged file name)`,
+    /// including the rendered units.
     uploads: Vec<(PathBuf, String)>,
+    /// The checksums of the uploads by their staged file name, which a dry run
+    /// goes without.
+    checksums: HashMap<String, Checksum>,
     /// The units rendered for the host.
     units: Option<Units>,
     /// The sysusers.d file rendered for the host.
@@ -1465,52 +1505,228 @@ struct HostDeployment<'a> {
 }
 
 impl HostDeployment<'_> {
-    /// Where the script installs files from.
+    /// Where files are installed from.
     fn sources(&self, kind: DeployKind) -> Sources<'_> {
         match kind {
             DeployKind::Ssh => Sources::Staged(&self.dirs.staging_dir),
             DeployKind::Local => Sources::Local(&self.uploads),
         }
     }
-}
 
-/// Build the install script for a host.
-fn host_script(plan: &Plan, opts: &Opts, host: &HostDeployment<'_>) -> Result<String> {
-    let units = host.units.as_ref();
+    fn install<'a>(&'a self, plan: &'a Plan, opts: &'a Opts) -> Install<'a> {
+        let units = self.units.as_ref();
 
-    script(
-        &plan.config,
-        opts,
-        &host.installs,
-        ScriptOpts {
-            host: &host.target.host,
+        Install {
+            opts,
+            config: &plan.config,
+            host: &self.target.host,
             sudo: plan.sudo_prefix(),
             scope: plan.scope,
-            binary: host.binary,
-            bin_dir: &host.dirs.bin_dir,
-            unit_dir: &host.dirs.unit_dir,
-            sources: host.sources(plan.kind),
+            binary: self.binary,
+            bin_dir: &self.dirs.bin_dir,
+            files: &self.installs,
+            unit_dir: &self.dirs.unit_dir,
             unit: units.map(|units| (&*units.service.name, &*units.service.file_name)),
             socket: units
                 .and_then(|units| units.socket.as_ref())
                 .map(|socket| &*socket.file_name),
-            sysusers: host.sysusers.as_ref().map(|conf| SysusersScript {
-                dir: &host.dirs.sysusers_dir,
+            sysusers: self.sysusers.as_ref().map(|conf| SysusersInstall {
+                dir: &self.dirs.sysusers_dir,
                 file_name: &conf.file_name,
                 users: &conf.users,
             }),
-        },
-    )
+            sources: self.sources(plan.kind),
+        }
+    }
+}
+
+/// Deploys to one host after the other.
+struct Session<'a> {
+    opts: &'a Opts,
+    plan: &'a Plan,
+    ssh: &'a Ssh,
+    /// The root of the repo, which local deployments run in.
+    root: &'a Path,
+}
+
+impl Session<'_> {
+    /// Bring a host up to date with what is being deployed.
+    fn deploy(
+        &self,
+        o: &mut dyn WriteColor,
+        console: &Console,
+        index: usize,
+        binary: Option<&str>,
+        host: &HostDeployment<'_>,
+    ) -> Result<()> {
+        let install = host.install(self.plan, self.opts);
+
+        let state = if self.opts.dry_run {
+            State::nothing(&install)
+        } else {
+            self.ask(o, index, host.target, &install)?
+        };
+
+        let steps = install.decide(&host.checksums, &state)?;
+
+        // NB: A local deployment installs files from where they are.
+        let uploads = match self.plan.kind {
+            DeployKind::Ssh => host
+                .uploads
+                .iter()
+                .filter(|(_, name)| steps.installed.contains(name))
+                .cloned()
+                .collect(),
+            DeployKind::Local => Vec::new(),
+        };
+
+        if self.opts.details() {
+            print_details(o, self.opts, self.plan, binary, host, &uploads, &steps)?;
+        }
+
+        self.apply(o, console, index, host.target, &uploads, &steps)
+    }
+
+    /// The command which runs a script on a host.
+    fn command(&self, index: usize, target: &Target, script: &str) -> Command {
+        match self.plan.kind {
+            DeployKind::Ssh => {
+                let mut command = self
+                    .ssh
+                    .command(self.opts, &self.plan.config, index, target);
+                command.arg(remote_command(script));
+                command
+            }
+            DeployKind::Local => {
+                let mut command = Command::new("sh");
+                command.arg("-c");
+                command.arg(script);
+                command.current_dir(self.root);
+                command
+            }
+        }
+    }
+
+    /// Ask a host for the state of everything the deployment might change.
+    ///
+    /// This is separate from the access check since that runs before the
+    /// project is built, which leaves time for the state to change.
+    fn ask(
+        &self,
+        o: &mut dyn WriteColor,
+        index: usize,
+        target: &Target,
+        install: &Install<'_>,
+    ) -> Result<State> {
+        let Some(question) = install.question() else {
+            return Ok(State::default());
+        };
+
+        if self.opts.verbose >= 2 {
+            details(o, "state script", question.lines())?;
+        }
+
+        let mut command = self.command(index, target, &question);
+        let repr = command.display().abbreviated_as("state script").to_string();
+        tracing::debug!("{repr}");
+
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+
+        // NB: Both ssh and sudo might prompt on the terminal.
+        let output = crate::tui::suspend(|| self.ssh.client.output(&mut command))?;
+        let host = &target.ssh;
+
+        if !output.status.success() {
+            bail!(
+                "Failed to find out what is installed on `{host}` with {}, see the error above",
+                output.status
+            );
+        }
+
+        install
+            .answer(&String::from_utf8_lossy(&output.stdout))
+            .with_context(|| anyhow!("Finding out what is installed on `{host}`"))
+    }
+
+    /// Carry out the steps on a host.
+    ///
+    /// Everything happens over a single command. Files are streamed to it as a
+    /// tar archive over its stdin, and it reports back what it is doing over
+    /// its stdout.
+    fn apply(
+        &self,
+        o: &mut dyn WriteColor,
+        console: &Console,
+        index: usize,
+        target: &Target,
+        uploads: &[(PathBuf, String)],
+        steps: &Steps,
+    ) -> Result<()> {
+        let marker = Marker::random();
+        let script = steps.script(&marker, self.opts.verbose >= 1)?;
+        let mut command = self.command(index, target, &script);
+
+        let (label, files) = match self.plan.kind {
+            DeployKind::Ssh => ("remote script", Some(uploads)),
+            DeployKind::Local => ("local script", None),
+        };
+
+        let repr = command.display().abbreviated_as(label).to_string();
+
+        if self.opts.dry_run {
+            if uploads.is_empty() {
+                writeln!(o, "{repr}")?;
+            } else {
+                writeln!(o, "{repr} < <tar archive of the uploads>")?;
+            }
+
+            return Ok(());
+        }
+
+        tracing::info!("{repr}");
+
+        let mut report = Report::new(steps, console, &marker);
+
+        let mut run = || {
+            self.ssh
+                .client
+                .run(&mut command, files, console, &mut |bytes| {
+                    report.feed(bytes)
+                })
+        };
+
+        // NB: Without a shared connection ssh logs in again, and locally sudo
+        // asks for a password, either of which prompts on the terminal even
+        // while the output is captured.
+        let prompts = match self.plan.kind {
+            DeployKind::Ssh => !self.ssh.is_connected(index),
+            DeployKind::Local => self.plan.sudo,
+        };
+
+        let status = if prompts {
+            crate::tui::suspend(run)
+        } else {
+            run()
+        };
+
+        let status = status.with_context(|| anyhow!("Running: {repr}"))?;
+        report.finish(status, &repr)
+    }
 }
 
 /// Print what is deployed to a host, which is what `--verbose` and
 /// `--dry-run` show.
 fn print_details(
     o: &mut dyn WriteColor,
+    opts: &Opts,
     plan: &Plan,
     binary: Option<&str>,
     host: &HostDeployment<'_>,
-    script: &str,
+    uploads: &[(PathBuf, String)],
+    steps: &Steps,
 ) -> Result<()> {
     let kind = plan.kind;
     let target = host.target;
@@ -1592,9 +1808,8 @@ fn print_details(
 
     details(o, title, lines.iter().map(String::as_str))?;
 
-    if kind == DeployKind::Ssh {
-        let uploaded = host
-            .uploads
+    if !uploads.is_empty() {
+        let uploaded = uploads
             .iter()
             .map(|(path, name)| format!("{} -> {staging_dir}/{name}", path.tilde()))
             .collect::<Vec<_>>();
@@ -1658,84 +1873,18 @@ fn print_details(
     }
 
     let title = match kind {
-        DeployKind::Ssh => "remote script",
-        DeployKind::Local => "local script",
+        DeployKind::Ssh => "remote commands",
+        DeployKind::Local => "local commands",
     };
 
-    details(o, title, script.lines())
-}
-
-/// Run the install script for a host.
-#[allow(clippy::too_many_arguments)]
-fn run_script(
-    o: &mut dyn WriteColor,
-    opts: &Opts,
-    plan: &Plan,
-    ssh: &Ssh,
-    index: usize,
-    host: &HostDeployment<'_>,
-    root: &Path,
-    script: &str,
-) -> Result<()> {
-    match plan.kind {
-        DeployKind::Ssh => run_remote(
-            o,
-            opts,
-            &plan.config,
-            ssh,
-            index,
-            host.target,
-            script,
-            &host.uploads,
-        ),
-        DeployKind::Local => {
-            let mut command = Command::new("sh");
-            command.arg("-c");
-            command.arg(script);
-            command.current_dir(root);
-            let repr = command.display().abbreviated_as("local script").to_string();
-
-            // NB: sudo prompts for a password on the terminal, even while the
-            // output of the script is captured.
-            if plan.sudo {
-                crate::tui::suspend(|| run_as(o, opts, &mut command, &repr))
-            } else {
-                run_as(o, opts, &mut command, &repr)
-            }
-        }
-    }
-}
-
-/// Run a script on a host, with the given files streamed to it.
-///
-/// Everything happens over a single command. The files are streamed as a tar
-/// archive over the stdin of the remote script, which unpacks them into the
-/// staging directory before it installs anything.
-#[allow(clippy::too_many_arguments)]
-fn run_remote(
-    o: &mut dyn WriteColor,
-    opts: &Opts,
-    config: &Deploy,
-    ssh: &Ssh,
-    index: usize,
-    target: &Target,
-    script: &str,
-    uploads: &[(PathBuf, String)],
-) -> Result<()> {
-    let mut command = ssh.command(opts, config, index, target);
-    command.arg(remote_command(script));
-    let repr = command
-        .display()
-        .abbreviated_as("remote script")
-        .to_string();
-
-    // NB: Without a shared connection ssh logs in again, for which it might
-    // prompt on the terminal even while its output is captured.
-    if ssh.is_connected(index) {
-        ssh.client.send_files(o, opts, &mut command, &repr, uploads)
+    // NB: A dry run doesn't ask the host for what is already installed.
+    let title = if opts.dry_run {
+        format!("{title} (if nothing is installed yet)")
     } else {
-        crate::tui::suspend(|| ssh.client.send_files(o, opts, &mut command, &repr, uploads))
-    }
+        title.to_owned()
+    };
+
+    details(o, &title, steps.commands().flat_map(str::lines))
 }
 
 /// The error raised when a path starts with `~` but the home directory it
@@ -1838,642 +1987,6 @@ impl Target {
             local: true,
         }
     }
-}
-
-/// Where the script installs files from.
-#[derive(Clone, Copy)]
-enum Sources<'a> {
-    /// Files have been uploaded into the given staging directory.
-    Staged(&'a str),
-    /// Files are installed from where they are, as `(path, staged name)`.
-    Local(&'a [(PathBuf, String)]),
-}
-
-impl Sources<'_> {
-    /// The path a file is installed from.
-    fn display(&self, name: &str) -> String {
-        match self {
-            Sources::Staged(dir) => format!("{dir}/{name}"),
-            Sources::Local(files) => files
-                .iter()
-                .find(|(_, n)| n == name)
-                .map(|(path, _)| path.display().to_string())
-                .unwrap_or_else(|| name.to_owned()),
-        }
-    }
-}
-
-struct ScriptOpts<'a> {
-    /// The host the script runs on, as it is named in the summary.
-    host: &'a str,
-    sudo: &'a str,
-    scope: SystemdScope,
-    /// The binary being installed, unless it is installed by `commands`.
-    binary: Option<&'a str>,
-    bin_dir: &'a str,
-    unit_dir: &'a str,
-    sources: Sources<'a>,
-    unit: Option<(&'a str, &'a str)>,
-    /// The file name of the socket unit which activates the service, if any.
-    socket: Option<&'a str>,
-    /// The sysusers.d file installed with the service, if any.
-    sysusers: Option<SysusersScript<'a>>,
-}
-
-/// The sysusers.d file a script installs.
-#[derive(Clone, Copy)]
-struct SysusersScript<'a> {
-    /// The directory the file is installed into.
-    dir: &'a str,
-    /// The file name of the file.
-    file_name: &'a str,
-    /// The users the file creates.
-    users: &'a [String],
-}
-
-/// Something the script installs, which it only does if it differs from what
-/// is already installed.
-struct Item<'a> {
-    /// The shell variable which holds why the item is installed, which is
-    /// empty when it is unchanged.
-    var: String,
-    /// The escaped path the item is installed from.
-    source: String,
-    /// The path the item is installed to.
-    dest: String,
-    /// The mode the item is installed with.
-    mode: u32,
-    /// The sudo prefix needed to access the item.
-    sudo: &'a str,
-    /// What the item is called when it is why the service is restarted.
-    reason: String,
-}
-
-/// Build the script which installs the deployed files.
-///
-/// Everything is compared with what is installed before anything is touched,
-/// so that the script only installs what differs and only stops or restarts
-/// the service when something it depends on changed. The script reports what
-/// it does as it goes, which step failed if any, and ends with a one-line
-/// summary for the host.
-fn script(
-    config: &Deploy,
-    opts: &Opts,
-    installs: &[(String, String, Mode)],
-    s: ScriptOpts<'_>,
-) -> Result<String> {
-    let shell = Shell::Bash;
-
-    let ScriptOpts {
-        host,
-        sudo,
-        scope,
-        binary,
-        bin_dir,
-        unit_dir,
-        sources,
-        unit,
-        socket,
-        sysusers,
-    } = s;
-
-    let escape = move |value: &str| shell.escape(value).into_owned();
-    let source = move |name: &str| escape(&sources.display(name));
-
-    // NB: A user unit belongs to the user being deployed as, so neither it nor
-    // its manager has any use for sudo, and `sudo systemctl --user` would talk
-    // to the wrong manager.
-    let (unit_sudo, systemctl, journalctl) = match scope {
-        SystemdScope::System => (
-            sudo,
-            format!("{sudo}systemctl"),
-            format!("{sudo}journalctl"),
-        ),
-        SystemdScope::User => (
-            "",
-            String::from("systemctl --user"),
-            String::from("journalctl --user"),
-        ),
-    };
-
-    let mut items = Vec::new();
-
-    if let Some(binary) = binary {
-        items.push(Item {
-            var: String::from("kick_bin"),
-            source: source(binary),
-            dest: format!("{bin_dir}/{binary}"),
-            mode: 0o755,
-            sudo,
-            reason: String::from("binary"),
-        });
-    }
-
-    for (index, (name, dest, mode)) in installs.iter().enumerate() {
-        items.push(Item {
-            var: format!("kick_file{index}"),
-            source: source(name),
-            dest: dest.clone(),
-            mode: mode.permissions(),
-            sudo,
-            reason: dest.clone(),
-        });
-    }
-
-    if let Some((_, file_name)) = unit {
-        items.push(Item {
-            var: String::from("kick_unit"),
-            source: source(file_name),
-            dest: format!("{unit_dir}/{file_name}"),
-            mode: 0o644,
-            sudo: unit_sudo,
-            reason: file_name.to_owned(),
-        });
-
-        if let Some(socket) = socket {
-            items.push(Item {
-                var: String::from("kick_socket"),
-                source: source(socket),
-                dest: format!("{unit_dir}/{socket}"),
-                mode: 0o644,
-                sudo: unit_sudo,
-                reason: socket.to_owned(),
-            });
-        }
-    }
-
-    if let Some(conf) = sysusers {
-        items.push(Item {
-            var: String::from("kick_sysusers"),
-            source: source(conf.file_name),
-            dest: format!("{}/{}", conf.dir, conf.file_name),
-            mode: 0o644,
-            sudo: unit_sudo,
-            reason: conf.file_name.to_owned(),
-        });
-    }
-
-    // NB: The service is only touched when it is installed and the deployment
-    // is allowed to restart it.
-    let service = unit.map(|(name, _)| name).filter(|_| !opts.no_restart);
-
-    let mut script = String::new();
-
-    // NB: Tracing the script is the most detailed insight into the remote
-    // half of the deployment, since it is run non-interactively over ssh.
-    if opts.verbose >= 1 {
-        writeln!(script, "set -eux")?;
-    } else {
-        writeln!(script, "set -eu")?;
-    }
-
-    // NB: Every step records what it is doing, so that a failure can say
-    // which step it happened in.
-    writeln!(script, "kick_step='starting'")?;
-    writeln!(
-        script,
-        r#"trap 'kick_status=$?; if [ "$kick_status" -ne 0 ]; then printf "kick: failed while %s (exit %s)\n" "$kick_step" "$kick_status" >&2; fi' EXIT"#
-    )?;
-
-    let step = |script: &mut String, indent: &str, what: &str| -> Result<()> {
-        writeln!(script, "{indent}kick_step={}", shell.escape_string(what))?;
-        Ok(())
-    };
-
-    // NB: The staged files arrive as a tar archive on stdin, and are unpacked
-    // before anything else so that a failed transfer leaves the running
-    // service alone.
-    if let Sources::Staged(dir) = sources {
-        step(&mut script, "", "unpacking the uploaded files")?;
-        writeln!(script, "mkdir -p {}", shell.escape(dir))?;
-        writeln!(script, "tar -x -f - -C {}", shell.escape(dir))?;
-    }
-
-    if !items.is_empty() {
-        // NB: The mode is compared as well as the contents, since kick sets
-        // it. The owner is not, since kick leaves it to whoever installs the
-        // file, and a file which is chowned after it is installed would
-        // otherwise count as changed on every deployment.
-        writeln!(script, "kick_differs() {{")?;
-        writeln!(script, "  kick_why=")?;
-        writeln!(
-            script,
-            "  if ! $1 test -e \"$3\"; then kick_why=new; return 0; fi"
-        )?;
-        writeln!(
-            script,
-            "  if ! $1 cmp -s \"$2\" \"$3\"; then kick_why=changed; return 0; fi"
-        )?;
-        writeln!(
-            script,
-            "  kick_mode=$($1 stat -c %a \"$3\" 2>/dev/null || $1 stat -f %Lp \"$3\")"
-        )?;
-        writeln!(
-            script,
-            "  if [ \"$kick_mode\" != \"$4\" ]; then kick_why=\"mode was $kick_mode\"; return 0; fi"
-        )?;
-
-        if opts.force {
-            writeln!(script, "  kick_why=forced")?;
-            writeln!(script, "  return 0")?;
-        } else {
-            writeln!(script, "  return 1")?;
-        }
-
-        writeln!(script, "}}")?;
-    }
-
-    if service.is_some() {
-        writeln!(script, "kick_active() {{")?;
-        writeln!(script, "  sleep 1")?;
-        writeln!(script, "  if {systemctl} is-active --quiet \"$1\"; then")?;
-        writeln!(
-            script,
-            "    printf '%s: %s, active\\n' \"$1\" \"$kick_service\""
-        )?;
-        writeln!(script, "    return 0")?;
-        writeln!(script, "  fi")?;
-        writeln!(
-            script,
-            "  printf '%s: not active after being %s, last log lines:\\n' \"$1\" \"$kick_service\" >&2"
-        )?;
-        writeln!(
-            script,
-            "  {journalctl} -u \"$1\" -n 20 --no-pager >&2 || true"
-        )?;
-        writeln!(script, "  return 1")?;
-        writeln!(script, "}}")?;
-        writeln!(script, "kick_service='not restarted'")?;
-    }
-
-    // Compare everything up front, before anything is stopped.
-    writeln!(script, "kick_changed=0")?;
-
-    if !items.is_empty() {
-        writeln!(script, "kick_reasons=")?;
-    }
-
-    for item in &items {
-        let Item {
-            var,
-            source,
-            dest,
-            mode,
-            sudo,
-            reason,
-        } = item;
-
-        step(&mut script, "", &format!("comparing {dest}"))?;
-        writeln!(script, "{var}=")?;
-        writeln!(
-            script,
-            "if kick_differs {} {source} {} {mode:o}; then",
-            shell.escape_string(sudo.trim_end()),
-            escape(dest)
-        )?;
-        writeln!(script, "  {var}=$kick_why")?;
-        writeln!(script, "  kick_changed=$((kick_changed + 1))")?;
-        writeln!(
-            script,
-            "  kick_reasons=\"${{kick_reasons:+$kick_reasons, }}\"{}",
-            shell.escape_string(reason)
-        )?;
-        writeln!(script, "fi")?;
-    }
-
-    // NB: The service is only stopped up front when it has to be. With a
-    // socket unit that is when the socket changed, since whatever is listening
-    // on an unchanged socket keeps working while the binary is replaced and
-    // the service is restarted once it is in place. Without one it is when
-    // the binary is replaced, and anything else which changed is picked up by
-    // restarting the service at the end.
-    if let Some(name) = service {
-        let escaped = shell.escape(name);
-
-        match socket {
-            Some(socket) => {
-                writeln!(script, "if [ -n \"$kick_socket\" ]; then")?;
-                step(&mut script, "  ", &format!("stopping {name}"))?;
-                writeln!(
-                    script,
-                    "  printf '%s: stopping (socket changed)\\n' {}",
-                    shell.escape_string(name)
-                )?;
-                writeln!(script, "  {systemctl} stop {escaped} 2>/dev/null || true")?;
-                writeln!(
-                    script,
-                    "  {systemctl} stop {} 2>/dev/null || true",
-                    shell.escape(socket)
-                )?;
-                writeln!(script, "fi")?;
-            }
-            None if binary.is_some() => {
-                writeln!(script, "if [ -n \"$kick_bin\" ]; then")?;
-                step(&mut script, "  ", &format!("stopping {name}"))?;
-                writeln!(
-                    script,
-                    "  printf '%s: stopping (binary changed)\\n' {}",
-                    shell.escape_string(name)
-                )?;
-                writeln!(script, "  {systemctl} stop {escaped} 2>/dev/null || true")?;
-                writeln!(script, "fi")?;
-            }
-            None => {}
-        }
-    }
-
-    if unit.is_some() {
-        writeln!(script, "kick_reload=no")?;
-    }
-
-    for item in &items {
-        let Item {
-            var,
-            source,
-            dest,
-            mode,
-            sudo,
-            ..
-        } = item;
-
-        let escaped = escape(dest);
-
-        writeln!(script, "if [ -n \"${var}\" ]; then")?;
-        step(&mut script, "  ", &format!("installing {dest}"))?;
-
-        match var.as_str() {
-            "kick_bin" => {
-                writeln!(script, "  {sudo}mkdir -p {}", shell.escape(bin_dir))?;
-                writeln!(script, "  {sudo}install -m {mode:04o} {source} {escaped}")?;
-            }
-            "kick_unit" | "kick_socket" => {
-                writeln!(script, "  {sudo}mkdir -p {}", shell.escape(unit_dir))?;
-                writeln!(script, "  {sudo}install -m {mode:04o} {source} {escaped}")?;
-                writeln!(script, "  kick_reload=yes")?;
-            }
-            "kick_sysusers" => {
-                let dir = sysusers.map_or("", |conf| conf.dir);
-                writeln!(script, "  {sudo}mkdir -p {}", shell.escape(dir))?;
-                writeln!(script, "  {sudo}install -m {mode:04o} {source} {escaped}")?;
-            }
-            _ => {
-                writeln!(
-                    script,
-                    "  {sudo}install -D -m {mode:04o} {source} {escaped}"
-                )?;
-            }
-        }
-
-        writeln!(
-            script,
-            "  printf '%s: updated (%s)\\n' {} \"${var}\"",
-            shell.escape_string(dest)
-        )?;
-        writeln!(script, "else")?;
-        writeln!(
-            script,
-            "  printf '%s: unchanged\\n' {}",
-            shell.escape_string(dest)
-        )?;
-        writeln!(script, "fi")?;
-    }
-
-    // NB: The users have to exist before a unit which runs as them is
-    // (re)started, so systemd-sysusers runs as soon as its file is in place.
-    // It only runs when the file changed, or when one of its users is
-    // missing, such as on a machine where the file was put in place by hand.
-    if let Some(conf) = sysusers {
-        let dest = format!("{}/{}", conf.dir, conf.file_name);
-
-        writeln!(script, "kick_sysusers_why=$kick_sysusers")?;
-
-        for user in conf.users {
-            writeln!(
-                script,
-                "if [ -z \"$kick_sysusers_why\" ] && ! getent passwd {} >/dev/null 2>&1; then",
-                shell.escape(user)
-            )?;
-            writeln!(
-                script,
-                "  kick_sysusers_why={}",
-                shell.escape_string(&format!("user {user} missing"))
-            )?;
-            writeln!(script, "fi")?;
-        }
-
-        writeln!(script, "if [ -n \"$kick_sysusers_why\" ]; then")?;
-        step(
-            &mut script,
-            "  ",
-            &format!("running systemd-sysusers {dest}"),
-        )?;
-        writeln!(
-            script,
-            "  printf '%s: running systemd-sysusers (%s)\\n' {} \"$kick_sysusers_why\"",
-            shell.escape_string(&dest)
-        )?;
-        writeln!(script, "  {unit_sudo}systemd-sysusers {}", escape(&dest))?;
-        writeln!(script, "fi")?;
-    }
-
-    // NB: With two units which might change, systemd is reloaded once after
-    // both have been installed, and not at all when neither changed.
-    if unit.is_some() {
-        writeln!(script, "if [ \"$kick_reload\" = yes ]; then")?;
-        step(&mut script, "  ", "reloading systemd")?;
-        writeln!(script, "  {systemctl} daemon-reload")?;
-        writeln!(script, "fi")?;
-    }
-
-    // NB: The commands are part of starting the service, so a deployment
-    // which leaves the service alone skips them too, and so does one where
-    // nothing changed. With nothing to compare there is no way to tell, so
-    // they always run. They are command lines for the shell running the
-    // script, so they are used as written and the sudo prefix goes in front
-    // of them. That way the shell expands `~` and `$HOME` for the user being
-    // deployed as before sudo runs.
-    let commands = |script: &mut String,
-                    what: &str,
-                    commands: &[ConfigCommand],
-                    condition: Option<&str>|
-     -> Result<()> {
-        if opts.no_restart || commands.is_empty() {
-            return Ok(());
-        }
-
-        let indent = if let Some(condition) = condition {
-            writeln!(script, "if {condition}; then")?;
-            "  "
-        } else {
-            ""
-        };
-
-        for c in commands {
-            let line = c.to_shell(shell);
-            let sudo = if c.sudo { sudo } else { "" };
-            let what = format!("running {what}: {sudo}{line}");
-            writeln!(
-                script,
-                "{indent}printf '%s\\n' {}",
-                shell.escape_string(&what)
-            )?;
-            step(script, indent, &what)?;
-            writeln!(script, "{indent}{sudo}{line}")?;
-        }
-
-        if condition.is_some() {
-            writeln!(script, "fi")?;
-        }
-
-        Ok(())
-    };
-
-    let changed = (!items.is_empty()).then_some("[ \"$kick_changed\" -gt 0 ]");
-
-    commands(&mut script, "post_install", &config.post_install, changed)?;
-
-    if let Some((name, _)) = unit {
-        let enable = config
-            .systemd
-            .as_ref()
-            .and_then(|s| s.enable)
-            .unwrap_or(true);
-
-        let escaped = shell.escape(name);
-
-        if let Some(socket) = socket {
-            let what = format!("enabling {socket}");
-            let socket = shell.escape(socket);
-
-            // NB: It is the socket which is enabled rather than the service,
-            // since the service is started by connections to the socket.
-            let line = match (enable, opts.no_restart) {
-                (true, false) => Some(format!("{systemctl} enable --now {socket}")),
-                (true, true) => Some(format!("{systemctl} enable {socket}")),
-                (false, false) => Some(format!("{systemctl} start {socket}")),
-                (false, true) => None,
-            };
-
-            if let Some(line) = line {
-                step(&mut script, "", &what)?;
-                writeln!(script, "{line}")?;
-            }
-        } else if enable {
-            step(&mut script, "", &format!("enabling {name}"))?;
-            writeln!(script, "{systemctl} enable {escaped}")?;
-        }
-
-        if service.is_some() {
-            writeln!(script, "if [ \"$kick_changed\" -gt 0 ]; then")?;
-            step(&mut script, "  ", &format!("restarting {name}"))?;
-            writeln!(
-                script,
-                "  printf '%s: restarting (%s changed)\\n' {} \"$kick_reasons\"",
-                shell.escape_string(name)
-            )?;
-            writeln!(script, "  {systemctl} restart {escaped}")?;
-            writeln!(script, "  kick_service=restarted")?;
-
-            // NB: A service activated by a socket is not expected to be
-            // running, so it is left to the socket to start it.
-            if socket.is_none() {
-                writeln!(
-                    script,
-                    "elif ! {systemctl} is-active --quiet {escaped}; then"
-                )?;
-                step(&mut script, "  ", &format!("starting {name}"))?;
-                writeln!(
-                    script,
-                    "  printf '%s: starting (not running)\\n' {}",
-                    shell.escape_string(name)
-                )?;
-                writeln!(script, "  {systemctl} start {escaped}")?;
-                writeln!(script, "  kick_service=started")?;
-            }
-
-            writeln!(script, "fi")?;
-
-            writeln!(script, "if [ \"$kick_service\" != 'not restarted' ]; then")?;
-            step(
-                &mut script,
-                "  ",
-                &format!("checking that {name} is active"),
-            )?;
-            writeln!(script, "  kick_active {escaped}")?;
-            writeln!(script, "fi")?;
-        }
-
-        commands(
-            &mut script,
-            "post_start",
-            &config.post_start,
-            Some("[ \"$kick_service\" != 'not restarted' ]"),
-        )?;
-    } else {
-        // NB: Without a unit there is nothing to start, so the commands run
-        // back to back once everything has been installed.
-        commands(&mut script, "post_start", &config.post_start, changed)?;
-    }
-
-    // NB: Only staged copies are removed, a local deployment installs from the
-    // originals.
-    if let Sources::Staged(dir) = sources {
-        let mut names = Vec::from_iter(binary);
-        names.extend(installs.iter().map(|(name, _, _)| name.as_str()));
-        names.extend(unit.map(|(_, file_name)| file_name));
-        names.extend(socket);
-        names.extend(sysusers.map(|conf| conf.file_name));
-
-        if !names.is_empty() {
-            step(&mut script, "", "cleaning up the uploaded files")?;
-        }
-
-        for name in names {
-            writeln!(script, "rm -f {}", escape(&format!("{dir}/{name}")))?;
-        }
-    }
-
-    let total = items.len();
-    let files = if total == 1 { "file" } else { "files" };
-
-    if total > 0 {
-        writeln!(script, "if [ \"$kick_changed\" -eq 0 ]; then")?;
-        writeln!(
-            script,
-            "  kick_summary={}",
-            shell.escape_string(&format!("up to date, {total} {files} unchanged"))
-        )?;
-        writeln!(script, "else")?;
-        writeln!(
-            script,
-            "  kick_summary=\"changed $kick_changed of {total} {files}\""
-        )?;
-        writeln!(script, "fi")?;
-    } else {
-        writeln!(script, "kick_summary=installed")?;
-    }
-
-    match (unit, service) {
-        (_, Some(name)) => writeln!(
-            script,
-            "printf '%s: %s, %s %s\\n' {} \"$kick_summary\" {} \"$kick_service\"",
-            shell.escape_string(host),
-            shell.escape_string(name)
-        )?,
-        (Some((name, _)), None) => writeln!(
-            script,
-            "printf '%s: %s, %s not restarted (--no-restart)\\n' {} \"$kick_summary\" {}",
-            shell.escape_string(host),
-            shell.escape_string(name)
-        )?,
-        (None, None) => writeln!(
-            script,
-            "printf '%s: %s\\n' {} \"$kick_summary\"",
-            shell.escape_string(host)
-        )?,
-    }
-
-    Ok(script)
 }
 
 /// Run the `pre_build` commands, followed by any passed with `--pre-build`.
@@ -2637,23 +2150,27 @@ fn profile_dir(profile: &str) -> &str {
 ///
 /// The master is closed explicitly once the deployment is over, so this only
 /// matters if `kick` is interrupted, and if the build outlasts it, which only
-/// costs the deployment a second login.
+/// costs the deployment logging in again.
 const CONTROL_PERSIST: &str = "1h";
 
-/// How [`Ssh`] runs its commands and looks for control sockets.
+/// How commands are run on the machines being deployed to, and how [`Ssh`]
+/// looks for control sockets.
 trait Client {
     /// Run a command to completion, returning what it captured.
     fn output(&self, command: &mut Command) -> Result<Output>;
 
-    /// Run a command with files streamed to it, see [`run_with_payload`].
-    fn send_files(
+    /// Run a command, feeding what it prints on stdout to `stdout` as it
+    /// arrives until that breaks.
+    ///
+    /// Any `files` are streamed to its stdin as a tar archive, which is
+    /// otherwise inherited.
+    fn run(
         &self,
-        o: &mut dyn WriteColor,
-        opts: &Opts,
         command: &mut Command,
-        repr: &str,
-        files: &[(PathBuf, String)],
-    ) -> Result<()>;
+        files: Option<&[(PathBuf, String)]>,
+        console: &Console,
+        stdout: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
+    ) -> Result<ExitStatus>;
 
     /// Run a command to completion without capturing anything.
     fn status(&self, command: &mut Command) -> Result<ExitStatus>;
@@ -2670,15 +2187,14 @@ impl Client for ProcessClient {
         command.output()
     }
 
-    fn send_files(
+    fn run(
         &self,
-        o: &mut dyn WriteColor,
-        opts: &Opts,
         command: &mut Command,
-        repr: &str,
-        files: &[(PathBuf, String)],
-    ) -> Result<()> {
-        run_with_payload(o, opts, command, repr, files)
+        files: Option<&[(PathBuf, String)]>,
+        console: &Console,
+        stdout: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
+    ) -> Result<ExitStatus> {
+        run_streamed(command, files, console, stdout)
     }
 
     fn status(&self, command: &mut Command) -> Result<ExitStatus> {
@@ -2693,13 +2209,13 @@ impl Client for ProcessClient {
 /// The `ssh` connections of a deployment.
 ///
 /// Where OpenSSH connection multiplexing can be used, the access check of each
-/// host opens a master connection which stays open while the project is built,
-/// and the deployment to the host is run over it, so each host is only logged
-/// into once while an unreachable host is still found out about before
-/// building. The masters are closed when this is dropped.
+/// host opens a master connection which stays open while the project is built.
+/// Asking what is installed and the deployment itself are run over it, so each
+/// host is only logged into once while an unreachable host is still found out
+/// about before building. The masters are closed when this is dropped.
 ///
 /// Multiplexing is not used on Windows, whose OpenSSH doesn't support it, with
-/// `--no-check` where there is only one connection per host anyway, or when the
+/// `--no-check` where nothing opens a connection up front, or when the
 /// configured `options` set up multiplexing of their own.
 struct Ssh {
     client: Box<dyn Client>,
@@ -2942,72 +2458,97 @@ fn run_as(o: &mut dyn WriteColor, opts: &Opts, command: &mut Command, repr: &str
     Ok(())
 }
 
-/// Run a command with the given files streamed to its stdin as a tar archive.
-///
-/// A dry run only prints the command, since the files being sent are listed
-/// with the rest of the deployment.
-fn run_with_payload(
-    o: &mut dyn WriteColor,
-    opts: &Opts,
+/// Run a command as a process, see [`Client::run`].
+fn run_streamed(
     command: &mut Command,
-    repr: &str,
-    files: &[(PathBuf, String)],
-) -> Result<()> {
-    if opts.dry_run {
-        writeln!(o, "{repr} < <tar archive of the uploads>")?;
-        return Ok(());
+    files: Option<&[(PathBuf, String)]>,
+    console: &Console,
+    stdout: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
+) -> Result<ExitStatus> {
+    command.stdout(Stdio::piped());
+
+    if files.is_some() {
+        command.stdin(Stdio::piped());
     }
 
-    tracing::info!("{repr}");
+    if console.is_captured() {
+        command.stderr(Stdio::piped());
+    }
 
-    // NB: While the TUI is drawing, what the command prints is captured and
-    // only shown if it fails, like `Command::status_in_tui` does.
-    let reader = if crate::tui::is_active() {
-        let (reader, writer) = std::io::pipe()?;
-        let writer_err = writer.try_clone()?;
-        command.stdout(writer).stderr(writer_err);
-        Some(reader)
-    } else {
-        None
+    let mut child = command.spawn()?;
+
+    let payload = match files {
+        Some(files) => Some((child.stdin()?, files)),
+        None => None,
     };
 
-    let mut child = command.stdin(Stdio::piped()).spawn()?;
-    let stdin = child.stdin()?;
+    let mut out = child.stdout()?;
 
-    // NB: The remote end hanging up while the archive is being written is
-    // reported through its exit status, which is the more useful of the two
-    // errors since it comes with whatever the remote script printed.
-    let (written, captured) = std::thread::scope(|scope| {
-        let reader = reader.map(|mut reader| {
+    let err = match console.is_captured() {
+        true => Some(child.stderr()?),
+        false => None,
+    };
+
+    let (written, read) = std::thread::scope(|scope| {
+        // NB: Without any files nothing reads the archive, so stdin is only
+        // closed.
+        let writer = payload
+            .filter(|(_, files)| !files.is_empty())
+            .map(|(stdin, files)| scope.spawn(move || write_payload(stdin, files).map(drop)));
+
+        if let Some(mut err) = err {
             scope.spawn(move || {
-                let mut output = Vec::new();
-                let _ = std::io::Read::read_to_end(&mut reader, &mut output);
-                output
-            })
-        });
+                read_chunks(&mut err, &mut |bytes| {
+                    console.stderr(bytes);
+                    ControlFlow::Continue(())
+                })
+            });
+        }
 
-        let written = write_payload(stdin, files).map(drop);
-        let captured = reader.and_then(|handle| handle.join().ok());
-        (written, captured)
+        let read = read_chunks(&mut out, stdout);
+        drop(out);
+
+        let written = match writer.map(|handle| handle.join()) {
+            Some(Ok(result)) => result,
+            Some(Err(..)) => Err(anyhow!("Panicked while sending files")),
+            None => Ok(()),
+        };
+
+        (written, read)
     });
 
     let status = child.wait()?;
 
-    if !status.success() {
-        if let Some(mut captured) = captured
-            && !captured.is_empty()
-        {
-            if !captured.ends_with(b"\n") {
-                captured.push(b'\n');
-            }
-
-            crate::tui::write_stderr(&captured);
-        }
-
-        bail!("Command failed with {status}: {repr}");
+    // NB: The remote end hanging up while the archive is being written is
+    // reported through its exit status, which is the more useful of the two
+    // errors since it comes with whatever the remote script printed.
+    if status.success() {
+        written.context("Sending files")?;
+        read.context("Reading output")?;
     }
 
-    written.with_context(|| anyhow!("Sending files to: {repr}"))
+    Ok(status)
+}
+
+/// Read until the end or `f` breaks.
+fn read_chunks(
+    from: &mut dyn Read,
+    f: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
+) -> std::io::Result<()> {
+    let mut buf = vec![0; 8192];
+
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+
+        if f(buf.get(..n).unwrap_or_default()).is_break() {
+            return Ok(());
+        }
+    }
 }
 
 /// Write the given files as a tar archive, each named by its staged name.
@@ -3082,7 +2623,8 @@ fn check(
         r#"printf 'home=%s
 ' "$HOME""#
     )?;
-    writeln!(script, "for cmd in {}; do", commands.join(" "))?;
+    let asked = [commands, CHECKSUM_COMMANDS].concat();
+    writeln!(script, "for cmd in {}; do", asked.join(" "))?;
     writeln!(
         script,
         r#"if command -v "$cmd" >/dev/null 2>&1; then printf 'command=%s
@@ -3183,6 +2725,12 @@ fn check(
         }
     }
 
+    if !CHECKSUM_COMMANDS.iter().any(|&c| available.contains(c)) {
+        bail!(
+            "Missing `sha256sum` or `shasum` on `{host}`, one of which is needed to compare the files being deployed with what is installed"
+        );
+    }
+
     // NB: The script which installs the deployment is run non-interactively
     // over ssh, so there is nowhere for a sudo password prompt to go.
     if sudo == Some(false) {
@@ -3199,17 +2747,9 @@ fn check(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use crate::config::{Build, Deploy, DeployKind, Section, Systemd, SystemdScope};
 
-    use crate::config::{
-        Build, CommandLine, ConfigCommand, Deploy, DeployKind, Section, Systemd, SystemdScope,
-    };
-    use crate::packaging::Mode;
-
-    use super::{
-        Choice, Common, Opts, ScriptOpts, Sources, Target, choose_profile, expand_home, script,
-        ssh_targets, write_payload,
-    };
+    use super::{Choice, Common, Opts, Target, choose_profile, expand_home, ssh_targets};
 
     fn profiles(names: &[&str]) -> Deploy {
         let mut deploy = Deploy::default();
@@ -3439,31 +2979,6 @@ mod tests {
         assert_eq!(expand_home("~/x", None), Err(()));
     }
 
-    fn user_unit() -> Deploy {
-        Deploy {
-            systemd: Some(Systemd {
-                scope: Some(SystemdScope::User),
-                ..Systemd::default()
-            }),
-            ..Deploy::default()
-        }
-    }
-
-    fn ssh_opts<'a>(unit: Option<(&'a str, &'a str)>, socket: Option<&'a str>) -> ScriptOpts<'a> {
-        ScriptOpts {
-            host: "example",
-            sudo: "sudo -n ",
-            scope: SystemdScope::System,
-            binary: unit.map(|(name, _)| name),
-            bin_dir: "/usr/local/bin",
-            unit_dir: "/etc/systemd/system",
-            sources: Sources::Staged(".kick-deploy"),
-            unit,
-            socket,
-            sysusers: None,
-        }
-    }
-
     /// Render the service and sysusers.d file of a deployment of `track`.
     fn render_sysusers(
         systemd: &str,
@@ -3649,1086 +3164,6 @@ m bob web
 
         let error = super::check_systemd(&plan, &opts).unwrap_err();
         assert!(error.to_string().contains("with a user unit"), "{error}");
-    }
-
-    /// The whole script for the most common deployment, a binary and a
-    /// system unit over ssh.
-    #[test]
-    fn ssh_script_with_system_unit() {
-        let config = Deploy::default();
-        let opts = Opts::default();
-
-        let script = script(
-            &config,
-            &opts,
-            &[],
-            ssh_opts(Some(("track", "track.service")), None),
-        )
-        .unwrap();
-
-        let expected = r#"set -eu
-kick_step='starting'
-trap 'kick_status=$?; if [ "$kick_status" -ne 0 ]; then printf "kick: failed while %s (exit %s)\n" "$kick_step" "$kick_status" >&2; fi' EXIT
-kick_step='unpacking the uploaded files'
-mkdir -p .kick-deploy
-tar -x -f - -C .kick-deploy
-kick_differs() {
-  kick_why=
-  if ! $1 test -e "$3"; then kick_why=new; return 0; fi
-  if ! $1 cmp -s "$2" "$3"; then kick_why=changed; return 0; fi
-  kick_mode=$($1 stat -c %a "$3" 2>/dev/null || $1 stat -f %Lp "$3")
-  if [ "$kick_mode" != "$4" ]; then kick_why="mode was $kick_mode"; return 0; fi
-  return 1
-}
-kick_active() {
-  sleep 1
-  if sudo -n systemctl is-active --quiet "$1"; then
-    printf '%s: %s, active\n' "$1" "$kick_service"
-    return 0
-  fi
-  printf '%s: not active after being %s, last log lines:\n' "$1" "$kick_service" >&2
-  sudo -n journalctl -u "$1" -n 20 --no-pager >&2 || true
-  return 1
-}
-kick_service='not restarted'
-kick_changed=0
-kick_reasons=
-kick_step='comparing /usr/local/bin/track'
-kick_bin=
-if kick_differs 'sudo -n' .kick-deploy/track /usr/local/bin/track 755; then
-  kick_bin=$kick_why
-  kick_changed=$((kick_changed + 1))
-  kick_reasons="${kick_reasons:+$kick_reasons, }"'binary'
-fi
-kick_step='comparing /etc/systemd/system/track.service'
-kick_unit=
-if kick_differs 'sudo -n' .kick-deploy/track.service /etc/systemd/system/track.service 644; then
-  kick_unit=$kick_why
-  kick_changed=$((kick_changed + 1))
-  kick_reasons="${kick_reasons:+$kick_reasons, }"'track.service'
-fi
-if [ -n "$kick_bin" ]; then
-  kick_step='stopping track'
-  printf '%s: stopping (binary changed)\n' 'track'
-  sudo -n systemctl stop track 2>/dev/null || true
-fi
-kick_reload=no
-if [ -n "$kick_bin" ]; then
-  kick_step='installing /usr/local/bin/track'
-  sudo -n mkdir -p /usr/local/bin
-  sudo -n install -m 0755 .kick-deploy/track /usr/local/bin/track
-  printf '%s: updated (%s)\n' '/usr/local/bin/track' "$kick_bin"
-else
-  printf '%s: unchanged\n' '/usr/local/bin/track'
-fi
-if [ -n "$kick_unit" ]; then
-  kick_step='installing /etc/systemd/system/track.service'
-  sudo -n mkdir -p /etc/systemd/system
-  sudo -n install -m 0644 .kick-deploy/track.service /etc/systemd/system/track.service
-  kick_reload=yes
-  printf '%s: updated (%s)\n' '/etc/systemd/system/track.service' "$kick_unit"
-else
-  printf '%s: unchanged\n' '/etc/systemd/system/track.service'
-fi
-if [ "$kick_reload" = yes ]; then
-  kick_step='reloading systemd'
-  sudo -n systemctl daemon-reload
-fi
-kick_step='enabling track'
-sudo -n systemctl enable track
-if [ "$kick_changed" -gt 0 ]; then
-  kick_step='restarting track'
-  printf '%s: restarting (%s changed)\n' 'track' "$kick_reasons"
-  sudo -n systemctl restart track
-  kick_service=restarted
-elif ! sudo -n systemctl is-active --quiet track; then
-  kick_step='starting track'
-  printf '%s: starting (not running)\n' 'track'
-  sudo -n systemctl start track
-  kick_service=started
-fi
-if [ "$kick_service" != 'not restarted' ]; then
-  kick_step='checking that track is active'
-  kick_active track
-fi
-kick_step='cleaning up the uploaded files'
-rm -f .kick-deploy/track
-rm -f .kick-deploy/track.service
-if [ "$kick_changed" -eq 0 ]; then
-  kick_summary='up to date, 2 files unchanged'
-else
-  kick_summary="changed $kick_changed of 2 files"
-fi
-printf '%s: %s, %s %s\n' 'example' "$kick_summary" 'track' "$kick_service"
-"#;
-
-        assert_eq!(script, expected);
-    }
-
-    /// The binary still needs sudo, but nothing belonging to a user unit
-    /// does.
-    #[test]
-    fn ssh_script_with_user_unit() {
-        let config = user_unit();
-        let opts = Opts::default();
-
-        let script = script(
-            &config,
-            &opts,
-            &[],
-            ScriptOpts {
-                scope: SystemdScope::User,
-                unit_dir: "/home/integration/.config/systemd/user",
-                ..ssh_opts(Some(("track", "track.service")), None)
-            },
-        )
-        .unwrap();
-
-        for expected in [
-            "if kick_differs 'sudo -n' .kick-deploy/track /usr/local/bin/track 755; then\n",
-            "if kick_differs '' .kick-deploy/track.service /home/integration/.config/systemd/user/track.service 644; then\n",
-            "  install -m 0644 .kick-deploy/track.service /home/integration/.config/systemd/user/track.service\n",
-            "  systemctl --user daemon-reload\n",
-            "  systemctl --user stop track 2>/dev/null || true\n",
-            "  journalctl --user -u \"$1\" -n 20 --no-pager >&2 || true\n",
-        ] {
-            assert!(script.contains(expected), "{expected}\n{script}");
-        }
-
-        assert!(!script.contains("sudo -n systemctl"), "{script}");
-    }
-
-    /// A socket unit is compared like everything else, the service and the
-    /// socket are only stopped if the socket changed, and an unchanged
-    /// deployment leaves the service alone since the socket starts it.
-    #[test]
-    fn ssh_script_with_system_socket() {
-        let config = Deploy::default();
-        let opts = Opts::default();
-
-        let script = script(
-            &config,
-            &opts,
-            &[],
-            ssh_opts(Some(("kanban", "kanban.service")), Some("kanban.socket")),
-        )
-        .unwrap();
-
-        for expected in [
-            "if kick_differs 'sudo -n' .kick-deploy/kanban.socket /etc/systemd/system/kanban.socket 644; then\n",
-            "\
-if [ -n \"$kick_socket\" ]; then
-  kick_step='stopping kanban'
-  printf '%s: stopping (socket changed)\\n' 'kanban'
-  sudo -n systemctl stop kanban 2>/dev/null || true
-  sudo -n systemctl stop kanban.socket 2>/dev/null || true
-fi
-",
-            "\
-  sudo -n install -m 0644 .kick-deploy/kanban.socket /etc/systemd/system/kanban.socket
-  kick_reload=yes
-",
-            "\
-kick_step='enabling kanban.socket'
-sudo -n systemctl enable --now kanban.socket
-if [ \"$kick_changed\" -gt 0 ]; then
-  kick_step='restarting kanban'
-  printf '%s: restarting (%s changed)\\n' 'kanban' \"$kick_reasons\"
-  sudo -n systemctl restart kanban
-  kick_service=restarted
-fi
-",
-            "rm -f .kick-deploy/kanban.socket\n",
-            "kick_summary='up to date, 3 files unchanged'\n",
-        ] {
-            assert!(script.contains(expected), "{expected}\n{script}");
-        }
-
-        // NB: The service is only stopped up front if the socket changed.
-        assert!(!script.contains("binary changed"), "{script}");
-        assert!(!script.contains("is-active --quiet kanban;"), "{script}");
-    }
-
-    /// Without restarting, the units are still installed and the socket is
-    /// still enabled, but nothing is stopped or started.
-    #[test]
-    fn socket_script_without_restart() {
-        let config = user_unit();
-
-        let opts = Opts::local(Common {
-            no_restart: true,
-            ..Common::default()
-        });
-
-        let script = script(
-            &config,
-            &opts,
-            &[],
-            ScriptOpts {
-                host: "localhost",
-                sudo: "",
-                scope: SystemdScope::User,
-                binary: Some("kanban"),
-                bin_dir: "/bin",
-                unit_dir: "/units",
-                sources: Sources::Staged("s"),
-                unit: Some(("kanban", "kanban.service")),
-                socket: Some("kanban.socket"),
-                sysusers: None,
-            },
-        )
-        .unwrap();
-
-        assert!(!script.contains(" stop "), "{script}");
-        assert!(!script.contains(" start "), "{script}");
-        assert!(!script.contains(" restart "), "{script}");
-        assert!(!script.contains("--now"), "{script}");
-        assert!(!script.contains("kick_active"), "{script}");
-        assert!(
-            script.contains("systemctl --user enable kanban.socket\n"),
-            "{script}"
-        );
-        assert!(!script.contains("enable kanban\n"), "{script}");
-        assert!(
-            script.contains(
-                "printf '%s: %s, %s not restarted (--no-restart)\\n' 'localhost' \"$kick_summary\" 'kanban'\n"
-            ),
-            "{script}"
-        );
-    }
-
-    /// When `commands` install the binary, the script only installs what
-    /// is left, such as files and hooks.
-    #[test]
-    fn local_script_without_binary() {
-        let config = start_commands();
-        let opts = Opts::default();
-
-        let script = script(
-            &config,
-            &opts,
-            &[(
-                String::from("kanban.conf"),
-                String::from("/etc/kanban.conf"),
-                Mode::READ_WRITE,
-            )],
-            ScriptOpts {
-                host: "localhost",
-                sudo: "",
-                scope: SystemdScope::User,
-                binary: None,
-                bin_dir: "/home/me/.cargo/bin",
-                unit_dir: "/units",
-                sources: Sources::Staged("s"),
-                unit: None,
-                socket: None,
-                sysusers: None,
-            },
-        )
-        .unwrap();
-
-        assert!(!script.contains(".cargo/bin"), "{script}");
-        assert!(
-            script.contains("  install -D -m 0644 s/kanban.conf /etc/kanban.conf\n"),
-            "{script}"
-        );
-        assert!(script.contains("\n  echo started\n"), "{script}");
-        assert!(!script.contains("rm -f s/kanban\n"), "{script}");
-        assert!(!script.contains("systemctl"), "{script}");
-    }
-
-    fn start_commands() -> Deploy {
-        Deploy {
-            post_install: vec![
-                ConfigCommand {
-                    line: CommandLine::Line(String::from("systemd-sysusers")),
-                    sudo: true,
-                },
-                ConfigCommand {
-                    line: CommandLine::Line(String::from(
-                        "/usr/local/bin/kanban --db ~/kanban.db install",
-                    )),
-                    sudo: false,
-                },
-            ],
-            post_start: vec![ConfigCommand {
-                line: CommandLine::Args(vec![String::from("echo"), String::from("started")]),
-                sudo: false,
-            }],
-            ..Deploy::default()
-        }
-    }
-
-    /// The commands only run when something changed, `post_install` once
-    /// everything is installed and `post_start` once the service has been
-    /// started.
-    #[test]
-    fn ssh_script_with_start_commands() {
-        let config = start_commands();
-        let opts = Opts::default();
-
-        let script = script(
-            &config,
-            &opts,
-            &[],
-            ssh_opts(Some(("kanban", "kanban.service")), Some("kanban.socket")),
-        )
-        .unwrap();
-
-        let expected = "\
-if [ \"$kick_reload\" = yes ]; then
-  kick_step='reloading systemd'
-  sudo -n systemctl daemon-reload
-fi
-if [ \"$kick_changed\" -gt 0 ]; then
-  printf '%s\\n' 'running post_install: sudo -n systemd-sysusers'
-  kick_step='running post_install: sudo -n systemd-sysusers'
-  sudo -n systemd-sysusers
-  printf '%s\\n' 'running post_install: /usr/local/bin/kanban --db ~/kanban.db install'
-  kick_step='running post_install: /usr/local/bin/kanban --db ~/kanban.db install'
-  /usr/local/bin/kanban --db ~/kanban.db install
-fi
-kick_step='enabling kanban.socket'
-sudo -n systemctl enable --now kanban.socket
-";
-
-        assert!(script.contains(expected), "{script}");
-
-        let expected = "\
-if [ \"$kick_service\" != 'not restarted' ]; then
-  kick_step='checking that kanban is active'
-  kick_active kanban
-fi
-if [ \"$kick_service\" != 'not restarted' ]; then
-  printf '%s\\n' 'running post_start: echo started'
-  kick_step='running post_start: echo started'
-  echo started
-fi
-kick_step='cleaning up the uploaded files'
-";
-
-        assert!(script.contains(expected), "{script}");
-    }
-
-    /// Without a unit the commands run once everything is installed, if
-    /// anything changed, and a deployment which doesn't restart anything
-    /// skips them.
-    #[test]
-    fn local_script_with_start_commands() {
-        let config = start_commands();
-        let uploads = vec![(PathBuf::from("/src/kanban"), String::from("kanban"))];
-
-        let s = || ScriptOpts {
-            host: "localhost",
-            sudo: "sudo ",
-            scope: SystemdScope::System,
-            binary: Some("kanban"),
-            bin_dir: "/usr/local/bin",
-            unit_dir: "/etc/systemd/system",
-            sources: Sources::Local(&uploads),
-            unit: None,
-            socket: None,
-            sysusers: None,
-        };
-
-        let script = script(&config, &Opts::default(), &[], s()).unwrap();
-
-        let expected = "\
-if [ \"$kick_changed\" -gt 0 ]; then
-  printf '%s\\n' 'running post_start: echo started'
-  kick_step='running post_start: echo started'
-  echo started
-fi
-if [ \"$kick_changed\" -eq 0 ]; then
-  kick_summary='up to date, 1 file unchanged'
-else
-  kick_summary=\"changed $kick_changed of 1 file\"
-fi
-printf '%s: %s\\n' 'localhost' \"$kick_summary\"
-";
-
-        assert!(script.ends_with(expected), "{script}");
-        assert!(
-            script.contains("if kick_differs 'sudo' /src/kanban /usr/local/bin/kanban 755; then\n"),
-            "{script}"
-        );
-        assert!(!script.contains("systemctl"), "{script}");
-        assert!(!script.contains("rm -f"), "{script}");
-
-        let opts = Opts::local(Common {
-            no_restart: true,
-            ..Common::default()
-        });
-
-        let script = super::script(&config, &opts, &[], s()).unwrap();
-        assert!(!script.contains("sysusers"), "{script}");
-        assert!(!script.contains("echo started"), "{script}");
-    }
-
-    /// With nothing to compare, there is no telling whether anything changed,
-    /// so the commands always run.
-    #[test]
-    fn script_with_only_commands() {
-        let config = start_commands();
-
-        let script = script(
-            &config,
-            &Opts::default(),
-            &[],
-            ScriptOpts {
-                host: "localhost",
-                sudo: "",
-                scope: SystemdScope::User,
-                binary: None,
-                bin_dir: "/bin",
-                unit_dir: "/units",
-                sources: Sources::Local(&[]),
-                unit: None,
-                socket: None,
-                sysusers: None,
-            },
-        )
-        .unwrap();
-
-        assert!(!script.contains("kick_differs"), "{script}");
-        assert!(!script.contains("if [ \"$kick_changed\""), "{script}");
-        assert!(script.contains("\nsystemd-sysusers\n"), "{script}");
-        assert!(script.contains("\necho started\n"), "{script}");
-        assert!(script.contains("kick_summary=installed\n"), "{script}");
-    }
-
-    /// Forcing a deployment counts everything as changed.
-    #[test]
-    fn script_with_force() {
-        let opts = Opts::local(Common {
-            force: true,
-            ..Common::default()
-        });
-
-        let script = script(
-            &Deploy::default(),
-            &opts,
-            &[],
-            ssh_opts(Some(("track", "track.service")), None),
-        )
-        .unwrap();
-
-        assert!(
-            script.contains("  kick_why=forced\n  return 0\n}\n"),
-            "{script}"
-        );
-        assert!(!script.contains("return 1\n}\nkick_active"), "{script}");
-    }
-
-    /// Runs generated scripts against a scratch directory with a stand-in
-    /// for `systemctl` and `journalctl` which records how it is called, to
-    /// check what a deployment does depending on what is already installed.
-    #[cfg(target_os = "linux")]
-    mod run {
-        use std::fs;
-        use std::os::unix::fs::PermissionsExt;
-        use std::path::{Path, PathBuf};
-        use std::process::Command;
-
-        use crate::config::{CommandLine, ConfigCommand, Deploy, SystemdScope};
-        use crate::packaging::Mode;
-
-        use super::super::{Common, Opts, ScriptOpts, Sources, SysusersScript, script};
-
-        struct Output {
-            success: bool,
-            stdout: String,
-            stderr: String,
-            systemctl: Vec<String>,
-        }
-
-        struct Fixture {
-            dir: tempfile::TempDir,
-        }
-
-        impl Fixture {
-            fn new() -> Self {
-                let dir = tempfile::TempDir::new().unwrap();
-                let root = dir.path();
-
-                for d in ["src", "bin", "units", "etc", "fake"] {
-                    fs::create_dir_all(root.join(d)).unwrap();
-                }
-
-                fs::write(root.join("src/kanban"), "binary v1").unwrap();
-                fs::write(root.join("src/kanban.service"), "[Service]\n").unwrap();
-                fs::write(root.join("src/kanban.toml"), "config = 1\n").unwrap();
-
-                let fake = "#!/bin/sh\n\
-                    echo \"$(basename \"$0\") $*\" >> \"$KICK_TEST_LOG\"\n\
-                    case \"$*\" in *is-active*) exit \"${KICK_TEST_ACTIVE:-0}\";; esac\n\
-                    case \"$(basename \"$0\")\" in getent) exit \"${KICK_TEST_GETENT:-0}\";; esac\n";
-
-                for name in ["systemctl", "journalctl", "systemd-sysusers", "getent"] {
-                    let path = root.join("fake").join(name);
-                    fs::write(&path, fake).unwrap();
-                    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-                }
-
-                Self { dir }
-            }
-
-            fn path(&self, name: &str) -> PathBuf {
-                self.dir.path().join(name)
-            }
-
-            fn run(&self, opts: &Opts, active: bool) -> Output {
-                let root = self.dir.path();
-                let path = |name: &str| root.join(name).display().to_string();
-
-                let uploads = vec![
-                    (root.join("src/kanban"), String::from("kanban")),
-                    (root.join("src/kanban.toml"), String::from("kanban.toml")),
-                    (
-                        root.join("src/kanban.service"),
-                        String::from("kanban.service"),
-                    ),
-                ];
-
-                let installs = vec![(
-                    String::from("kanban.toml"),
-                    path("etc/kanban/kanban.toml"),
-                    "644".parse::<Mode>().unwrap(),
-                )];
-
-                let config = Deploy {
-                    post_install: vec![ConfigCommand {
-                        line: CommandLine::Line(String::from("echo hook")),
-                        sudo: false,
-                    }],
-                    ..Deploy::default()
-                };
-
-                let bin_dir = path("bin");
-                let unit_dir = path("units");
-
-                let script = script(
-                    &config,
-                    opts,
-                    &installs,
-                    ScriptOpts {
-                        host: "localhost",
-                        sudo: "",
-                        scope: SystemdScope::User,
-                        binary: Some("kanban"),
-                        bin_dir: &bin_dir,
-                        unit_dir: &unit_dir,
-                        sources: Sources::Local(&uploads),
-                        unit: Some(("kanban", "kanban.service")),
-                        socket: None,
-                        sysusers: None,
-                    },
-                )
-                .unwrap();
-
-                let log = root.join("systemctl.log");
-                let _ = fs::remove_file(&log);
-
-                let search = format!(
-                    "{}:{}",
-                    root.join("fake").display(),
-                    std::env::var("PATH").unwrap_or_default()
-                );
-
-                let output = Command::new("sh")
-                    .arg("-c")
-                    .arg(&script)
-                    .env("PATH", search)
-                    .env("KICK_TEST_LOG", &log)
-                    .env("KICK_TEST_ACTIVE", if active { "0" } else { "3" })
-                    .output()
-                    .unwrap();
-
-                let replace = |s: &[u8]| {
-                    String::from_utf8_lossy(s).replace(&format!("{}/", root.display()), "")
-                };
-
-                Output {
-                    success: output.status.success(),
-                    stdout: replace(&output.stdout),
-                    stderr: replace(&output.stderr),
-                    systemctl: fs::read_to_string(&log)
-                        .unwrap_or_default()
-                        .lines()
-                        .map(str::to_owned)
-                        .collect(),
-                }
-            }
-        }
-
-        fn mode(path: &Path) -> u32 {
-            fs::metadata(path).unwrap().permissions().mode() & 0o7777
-        }
-
-        /// Run a system deployment with a sysusers.d file, with `getent`
-        /// exiting with `getent`.
-        fn run_sysusers(f: &Fixture, getent: u8) -> Output {
-            let root = f.dir.path();
-            let path = |name: &str| root.join(name).display().to_string();
-
-            let uploads = vec![
-                (root.join("src/kanban"), String::from("kanban")),
-                (
-                    root.join("src/kanban.service"),
-                    String::from("kanban.service"),
-                ),
-                (root.join("src/kanban.conf"), String::from("kanban.conf")),
-            ];
-
-            let bin_dir = path("bin");
-            let unit_dir = path("units");
-            let sysusers_dir = path("sysusers.d");
-            let users = [String::from("kanban")];
-
-            let script = script(
-                &Deploy::default(),
-                &Opts::default(),
-                &[],
-                ScriptOpts {
-                    host: "localhost",
-                    sudo: "",
-                    scope: SystemdScope::System,
-                    binary: Some("kanban"),
-                    bin_dir: &bin_dir,
-                    unit_dir: &unit_dir,
-                    sources: Sources::Local(&uploads),
-                    unit: Some(("kanban", "kanban.service")),
-                    socket: None,
-                    sysusers: Some(SysusersScript {
-                        dir: &sysusers_dir,
-                        file_name: "kanban.conf",
-                        users: &users,
-                    }),
-                },
-            )
-            .unwrap();
-
-            let log = root.join("systemctl.log");
-            let _ = fs::remove_file(&log);
-
-            let search = format!(
-                "{}:{}",
-                root.join("fake").display(),
-                std::env::var("PATH").unwrap_or_default()
-            );
-
-            let output = Command::new("sh")
-                .arg("-c")
-                .arg(&script)
-                .env("PATH", search)
-                .env("KICK_TEST_LOG", &log)
-                .env("KICK_TEST_GETENT", getent.to_string())
-                .output()
-                .unwrap();
-
-            let replace =
-                |s: &[u8]| String::from_utf8_lossy(s).replace(&format!("{}/", root.display()), "");
-
-            Output {
-                success: output.status.success(),
-                stdout: replace(&output.stdout),
-                stderr: replace(&output.stderr),
-                systemctl: fs::read_to_string(&log)
-                    .unwrap_or_default()
-                    .lines()
-                    .map(|line| line.replace(&format!("{}/", root.display()), ""))
-                    .collect(),
-            }
-        }
-
-        /// systemd-sysusers only runs when its file changed or a user it
-        /// creates is missing, and before the service is restarted.
-        #[test]
-        fn sysusers_only_runs_when_needed() {
-            let f = Fixture::new();
-            fs::write(f.path("src/kanban.conf"), "u kanban - \"Kanban\"\n").unwrap();
-
-            let out = run_sysusers(&f, 0);
-            assert!(out.success, "{}", out.stderr);
-            assert_eq!(
-                out.stdout,
-                "\
-kanban: stopping (binary changed)
-bin/kanban: updated (new)
-units/kanban.service: updated (new)
-sysusers.d/kanban.conf: updated (new)
-sysusers.d/kanban.conf: running systemd-sysusers (new)
-kanban: restarting (binary, kanban.service, kanban.conf changed)
-kanban: restarted, active
-localhost: changed 3 of 3 files, kanban restarted
-"
-            );
-            assert_eq!(
-                out.systemctl,
-                [
-                    "systemctl stop kanban",
-                    "systemd-sysusers sysusers.d/kanban.conf",
-                    "systemctl daemon-reload",
-                    "systemctl enable kanban",
-                    "systemctl restart kanban",
-                    "systemctl is-active --quiet kanban",
-                ]
-            );
-            assert_eq!(mode(&f.path("sysusers.d/kanban.conf")), 0o644);
-
-            // Nothing changed and the user exists.
-            let out = run_sysusers(&f, 0);
-            assert!(out.success, "{}", out.stderr);
-            assert!(!out.stdout.contains("systemd-sysusers"), "{}", out.stdout);
-            assert_eq!(
-                out.systemctl,
-                [
-                    "getent passwd kanban",
-                    "systemctl enable kanban",
-                    "systemctl is-active --quiet kanban",
-                ]
-            );
-
-            // The user is missing although the file is unchanged.
-            let out = run_sysusers(&f, 2);
-            assert!(out.success, "{}", out.stderr);
-            assert!(
-                out.stdout.contains(
-                    "sysusers.d/kanban.conf: running systemd-sysusers (user kanban missing)\n"
-                ),
-                "{}",
-                out.stdout
-            );
-            assert!(
-                out.stdout
-                    .ends_with("localhost: up to date, 3 files unchanged, kanban not restarted\n"),
-                "{}",
-                out.stdout
-            );
-
-            // A changed file runs it without asking for the user.
-            fs::write(f.path("src/kanban.conf"), "u kanban - \"Kanban!\"\n").unwrap();
-            let out = run_sysusers(&f, 0);
-            assert!(out.success, "{}", out.stderr);
-            assert!(
-                out.stdout
-                    .contains("sysusers.d/kanban.conf: running systemd-sysusers (changed)\n"),
-                "{}",
-                out.stdout
-            );
-            assert!(
-                !out.systemctl.iter().any(|line| line.starts_with("getent")),
-                "{:?}",
-                out.systemctl
-            );
-        }
-
-        #[test]
-        fn deploys_only_what_differs() {
-            let f = Fixture::new();
-            let opts = Opts::default();
-
-            // A first deployment installs everything.
-            let out = f.run(&opts, true);
-            assert!(out.success, "{}", out.stderr);
-            assert_eq!(
-                out.stdout,
-                "\
-kanban: stopping (binary changed)
-bin/kanban: updated (new)
-etc/kanban/kanban.toml: updated (new)
-units/kanban.service: updated (new)
-running post_install: echo hook
-hook
-kanban: restarting (binary, etc/kanban/kanban.toml, kanban.service changed)
-kanban: restarted, active
-localhost: changed 3 of 3 files, kanban restarted
-"
-            );
-            assert_eq!(
-                out.systemctl,
-                [
-                    "systemctl --user stop kanban",
-                    "systemctl --user daemon-reload",
-                    "systemctl --user enable kanban",
-                    "systemctl --user restart kanban",
-                    "systemctl --user is-active --quiet kanban",
-                ]
-            );
-            assert_eq!(mode(&f.path("bin/kanban")), 0o755);
-
-            // Nothing changed, so nothing is installed or restarted.
-            let out = f.run(&opts, true);
-            assert!(out.success, "{}", out.stderr);
-            assert_eq!(
-                out.stdout,
-                "\
-bin/kanban: unchanged
-etc/kanban/kanban.toml: unchanged
-units/kanban.service: unchanged
-localhost: up to date, 3 files unchanged, kanban not restarted
-"
-            );
-            assert_eq!(
-                out.systemctl,
-                [
-                    "systemctl --user enable kanban",
-                    "systemctl --user is-active --quiet kanban",
-                ]
-            );
-
-            // A changed binary stops the service before it is replaced.
-            fs::write(f.path("src/kanban"), "binary v2").unwrap();
-            let out = f.run(&opts, true);
-            assert!(out.success, "{}", out.stderr);
-            assert_eq!(
-                out.stdout,
-                "\
-kanban: stopping (binary changed)
-bin/kanban: updated (changed)
-etc/kanban/kanban.toml: unchanged
-units/kanban.service: unchanged
-running post_install: echo hook
-hook
-kanban: restarting (binary changed)
-kanban: restarted, active
-localhost: changed 1 of 3 files, kanban restarted
-"
-            );
-            assert_eq!(
-                out.systemctl,
-                [
-                    "systemctl --user stop kanban",
-                    "systemctl --user enable kanban",
-                    "systemctl --user restart kanban",
-                    "systemctl --user is-active --quiet kanban",
-                ]
-            );
-
-            // A changed unit reloads systemd and restarts the service, without
-            // stopping it up front.
-            fs::write(f.path("src/kanban.service"), "[Service]\nUser=kanban\n").unwrap();
-            let out = f.run(&opts, true);
-            assert!(out.success, "{}", out.stderr);
-            assert!(
-                out.stdout
-                    .contains("units/kanban.service: updated (changed)\n"),
-                "{}",
-                out.stdout
-            );
-            assert!(
-                out.stdout
-                    .contains("kanban: restarting (kanban.service changed)\n"),
-                "{}",
-                out.stdout
-            );
-            assert_eq!(
-                out.systemctl,
-                [
-                    "systemctl --user daemon-reload",
-                    "systemctl --user enable kanban",
-                    "systemctl --user restart kanban",
-                    "systemctl --user is-active --quiet kanban",
-                ]
-            );
-
-            // A changed file only installs that file and restarts the service.
-            fs::write(f.path("src/kanban.toml"), "config = 2\n").unwrap();
-            let out = f.run(&opts, true);
-            assert!(out.success, "{}", out.stderr);
-            assert_eq!(
-                out.stdout,
-                "\
-bin/kanban: unchanged
-etc/kanban/kanban.toml: updated (changed)
-units/kanban.service: unchanged
-running post_install: echo hook
-hook
-kanban: restarting (etc/kanban/kanban.toml changed)
-kanban: restarted, active
-localhost: changed 1 of 3 files, kanban restarted
-"
-            );
-
-            // So does a file which has the wrong mode.
-            fs::set_permissions(
-                f.path("etc/kanban/kanban.toml"),
-                fs::Permissions::from_mode(0o600),
-            )
-            .unwrap();
-            let out = f.run(&opts, true);
-            assert!(out.success, "{}", out.stderr);
-            assert!(
-                out.stdout
-                    .contains("etc/kanban/kanban.toml: updated (mode was 600)\n"),
-                "{}",
-                out.stdout
-            );
-            assert_eq!(mode(&f.path("etc/kanban/kanban.toml")), 0o644);
-
-            // A service which isn't running is started even if nothing changed,
-            // but the commands don't run.
-            let out = f.run(&opts, false);
-            assert!(!out.success);
-            assert!(
-                out.stdout.contains("kanban: starting (not running)\n"),
-                "{}",
-                out.stdout
-            );
-            assert!(!out.stdout.contains("hook"), "{}", out.stdout);
-        }
-
-        #[test]
-        fn force_deploys_everything() {
-            let f = Fixture::new();
-            assert!(f.run(&Opts::default(), true).success);
-
-            let opts = Opts::local(Common {
-                force: true,
-                ..Common::default()
-            });
-
-            let out = f.run(&opts, true);
-            assert!(out.success, "{}", out.stderr);
-            assert_eq!(
-                out.stdout,
-                "\
-kanban: stopping (binary changed)
-bin/kanban: updated (forced)
-etc/kanban/kanban.toml: updated (forced)
-units/kanban.service: updated (forced)
-running post_install: echo hook
-hook
-kanban: restarting (binary, etc/kanban/kanban.toml, kanban.service changed)
-kanban: restarted, active
-localhost: changed 3 of 3 files, kanban restarted
-"
-            );
-        }
-
-        /// A service which isn't active once it has been started fails the
-        /// deployment, with its last log lines and the step which failed.
-        #[test]
-        fn reports_inactive_service() {
-            let f = Fixture::new();
-            let out = f.run(&Opts::default(), false);
-
-            assert!(!out.success);
-            assert!(
-                out.stdout.ends_with(
-                    "kanban: restarting (binary, etc/kanban/kanban.toml, kanban.service changed)\n"
-                ),
-                "{}",
-                out.stdout
-            );
-            assert_eq!(
-                out.stderr,
-                "\
-kanban: not active after being restarted, last log lines:
-kick: failed while checking that kanban is active (exit 1)
-"
-            );
-            assert_eq!(
-                out.systemctl.last().map(String::as_str),
-                Some("journalctl --user -u kanban -n 20 --no-pager")
-            );
-        }
-
-        /// Paths and list-form commands reach the shell literally, whatever
-        /// quotes, `!`, `$` or whitespace they contain.
-        #[test]
-        fn awkward_paths_and_arguments() {
-            let f = Fixture::new();
-            let root = f.path("");
-            let awkward = "it's \"a\" $HOME `x` \\ done!";
-
-            let src = f.path(&format!("src/{awkward}.conf"));
-            fs::write(&src, "awkward\n").unwrap();
-
-            let dest = f.path(&format!("etc/{awkward}/dest!.conf"));
-            let dest = dest.display().to_string();
-            let args = f.path("args");
-
-            let config = Deploy {
-                post_install: vec![ConfigCommand {
-                    line: CommandLine::Args(vec![
-                        String::from("sh"),
-                        String::from("-c"),
-                        String::from("printf '%s\\n' \"$@\" > \"$0\""),
-                        args.display().to_string(),
-                        String::from(awkward),
-                        String::from("tab\there"),
-                        String::from("new\nline"),
-                        String::new(),
-                    ]),
-                    sudo: false,
-                }],
-                ..Deploy::default()
-            };
-
-            let uploads = vec![(src.clone(), String::from("awkward.conf"))];
-            let installs = vec![(
-                String::from("awkward.conf"),
-                dest.clone(),
-                "600".parse::<Mode>().unwrap(),
-            )];
-
-            let bin_dir = f.path("bin").display().to_string();
-            let unit_dir = f.path("units").display().to_string();
-
-            let script = script(
-                &config,
-                &Opts::default(),
-                &installs,
-                ScriptOpts {
-                    host: "localhost",
-                    sudo: "",
-                    scope: SystemdScope::User,
-                    binary: None,
-                    bin_dir: &bin_dir,
-                    unit_dir: &unit_dir,
-                    sources: Sources::Local(&uploads),
-                    unit: None,
-                    socket: None,
-                    sysusers: None,
-                },
-            )
-            .unwrap();
-
-            let run = || {
-                Command::new("sh")
-                    .arg("-c")
-                    .arg(&script)
-                    .current_dir(&root)
-                    .output()
-                    .unwrap()
-            };
-
-            let output = run();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success(),
-                "{script}\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(
-                stdout.contains(&format!("{dest}: updated (new)")),
-                "{stdout}"
-            );
-
-            assert_eq!(fs::read_to_string(&dest).unwrap(), "awkward\n");
-            assert_eq!(mode(Path::new(&dest)), 0o600);
-            assert_eq!(
-                fs::read_to_string(&args).unwrap(),
-                format!("{awkward}\ntab\there\nnew\nline\n\n")
-            );
-
-            // Unchanged on a second run, so the comparison found the file.
-            let output = run();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(output.status.success());
-            assert!(stdout.contains(&format!("{dest}: unchanged")), "{stdout}");
-        }
     }
 
     /// Runs the command over configured repos, none of which are deployed for
@@ -4997,7 +3432,7 @@ systemd = { scope = "user", sysusers = {} }
             (config, long.clone()),
         ];
 
-        let archive = write_payload(Vec::new(), &files).unwrap();
+        let archive = super::write_payload(Vec::new(), &files).unwrap();
         assert_eq!(archive.len() % 512, 0);
 
         let mut archive = tar::Archive::new(&archive[..]);
@@ -5079,28 +3514,42 @@ systemd = { scope = "user", sysusers = {} }
 
     mod ssh {
         use std::cell::RefCell;
-        use std::collections::HashSet;
+        use std::collections::{HashMap, HashSet};
+        use std::ops::ControlFlow;
         use std::path::{Path, PathBuf};
         use std::process::{ExitStatus, Output};
         use std::rc::Rc;
 
         use anyhow::Result;
-        use termcolor::{NoColor, WriteColor};
+        use termcolor::NoColor;
 
-        use crate::config::Deploy;
+        use crate::config::{Build, CommandLine, ConfigCommand, Deploy, DeployKind, Section};
+        use crate::packaging::Mode;
         use crate::process::Command;
 
-        use super::super::{Client, Opts, REQUIRED_COMMANDS, Ssh, Target, check, run_remote};
+        use super::super::state::Checksum;
+        use super::super::{
+            CHECKSUM_COMMANDS, Client, Common, Console, HostDeployment, Opts, Plan,
+            REQUIRED_COMMANDS, Session, Ssh, Target, check, render_units,
+        };
 
         /// Records each command as `<what> <destination> <control path>`, where
         /// what is `master` for one which opens a shared connection, `reuse`
         /// for one which runs over it, `login` for one which logs in on its own
-        /// and `exit` for one which closes it.
+        /// and `exit` for one which closes it. One which doesn't use ssh is
+        /// `local`.
         #[derive(Default)]
         struct State {
             log: Vec<String>,
             sockets: HashSet<PathBuf>,
-            sent: Vec<(PathBuf, String)>,
+            /// The answer to what is installed.
+            answer: String,
+            /// The command which fails, and what it exits with.
+            fails: Option<(&'static str, i32)>,
+            /// The commands which have been run.
+            ran: Vec<String>,
+            /// The names of the files sent with each deployment.
+            sent: Vec<Option<Vec<String>>>,
         }
 
         #[derive(Default, Clone)]
@@ -5110,6 +3559,11 @@ systemd = { scope = "user", sysusers = {} }
 
         impl FakeClient {
             fn call(&self, command: &Command) {
+                if command.command.to_string_lossy() == "sh" {
+                    self.state.borrow_mut().log.push(String::from("local"));
+                    return;
+                }
+
                 assert_eq!(command.command.to_string_lossy(), "ssh");
 
                 let mut path = String::new();
@@ -5166,14 +3620,53 @@ systemd = { scope = "user", sysusers = {} }
             }
         }
 
+        /// The script a command runs, read back from how it is quoted for a
+        /// remote shell.
+        fn script(command: &Command) -> String {
+            let script = command.args.last().unwrap().to_string_lossy().into_owned();
+
+            let Some(quoted) = script.strip_prefix("exec /bin/sh -c ") else {
+                return script;
+            };
+
+            let mut out = String::new();
+            let mut chars = quoted.chars();
+            let mut open = false;
+
+            while let Some(c) = chars.next() {
+                match c {
+                    '\'' => open = !open,
+                    '\\' if !open => out.extend(chars.next()),
+                    c => out.push(c),
+                }
+            }
+
+            out
+        }
+
+        #[cfg(unix)]
+        fn exit_status(code: i32) -> ExitStatus {
+            std::os::unix::process::ExitStatusExt::from_raw(code << 8)
+        }
+
+        #[cfg(windows)]
+        fn exit_status(code: i32) -> ExitStatus {
+            std::os::windows::process::ExitStatusExt::from_raw(code as u32)
+        }
+
         impl Client for FakeClient {
             fn output(&self, command: &mut Command) -> Result<Output> {
                 self.call(command);
 
-                let stdout = REQUIRED_COMMANDS
-                    .iter()
-                    .map(|command| format!("command={command}\n"))
-                    .collect::<String>();
+                let stdout = if script(command).contains("kick-state") {
+                    self.state.borrow().answer.clone()
+                } else {
+                    REQUIRED_COMMANDS
+                        .iter()
+                        .chain(CHECKSUM_COMMANDS)
+                        .map(|command| format!("command={command}\n"))
+                        .collect()
+                };
 
                 Ok(Output {
                     status: ExitStatus::default(),
@@ -5182,17 +3675,54 @@ systemd = { scope = "user", sysusers = {} }
                 })
             }
 
-            fn send_files(
+            /// Reports every command in the script as run, up to the one which
+            /// fails.
+            fn run(
                 &self,
-                _: &mut dyn WriteColor,
-                _: &Opts,
                 command: &mut Command,
-                _: &str,
-                files: &[(PathBuf, String)],
-            ) -> Result<()> {
+                files: Option<&[(PathBuf, String)]>,
+                _: &Console,
+                stdout: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
+            ) -> Result<ExitStatus> {
                 self.call(command);
-                self.state.borrow_mut().sent.extend_from_slice(files);
-                Ok(())
+
+                let mut state = self.state.borrow_mut();
+
+                state
+                    .sent
+                    .push(files.map(|files| files.iter().map(|(_, name)| name.clone()).collect()));
+
+                let script = script(command);
+                let mut lines = script.lines();
+
+                let quoted = lines.nth(1).unwrap().split('\'').collect::<Vec<_>>();
+                let marker = format!("{}{}", quoted[3], quoted[5]);
+
+                while let Some(line) = lines.next() {
+                    let Some(event) = line
+                        .strip_prefix("kick_event '")
+                        .and_then(|line| line.strip_suffix('\''))
+                    else {
+                        continue;
+                    };
+
+                    assert!(stdout(format!("{marker} {event}\n").as_bytes()).is_continue());
+
+                    if !event.starts_with("start ") {
+                        continue;
+                    }
+
+                    let line = lines.next().unwrap();
+                    state.ran.push(line.to_owned());
+
+                    if let Some((_, code)) = state.fails.filter(|(fails, _)| line.contains(fails)) {
+                        assert!(stdout(format!("{marker} exit {code}\n").as_bytes()).is_break());
+                        return Ok(exit_status(code));
+                    }
+                }
+
+                assert!(stdout(format!("{marker} exit 0\n").as_bytes()).is_break());
+                Ok(ExitStatus::default())
             }
 
             fn status(&self, command: &mut Command) -> Result<ExitStatus> {
@@ -5205,78 +3735,186 @@ systemd = { scope = "user", sysusers = {} }
             }
         }
 
-        /// Check access to and deploy to each host, returning what was recorded
-        /// and the control paths used.
-        fn deploy(hosts: &[&str], multiplex: bool) -> (Vec<String>, Vec<PathBuf>) {
+        fn checksum(contents: &str) -> Checksum {
+            Checksum::of(contents.as_bytes()).unwrap()
+        }
+
+        /// A deployment of a binary, a file and a unit.
+        struct Fixture {
+            plan: Plan,
+            targets: Vec<Target>,
+        }
+
+        impl Fixture {
+            fn new(kind: DeployKind, hosts: &[&str]) -> Self {
+                let config = Deploy {
+                    kind: Some(kind),
+                    post_install: vec![ConfigCommand {
+                        line: CommandLine::Line(String::from("track migrate")),
+                        sudo: false,
+                    }],
+                    ..Deploy::default()
+                };
+
+                let mut plan = Plan::new(
+                    Section::Deploy,
+                    &config,
+                    config.clone(),
+                    None,
+                    &Build::default(),
+                    &Common::default(),
+                );
+
+                plan.dirs.bin_dir = String::from("/usr/local/bin");
+                plan.dirs.unit_dir = String::from("/etc/systemd/system");
+
+                let targets = match kind {
+                    DeployKind::Ssh => hosts.iter().map(|host| Target::new(None, host)).collect(),
+                    DeployKind::Local => vec![Target::local()],
+                };
+
+                Self { plan, targets }
+            }
+
+            fn host<'a>(&self, target: &'a Target) -> HostDeployment<'a> {
+                let units = render_units(
+                    &self.plan,
+                    &Common::default(),
+                    &toml::Table::new(),
+                    target,
+                    None,
+                    &self.plan.dirs,
+                    "track",
+                    "track",
+                    None,
+                )
+                .unwrap();
+
+                let names = ["track", "track.toml", "track.service"];
+
+                HostDeployment {
+                    target,
+                    dirs: self.plan.dirs.clone(),
+                    binary: Some("track"),
+                    installs: vec![(
+                        String::from("track.toml"),
+                        String::from("/etc/track.toml"),
+                        Mode::READ_WRITE,
+                    )],
+                    uploads: names
+                        .iter()
+                        .map(|name| (Path::new("/src").join(name), name.to_string()))
+                        .collect(),
+                    checksums: HashMap::from([
+                        (String::from("track"), checksum("binary")),
+                        (String::from("track.toml"), checksum("config")),
+                        (
+                            String::from("track.service"),
+                            checksum(&units.service.contents),
+                        ),
+                    ]),
+                    units: Some(units),
+                    sysusers: None,
+                }
+            }
+
+            /// An answer where the binary has the given contents and everything
+            /// else is up to date.
+            fn answer(&self, binary: &str, active: &str) -> String {
+                let host = self.host(&self.targets[0]);
+
+                format!(
+                    "\nkick-state file 0 755 {}\nkick-state file 1 644 {}\nkick-state file 2 644 {}\nkick-state service {active}\n",
+                    checksum(binary),
+                    host.checksums["track.toml"],
+                    host.checksums["track.service"],
+                )
+            }
+
+            /// Check access and deploy to each host, returning what is printed
+            /// about the plan, what is reported and the result.
+            fn deploy(&self, client: &FakeClient, opts: &Opts, multiplex: bool) -> Deployed {
+                let mut ssh = Ssh::with_client(Box::new(client.clone()), multiplex).unwrap();
+                let mut o = NoColor::new(Vec::new());
+
+                if self.plan.kind == DeployKind::Ssh && !opts.no_check {
+                    for (index, target) in self.targets.iter().enumerate() {
+                        check(
+                            &mut o,
+                            opts,
+                            &self.plan.config,
+                            &mut ssh,
+                            index,
+                            target,
+                            false,
+                            REQUIRED_COMMANDS,
+                        )
+                        .unwrap();
+                    }
+                }
+
+                let paths = (0..self.targets.len())
+                    .filter_map(|index| ssh.control_path(index))
+                    .collect::<Vec<_>>();
+
+                let session = Session {
+                    opts,
+                    plan: &self.plan,
+                    ssh: &ssh,
+                    root: Path::new("/src"),
+                };
+
+                let console = Console::new(true);
+
+                let result = self
+                    .targets
+                    .iter()
+                    .enumerate()
+                    .try_for_each(|(index, target)| {
+                        session.deploy(&mut o, &console, index, Some("track"), &self.host(target))
+                    });
+
+                drop(ssh);
+                assert!(client.state.borrow().sockets.is_empty());
+
+                Deployed {
+                    printed: String::from_utf8(o.into_inner()).unwrap(),
+                    report: String::from_utf8(console.take()).unwrap(),
+                    result,
+                    paths,
+                }
+            }
+        }
+
+        struct Deployed {
+            printed: String,
+            report: String,
+            result: Result<()>,
+            /// The control paths used.
+            paths: Vec<PathBuf>,
+        }
+
+        fn client(answer: String) -> FakeClient {
             let client = FakeClient::default();
-            let mut ssh = Ssh::with_client(Box::new(client.clone()), multiplex).unwrap();
-
-            let mut o = NoColor::new(Vec::new());
-            let opts = Opts::default();
-            let config = Deploy::default();
-
-            let targets = hosts
-                .iter()
-                .map(|host| Target::new(None, host))
-                .collect::<Vec<_>>();
-
-            for (index, target) in targets.iter().enumerate() {
-                check(
-                    &mut o,
-                    &opts,
-                    &config,
-                    &mut ssh,
-                    index,
-                    target,
-                    false,
-                    REQUIRED_COMMANDS,
-                )
-                .unwrap();
-            }
-
-            let paths = (0..targets.len())
-                .filter_map(|index| ssh.control_path(index))
-                .collect::<Vec<_>>();
-
-            let uploads = targets
-                .iter()
-                .map(|target| (PathBuf::from("payload"), target.host.clone()))
-                .collect::<Vec<_>>();
-
-            for (index, (target, upload)) in targets.iter().zip(&uploads).enumerate() {
-                run_remote(
-                    &mut o,
-                    &opts,
-                    &config,
-                    &ssh,
-                    index,
-                    target,
-                    "true",
-                    std::slice::from_ref(upload),
-                )
-                .unwrap();
-            }
-
-            drop(ssh);
-
-            let state = client.state.take();
-            assert_eq!(state.sent, uploads);
-            assert!(state.sockets.is_empty(), "{:?}", state.sockets);
-            (state.log, paths)
+            client.state.borrow_mut().answer = answer;
+            client
         }
 
         #[test]
         fn shares_one_connection_per_host() {
-            let (log, paths) = deploy(&["moore", "deploy@dahl"], true);
+            let f = Fixture::new(DeployKind::Ssh, &["moore", "deploy@dahl"]);
+            let client = client(f.answer("binary", "active"));
+            let out = f.deploy(&client, &Opts::default(), true);
+            out.result.unwrap();
 
-            let [moore, dahl] = &paths[..] else {
-                panic!("{paths:?}");
+            let [moore, dahl] = &out.paths[..] else {
+                panic!("{:?}", out.paths);
             };
 
             assert_ne!(moore, dahl);
 
             // The directory holding the sockets is gone.
-            for path in &paths {
+            for path in &out.paths {
                 assert!(!path.parent().unwrap().exists(), "{}", path.display());
             }
 
@@ -5284,11 +3922,13 @@ systemd = { scope = "user", sysusers = {} }
             let dahl = dahl.display();
 
             assert_eq!(
-                log,
+                client.state.borrow().log,
                 [
                     format!("master moore {moore}"),
                     format!("master deploy@dahl {dahl}"),
                     format!("reuse moore {moore}"),
+                    format!("reuse moore {moore}"),
+                    format!("reuse deploy@dahl {dahl}"),
                     format!("reuse deploy@dahl {dahl}"),
                     format!("exit moore {moore}"),
                     format!("exit deploy@dahl {dahl}"),
@@ -5296,11 +3936,197 @@ systemd = { scope = "user", sysusers = {} }
             );
         }
 
+        /// The access check, asking for the state and the deployment each log
+        /// in when they can't share a connection.
         #[test]
-        fn logs_in_twice_without_multiplexing() {
-            let (log, paths) = deploy(&["moore"], false);
-            assert!(paths.is_empty());
-            assert_eq!(log, ["login moore ", "login moore "]);
+        fn logs_in_for_each_command_without_multiplexing() {
+            let f = Fixture::new(DeployKind::Ssh, &["moore"]);
+            let answer = f.answer("binary", "active");
+
+            let checked = client(answer.clone());
+            let out = f.deploy(&checked, &Opts::default(), false);
+            out.result.unwrap();
+            assert!(out.paths.is_empty());
+            assert_eq!(checked.state.borrow().log, ["login moore "; 3]);
+
+            let opts = Opts {
+                no_check: true,
+                ..Opts::default()
+            };
+
+            let unchecked = client(answer);
+            f.deploy(&unchecked, &opts, false).result.unwrap();
+            assert_eq!(unchecked.state.borrow().log, ["login moore "; 2]);
+        }
+
+        #[test]
+        fn sends_only_what_differs() {
+            let f = Fixture::new(DeployKind::Ssh, &["moore"]);
+            let client = client(f.answer("old binary", "active"));
+            let out = f.deploy(&client, &Opts::default(), true);
+            out.result.unwrap();
+
+            assert_eq!(out.printed, "");
+            assert_eq!(
+                out.report,
+                "\
+track: stopping (binary changed)
+/usr/local/bin/track: updated (changed)
+/etc/track.toml: unchanged
+/etc/systemd/system/track.service: unchanged
+running post_install: track migrate
+track: restarting (binary changed)
+track: restarted, active
+moore: changed 1 of 3 files, track restarted
+"
+            );
+
+            let state = client.state.borrow();
+            assert_eq!(state.sent, [Some(vec![String::from("track")])]);
+            assert_eq!(
+                state.ran,
+                [
+                    "mkdir -p .kick-deploy",
+                    "tar -x -f - -C .kick-deploy",
+                    "sudo -n systemctl stop track 2>/dev/null || true",
+                    "sudo -n mkdir -p /usr/local/bin",
+                    "sudo -n install -m 0755 .kick-deploy/track /usr/local/bin/track",
+                    "track migrate",
+                    "sudo -n systemctl enable track",
+                    "sudo -n systemctl restart track",
+                    "sleep 1",
+                    "if ! sudo -n systemctl is-active --quiet track; then",
+                    "rm -f .kick-deploy/track",
+                ]
+            );
+        }
+
+        #[test]
+        fn stages_nothing_when_nothing_differs() {
+            let f = Fixture::new(DeployKind::Ssh, &["moore"]);
+            let client = client(f.answer("binary", "active"));
+            let out = f.deploy(&client, &Opts::default(), true);
+            out.result.unwrap();
+
+            assert_eq!(
+                out.report,
+                "\
+/usr/local/bin/track: unchanged
+/etc/track.toml: unchanged
+/etc/systemd/system/track.service: unchanged
+moore: up to date, 3 files unchanged, track not restarted
+"
+            );
+
+            let state = client.state.borrow();
+            assert_eq!(state.sent, [Some(vec![])]);
+            assert_eq!(state.ran, ["sudo -n systemctl enable track"]);
+        }
+
+        #[test]
+        fn failure_names_the_step_and_ends_the_deployment() {
+            let f = Fixture::new(DeployKind::Ssh, &["moore", "dahl"]);
+            let client = client(f.answer("old binary", "active"));
+            client.state.borrow_mut().fails = Some(("track migrate", 7));
+
+            let out = f.deploy(&client, &Opts::default(), true);
+            let error = out.result.unwrap_err().to_string();
+            assert!(error.starts_with("Command failed with "), "{error}");
+            assert!(error.contains(" moore <remote script, "), "{error}");
+
+            assert!(
+                out.report.ends_with(
+                    "\
+running post_install: track migrate
+kick: failed while running post_install: track migrate (exit 7)
+"
+                ),
+                "{}",
+                out.report
+            );
+
+            // Nothing is sent to the second host.
+            assert_eq!(client.state.borrow().sent.len(), 1);
+        }
+
+        #[test]
+        fn nothing_is_changed_without_an_answer() {
+            let f = Fixture::new(DeployKind::Ssh, &["moore"]);
+            let client = client(String::from("Welcome to moore!\n"));
+            let out = f.deploy(&client, &Opts::default(), true);
+
+            assert_eq!(
+                format!("{:#}", out.result.unwrap_err()),
+                "Finding out what is installed on `moore`: No answer for /usr/local/bin/track"
+            );
+            assert!(client.state.borrow().sent.is_empty());
+        }
+
+        /// A dry run only checks access, and prints the commands for a host
+        /// where nothing is installed.
+        #[test]
+        fn dry_run_asks_for_nothing() {
+            let f = Fixture::new(DeployKind::Ssh, &["moore"]);
+            let client = FakeClient::default();
+
+            let opts = Opts::local(Common {
+                dry_run: true,
+                ..Common::default()
+            });
+
+            let out = f.deploy(&client, &opts, false);
+            out.result.unwrap();
+            assert_eq!(out.report, "");
+            assert_eq!(client.state.borrow().log, ["login moore "]);
+            assert!(client.state.borrow().sent.is_empty());
+
+            let (_, commands) = out
+                .printed
+                .split_once("# remote commands (if nothing is installed yet):\n")
+                .unwrap();
+
+            assert!(
+                commands
+                    .starts_with("#   mkdir -p .kick-deploy\n#   tar -x -f - -C .kick-deploy\n"),
+                "{commands}"
+            );
+            assert!(!commands.contains("kick_event"), "{commands}");
+            assert!(
+                commands.ends_with(" bytes> < <tar archive of the uploads>\n"),
+                "{commands}"
+            );
+        }
+
+        #[test]
+        fn local_deployment_installs_from_the_sources() {
+            let f = Fixture::new(DeployKind::Local, &[]);
+            let client = client(f.answer("old binary", "active"));
+            let out = f.deploy(&client, &Opts::default(), false);
+            out.result.unwrap();
+
+            assert!(
+                out.report
+                    .ends_with("localhost: changed 1 of 3 files, track restarted\n"),
+                "{}",
+                out.report
+            );
+
+            let state = client.state.borrow();
+            assert_eq!(state.log, ["local", "local"]);
+            assert_eq!(state.sent, [None]);
+            assert_eq!(
+                state.ran,
+                [
+                    "systemctl --user stop track 2>/dev/null || true",
+                    "mkdir -p /usr/local/bin",
+                    "install -m 0755 /src/track /usr/local/bin/track",
+                    "track migrate",
+                    "systemctl --user enable track",
+                    "systemctl --user restart track",
+                    "sleep 1",
+                    "if ! systemctl --user is-active --quiet track; then",
+                ]
+            );
         }
     }
 }

@@ -5,7 +5,7 @@ project on the machine `kick` is running on.
 
 An install is the simple case of a [deployment](./deploy.md): the project is
 [built](./build.md) as described by the `[build]` section, and the binary is
-installed into `~/.local/bin`. It runs the same install script as a [local
+installed into `~/.local/bin`. It runs the same commands as a [local
 deployment](./deploy.md#local-deployments) through the local shell, and takes
 the same options, so anything a deployment can install, an install can too.
 Only the defaults differ.
@@ -141,8 +141,8 @@ following options which work the same as they do for
 * `--no-systemd`, `--no-restart`, `--service-user <user>`, `--group <group>`
   and `--args <args>` for an install with a [systemd unit](./deploy.md#systemd).
 * `--dry-run` prints what would be built, installed and run instead of doing
-  it. The script is printed in full, and the command which runs it refers to
-  it by size, as in `sh -c <local script, 1446 bytes>`.
+  it, as if nothing was installed yet. The command which runs the install refers
+  to what it runs by size, as in `sh -c <local script, 1446 bytes>`.
 * `--verbose` / `-V` prints the same while doing it.
 
 As with other actions, which repositories are installed is controlled by the

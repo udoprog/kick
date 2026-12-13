@@ -18,16 +18,16 @@ Deploying performs the following steps:
   are being deployed to.
 * The binary to deploy is located in `<target>/<profile>/<binary>`, where
   `<target>` is the target directory cargo reports.
-* Then, for each host in turn, a single `ssh` invocation, running over the
-  connection opened by the access check:
-  * Receives the binary, any [extra files](#deployfiles) and the rendered
-    [systemd unit](#systemd), along with its [socket unit](#socket-units) if it
-    has one, as a `tar` archive streamed over its stdin, and
-    unpacks them into the [staging directory](#deploy-section) on the remote
-    host.
-  * Compares everything with what is already installed, and only installs
-    what differs and only restarts the service when something changed. See
-    [only what changed](#only-what-changed).
+* Then, for each host in turn, over the connection opened by the access check:
+  * The host is asked for what is already installed, without changing anything.
+    `kick` compares the answer with the binary, any
+    [extra files](#deployfiles) and the rendered [systemd unit](#systemd), along
+    with its [socket unit](#socket-units) if it has one, and decides what to do.
+    See [only what changed](#only-what-changed).
+  * A single `ssh` invocation carries it out. It receives the files which differ
+    as a `tar` archive streamed over its stdin, unpacks them into the
+    [staging directory](#deploy-section) on the remote host, installs them and
+    restarts the service.
 
 Nothing is installed remotely unless the upload succeeded, and the staged files
 are removed once they've been installed. See
@@ -37,34 +37,35 @@ Hosts are deployed to in the order they are listed, and the first one which
 fails ends the deployment, so the hosts after it are left as they were.
 
 A [local deployment](#local-deployments) skips the access check and the upload,
-and runs the same install script through the local shell instead.
+and does the same through the local shell instead.
 
 <br>
 
 ### Only what changed
 
-The install script compares each file it deploys (the binary, every
-[`files`](#deployfiles) entry, the unit, its socket unit and its
-[sysusers.d file](#system-users)) with the installed
-one, by contents and by the mode kick installs it with, before it touches
-anything. The owner is not compared, since kick leaves it to whoever installs
-the file. Then:
+Before it touches anything, `kick` asks the host for the SHA-256 checksum and
+mode of each file it deploys (the binary, every [`files`](#deployfiles) entry,
+the unit, its socket unit and its [sysusers.d file](#system-users)) and whether
+the service is running. A file differs if its contents do, or if its mode isn't
+the one kick installs it with. The owner is not compared, since kick leaves it to
+whoever installs the file. If the host can't answer, the deployment fails without
+changing anything. Then:
 
-* If nothing differs, nothing is installed, the service is not stopped or
-  restarted, and the [`post_install` and `post_start`](#target-commands)
+* If nothing differs, nothing is uploaded or installed, the service is not stopped
+  or restarted, and the [`post_install` and `post_start`](#target-commands)
   commands are skipped. A service which is not running is still started.
-* Otherwise only what differs is installed. The service is stopped before its
-  binary is replaced, and restarted once everything is in place.
+* Otherwise only what differs is uploaded and installed. The service is stopped
+  before its binary is replaced, and restarted once everything is in place.
   `systemctl daemon-reload` only runs if a unit changed.
-* After the service has been started or restarted, the script waits a second
-  and checks that it is active with `systemctl is-active`. If it isn't, the
+* After the service has been started or restarted, `kick` waits a second and
+  checks that it is active with `systemctl is-active`. If it isn't, the
   last lines of its journal are printed and the deployment fails.
 
 `--force` installs everything and restarts the service regardless, as if every
 file had changed.
 
-The script reports what it does as it goes, and ends with a summary for the
-host. A deployment where only the binary changed prints:
+`kick` reports what it does as it goes, and ends with a summary for the host. A
+deployment where only the binary changed prints:
 
 ```text
 track: stopping (binary changed)
@@ -84,8 +85,9 @@ moore: up to date, 2 files unchanged, track not restarted
 ```
 
 A failing step is named, as in `kick: failed while running post_install:
-systemd-sysusers (exit 1)`. Pass `-V` to also trace every command the script
-runs.
+systemd-sysusers (exit 1)`. A configured command which
+ends the script early, such as by running `exit 0`, also fails the deployment.
+Pass `-V` to also trace every command which is run.
 
 <br>
 
@@ -357,9 +359,8 @@ rather than over ssh:
 * There is no [access check](#access-check), nothing is uploaded, and there is
   no staging directory. The binary, any extra files and the rendered unit are
   installed from where they are.
-* The same script which would otherwise run over ssh runs through the local
-  shell with `sh -c`, so the service is still stopped, installed, and started
-  again in the same way.
+* What would otherwise run over ssh runs through the local shell with `sh -c`, so
+  the service is still stopped, installed, and started again in the same way.
 * `host`, `user`, `port`, `identity_file`, `options` and `staging_dir` don't
   apply, and are ignored with a warning if the local profile sets them, as are
   `--host`, `--user` and `--no-check`.
@@ -408,33 +409,28 @@ trunk build --release
 cargo build --release --features bundle
 ```
 
-And then runs the following through the local shell, with `~` expanded to the
-home directory of the user running `kick`:
+And then, if nothing is installed yet, runs the following through the local shell,
+with `~` expanded to the home directory of the user running `kick`:
 
 ```sh
-set -eu
-# ... compare <repo>/target/release/kanban with ~/.local/bin/kanban and
-# <rendered unit> with ~/.config/systemd/user/kanban.service, then:
-if [ -n "$kick_bin" ]; then
-  systemctl --user stop kanban 2>/dev/null || true
-fi
-if [ -n "$kick_bin" ]; then
-  mkdir -p ~/.local/bin
-  install -m 0755 <repo>/target/release/kanban ~/.local/bin/kanban
-fi
-if [ -n "$kick_unit" ]; then
-  mkdir -p ~/.config/systemd/user
-  install -m 0644 <rendered unit> ~/.config/systemd/user/kanban.service
-fi
-# ... daemon-reload if the unit changed
+systemctl --user stop kanban 2>/dev/null || true
+mkdir -p ~/.local/bin
+install -m 0755 <repo>/target/release/kanban ~/.local/bin/kanban
+mkdir -p ~/.config/systemd/user
+install -m 0644 <rendered unit> ~/.config/systemd/user/kanban.service
+systemctl --user daemon-reload
 systemctl --user enable kanban
-# ... restart kanban if anything changed, or start it if it isn't running
+systemctl --user restart kanban
+sleep 1
+systemctl --user is-active --quiet kanban
 ```
 
-This is abbreviated; `--dry-run` prints the whole script, which also reports
-what it does as it goes (see [only what changed](#only-what-changed)).
+Deploying again only runs the commands for what changed (see
+[only what changed](#only-what-changed)). With just a new binary, the unit is
+neither installed nor reloaded, and with nothing new all that is left is
+`systemctl --user enable kanban`.
 
-Which installs the following unit into `~/.config/systemd/user/kanban.service`:
+This installs the following unit into `~/.config/systemd/user/kanban.service`:
 
 ```text
 [Unit]
@@ -524,7 +520,7 @@ dest = "/etc/track.toml"
 ### Target commands
 
 `post_install` and `post_start` are lists of commands which are run on the
-machine being deployed to, as part of the script which installs the deployment.
+machine being deployed to, by the same shell which installs the deployment.
 Use them for anything which has to happen next to the installed binary rather
 than before the build, like migrating a database with the new binary or
 creating a system user.
@@ -548,9 +544,9 @@ running is started. A deployment with nothing to compare, such as one where
 An entry is [configured](./build.md#commands) as a string, a list of arguments
 or a table:
 
-* A string is a command line which is run by the shell executing the script,
-  exactly as written. Quoting, `~` and `$HOME` work like they do in the shell of
-  the user deploying.
+* A string is a command line which is run by the shell which installs the
+  deployment, exactly as written. Quoting, `~` and `$HOME` work like they do in
+  the shell of the user deploying.
 * A list of arguments is quoted for that shell, so nothing in it is expanded.
 * A table takes either of the above as `command`, and `sudo = true` to run it
   under the same `sudo` prefix as the rest of the deployment (see
@@ -561,9 +557,11 @@ or a table:
   in the `[deploy]` section, there is no prefix.
 
 The commands of a [profile](#profiles) are added after the ones in `[deploy]`.
-The script runs with `set -eu`, so a command which fails fails the deployment,
-and they show up in the script printed by `--dry-run` and `-V`. They run over
-the same connection as the rest of the deployment.
+The shell runs with `set -eu`, so a command which fails fails the deployment,
+and they show up among the commands printed by `--dry-run` and `-V`. They run
+over the same connection as the rest of the deployment. `kick` follows along
+through the standard output of the shell, so don't redirect it as a whole with
+something like `exec >file`.
 
 <br>
 
@@ -586,15 +584,12 @@ dest = "/etc/sysusers.d/kanban.conf"
 mode = "644"
 ```
 
-Which adds the following to the script, right before the socket is enabled:
+Which runs the following when something changed, right before the socket is
+enabled:
 
 ```sh
-if [ "$kick_changed" -gt 0 ]; then
-  printf '%s\n' 'running post_install: sudo -n systemd-sysusers'
-  kick_step='running post_install: sudo -n systemd-sysusers'
-  sudo -n systemd-sysusers
-  # ... and the same for the second command
-fi
+sudo -n systemd-sysusers
+sudo -n /usr/local/bin/kanban --db /var/lib/kanban/kanban.db install
 sudo -n systemctl enable --now kanban.socket
 ```
 
@@ -957,40 +952,40 @@ WantedBy=sockets.target
 ```
 
 Along with a `kanban.service` which has `Requires=kanban.socket` and
-`After=kanban.socket`, and runs:
+`After=kanban.socket`, and the first time it runs:
 
 ```sh
-set -eu
-socket_changed=no
-if ! cmp -s <rendered socket> ~/.config/systemd/user/kanban.socket; then
-  socket_changed=yes
-fi
-if [ "$socket_changed" = yes ]; then
-  systemctl --user stop kanban 2>/dev/null || true
-  systemctl --user stop kanban.socket 2>/dev/null || true
-fi
+systemctl --user stop kanban 2>/dev/null || true
+systemctl --user stop kanban.socket 2>/dev/null || true
 mkdir -p ~/.local/bin
 install -m 0755 <repo>/target/release/kanban ~/.local/bin/kanban
 mkdir -p ~/.config/systemd/user
-reload=no
-if ! cmp -s <rendered unit> ~/.config/systemd/user/kanban.service; then
-  install -m 0644 <rendered unit> ~/.config/systemd/user/kanban.service
-  reload=yes
-fi
-if [ "$socket_changed" = yes ]; then
-  install -m 0644 <rendered socket> ~/.config/systemd/user/kanban.socket
-  reload=yes
-fi
-if [ "$reload" = yes ]; then
-  systemctl --user daemon-reload
-fi
+install -m 0644 <rendered unit> ~/.config/systemd/user/kanban.service
+mkdir -p ~/.config/systemd/user
+install -m 0644 <rendered socket> ~/.config/systemd/user/kanban.socket
+systemctl --user daemon-reload
 systemctl --user enable --now kanban.socket
 systemctl --user restart kanban
+sleep 1
+systemctl --user is-active --quiet kanban
+```
+
+After that the service and the socket are only stopped if the socket unit
+changed. With just a new binary, the socket keeps listening while the binary is
+replaced and the service is restarted:
+
+```sh
+mkdir -p ~/.local/bin
+install -m 0755 <repo>/target/release/kanban ~/.local/bin/kanban
+systemctl --user enable --now kanban.socket
+systemctl --user restart kanban
+sleep 1
+systemctl --user is-active --quiet kanban
 ```
 
 `kick deploy --to server` does the same with `sudo -n systemctl` over ssh, and
 installs into `/etc/systemd/system`. Use `--dry-run` with either to see both
-rendered units and the script without changing anything.
+rendered units and the commands without changing anything.
 
 <br>
 
@@ -1290,8 +1285,8 @@ that:
 
 * We can log in over ssh at all, and that we end up as the user the `user`
   option asks for. Ending up as a different user is a warning, not an error.
-* `install`, `tar`, `cmp` and `stat` are available, along with `systemctl` if a
-  unit is being installed.
+* `install`, `tar`, `stat` and either `sha256sum` or `shasum` are available, along
+  with `systemctl` if a unit is being installed.
 * `sudo` can be used without being prompted for a password, when `sudo` is
   enabled. This is an error, see
   [sudo and interactivity](#sudo-and-interactivity) below.
@@ -1311,22 +1306,26 @@ Each host is logged into once. The [access check](#access-check) opens a
 connection before the build, so that an unreachable host is found out about up
 front and the home directory it reports can be used to
 [expand](#home-directories) the paths being deployed to. That connection is kept
-open in the background while the project is built, and the deployment, which
-sends the files and installs them, runs over it. It is closed once the
-deployment is over, whether it succeeded or not.
+open in the background while the project is built. Once it has been, the host is
+first asked for [what is already installed](#only-what-changed), and then sent the
+files which differ along with the commands which install them, both over the same
+connection. It is closed once the deployment is over, whether it succeeded or
+not.
 
 This uses OpenSSH connection multiplexing, with a control socket in a temporary
 directory which only `kick` uses. If the connection sits idle for over an hour,
-such as during a very long build, or is lost in the meantime, the deployment
-simply logs in again.
-Multiplexing is not used, and each host is logged into twice, when:
+such as during a very long build, or is lost in the meantime, `kick` simply logs
+in again.
+
+Multiplexing is not used, and each host is logged into three times (for the check,
+for what is installed and for the deployment), when:
 
 * `kick` runs on Windows, whose OpenSSH doesn't support it.
 * The `options` set `ControlMaster`, `ControlPath` or `ControlPersist`, in which
   case connections are shared, or not, the way they say.
 
-With `--no-check` there is no access check, so each host is logged into once by
-the deployment itself.
+With `--no-check` there is no access check to open a connection, so each host is
+logged into twice, once for what is installed and once for the deployment.
 
 Every script `kick` runs on a remote host is run with `/bin/sh`, whatever the
 login shell of the user being logged in as is, so a user whose shell is fish or
@@ -1336,11 +1335,11 @@ some other shell which isn't POSIX compatible can be deployed as.
 
 ### sudo and interactivity
 
-The script which installs the deployment is handed to `ssh` as a single command.
+What runs on a host is handed to `ssh` as a single command.
 No terminal is allocated for it, which means it runs non-interactively and there
 is nowhere for a `sudo` password prompt to be answered.
 
-Because of this every privileged command in the script is run with `sudo -n`, so
+Because of this every privileged command is run with `sudo -n`, so
 sudo fails immediately with `sudo: a password is required` instead of blocking on
 a prompt which can never be answered. The [access check](#access-check) tests the
 same thing up front with `sudo -n true` and refuses to deploy when it fails,
@@ -1354,8 +1353,12 @@ If you hit this, either:
   CI. For example, in `/etc/sudoers.d/track`:
 
   ```text
-  integration ALL=(ALL) NOPASSWD: /usr/bin/install, /usr/bin/cmp, /usr/bin/mkdir, /usr/bin/systemctl
+  integration ALL=(ALL) NOPASSWD: /usr/bin/true, /usr/bin/test, /usr/bin/stat, /usr/bin/sha256sum, /usr/bin/install, /usr/bin/mkdir, /usr/bin/systemctl, /usr/bin/journalctl
   ```
+
+  Add `/usr/bin/systemd-sysusers` if the deployment has a
+  [sysusers.d file](#system-users), and anything the
+  [target commands](#target-commands) run with `sudo = true`.
 
 * Or set `sudo = false` in the `[deploy]` section if you deploy as `root` and
   don't need to elevate at all.
@@ -1399,20 +1402,21 @@ by `kick install`:
   and skips the [target commands](#target-commands).
 * `--dry-run` prints the profile being deployed, the unit which would be
   installed and every command which would be run without changing anything.
-  The script is printed in full, and the command which runs it refers to it
-  by size, as in `ssh moore <remote script, 3275 bytes>`. Logs and errors
+  The host is not asked for what is already installed, so the commands are those
+  of a deployment where everything is new. The command which runs them refers to
+  them by size, as in `ssh moore <remote script, 3275 bytes>`. Logs and errors
   abbreviate long arguments the same way.
 * `--verbose` / `-V` prints the deployment plan, the unit being installed and
-  the script which is run remotely, and traces the remote script as it
-  executes. Passing it twice (`-VV`) also prints the [access
-  check](#access-check) and makes `ssh` verbose.
+  the commands which are run remotely, and traces them as they are run. Passing
+  it twice (`-VV`) also prints the [access check](#access-check) and the script
+  which asks for what is installed, and makes `ssh` verbose.
 
 <br>
 
 ### Requirements
 
-A local deployment needs `install`, `cmp` and `stat`, and `systemctl` if a unit
-is being installed, on the machine `kick` is running on.
+A local deployment needs `install`, `stat` and either `sha256sum` or `shasum`, and
+`systemctl` if a unit is being installed, on the machine `kick` is running on.
 
 Every remote host being deployed to is expected to:
 
@@ -1425,8 +1429,8 @@ Every remote host being deployed to is expected to:
 * Have `install` and `stat` available, which are part of coreutils.
 * Have `tar` available, which the files being deployed are sent as. Any of GNU
   tar, bsdtar and busybox tar will do.
-* Have `cmp` available, which is part of diffutils, to compare what is being
-  deployed with what is installed.
+* Have `sha256sum` (part of coreutils) or `shasum` available, to compare what is
+  being deployed with what is installed.
 * Have `systemd` available if the `systemd` option is in use, and
   `systemd-sysusers` and `getent` if [`sysusers`](#system-users) is.
 

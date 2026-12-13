@@ -34,12 +34,15 @@ cargo build --release
 #   bin_dir: /home/me/.local/bin
 # installs:
 #   /home/me/src/tool/target/release/tool -> /home/me/.local/bin/tool (0755)
-# local script:
+# local commands (if nothing is installed yet):
+#   mkdir -p /home/me/.local/bin
+#   install -m 0755 /home/me/src/tool/target/release/tool /home/me/.local/bin/tool
 ...
 ```
 
-The binary is only replaced when it differs from the installed one, and the
-script it runs is printed in full.
+A dry run doesn't look at what is already installed, so it prints every command
+a first install would run. For real, the binary is only replaced when it differs
+from the installed one.
 
 Run it for real and each step leaves a line with how long it took as it
 completes, followed by the total. A step which fails is marked with `✗`:
@@ -125,7 +128,8 @@ There are two users here, and they're rarely the same:
 Before building anything, kick logs into the host to check that it can, that
 the commands it needs are there, and that `sudo` works without a password, so
 you don't find out after a long build. Use `--dry-run` to see the unit it would
-install and the script it would run, without changing anything on the host:
+install and the commands it would run on a host where nothing is installed yet,
+without changing anything:
 
 ```text
 # /etc/systemd/system/tool.service:
@@ -146,9 +150,10 @@ install and the script it would run, without changing anything on the host:
 #   WantedBy=multi-user.target
 ```
 
-Run it for real and kick uploads everything over the connection it already
-has and installs what changed, stopping the service while its binary is
-replaced. Then it starts the service again and checks that it's running:
+Run it for real and kick asks the host what is already installed, over the
+connection it already has. It then uploads and installs what differs, stopping
+the service while its binary is replaced, starts the service again and checks
+that it's running:
 
 ```text
 tool: stopping (binary changed)
