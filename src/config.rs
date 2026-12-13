@@ -255,6 +255,8 @@ pub(crate) struct Build {
     pub(crate) features: Vec<String>,
     /// Commands which are run before the project is built.
     pub(crate) pre_build: Vec<ConfigCommand>,
+    /// The web frontend built with trug, which is built after `pre_build`.
+    pub(crate) trug: Option<Trug>,
     /// Commands which replace the build command which would otherwise be
     /// generated.
     pub(crate) commands: Vec<ConfigCommand>,
@@ -267,7 +269,35 @@ impl Build {
         self.profile = other.profile.or(self.profile.take());
         self.features.append(&mut other.features);
         self.pre_build.append(&mut other.pre_build);
+
+        match (&mut self.trug, other.trug) {
+            (Some(trug), Some(other)) => trug.merge_with(other),
+            (trug @ None, other) => *trug = other,
+            _ => {}
+        }
+
         self.commands.append(&mut other.commands);
+    }
+}
+
+/// A web frontend built with trug before the project.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Trug {
+    /// Whether the frontend is built at all, which is how `trug = false` is
+    /// represented. Defaults to `true` once the option is present.
+    pub(crate) enabled: Option<bool>,
+    /// The `Trug.toml` to build with, relative to the root of the repo.
+    pub(crate) config: Option<RelativePathBuf>,
+    /// Whether to make a release build. Defaults to `true` unless the cargo
+    /// profile is `dev`.
+    pub(crate) release: Option<bool>,
+}
+
+impl Trug {
+    fn merge_with(&mut self, other: Self) {
+        self.enabled = other.enabled.or(self.enabled);
+        self.config = other.config.or(self.config.take());
+        self.release = other.release.or(self.release);
     }
 }
 
@@ -2979,6 +3009,7 @@ impl<'a> Cx<'a> {
             let profile = cx.in_key(table, "profile", Self::string);
             let features = cx.in_array(table, "features", None, Self::string);
             let pre_build = cx.in_array(table, "pre_build", None, Self::local_command);
+            let trug = cx.in_key(table, "trug", Self::trug);
             let commands = cx.in_array(table, "commands", None, Self::local_command);
 
             Ok(Build {
@@ -2987,7 +3018,30 @@ impl<'a> Cx<'a> {
                 profile: profile?,
                 features: features?,
                 pre_build: pre_build?,
+                trug: trug?,
                 commands: commands?,
+            })
+        })
+    }
+
+    /// Whether to build with trug, either as a boolean or a table of options
+    /// which turns it on.
+    fn trug(&self, value: toml::Value) -> Result<Trug, ErrorMarker> {
+        if let toml::Value::Boolean(enabled) = value {
+            return Ok(Trug {
+                enabled: Some(enabled),
+                ..Trug::default()
+            });
+        }
+
+        self.with_table(value, |cx, table| {
+            let config = cx.in_key(table, "config", Self::relative_path);
+            let release = cx.in_key(table, "release", Self::boolean);
+
+            Ok(Trug {
+                enabled: Some(true),
+                config: config?,
+                release: release?,
             })
         })
     }
@@ -3941,7 +3995,7 @@ mod tests {
 
     use super::{
         Build, CommandLine, ConfigCommand, Cx, Deploy, DeployKind, Replacement, Section,
-        SystemdScope, VersionRequirement, load_base, validate_global_repo,
+        SystemdScope, Trug, VersionRequirement, load_base, validate_global_repo,
     };
     use crate::ctxt::Paths;
     use crate::global::Global;
@@ -4687,6 +4741,71 @@ commands = [{ command = "cargo xtask dist" }]
             let (_, errors) = parse_build(source);
             assert_eq!(errors, 1, "{source}");
         }
+    }
+
+    #[test]
+    fn build_trug() {
+        let trug = |source: &str| {
+            let (build, errors) = parse_build(source);
+            assert_eq!(errors, 0, "{source}");
+            build.unwrap().trug
+        };
+
+        let enabled = |enabled| Trug {
+            enabled: Some(enabled),
+            ..Trug::default()
+        };
+
+        assert_eq!(trug(""), None);
+        assert_eq!(trug("trug = true"), Some(enabled(true)));
+        assert_eq!(trug("trug = false"), Some(enabled(false)));
+        assert_eq!(trug("[trug]"), Some(enabled(true)));
+        assert_eq!(
+            trug("[trug]\nconfig = \"web/Trug.toml\"\nrelease = false"),
+            Some(Trug {
+                enabled: Some(true),
+                config: Some("web/Trug.toml".into()),
+                release: Some(false),
+            })
+        );
+
+        for source in [
+            "trug = \"web/Trug.toml\"",
+            "trug = { config = \"/Trug.toml\" }",
+            "trug = { release = 1 }",
+            "trug = { dist = \"x\" }",
+        ] {
+            let (_, errors) = parse_build(source);
+            assert_eq!(errors, 1, "{source}");
+        }
+    }
+
+    #[test]
+    fn build_trug_layers() {
+        let layered = |layers: &[&str]| {
+            let mut build = Build::default();
+
+            for source in layers {
+                let (layer, errors) = parse_build(source);
+                assert_eq!(errors, 0, "{source}");
+                build.merge_with(layer.unwrap());
+            }
+
+            build.trug.unwrap()
+        };
+
+        let base = "trug = { config = \"web/Trug.toml\" }";
+
+        let trug = layered(&[base, "trug = { release = false }"]);
+        assert_eq!(trug.config, Some("web/Trug.toml".into()));
+        assert_eq!(trug.release, Some(false));
+
+        assert_eq!(layered(&[base, ""]).enabled, Some(true));
+        assert_eq!(layered(&[base, "trug = false"]).enabled, Some(false));
+
+        let trug = layered(&[base, "trug = false", "trug = true"]);
+        assert_eq!(trug.enabled, Some(true));
+        assert_eq!(trug.config, Some("web/Trug.toml".into()));
     }
 
     #[test]

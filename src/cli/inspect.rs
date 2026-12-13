@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use super::{Exclusion, RepoOptions};
 use crate::cli::deploy::plan::{self, Builtins, Plan, local_home};
-use crate::cli::deploy::{Choice, Common, LOCAL_HOST, choose_profile};
+use crate::cli::deploy::{Choice, Common, LOCAL_HOST, choose_profile, trug};
 use crate::config::{
     Build, Config, ConfigCommand, ConfigSource, Deploy, DeployKind, Os, Section, SourceState,
     UnitTemplate,
@@ -259,6 +259,8 @@ struct BuildReport {
     profile: Option<String>,
     features: Vec<String>,
     pre_build: Vec<String>,
+    /// The command which builds the web frontend with trug, if enabled.
+    trug: Option<String>,
     commands: Vec<String>,
 }
 
@@ -1081,6 +1083,8 @@ fn build_report(build: &Build) -> BuildReport {
         profile: build.profile.clone(),
         features: build.features.clone(),
         pre_build: commands(&build.pre_build),
+        trug: trug::command(build, build.profile.as_deref().unwrap_or("release"))
+            .map(|c| c.display().to_string()),
         commands: commands(&build.commands),
     }
 }
@@ -1480,6 +1484,10 @@ fn write_build(o: &mut impl Write, b: &BuildReport, indent: &str) -> io::Result<
 
     for command in &b.pre_build {
         writeln!(o, "{indent}pre_build: {command}")?;
+    }
+
+    if let Some(command) = &b.trug {
+        writeln!(o, "{indent}trug: {command}")?;
     }
 
     for command in &b.commands {

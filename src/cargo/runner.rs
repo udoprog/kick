@@ -554,7 +554,7 @@ fn format_artifact_step(target: &Target) -> String {
     }
 }
 
-fn parse_cargo_status(trimmed: &str) -> Option<String> {
+pub(crate) fn parse_cargo_status(trimmed: &str) -> Option<String> {
     let (verb, rest) = trimmed.split_once(' ')?;
 
     if !CARGO_STATUS_VERBS.contains(&verb) {
@@ -597,7 +597,7 @@ fn format_step(prefix: Option<&str>, step: &str, warnings: usize, errors: usize)
     out
 }
 
-fn strip_ansi(input: &str) -> String {
+pub(crate) fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
 

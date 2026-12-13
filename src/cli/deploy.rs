@@ -31,6 +31,7 @@ use self::plan::{Builtins, Dirs, Plan, local_home};
 use crate::tilde::Tilde;
 
 pub(crate) mod plan;
+pub(crate) mod trug;
 
 /// The host a local deployment is reported as deploying to.
 pub(crate) const LOCAL_HOST: &str = "localhost";
@@ -921,7 +922,8 @@ fn check_access(
     Ok(homes)
 }
 
-/// Build the project, with cargo or the configured commands.
+/// Build the project, with trug if it is enabled, followed by cargo or the
+/// configured commands.
 fn build_project(
     o: &mut dyn WriteColor,
     opts: &Opts,
@@ -930,6 +932,12 @@ fn build_project(
     manifest_dir: &Path,
 ) -> Result<()> {
     pre_build(o, opts, &plan.build, root)?;
+
+    if let Some(mut command) = trug::command(&plan.build, &plan.cargo_profile) {
+        step(opts, "trug", || {
+            trug::build(o, opts.dry_run, &mut command, root)
+        })?;
+    }
 
     step(opts, "building", || {
         if plan.custom {

@@ -37,6 +37,10 @@ const BAR_WIDTH: usize = 20;
 /// Maximum number of active task lines shown below the header.
 const MAX_ACTIVE_LINES: usize = 8;
 
+/// Sub-steps which complete faster than this leave no line, since they would
+/// show as having taken no time.
+const QUICK_SUB_STEP: Duration = Duration::from_millis(50);
+
 /// How [`Progress`] renders task activity on stderr.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -297,6 +301,8 @@ struct ActiveTask {
     id: u64,
     label: String,
     step: Option<ActiveStep>,
+    /// The part of `step` which is running, if it is made up of several.
+    sub_step: Option<ActiveStep>,
     detail: Option<String>,
     sub_progress: Option<(usize, usize)>,
     started: Instant,
@@ -357,6 +363,30 @@ impl TaskRef {
             }
         }
     }
+
+    fn finish_sub_step(&self, name: &str, ok: bool, took: Duration) {
+        let quick = ok && took < QUICK_SUB_STEP;
+        let elapsed = format_duration(took);
+
+        match self {
+            TaskRef::Live { state, id } => {
+                let _guard = lock(output_lock());
+                let mut state = lock(state);
+                let line = state.finish_sub_step(*id, name, ok, &elapsed);
+
+                match line.filter(|_| !quick) {
+                    Some(line) => state.print_line(&line),
+                    None => state.draw(),
+                }
+            }
+            TaskRef::Lines { state, label } => {
+                if !quick {
+                    let line = lock(state).render_step(label, name, ok, &elapsed);
+                    write_stderr(format!("  {line}\n").as_bytes());
+                }
+            }
+        }
+    }
 }
 
 /// A cloneable handle to the current thread's active TUI task, allowing helper
@@ -375,6 +405,34 @@ impl TaskHandle {
         if let Some(task) = &self.0 {
             let step = step.into();
             task.update(|task| task.detail = Some(step));
+        }
+    }
+
+    /// Clear this task's active step description in the live TUI.
+    pub(crate) fn clear_step(&self) {
+        if let Some(task) = &self.0 {
+            task.update(|task| task.detail = None);
+        }
+    }
+
+    /// Start a part of the running timed step, which the live TUI shows along
+    /// with its own time until [`finish_sub_step`] ends it.
+    ///
+    /// [`finish_sub_step`]: Self::finish_sub_step
+    pub(crate) fn start_sub_step(&self, name: &str) {
+        if let Some(task) = &self.0 {
+            task.update(|task| task.start_sub_step(name, Instant::now()));
+        }
+    }
+
+    /// End a part of the running timed step, leaving a line with how long it
+    /// took indented above that of the step.
+    ///
+    /// A part which completes too quickly for its time to say anything leaves
+    /// no line.
+    pub(crate) fn finish_sub_step(&self, name: &str, ok: bool, took: Duration) {
+        if let Some(task) = &self.0 {
+            task.finish_sub_step(name, ok, took);
         }
     }
 }
@@ -432,6 +490,7 @@ impl ActiveTask {
             id,
             label,
             step: None,
+            sub_step: None,
             detail: None,
             sub_progress: None,
             started: Instant::now(),
@@ -444,9 +503,19 @@ impl ActiveTask {
             name: name.to_owned(),
             started,
         });
+        self.sub_step = None;
         self.detail = None;
         self.sub_progress = None;
         self.timed = true;
+    }
+
+    fn start_sub_step(&mut self, name: &str, started: Instant) {
+        self.sub_step = Some(ActiveStep {
+            name: name.to_owned(),
+            started,
+        });
+        self.detail = None;
+        self.sub_progress = None;
     }
 }
 
@@ -533,6 +602,7 @@ impl State {
     fn finish_step(&mut self, id: u64, ok: bool) -> Option<String> {
         let task = self.active.iter_mut().find(|t| t.id == id)?;
         let step = task.step.take()?;
+        task.sub_step = None;
         task.detail = None;
         task.sub_progress = None;
 
@@ -544,6 +614,18 @@ impl State {
             &format_duration(step.started.elapsed()),
             self.colored,
         ))
+    }
+
+    /// End the sub-step of a task, returning the line it leaves behind.
+    fn finish_sub_step(&mut self, id: u64, name: &str, ok: bool, elapsed: &str) -> Option<String> {
+        let task = self.active.iter_mut().find(|t| t.id == id)?;
+        task.sub_step = None;
+        task.detail = None;
+        task.sub_progress = None;
+
+        let target = step_target(&task.label, self.total);
+        let line = render_completed(ok, None, name, target, elapsed, self.colored);
+        Some(format!("  {line}"))
     }
 
     /// Complete a task, returning the line it leaves behind if any of its steps
@@ -593,7 +675,8 @@ impl State {
         for (idx, task) in self.active.iter().take(show_count).enumerate() {
             let is_last = !overflow && idx + 1 == show_count;
             let connector = if is_last { "└─" } else { "├─" };
-            let started = task.step.as_ref().map_or(task.started, |s| s.started);
+            let step = task.sub_step.as_ref().or(task.step.as_ref());
+            let started = step.map_or(task.started, |s| s.started);
             let task_elapsed = format_duration(started.elapsed());
 
             lines.push(self.render_task(task, connector, &task_elapsed, max_width));
@@ -675,7 +758,8 @@ impl State {
     ///
     /// A task for the current directory (labelled `.` or nothing) carries no
     /// useful label, so its detail is shown directly after the connector. While
-    /// a timed step is running, the elapsed time is that of the step.
+    /// a timed step is running, the elapsed time is that of the step, or of its
+    /// running sub-step.
     fn render_task(
         &self,
         task: &ActiveTask,
@@ -684,12 +768,16 @@ impl State {
         max_width: usize,
     ) -> String {
         let label = task_label(&task.label);
-        let detail = match (&task.step, &task.detail) {
-            (Some(step), Some(detail)) => Some(format!("{} · {detail}", step.name)),
-            (Some(step), None) => Some(step.name.clone()),
-            (None, detail) => detail.clone(),
-        };
-        let detail = detail.as_deref();
+        let detail = [
+            task.step.as_ref().map(|s| s.name.as_str()),
+            task.sub_step.as_ref().map(|s| s.name.as_str()),
+            task.detail.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+        let detail = (!detail.is_empty()).then_some(detail.as_str());
 
         let mut plain = format!("  {connector}");
 
@@ -1438,6 +1526,32 @@ mod tests {
 
         assert_eq!(state.complete(1, true).as_deref(), Some("✓ deploy (2m05s)"));
         assert!(state.active.is_empty());
+    }
+
+    #[test]
+    fn live_sub_step() {
+        let mut state = State::new(String::from("install"), 1, false);
+        let mut active = task(1, ".", None, None);
+        active.start_step("trug", ago(125));
+        active.start_sub_step("cargo", ago(65));
+        active.detail = Some(String::from("compiling syn"));
+        state.active.push_back(active);
+
+        let lines = state.render_lines(200, 8);
+        assert_eq!(lines[1], "  └─ trug · cargo · compiling syn (1m05s)");
+
+        assert_eq!(
+            state.finish_sub_step(1, "cargo", true, "1m05s").as_deref(),
+            Some("  ✓ cargo (1m05s)")
+        );
+
+        let lines = state.render_lines(200, 8);
+        assert_eq!(lines[1], "  └─ trug (2m05s)");
+
+        assert_eq!(
+            state.finish_step(1, true).as_deref(),
+            Some("✓ trug (2m05s)")
+        );
     }
 
     #[test]

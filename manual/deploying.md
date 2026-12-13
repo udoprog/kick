@@ -56,23 +56,33 @@ deploys to. Run over several repos, each line names the repo it belongs to.
 ## Describe the build
 
 Most projects need a little more than `cargo build --release`. Suppose the
-binary embeds a web frontend built with `trunk` (a Rust WebAssembly bundler)
-and enabled by a Cargo feature named `bundle`. Pass those on the command line:
+binary embeds a web frontend built with [trug] (a Rust WebAssembly bundler) and
+enabled by a Cargo feature named `bundle`. Write that down in `Kick.toml`:
+
+```toml
+[build]
+trug = true
+features = ["bundle"]
+```
+
+Now `kick install` runs `trug build --release` and then `cargo build --release
+--features bundle`, showing trug's progress along with its own. If the
+`Trug.toml` isn't in the root of the project, say where it is:
+
+```toml
+[build]
+trug = { config = "web/Trug.toml" }
+features = ["bundle"]
+```
+
+Anything else which has to run before the build goes in `pre_build`, or on the
+command line while trying it out:
 
 ```sh
 kick install --pre-build "trunk build --release" --features bundle
 ```
 
-Once it's always the same, write it down in `Kick.toml`:
-
-```toml
-[build]
-pre_build = ["trunk build --release"]
-features = ["bundle"]
-```
-
-Now `kick install` runs `trunk build --release` and then `cargo build
---release --features bundle`. `[build]` also takes the `binary` and `package`
+`[build]` also takes the `binary` and `package`
 to build in a workspace, and a cargo `profile`. To run something with the
 installed binary afterwards, add it to `post_install` in
 [`[install]`](reference/config/install.md):
@@ -81,6 +91,8 @@ installed binary afterwards, add it to `post_install` in
 [install]
 post_install = ["tool --refresh"]
 ```
+
+[trug]: https://github.com/udoprog/trug
 
 ## Deploy to a server
 
@@ -189,7 +201,7 @@ Once a deployment stops fitting on one line, it goes in
 
 ```toml
 [build]
-pre_build = ["trunk build --release"]
+trug = true
 features = ["bundle"]
 
 [deploy]

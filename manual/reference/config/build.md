@@ -37,11 +37,13 @@ the one cargo reports, so a workspace, `CARGO_TARGET_DIR` and the
   and is picked up from the directory cargo puts that profile in.
 * `features` a list of features to enable, passed as `--features`.
 * `pre_build` a list of [commands](#commands) run before the build, for
-  anything cargo doesn't do on its own like building a web frontend which the
-  binary embeds.
+  anything cargo doesn't do on its own like generating a file which the binary
+  embeds.
+* `trug` builds a web frontend with [trug] after `pre_build`, see
+  [Building a frontend with trug](#building-a-frontend-with-trug).
 * `commands` a list of [commands](#commands) which *replace* the generated
   `cargo build`, for when the build is not a plain `cargo build`. `pre_build`
-  still runs first, `features` is ignored with a warning, and the binary is
+  and `trug` still run first, `features` is ignored with a warning, and the binary is
   still picked up from the target directory.
 
 <br>
@@ -64,13 +66,71 @@ repo.
 ```toml
 [build]
 binary = "track"
-pre_build = ["trunk build --release"]
+trug = true
 features = ["bundle"]
 
 # A development deployment which builds quickly.
 [deploy.profiles.dev.build]
 profile = "dev"
 ```
+
+<br>
+
+#### Building a frontend with trug
+
+A binary which embeds a web frontend built with [trug] needs the frontend to be
+built before it is compiled. Turn that on with:
+
+```toml
+[build]
+trug = true
+features = ["bundle"]
+```
+
+Which is the same as running the following, in the root of the repo:
+
+```sh
+trug build --release
+cargo build --release --features bundle
+```
+
+Use a table to configure the build, which also turns it on:
+
+```toml
+[build.trug]
+config = "web/Trug.toml"
+release = true
+```
+
+* `config` the `Trug.toml` to build with, relative to the root of the repo.
+  Defaults to the one trug finds in the root.
+* `release` whether to make a release build. Defaults to `true`, unless the
+  cargo `profile` is `dev`.
+
+When layered, options which are not set are kept from the less specific layer,
+and `trug = false` turns the build off:
+
+```toml
+[deploy.profiles.api.build]
+trug = false
+```
+
+While trug runs, kick shows the step it is on, what cargo is compiling and how
+far along a download is. Each step leaves a line with how long it took, unless
+it was close to instant, followed by the size of what was built:
+
+```text
+  ✓ cargo (3.1s)
+  ✓ wasm-opt (4.9s)
+  dist: wasm 17.2 kB, js 5.1 kB, css 20 B
+✓ trug (8.0s)
+```
+
+This needs trug 0.4.0 or later, which is
+[installed](https://github.com/udoprog/trug#install) separately. A frontend
+built with something else, such as `trunk`, is built through `pre_build`.
+
+[trug]: https://github.com/udoprog/trug
 
 <br>
 
@@ -116,18 +176,18 @@ Both `kick install` and `kick deploy` take the following options:
 
 ### Examples
 
-A project whose web frontend is built by `trunk` and embedded in the binary:
+A project whose web frontend is built by [trug] and embedded in the binary:
 
 ```toml
 [build]
-pre_build = ["trunk build --release"]
+trug = true
 features = ["bundle"]
 ```
 
 Which builds with:
 
 ```sh
-trunk build --release
+trug build --release
 cargo build --release --features bundle
 ```
 
@@ -147,6 +207,6 @@ Replacing the build command outright:
 
 ```toml
 [build]
-pre_build = ["trunk build --release"]
+trug = true
 commands = [["cargo", "xtask", "build", "--dist"]]
 ```
