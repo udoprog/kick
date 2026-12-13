@@ -306,3 +306,103 @@ fn condition_which_is_a_boolean() {
         [Some("false"), Some("true"), None]
     );
 }
+
+/// Load the only step of a job.
+fn load_step(step: &str) -> Result<Rc<Step>> {
+    let src = format!("steps:\n  - {step}\n");
+    let doc = nondestructive::yaml::from_slice(src)?;
+    let mapping = doc.as_ref().as_mapping().context("Missing mapping")?;
+    let (steps, _, _) = load_steps(&mapping, Eval::empty())?;
+    steps.into_iter().next().context("Missing step")
+}
+
+#[test]
+fn values_which_are_not_strings_become_text() {
+    let values = "{int: 20, float: 3.10, yes: true, no: False, null: null, empty: , \
+                  quoted: '3.10', expr: '${{ a }}'}";
+
+    let expected = [
+        ("int", "20"),
+        ("float", "3.1"),
+        ("yes", "true"),
+        ("no", "false"),
+        ("null", ""),
+        ("empty", ""),
+        ("quoted", "3.10"),
+        ("expr", "${{ a }}"),
+    ];
+
+    let expected = expected
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
+
+    let step = load_step(&format!("{{env: {values}, with: {values}}}")).unwrap();
+    assert_eq!(step.env, expected);
+    assert_eq!(step.with, expected);
+
+    let step = load_step("{name: 1, id: 2, run: true, shell: null}").unwrap();
+    assert_eq!(step.name.as_deref(), Some("1"));
+    assert_eq!(step.id.as_deref(), Some(RStr::new("2")));
+    assert_eq!(step.run.as_deref(), Some("true"));
+    assert_eq!(step.shell, None);
+}
+
+#[test]
+fn env_of_a_job_becomes_text() {
+    let src = "env: {CI: true, JOBS: 4, NONE: ~}\nsteps: []\n";
+    let doc = nondestructive::yaml::from_slice(src).unwrap();
+    let mapping = doc.as_ref().as_mapping().unwrap();
+    let (_, _, tree) = load_steps(&mapping, Eval::empty()).unwrap();
+
+    assert_eq!(tree.get(["env", "CI"]), [RStr::new("true")]);
+    assert_eq!(tree.get(["env", "JOBS"]), [RStr::new("4")]);
+    assert_eq!(tree.get(["env", "NONE"]), [RStr::new("")]);
+}
+
+#[test]
+fn aliases_are_followed() {
+    let step = load_step("{env: {A: &a 1, B: *a}}").unwrap();
+    assert_eq!(step.env["B"], "1");
+}
+
+#[test]
+fn values_which_cannot_be_text_are_reported() {
+    for (step, expected) in [
+        (
+            "{env: {A: [1]}}",
+            ".steps[0]: .env.A: Expected text, a number or a boolean, but found a list",
+        ),
+        (
+            "{with: {a: {b: c}}}",
+            ".steps[0]: .with.a: Expected text, a number or a boolean, but found a mapping",
+        ),
+        (
+            "{run: [a]}",
+            ".steps[0]: .run: Expected text, a number or a boolean, but found a list",
+        ),
+    ] {
+        let error = load_step(step).unwrap_err();
+        assert_eq!(format!("{error:#}"), expected);
+    }
+}
+
+#[test]
+fn numbers_are_formatted_like_github_does() {
+    for (n, expected) in [
+        (0.0, "0"),
+        (-7.0, "-7"),
+        (3.10, "3.1"),
+        (0.1 + 0.2, "0.3"),
+        (0.0001, "0.0001"),
+        (0.000015, "1.5E-05"),
+        (100.0, "100"),
+        (123456789012345.0, "123456789012345"),
+        (1e15, "1E+15"),
+        (1234567890123456789.0, "1.23456789012346E+18"),
+        (f64::NEG_INFINITY, "-Infinity"),
+        (f64::NAN, "NaN"),
+    ] {
+        assert_eq!(number_to_text(n), expected);
+    }
+}

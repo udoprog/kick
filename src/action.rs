@@ -7,7 +7,6 @@ use std::rc::Rc;
 use std::str::{self, FromStr};
 
 use anyhow::{Context, Result, anyhow, bail};
-use bstr::ByteSlice;
 use gix::objs::Kind;
 use gix::objs::tree::EntryMode;
 use gix::{Id, ObjectId, Repository};
@@ -255,8 +254,10 @@ impl<'repo> ActionContext<'repo> {
                 };
 
                 if let Some(default) = value.get("default") {
-                    let value = value_to_string(default)?;
-                    self.defaults.insert(key.to_owned(), value);
+                    let value = workflows::value_to_text(default)
+                        .with_context(|| anyhow!(".inputs.{key}.default"))?;
+                    self.defaults
+                        .insert(key.to_owned(), value.unwrap_or_default());
                 }
 
                 if let Some(true) = value.get("required").and_then(|v| v.as_bool()) {
@@ -276,8 +277,10 @@ impl<'repo> ActionContext<'repo> {
                 };
 
                 if let Some(value) = value.get("value") {
-                    let value = value_to_string(value)?;
-                    self.outputs.insert(key.to_owned(), value);
+                    let value = workflows::value_to_text(value)
+                        .with_context(|| anyhow!(".outputs.{key}.value"))?;
+                    self.outputs
+                        .insert(key.to_owned(), value.unwrap_or_default());
                 }
             }
         }
@@ -337,20 +340,6 @@ fn export_tree(
     Ok(())
 }
 
-fn value_to_string(default: yaml::Value<'_>) -> Result<String> {
-    let string = match default.into_any() {
-        yaml::Any::Null => "null".to_owned(),
-        yaml::Any::Bool(b) => b.to_string(),
-        yaml::Any::Number(n) => n.as_raw().to_string(),
-        yaml::Any::String(s) => s.to_str()?.to_owned(),
-        any => {
-            bail!("Unsupported value: {any:?}")
-        }
-    };
-
-    Ok(string)
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -377,6 +366,20 @@ mod tests {
             .output()?;
         ensure!(output.status.success(), "git {args:?} failed: {output:?}");
         Ok(String::from_utf8(output.stdout)?)
+    }
+
+    #[test]
+    fn defaults_and_outputs_become_text() {
+        let src = "inputs:\n  none: {default: }\n  float: {default: 3.10}\n  no: {default: false}\n\
+                   outputs:\n  one: {value: 1}\n";
+        let doc = nondestructive::yaml::from_slice(src).unwrap();
+        let mut cx = super::ActionContext::default();
+        cx.process_actions_yml(&doc, Eval::empty()).unwrap();
+
+        assert_eq!(cx.defaults["none"], "");
+        assert_eq!(cx.defaults["float"], "3.1");
+        assert_eq!(cx.defaults["no"], "false");
+        assert_eq!(cx.outputs["one"], "1");
     }
 
     /// A node action whose main script imports a code-split sibling chunk, as

@@ -257,13 +257,17 @@ pub(crate) fn load_steps(
     let tree = Rc::new(tree);
     let eval = Eval::new(tree.as_ref());
 
-    for value in seq {
+    for (index, value) in seq.into_iter().enumerate() {
         let Some(value) = value.as_mapping() else {
             continue;
         };
 
-        let env = extract_raw_env(&value)?;
-        let working_directory = value.get("working-directory").and_then(|v| v.as_str());
+        let at = || anyhow!(".steps[{index}]");
+        let text = |key| get_text(&value, key).with_context(at);
+
+        let env = extract_text(&value, "env").with_context(at)?;
+        let with = extract_text(&value, "with").with_context(at)?;
+        let working_directory = text("working-directory")?;
 
         let mut condition = None;
         let mut condition_mapping = None;
@@ -287,42 +291,24 @@ pub(crate) fn load_steps(
             uses_mapping = Some(id);
         }
 
-        let mut with = BTreeMap::new();
-
-        if let Some(mapping) = value.get("with").and_then(|v| v.as_mapping()) {
-            for (key, value) in mapping {
-                let (Ok(key), Some(value)) = (str::from_utf8(key), value.as_str()) else {
-                    continue;
-                };
-
-                with.insert(key.to_owned(), value.to_owned());
-            }
-        }
-
-        let id = value.get("id").and_then(|v| v.as_str());
-        let id = id.map(|id| eval.eval(id)).transpose()?;
-        let name = value.get("name").and_then(|v| v.as_str());
-        let mut run = None;
-        let mut run_mapping = None;
-
-        if let Some((id, s)) = value.get("run").and_then(|v| Some((v.id(), v.as_str()?))) {
-            run = Some(s);
-            run_mapping = Some(id);
-        }
-
-        let shell = value.get("shell").and_then(|v| v.as_str());
+        let id = text("id")?;
+        let id = id.as_ref().map(|id| eval.eval(id)).transpose()?;
+        let name = text("name")?;
+        let run = text("run")?;
+        let run_mapping = value.get("run").filter(|_| run.is_some()).map(|v| v.id());
+        let shell = text("shell")?;
 
         steps.push(Rc::new(Step {
             id: id.map(Cow::into_owned).map(RString::into_rc),
             uses,
             tree: tree.clone(),
             env,
-            working_directory: working_directory.map(str::to_owned),
+            working_directory,
             condition,
             with,
-            name: name.map(str::to_owned),
-            run: run.map(str::to_owned),
-            shell: shell.map(str::to_owned),
+            name,
+            run,
+            shell,
         }));
 
         step_mappings.push(StepMapping {
@@ -500,44 +486,102 @@ fn value_as_string(eval: &Eval, value: yaml::Value<'_>) -> Result<Option<RString
 }
 
 fn extract_env(eval: &Eval, m: &yaml::Mapping<'_>) -> Result<BTreeMap<String, RString>> {
-    let mut env = BTreeMap::new();
-
-    let Some(m) = m.get("env").and_then(|v| v.as_mapping()) else {
-        return Ok(env);
-    };
-
-    for (key, value) in m {
-        let key = str::from_utf8(key).context("Decoding key")?;
-
-        let Some(value) = value.as_str() else {
-            continue;
-        };
-
-        let value = eval.eval(value)?;
-        env.insert(key.to_owned(), value.into_owned());
-    }
-
-    Ok(env)
+    extract_text(m, "env")?
+        .into_iter()
+        .map(|(key, value)| {
+            let value = eval.eval(&value)?.into_owned();
+            Ok((key, value))
+        })
+        .collect()
 }
 
-fn extract_raw_env(m: &yaml::Mapping<'_>) -> Result<BTreeMap<String, String>> {
-    let mut env = BTreeMap::new();
+/// Get every value of the mapping at `name` as text, where null is empty.
+fn extract_text(m: &yaml::Mapping<'_>, name: &str) -> Result<BTreeMap<String, String>> {
+    let mut values = BTreeMap::new();
 
-    let Some(m) = m.get("env").and_then(|v| v.as_mapping()) else {
-        return Ok(env);
+    let Some(m) = m.get(name).and_then(|v| v.as_mapping()) else {
+        return Ok(values);
     };
 
     for (key, value) in m {
         let key = str::from_utf8(key).context("Decoding key")?;
-
-        let Some(value) = value.as_str() else {
-            continue;
-        };
-
-        env.insert(key.to_owned(), value.to_owned());
+        let value = value_to_text(value).with_context(|| anyhow!(".{name}.{key}"))?;
+        values.insert(key.to_owned(), value.unwrap_or_default());
     }
 
-    Ok(env)
+    Ok(values)
+}
+
+fn get_text(m: &yaml::Mapping<'_>, name: &str) -> Result<Option<String>> {
+    let Some(value) = m.get(name) else {
+        return Ok(None);
+    };
+
+    value_to_text(value).with_context(|| anyhow!(".{name}"))
+}
+
+/// Get the text which GitHub turns a value into, or `None` if it is null.
+pub(crate) fn value_to_text(value: yaml::Value<'_>) -> Result<Option<String>> {
+    let value = value.resolve_alias().unwrap_or(value);
+
+    let found = match value.into_any() {
+        yaml::Any::Null => return Ok(None),
+        yaml::Any::Bool(b) => return Ok(Some(b.to_string())),
+        yaml::Any::Number(n) => {
+            return Ok(Some(match n.as_f64() {
+                Some(n) => number_to_text(n),
+                None => n.as_raw().to_str()?.to_owned(),
+            }));
+        }
+        yaml::Any::String(s) => return Ok(Some(s.to_str()?.to_owned())),
+        yaml::Any::Mapping(..) => "a mapping",
+        yaml::Any::Sequence(..) => "a list",
+        _ => "something else",
+    };
+
+    bail!("Expected text, a number or a boolean, but found {found}")
+}
+
+/// Format a number like GitHub does, which is how .NET formats it with `G15`.
+///
+/// Notably this means that `3.10` becomes `3.1`.
+fn number_to_text(n: f64) -> String {
+    const DIGITS: i32 = 15;
+
+    if n.is_nan() {
+        return String::from("NaN");
+    }
+
+    if n.is_infinite() {
+        return String::from(if n > 0.0 { "Infinity" } else { "-Infinity" });
+    }
+
+    let trim = |s: &str| {
+        if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.').to_owned()
+        } else {
+            s.to_owned()
+        }
+    };
+
+    let scientific = format!("{n:.14e}");
+
+    let Some((mantissa, exponent)) = scientific
+        .split_once('e')
+        .and_then(|(m, e)| Some((m, e.parse::<i32>().ok()?)))
+    else {
+        return n.to_string();
+    };
+
+    if exponent > -5
+        && exponent < DIGITS
+        && let Ok(decimals) = usize::try_from(DIGITS - 1 - exponent)
+    {
+        return trim(&format!("{n:.decimals$}"));
+    }
+
+    let sign = if exponent < 0 { '-' } else { '+' };
+    format!("{}E{sign}{:02}", trim(mantissa), exponent.unsigned_abs())
 }
 
 pub(crate) struct WorkflowManifest<'a, 'cx> {
@@ -574,7 +618,8 @@ impl WorkflowManifest<'_, '_> {
             tree.insert_prefix(["secrets"], vec![("GITHUB_TOKEN".to_owned(), owned)]);
         }
 
-        let new_env = extract_env(Eval::new(&tree), &mapping)?;
+        let new_env = extract_env(Eval::new(&tree), &mapping)
+            .with_context(|| anyhow!("{}", self.cx.to_path(&self.path).display()))?;
         tree.insert_prefix(["env"], new_env);
 
         let eval = Eval::new(&tree);
