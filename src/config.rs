@@ -14,7 +14,6 @@ use std::str::{self, FromStr};
 use anyhow::{Context, Error, Result, anyhow, bail};
 use musli::{Decode, Encode};
 use relative_path::{RelativePath, RelativePathBuf};
-use semver::Version;
 use url::Url;
 
 use crate::KICK_TOML;
@@ -721,7 +720,7 @@ impl fmt::Display for VersionConstraint {
 pub(crate) enum VersionRequirement {
     #[default]
     Any,
-    Constraint(VersionConstraint, Version),
+    Constraint(VersionConstraint, String),
 }
 
 impl FromStr for VersionRequirement {
@@ -746,7 +745,18 @@ impl FromStr for VersionRequirement {
             version => return Err(anyhow!("illegal version constraint: {version}")),
         };
 
-        Ok(VersionRequirement::Constraint(op, Version::parse(version)?))
+        if version.is_empty() {
+            return Err(anyhow!("empty version in version specification: {string}"));
+        }
+
+        if let Some(c) = version
+            .chars()
+            .find(|&c| c.is_whitespace() || matches!(c, ',' | '|' | '(' | ')'))
+        {
+            return Err(anyhow!("illegal character {c:?} in version: {version:?}"));
+        }
+
+        Ok(VersionRequirement::Constraint(op, version.to_owned()))
     }
 }
 
@@ -3943,13 +3953,37 @@ mod tests {
 
     use super::{
         Build, CommandLine, ConfigCommand, Cx, Deploy, DeployKind, Replacement, Section,
-        SystemdScope, load_base, validate_global_repo,
+        SystemdScope, VersionRequirement, load_base, validate_global_repo,
     };
     use crate::ctxt::Paths;
     use crate::global::Global;
     use crate::shell::Shell;
     use crate::systemd;
     use crate::templates::Templating;
+
+    #[test]
+    fn version_requirement_keeps_the_version_as_written() {
+        for version in ["5", "5.0", "5.0.0", "1:2.3-4", "2.0~rc1", "*"] {
+            let requirement = format!(">= {version}").parse::<VersionRequirement>();
+
+            assert!(
+                matches!(&requirement, Ok(VersionRequirement::Constraint(_, v)) if v == version),
+                "{version}: {requirement:?}"
+            );
+        }
+
+        assert!(matches!("*".parse(), Ok(VersionRequirement::Any)));
+    }
+
+    #[test]
+    fn version_requirement_rejects_what_cannot_be_a_version() {
+        for string in [
+            ">= ", ">=  5.0", ">= 5.0 ", ">= 5 0", ">= 5\t0", ">= 5\n0", ">= 5,6", ">= 5|6",
+            ">= (5", ">= 5)",
+        ] {
+            assert!(string.parse::<VersionRequirement>().is_err(), "{string:?}");
+        }
+    }
 
     #[test]
     fn describe_sources_marks_state_and_repos() {

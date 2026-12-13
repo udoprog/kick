@@ -49,8 +49,10 @@ the format `<operator> <version>`, where `<operator>` is one of the following:
 * `>=` requires a version greater than or equal to the specified version.
 * `>` requires a version greater than the specified version.
 
-The `<version>` field can be anything; its exact meaning depends on the package
-system in use.
+The `<version>` field is passed to the package as written; its exact meaning
+depends on the package system in use. For example `5.0`, `1:2.3-4` and `2.0~rc1`
+are all accepted. It is separated from the operator by a single space, and may
+not be empty or contain whitespace, `,`, `|`, `(` or `)`.
 
 <br>
 
