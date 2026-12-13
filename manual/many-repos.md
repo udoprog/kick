@@ -443,7 +443,9 @@ or set `KICK_NO_TUI=1`:
 kick upgrade --no-tui
 ```
 
-Set `NO_COLOR=1` to only turn off the colors.
+Set `KICK_COLOR=never` or `NO_COLOR=1` to disable colors, or `KICK_COLOR=always`
+(`CLICOLOR_FORCE=1` / `FORCE_COLOR=1`) to force colors when output is not a
+terminal. `KICK_COLOR=auto` uses terminal detection.
 
 ## Pick the repos to run over
 

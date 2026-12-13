@@ -12,9 +12,9 @@ use super::line::{
 };
 use super::screen::{Mode, Screen, Settings};
 use super::{
-    CommandLog, Progress, TaskHandle, clear_sub_progress, command_failed, inherit, is_env_truthy,
-    select_mode, set_byte_progress, set_result, set_step, show_output, suspend_screen, timed_step,
-    timed_step_async,
+    ColorMode, CommandLog, Progress, TaskHandle, clear_sub_progress, command_failed, inherit,
+    is_env_truthy, select_color_mode, select_mode, set_byte_progress, set_result, set_step,
+    show_output, suspend_screen, timed_step, timed_step_async,
 };
 
 #[derive(Clone, Default)]
@@ -963,6 +963,46 @@ fn what_turns_live_progress_off() {
 
     assert!(is_env_truthy("1"));
     assert!(is_env_truthy("yes"));
+}
+
+#[test]
+fn color_mode_overrides() {
+    assert_eq!(select_color_mode(None, false, false, false), ColorMode::Auto);
+    assert_eq!(select_color_mode(None, false, false, true), ColorMode::Never);
+    assert_eq!(select_color_mode(None, true, false, false), ColorMode::Never);
+    assert_eq!(select_color_mode(None, true, true, false), ColorMode::Never);
+    assert_eq!(select_color_mode(None, false, true, false), ColorMode::Always);
+    assert_eq!(select_color_mode(None, false, true, true), ColorMode::Always);
+
+    assert_eq!(
+        select_color_mode(Some("always"), true, false, true),
+        ColorMode::Always
+    );
+    assert_eq!(
+        select_color_mode(Some("1"), true, false, false),
+        ColorMode::Always
+    );
+    assert_eq!(
+        select_color_mode(Some("never"), false, true, false),
+        ColorMode::Never
+    );
+    assert_eq!(
+        select_color_mode(Some("0"), false, true, false),
+        ColorMode::Never
+    );
+    assert_eq!(
+        select_color_mode(Some("auto"), true, true, false),
+        ColorMode::Auto
+    );
+    assert_eq!(
+        select_color_mode(Some("auto"), false, true, true),
+        ColorMode::Never
+    );
+
+    assert!(ColorMode::Auto.should_color(true));
+    assert!(!ColorMode::Auto.should_color(false));
+    assert!(ColorMode::Always.should_color(false));
+    assert!(!ColorMode::Never.should_color(true));
 }
 
 #[test]

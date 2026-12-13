@@ -4,7 +4,7 @@ use std::fmt;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local, TimeZone};
 use clap::Parser;
-use termcolor::{Color, ColorChoice, ColorSpec, StandardStream, WriteColor};
+use termcolor::{Color, ColorSpec, StandardStream, WriteColor};
 
 use crate::cli::WithRepos;
 use crate::ctxt::Ctxt;
@@ -37,7 +37,7 @@ pub(super) async fn entry(
             format_args!("Github API (status): {opts:?}"),
             async |cx, repo| do_status(cx, repo, opts, client).await,
             |outcome| {
-                let mut o = StandardStream::stdout(ColorChoice::Auto);
+                let mut o = StandardStream::stdout(tui::color_choice());
                 outcome.display(&mut o, &today, verbose)
             },
         )

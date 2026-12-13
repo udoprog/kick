@@ -47,7 +47,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 use directories::{BaseDirs, ProjectDirs};
 use relative_path::{RelativePath, RelativePathBuf};
-use termcolor::{ColorChoice, StandardStream};
+use termcolor::StandardStream;
 
 use crate::config::{Config, Distribution, Os};
 use crate::ctxt::Paths;
@@ -1404,7 +1404,7 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
 
     let cx = with_repos.into_cx();
 
-    let mut o = StandardStream::stdout(ColorChoice::Auto);
+    let mut o = StandardStream::stdout(tui::color_choice());
 
     if shared.save && read_only && cx.can_save() {
         tracing::warn!("Not saving changes since they are only being shown");

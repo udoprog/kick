@@ -39,7 +39,7 @@ use std::io::{self, IsTerminal, Write};
 use std::marker::PhantomData;
 use std::pin::pin;
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -90,8 +90,42 @@ fn screen() -> Arc<Screen> {
     current().map_or_else(|| SCREEN.clone(), |node| node.screen)
 }
 
-/// Whether colors are allowed, regardless of what is written to.
-static COLORED: AtomicBool = AtomicBool::new(true);
+/// How colors are chosen for output streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum ColorMode {
+    /// Emit colors only when the output stream is a terminal.
+    Auto = 0,
+    /// Always emit colors, even when not writing to a terminal.
+    Always = 1,
+    /// Never emit colors.
+    Never = 2,
+}
+
+impl ColorMode {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Always,
+            2 => Self::Never,
+            _ => Self::Auto,
+        }
+    }
+
+    fn should_color(self, is_terminal: bool) -> bool {
+        match self {
+            Self::Auto => is_terminal,
+            Self::Always => true,
+            Self::Never => false,
+        }
+    }
+}
+
+/// How colors are chosen, configured from environment variables.
+static COLOR_MODE: AtomicU8 = AtomicU8::new(ColorMode::Auto as u8);
+
+fn color_mode() -> ColorMode {
+    ColorMode::from_u8(COLOR_MODE.load(Ordering::Relaxed))
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -103,14 +137,18 @@ pub(crate) fn configure(no_tui: bool, verbose: u8) {
     let env_disabled = env::var("KICK_NO_TUI").is_ok_and(|v| is_env_truthy(&v));
     let dumb_term = env::var("TERM").is_ok_and(|v| v.eq_ignore_ascii_case("dumb"));
     let is_tty = io::stderr().is_terminal() && io::stdout().is_terminal();
+    let kick_color = env::var("KICK_COLOR").ok();
     let no_color = env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    let force_color = env::var("CLICOLOR_FORCE").is_ok_and(|v| is_env_truthy(&v))
+        || env::var("FORCE_COLOR").is_ok_and(|v| is_env_truthy(&v));
 
-    COLORED.store(!no_color && !dumb_term, Ordering::Relaxed);
+    let mode = select_color_mode(kick_color.as_deref(), no_color, force_color, dumb_term);
+    COLOR_MODE.store(mode as u8, Ordering::Relaxed);
 
     SCREEN.configure(Settings {
         mode: select_mode(no_tui, env_disabled, dumb_term, is_tty),
         colored: is_stderr_colored(),
-        stdout_colored: io::stdout().is_terminal() && is_colored(),
+        stdout_colored: is_stdout_colored(),
         stdout_is_terminal: io::stdout().is_terminal(),
         verbose,
         size: None,
@@ -135,6 +173,53 @@ fn select_mode(no_tui: bool, env_disabled: bool, dumb_term: bool, is_tty: bool) 
     } else {
         Mode::Lines
     }
+}
+
+fn select_color_mode(
+    kick_color: Option<&str>,
+    no_color: bool,
+    force_color: bool,
+    dumb_term: bool,
+) -> ColorMode {
+    if let Some(value) = kick_color.map(str::trim).filter(|v| !v.is_empty()) {
+        if value.eq_ignore_ascii_case("always")
+            || value == "1"
+            || value.eq_ignore_ascii_case("true")
+            || value.eq_ignore_ascii_case("yes")
+        {
+            return ColorMode::Always;
+        }
+
+        if value.eq_ignore_ascii_case("never")
+            || value == "0"
+            || value.eq_ignore_ascii_case("false")
+            || value.eq_ignore_ascii_case("no")
+        {
+            return ColorMode::Never;
+        }
+
+        if value.eq_ignore_ascii_case("auto") {
+            return if dumb_term {
+                ColorMode::Never
+            } else {
+                ColorMode::Auto
+            };
+        }
+    }
+
+    if no_color {
+        return ColorMode::Never;
+    }
+
+    if force_color {
+        return ColorMode::Always;
+    }
+
+    if dumb_term {
+        return ColorMode::Never;
+    }
+
+    ColorMode::Auto
 }
 
 fn is_env_truthy(value: &str) -> bool {
@@ -180,28 +265,29 @@ fn suspend_screen<T>(screen: &Screen, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Whether colors are allowed.
-pub(crate) fn is_colored() -> bool {
-    COLORED.load(Ordering::Relaxed)
-}
-
 /// Whether to write colors to stderr.
 pub(crate) fn is_stderr_colored() -> bool {
-    io::stderr().is_terminal() && is_colored()
+    color_mode().should_color(io::stderr().is_terminal())
 }
 
-/// Color choice for `termcolor::StandardStream` respecting `NO_COLOR`.
+/// Whether to write colors to stdout.
+pub(crate) fn is_stdout_colored() -> bool {
+    color_mode().should_color(io::stdout().is_terminal())
+}
+
+/// Color choice for `termcolor::StandardStream` respecting `KICK_COLOR`,
+/// `NO_COLOR`, `CLICOLOR_FORCE`, and `FORCE_COLOR`.
 pub(crate) fn color_choice() -> ColorChoice {
-    if is_colored() {
-        ColorChoice::Auto
-    } else {
-        ColorChoice::Never
+    match color_mode() {
+        ColorMode::Auto => ColorChoice::Auto,
+        ColorMode::Always => ColorChoice::Always,
+        ColorMode::Never => ColorChoice::Never,
     }
 }
 
 /// A buffer which is colored if stdout is.
 pub(crate) fn stdout_buffer() -> Buffer {
-    if io::stdout().is_terminal() && is_colored() {
+    if is_stdout_colored() {
         Buffer::ansi()
     } else {
         Buffer::no_color()
