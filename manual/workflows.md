@@ -103,7 +103,8 @@ A few things to know about how jobs run:
   `***` where a later step uses what was written.
 * What a step writes to `$GITHUB_PATH` comes first in the `PATH` of the steps
   after it, the latest one before the others, so a tool which an action installs
-  is used over one you already have.
+  is used over one you already have. The rest is the `PATH` set by `env:` or `-E`
+  if there is one, and otherwise your own.
 * These files, `$RUNNER_TEMP` and the scripts of the steps are in a directory
   which is only for that repo and that run, and is removed at the end also if a
   step fails. `--keep` leaves it, and `-VV` shows where it is. `$RUNNER_TEMP` is

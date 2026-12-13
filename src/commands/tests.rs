@@ -1045,7 +1045,7 @@ fn builtin_action_sees_the_environment_of_its_step() {
 }
 
 /// The only job of the given workflow, which is the only one of the repo.
-fn workflow(source: &'static str) -> impl Fn(&SessionConfig<'_, '_>) -> Batch {
+fn workflow(source: &str) -> impl Fn(&SessionConfig<'_, '_>) -> Batch {
     move |c| {
         let repo = c.cx.repos().next().unwrap();
         let path = c.cx.to_path(repo.path().join(".github/workflows/ci.yml"));
@@ -1630,6 +1630,61 @@ jobs:
 
     let expected = expected.map(Some);
     assert_eq!(paths[..], expected);
+}
+
+#[test]
+fn paths_which_are_written_come_before_the_path_which_is_set() {
+    const STEPS: &str = "
+    steps:
+    - run: write it
+    - run: echo after
+    - run: echo step
+      env: {PATH: '/step:/bin'}
+";
+
+    let sources = [
+        (
+            format!("jobs:\n  test:\n    runs-on: ubuntu-latest{STEPS}"),
+            None,
+        ),
+        (
+            format!(
+                "jobs:\n  test:\n    runs-on: ubuntu-latest\n    env: {{PATH: '/job:/bin'}}{STEPS}"
+            ),
+            Some("/job:/bin"),
+        ),
+    ];
+
+    let system = std::env::var("PATH").unwrap();
+
+    for (source, job) in sources {
+        for asked in [None, Some("/asked:/bin"), Some("")] {
+            let configure = |c: &mut SessionConfig<'_, '_>| {
+                if let Some(asked) = asked {
+                    c.set_env("PATH", asked);
+                }
+            };
+
+            let host = Fake::with_writes(&[(0, ""); 3], &[("write it", FileKind::Path, "/new\n")]);
+            run(0, &["."], &host, configure, workflow(&source));
+            assert_eq!(*host.errors.lock().unwrap(), [""; 0]);
+
+            let set = asked.or(job).unwrap_or(&system);
+            let rest = if set.is_empty() {
+                String::new()
+            } else {
+                format!(":{set}")
+            };
+
+            let expected = [
+                format!("/msys{rest}"),
+                format!("/new:/msys{rest}"),
+                String::from("/new:/msys:/step:/bin"),
+            ];
+
+            assert_eq!(host.paths.lock().unwrap()[..], expected.map(Some));
+        }
+    }
 }
 
 /// The cache of tools which steps outside of actions use.

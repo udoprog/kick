@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -518,8 +518,9 @@ fn setup<'run>(
         let current_path = match run_on {
             RunOn::Wsl(..) => None,
             RunOn::Same => {
-                current_path = env::var_os("PATH");
-                current_path.as_ref().map(env::split_paths)
+                current_path = take_path(&mut command, &c.cx.os).or_else(|| env::var_os("PATH"));
+                let current_path = current_path.as_ref().filter(|path| !path.is_empty());
+                current_path.map(env::split_paths)
             }
         };
 
@@ -548,6 +549,27 @@ fn setup<'run>(
         source,
         script,
     })
+}
+
+/// Take the `PATH` which is set for a command, if there is one.
+fn take_path(command: &mut Command, os: &Os) -> Option<OsString> {
+    let is_path = |key: &OsStr| match os {
+        Os::Windows => key.eq_ignore_ascii_case("PATH"),
+        _ => key == "PATH",
+    };
+
+    let mut path = None;
+
+    command.env.retain(|(key, value)| {
+        if !is_path(key) {
+            return true;
+        }
+
+        path = Some(value.to_os_str().into_owned());
+        false
+    });
+
+    path
 }
 
 /// Run a command to completion.
