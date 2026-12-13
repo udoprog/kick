@@ -101,6 +101,9 @@ A few things to know about how jobs run:
   take `KEY=value`, and `KEY<<DELIMITER` for values of several lines. A step
   which writes anything else to them fails. The GitHub token is still shown as
   `***` where a later step uses what was written.
+* These files, `$RUNNER_TEMP` and the scripts of the steps are in a directory
+  which is only for that repo and that run, and is removed at the end also if a
+  step fails. `--keep` leaves it, and `-VV` shows where it is.
 * Numbers and booleans in `env:` and `with:` become text the way they do on
   GitHub. Quote a version such as `"3.10"`, since `3.10` is the number `3.1`.
 * A step whose `if:` doesn't hold is skipped. For an action that covers

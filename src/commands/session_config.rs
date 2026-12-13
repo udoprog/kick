@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::config::{Distribution, Os};
 use crate::ctxt::Ctxt;
@@ -19,7 +19,9 @@ const GITHUB_SERVER: &str = "https://github.com";
 /// A batch runner configuration.
 pub(crate) struct SessionConfig<'a, 'cx> {
     pub(super) cx: &'a Ctxt<'cx>,
-    pub(super) process_id: u32,
+    /// What tells the session apart from every other, also those of other
+    /// processes.
+    pub(super) id: String,
     pub(super) path: PathBuf,
     pub(super) shell: Shell,
     pub(super) env: BTreeMap<String, String>,
@@ -49,7 +51,7 @@ impl<'a, 'cx> SessionConfig<'a, 'cx> {
             cx,
             path,
             shell,
-            process_id: std::process::id(),
+            id: format!("{:016x}", rand::random::<u64>()),
             env: BTreeMap::new(),
             env_passthrough: BTreeSet::new(),
             run_on: Vec::new(),
@@ -69,6 +71,16 @@ impl<'a, 'cx> SessionConfig<'a, 'cx> {
                 .map(Box::<RStr>::from),
             secrets: cx.secrets(),
         }
+    }
+
+    /// The directory of everything which is only for this session.
+    pub(super) fn session_dir(&self) -> Result<PathBuf> {
+        let cache = self.cache_dir()?;
+        Ok(cache.join("sessions").join(&self.id))
+    }
+
+    pub(super) fn cache_dir(&self) -> Result<&'cx Path> {
+        self.cx.paths.cache.context("Missing cache directory")
     }
 
     /// Get the configured github server.

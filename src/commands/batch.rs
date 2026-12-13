@@ -3,7 +3,6 @@ use std::collections::{BTreeSet, HashSet};
 use std::env;
 use std::ffi::OsString;
 use std::fmt;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::rc::Rc;
@@ -28,7 +27,6 @@ use super::{
     ActionConfig, Env, Record, Run, RunKind, RunOn, Schedule, ScheduleBasicCommand, ScheduleGroup,
     ScheduleUse, Scheduler, Session, SessionConfig,
 };
-use crate::tilde::Tilde;
 
 const WINDOWS_BASH_MESSAGE: &str = r#"Bash is not installed by default on Windows!
 
@@ -482,10 +480,7 @@ fn setup<'run>(
     if let Some(script_file) = script_file {
         let script_path = match script_file.kind {
             ScriptFileKind::Inline { contents, ext } => {
-                let cache = c.cx.paths.cache.context("Missing cache directory")?;
-
                 let sequence = session.sequence();
-                let process_id = c.process_id;
 
                 let id = match scheduler.id("-", run.id.as_deref()) {
                     Some(mut id) => {
@@ -495,8 +490,8 @@ fn setup<'run>(
                     None => RString::new(),
                 };
 
-                let name = format!("kick-{id}{process_id}-{sequence}.{ext}");
-                let script_path = Rc::<Path>::from(cache.join("scripts").join(name));
+                let name = format!("kick-{id}{sequence}.{ext}");
+                let script_path = Rc::<Path>::from(c.session_dir()?.join(name));
                 script = Some((script_path.clone(), contents));
                 script_path
             }
@@ -573,10 +568,6 @@ async fn execute(
     let script = script.as_ref().map(|(p, contents)| (&**p, &**contents));
 
     host.prepare(run, script)?;
-
-    if let Some((path, _)) = script {
-        session.remove_path(path);
-    }
 
     let log = match &show.command {
         Some(command) => command.start(record),
@@ -684,7 +675,7 @@ fn incorporate(
         scheduler.insert_new_outputs(id.to_exposed().as_ref(), new_outputs)?;
     }
 
-    purge_dirs(run.purge_dirs())
+    Ok(())
 }
 
 /// Commands run with stdin closed and pagers disabled unless `interactive` is
@@ -703,29 +694,6 @@ fn set_interactive(command: &mut Command, interactive: bool) {
             command.env(key, "cat");
         }
     }
-}
-
-/// Purge directories.
-fn purge_dirs<I>(paths: I) -> Result<()>
-where
-    I: IntoIterator<Item: AsRef<Path>>,
-{
-    for path in paths {
-        let path = path.as_ref();
-
-        match fs::remove_dir_all(path) {
-            Ok(()) => {
-                tracing::debug!(?path, "Removed directory");
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(e)
-                    .with_context(|| anyhow!("Failed to remove directory: {}", path.tilde()));
-            }
-        }
-    }
-
-    Ok(())
 }
 
 #[derive(Debug)]

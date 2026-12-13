@@ -31,6 +31,10 @@ impl Host for Watched {
     fn read(&self, path: &Path) -> Option<Vec<u8>> {
         self.fake.read(path)
     }
+
+    fn remove(&self, path: &Path) -> Result<()> {
+        self.fake.remove(path)
+    }
 }
 
 /// Run in a single repo on a terminal, returning what it shows during each of
@@ -86,6 +90,10 @@ impl Host for Held {
 
     fn read(&self, _: &Path) -> Option<Vec<u8>> {
         None
+    }
+
+    fn remove(&self, _: &Path) -> Result<()> {
+        Ok(())
     }
 }
 

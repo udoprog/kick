@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use crate::process::OsArg;
 use crate::rstr::{RStr, RString};
@@ -67,14 +67,12 @@ impl Env {
         c: Option<&ActionConfig<'_>>,
         step_env: &StepEnv,
     ) -> Result<Self> {
-        let cache_dir = batch.cx.paths.cache.context("Missing cache directory")?;
+        let session_dir = batch.session_dir()?;
 
-        let state_dir = cache_dir.join("state");
-
-        let env_file = Rc::<Path>::from(state_dir.join("env"));
-        let output_file = Rc::<Path>::from(state_dir.join("output"));
-        let path_file = Rc::<Path>::from(state_dir.join("path"));
-        let temp_path = Rc::<Path>::from(state_dir.join("temp"));
+        let env_file = Rc::<Path>::from(session_dir.join("env"));
+        let output_file = Rc::<Path>::from(session_dir.join("output"));
+        let path_file = Rc::<Path>::from(session_dir.join("path"));
+        let temp_path = Rc::<Path>::from(session_dir.join("temp"));
 
         let tools_path;
         let runner_os;
@@ -91,7 +89,8 @@ impl Env {
                 &*runner.action_path().to_string_lossy(),
             );
         } else {
-            tools_path = Rc::<Path>::from(state_dir.join("tools"));
+            // Unlike the rest this is a cache, so it is shared by every session.
+            tools_path = Rc::<Path>::from(batch.cache_dir()?.join("state").join("tools"));
         }
 
         file_env.insert("GITHUB_ENV", env_file.clone());

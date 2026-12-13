@@ -47,6 +47,9 @@ struct Fake {
     /// The scripts which write to a file, which one, and what.
     writes: Vec<(&'static str, FileKind, &'static str)>,
     files: Mutex<BTreeMap<PathBuf, &'static str>>,
+    /// The files and directories which were set up for each of the runs.
+    made: Mutex<Vec<BTreeSet<PathBuf>>>,
+    removed: Mutex<Vec<PathBuf>>,
 }
 
 /// A file which a step can write to.
@@ -70,10 +73,8 @@ impl Fake {
     ) -> Arc<Self> {
         Arc::new(Self {
             results: Mutex::new(results.iter().copied().collect()),
-            ran: Mutex::default(),
-            errors: Mutex::default(),
             writes: writes.to_vec(),
-            files: Mutex::default(),
+            ..Self::default()
         })
     }
 
@@ -98,6 +99,11 @@ impl Host for Fake {
             (_, Some((_, script))) => Some(script.to_exposed()),
             _ => None,
         };
+
+        let made = run.files().chain(run.dirs());
+        let made = made.chain(script.map(|(path, _)| path));
+        let made = made.map(Path::to_owned).collect();
+        self.made.lock().unwrap().push(made);
 
         let mut files = self.files.lock().unwrap();
         files.clear();
@@ -139,6 +145,11 @@ impl Host for Fake {
     fn read(&self, path: &Path) -> Option<Vec<u8>> {
         let files = self.files.lock().unwrap();
         files.get(path).map(|contents| contents.as_bytes().to_vec())
+    }
+
+    fn remove(&self, path: &Path) -> Result<()> {
+        self.removed.lock().unwrap().push(path.to_owned());
+        Ok(())
     }
 }
 
@@ -382,7 +393,6 @@ async fn run_repos(
         let mut c = SessionConfig::new(cx, cx.to_path(repo.path()), Shell::Bash);
         c.set_alone(alone);
         c.verbose = verbose;
-        c.process_id = 1;
         configure(&mut c);
 
         let mut session = Session::new(&c);
@@ -583,13 +593,14 @@ fn verbose_job_shows_what_is_printed() {
 fn more_verbose_job_shows_what_runs_the_script() {
     let host = Fake::new(&[(0, "")]);
     let steps = || vec![step(None, "cargo build")];
-    let (shown, _) = run(2, &["."], &host, |_| {}, job(steps));
+    let configure = |c: &mut SessionConfig<'_, '_>| c.id = String::from("1");
+    let (shown, _) = run(2, &["."], &host, configure, job(steps));
 
     let command = shown.lines().next().unwrap();
     assert!(command.starts_with("          $ GITHUB_ENV="), "{shown}");
 
     assert!(
-        command.ends_with("bash -i /nonexistent/cache/scripts/kick-1-0.bash"),
+        command.ends_with("bash -i /nonexistent/cache/sessions/1/kick-0.bash"),
         "{shown}"
     );
 
@@ -1557,4 +1568,74 @@ fn single_action_can_be_dry_run() {
     assert_eq!(shown.matches(" · skipped: dry run\n").count(), 3, "{shown}");
     assert!(shown.ends_with("○   0.0s  run · skipped\n"), "{shown}");
     assert!(host.ran.lock().unwrap().is_empty());
+}
+
+/// The cache of tools which steps outside of actions use.
+const TOOLS: &str = "/nonexistent/cache/state/tools";
+
+/// Steps which use all of the files and directories there are.
+fn steps_with_files() -> Vec<Step> {
+    vec![
+        Step {
+            id: Some(RStr::new("same").as_rc()),
+            ..step(None, "echo one")
+        },
+        step(None, "echo two"),
+        uses("me/node@v1", None),
+    ]
+}
+
+#[test]
+fn sessions_share_nothing_but_tools() {
+    const REPOS: &[&str] = &["a", "b", "c"];
+
+    let host = Fake::new(&[(0, ""); 15]);
+    let batch = job(steps_with_files);
+    let run = run_repos(0, REPOS, 3, host.clone(), |_| {}, batch, |_| {});
+    block_on(tui::capture_async(0, run));
+
+    let removed = host.removed.lock().unwrap();
+    let sessions = removed.iter().collect::<BTreeSet<_>>();
+    assert_eq!(sessions.len(), REPOS.len(), "{removed:?}");
+
+    let made = host.made.lock().unwrap();
+    assert_eq!(made.len(), 15);
+
+    for session in sessions {
+        let of_session = |paths: &&BTreeSet<PathBuf>| paths.iter().any(|p| p.starts_with(session));
+        let runs = made.iter().filter(of_session).collect::<Vec<_>>();
+        assert_eq!(runs.len(), 5);
+
+        for path in runs.into_iter().flatten() {
+            let is_tools = path.ends_with("tools");
+            assert_ne!(is_tools, path.starts_with(session), "{path:?}");
+        }
+    }
+}
+
+#[test]
+fn what_a_session_made_is_removed_unless_kept() {
+    for (code, keep) in [(0, false), (1, false), (0, true), (1, true)] {
+        let host = Fake::new(&[(0, ""), (code, ""), (0, ""), (0, ""), (0, "")]);
+
+        let configure = |c: &mut SessionConfig<'_, '_>| {
+            c.id = String::from("1");
+            c.keep = keep;
+        };
+
+        run(0, &["."], &host, configure, job(steps_with_files));
+        assert_eq!(host.errors.lock().unwrap().len(), code as usize);
+
+        let session = Path::new("/nonexistent/cache/sessions/1");
+        let removed = if keep { &[][..] } else { &[session][..] };
+        assert_eq!(*host.removed.lock().unwrap(), removed);
+
+        let made = host.made.lock().unwrap();
+
+        let expected = ["env", "kick-same-0.bash", "output", "path", "temp"];
+        let expected = expected.map(|name| session.join(name));
+        let expected = expected.into_iter().chain([PathBuf::from(TOOLS)]);
+        assert_eq!(made[0], expected.collect());
+        assert!(made[1].contains(&session.join("kick-1.bash")), "{made:?}");
+    }
 }

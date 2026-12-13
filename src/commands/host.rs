@@ -1,4 +1,5 @@
 use std::fs::{self, File};
+use std::io;
 use std::path::Path;
 use std::process::ExitStatus;
 
@@ -26,6 +27,9 @@ pub(super) trait Host: Send + Sync {
 
     /// Read a file set up by [`Host::prepare`], if it is still there.
     fn read(&self, path: &Path) -> Option<Vec<u8>>;
+
+    /// Remove a directory and everything in it, if it is there.
+    fn remove(&self, path: &Path) -> Result<()>;
 }
 
 /// Runs commands as processes.
@@ -40,6 +44,10 @@ impl Host for System {
 
             File::create(path)
                 .with_context(|| anyhow!("Failed to truncate temporary file: {}", path.tilde()))?;
+        }
+
+        for path in run.purge_dirs() {
+            self.remove(path)?;
         }
 
         for path in run.dirs() {
@@ -70,6 +78,19 @@ impl Host for System {
 
     fn read(&self, path: &Path) -> Option<Vec<u8>> {
         fs::read(path).ok()
+    }
+
+    fn remove(&self, path: &Path) -> Result<()> {
+        match fs::remove_dir_all(path) {
+            Ok(()) => {
+                tracing::debug!(?path, "Removed directory");
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => {
+                Err(error).with_context(|| anyhow!("Failed to remove directory: {}", path.tilde()))
+            }
+        }
     }
 }
 

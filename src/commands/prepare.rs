@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::str;
 use std::sync::Arc;
@@ -34,8 +34,8 @@ pub(crate) struct Session {
     pub(super) actions: Actions,
     /// Runners associated with actions.
     pub(super) runners: ActionRunners,
-    /// Files that should be removed at the end of the session.
-    remove_paths: Vec<Box<Path>>,
+    /// The directory of the session, which is removed at the end of it.
+    dir: Option<PathBuf>,
     /// Unique sequence number.
     sequence: u32,
     /// Keep temporary files.
@@ -55,7 +55,7 @@ impl Session {
             is_same_prepare: false,
             actions: Actions::default(),
             runners: ActionRunners::default(),
-            remove_paths: Vec::new(),
+            dir: c.session_dir().ok(),
             sequence: 0,
             keep: c.keep,
             host: Arc::new(host::System),
@@ -67,11 +67,6 @@ impl Session {
         let sequence = self.sequence;
         self.sequence += 1;
         sequence
-    }
-
-    /// Mark a file that should be removed.
-    pub(super) fn remove_path(&mut self, path: impl AsRef<Path>) {
-        self.remove_paths.push(Box::from(path.as_ref()));
     }
 
     /// Access actions to prepare.
@@ -318,9 +313,10 @@ impl Session {
             return;
         }
 
-        for path in self.remove_paths.drain(..) {
-            tracing::trace!(?path, "Removing file");
-            _ = std::fs::remove_file(path);
+        if let Some(dir) = self.dir.take()
+            && let Err(error) = self.host.remove(&dir)
+        {
+            tracing::warn!("{error:#}");
         }
     }
 }
