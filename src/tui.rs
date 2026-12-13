@@ -5,12 +5,16 @@
 //! and active task list on stderr. Any completed command output or tracing log
 //! temporarily clears the live region, writes cleanly, and redraws below it so
 //! output is never interleaved or corrupted.
+//!
+//! When the live TUI is disabled (via `--no-tui`, `KICK_NO_TUI`, `TERM=dumb`,
+//! or non-terminal stdio), completed tasks print one line each to stderr as
+//! they finish, colored when stderr is a color-capable terminal.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::env;
 use std::io::{self, IsTerminal, Write};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -30,8 +34,20 @@ const BAR_WIDTH: usize = 20;
 /// Maximum number of active task lines shown below the header.
 const MAX_ACTIVE_LINES: usize = 8;
 
-/// Whether the interactive TUI is enabled for this process.
-static ENABLED: AtomicBool = AtomicBool::new(false);
+/// How [`Progress`] renders task activity on stderr.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum ProgressMode {
+    /// Progress output is disabled (default before [`configure`], e.g. in tests).
+    Off = 0,
+    /// Print one line to stderr as each task completes.
+    Lines = 1,
+    /// Interactive live-updating progress display on stderr.
+    Live = 2,
+}
+
+/// Active progress rendering mode for this process.
+static MODE: AtomicU8 = AtomicU8::new(ProgressMode::Off as u8);
 
 /// Whether ANSI colors are allowed for TUI rendering.
 static COLORED: AtomicBool = AtomicBool::new(true);
@@ -50,7 +66,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Configure the global TUI state from CLI options, environment variables, and
 /// terminal detection.
 ///
-/// The TUI is disabled if any of the following hold:
+/// The interactive live TUI is disabled (falling back to line-by-line progress
+/// output on stderr) if any of the following hold:
 /// - `no_tui` (`--no-tui`) is set,
 /// - `KICK_NO_TUI` is set to a truthy value (non-empty and not `0` or `false`),
 /// - either stdout or stderr is not a terminal (e.g., piped to `less` or `grep`),
@@ -65,13 +82,29 @@ pub(crate) fn configure(no_tui: bool) {
         .is_some_and(|v| v.eq_ignore_ascii_case("dumb"));
 
     let is_tty = io::stderr().is_terminal() && io::stdout().is_terminal();
-    let enabled = !no_tui && !env_disabled && !dumb_term && is_tty;
+    let mode = select_mode(no_tui, env_disabled, dumb_term, is_tty);
 
     let no_color = env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
     let colored = !no_color && !dumb_term;
 
-    ENABLED.store(enabled, Ordering::Relaxed);
+    MODE.store(mode as u8, Ordering::Relaxed);
     COLORED.store(colored, Ordering::Relaxed);
+}
+
+fn select_mode(no_tui: bool, env_disabled: bool, dumb_term: bool, is_tty: bool) -> ProgressMode {
+    if !no_tui && !env_disabled && !dumb_term && is_tty {
+        ProgressMode::Live
+    } else {
+        ProgressMode::Lines
+    }
+}
+
+fn progress_mode() -> ProgressMode {
+    match MODE.load(Ordering::Relaxed) {
+        1 => ProgressMode::Lines,
+        2 => ProgressMode::Live,
+        _ => ProgressMode::Off,
+    }
 }
 
 /// Returns `true` if `value` is a truthy environment variable value.
@@ -80,10 +113,10 @@ fn is_env_truthy(value: &str) -> bool {
     !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
 }
 
-/// Returns whether the interactive TUI is currently enabled.
+/// Returns whether the interactive live TUI is currently enabled.
 #[inline]
 pub(crate) fn is_enabled() -> bool {
-    ENABLED.load(Ordering::Relaxed)
+    progress_mode() == ProgressMode::Live
 }
 
 /// Returns whether a live TUI progress display is currently being drawn, in
@@ -96,6 +129,12 @@ pub(crate) fn is_active() -> bool {
 #[inline]
 pub(crate) fn is_colored() -> bool {
     COLORED.load(Ordering::Relaxed)
+}
+
+/// Returns whether ANSI colors should be emitted on stderr.
+#[inline]
+pub(crate) fn is_stderr_colored() -> bool {
+    io::stderr().is_terminal() && is_colored()
 }
 
 /// Color choice for `termcolor::StandardStream` respecting `NO_COLOR`.
@@ -572,15 +611,93 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     out
 }
 
-/// Interactive progress display for a batch of parallel or sequential tasks.
-///
-/// Dropping `Progress` cleanly stops the background renderer and clears the
-/// live progress region.
-pub(crate) struct Progress {
-    inner: Option<ProgressInner>,
+struct LineState {
+    label: String,
+    total: usize,
+    completed: usize,
+    failed: usize,
+    colored: bool,
 }
 
-struct ProgressInner {
+impl LineState {
+    fn new(label: String, total: usize, colored: bool) -> Self {
+        Self {
+            label,
+            total,
+            completed: 0,
+            failed: 0,
+            colored,
+        }
+    }
+
+    fn complete(&mut self, raw_task_label: &str, ok: bool, elapsed: &str) -> String {
+        self.completed += 1;
+        if !ok {
+            self.failed += 1;
+        }
+        self.render_completion(raw_task_label, ok, elapsed)
+    }
+
+    fn render_completion(&self, raw_task_label: &str, ok: bool, elapsed: &str) -> String {
+        let icon = if ok { "✓" } else { "✗" };
+        let show_count = self.total > 1;
+        let label = &self.label;
+        let target = task_label(raw_task_label);
+
+        if !self.colored {
+            let mut out = String::from(icon);
+
+            if show_count {
+                out.push_str(&format!(" [{}/{}]", self.completed, self.total));
+            }
+
+            out.push_str(&format!(" {label}"));
+
+            if let Some(target) = target {
+                out.push_str(&format!(" · {target}"));
+            }
+
+            out.push_str(&format!(" ({elapsed})"));
+            return out;
+        }
+
+        let icon_color = if ok { "\x1b[1;32m" } else { "\x1b[1;31m" };
+        let mut out = format!("{icon_color}{icon}\x1b[0m");
+
+        if show_count {
+            out.push_str(&format!(
+                " \x1b[90m[\x1b[0m{icon_color}{}\x1b[0m/\x1b[1m{}\x1b[0m\x1b[90m]\x1b[0m",
+                self.completed, self.total
+            ));
+        }
+
+        out.push_str(&format!(" \x1b[1m{label}\x1b[0m"));
+
+        if let Some(target) = target {
+            out.push_str(&format!(" \x1b[90m·\x1b[0m \x1b[36m{target}\x1b[0m"));
+        }
+
+        out.push_str(&format!(" \x1b[90m({elapsed})\x1b[0m"));
+        out
+    }
+}
+
+/// Progress display for a batch of parallel or sequential tasks.
+///
+/// In live TUI mode, dropping `Progress` cleanly stops the background renderer
+/// and clears the live progress region. In line mode (`--no-tui`, non-TTY,
+/// etc.), each completed task prints a status line to stderr.
+pub(crate) struct Progress {
+    inner: ProgressKind,
+}
+
+enum ProgressKind {
+    None,
+    Live(LiveProgress),
+    Lines(Arc<Mutex<LineState>>),
+}
+
+struct LiveProgress {
     state: Arc<Mutex<State>>,
     stop: Arc<AtomicBool>,
     next_id: AtomicU64,
@@ -588,20 +705,40 @@ struct ProgressInner {
 }
 
 impl Progress {
-    /// Start a new live progress display if the TUI is enabled and `total > 0`.
+    /// Start a new progress display if enabled and `total > 0`.
     pub(crate) fn new(label: impl Into<String>, total: usize) -> Self {
-        if !is_enabled() || total == 0 {
-            return Self { inner: None };
+        if total == 0 {
+            return Self {
+                inner: ProgressKind::None,
+            };
         }
 
-        let state = Arc::new(Mutex::new(State::new(label.into(), total, is_colored())));
+        match progress_mode() {
+            ProgressMode::Off => Self {
+                inner: ProgressKind::None,
+            },
+            ProgressMode::Lines => Self {
+                inner: ProgressKind::Lines(Arc::new(Mutex::new(LineState::new(
+                    label.into(),
+                    total,
+                    is_stderr_colored(),
+                )))),
+            },
+            ProgressMode::Live => Self::new_live(label.into(), total),
+        }
+    }
+
+    fn new_live(label: String, total: usize) -> Self {
+        let state = Arc::new(Mutex::new(State::new(label, total, is_colored())));
         let stop = Arc::new(AtomicBool::new(false));
 
         {
             let mut active = lock(output_lock());
             if active.is_some() {
                 // Another progress bar is already active; avoid nesting two live regions.
-                return Self { inner: None };
+                return Self {
+                    inner: ProgressKind::None,
+                };
             }
             *active = Some(state.clone());
             lock(&state).draw();
@@ -631,7 +768,7 @@ impl Progress {
         });
 
         Self {
-            inner: Some(ProgressInner {
+            inner: ProgressKind::Live(LiveProgress {
                 state,
                 stop,
                 next_id: AtomicU64::new(1),
@@ -642,34 +779,44 @@ impl Progress {
 
     /// Record that a task with `label` has started.
     pub(crate) fn start_task(&self, label: impl Into<String>) -> TaskGuard {
-        let Some(inner) = &self.inner else {
-            return TaskGuard {
-                state: None,
-                id: 0,
+        match &self.inner {
+            ProgressKind::None => TaskGuard {
+                kind: TaskGuardKind::None,
                 finished: true,
-            };
-        };
+            },
+            ProgressKind::Lines(state) => TaskGuard {
+                kind: TaskGuardKind::Lines {
+                    state: state.clone(),
+                    label: label.into(),
+                    started: Instant::now(),
+                },
+                finished: false,
+            },
+            ProgressKind::Live(live) => {
+                let id = live.next_id.fetch_add(1, Ordering::Relaxed);
+                let task = ActiveTask {
+                    id,
+                    label: label.into(),
+                    detail: None,
+                    sub_progress: None,
+                    started: Instant::now(),
+                };
 
-        let id = inner.next_id.fetch_add(1, Ordering::Relaxed);
-        let task = ActiveTask {
-            id,
-            label: label.into(),
-            detail: None,
-            sub_progress: None,
-            started: Instant::now(),
-        };
+                {
+                    let _guard = lock(output_lock());
+                    let mut state = lock(&live.state);
+                    state.active.push_back(task);
+                    state.draw();
+                }
 
-        {
-            let _guard = lock(output_lock());
-            let mut state = lock(&inner.state);
-            state.active.push_back(task);
-            state.draw();
-        }
-
-        TaskGuard {
-            state: Some(inner.state.clone()),
-            id,
-            finished: false,
+                TaskGuard {
+                    kind: TaskGuardKind::Live {
+                        state: live.state.clone(),
+                        id,
+                    },
+                    finished: false,
+                }
+            }
         }
     }
 
@@ -679,29 +826,36 @@ impl Progress {
     where
         F: FnOnce() -> R,
     {
-        let Some(inner) = &self.inner else {
-            return f();
-        };
+        match &self.inner {
+            ProgressKind::None => f(),
+            ProgressKind::Lines(_) => {
+                let result = f();
+                let _ = io::stdout().flush();
+                let _ = io::stderr().flush();
+                result
+            }
+            ProgressKind::Live(live) => {
+                {
+                    let _guard = lock(output_lock());
+                    let mut state = lock(&live.state);
+                    state.erase();
+                    state.suspended = true;
+                }
 
-        {
-            let _guard = lock(output_lock());
-            let mut state = lock(&inner.state);
-            state.erase();
-            state.suspended = true;
+                let result = f();
+                let _ = io::stdout().flush();
+                let _ = io::stderr().flush();
+
+                {
+                    let _guard = lock(output_lock());
+                    let mut state = lock(&live.state);
+                    state.suspended = false;
+                    state.draw();
+                }
+
+                result
+            }
         }
-
-        let result = f();
-        let _ = io::stdout().flush();
-        let _ = io::stderr().flush();
-
-        {
-            let _guard = lock(output_lock());
-            let mut state = lock(&inner.state);
-            state.suspended = false;
-            state.draw();
-        }
-
-        result
     }
 
     /// Stop the live progress display and clear its region from stderr.
@@ -710,21 +864,22 @@ impl Progress {
     }
 
     fn stop(&mut self) {
-        let Some(mut inner) = self.inner.take() else {
+        let ProgressKind::Live(mut live) = std::mem::replace(&mut self.inner, ProgressKind::None)
+        else {
             return;
         };
 
-        inner.stop.store(true, Ordering::Relaxed);
+        live.stop.store(true, Ordering::Relaxed);
 
         {
             let mut active = lock(output_lock());
-            let mut state = lock(&inner.state);
+            let mut state = lock(&live.state);
             state.stopped = true;
             state.erase();
             *active = None;
         }
 
-        if let Some(handle) = inner.ticker.take() {
+        if let Some(handle) = live.ticker.take() {
             let _ = handle.join();
         }
     }
@@ -738,9 +893,21 @@ impl Drop for Progress {
 
 /// Guard representing an active task in a [`Progress`] display.
 pub(crate) struct TaskGuard {
-    state: Option<Arc<Mutex<State>>>,
-    id: u64,
+    kind: TaskGuardKind,
     finished: bool,
+}
+
+enum TaskGuardKind {
+    None,
+    Live {
+        state: Arc<Mutex<State>>,
+        id: u64,
+    },
+    Lines {
+        state: Arc<Mutex<LineState>>,
+        label: String,
+        started: Instant,
+    },
 }
 
 /// Scope guard restoring the previous thread-local active task on drop.
@@ -760,10 +927,13 @@ impl TaskGuard {
     /// Bind this task as the current thread's active task so nested code can
     /// report incremental progress via [`set_step`] and [`set_sub_progress`].
     pub(crate) fn enter(&self) -> CurrentTaskGuard {
-        let next = self.state.as_ref().map(|state| TaskRef {
-            state: state.clone(),
-            id: self.id,
-        });
+        let next = match &self.kind {
+            TaskGuardKind::Live { state, id } => Some(TaskRef {
+                state: state.clone(),
+                id: *id,
+            }),
+            TaskGuardKind::None | TaskGuardKind::Lines { .. } => None,
+        };
         let previous = CURRENT_TASK.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), next));
         CurrentTaskGuard { previous }
     }
@@ -784,29 +954,56 @@ impl TaskGuard {
         }
         self.finished = true;
 
-        let Some(state_arc) = self.state.take() else {
-            return;
-        };
+        match std::mem::replace(&mut self.kind, TaskGuardKind::None) {
+            TaskGuardKind::None => {}
+            TaskGuardKind::Live { state, id } => {
+                let _guard = lock(output_lock());
+                let mut state = lock(&state);
+                state.active.retain(|t| t.id != id);
+                state.completed += 1;
+                if !ok {
+                    state.failed += 1;
+                }
+                state.draw();
+            }
+            TaskGuardKind::Lines {
+                state,
+                label,
+                started,
+            } => {
+                let elapsed = format_duration(started.elapsed());
+                let guard = lock(output_lock());
+                let line = lock(&state).complete(&label, ok, &elapsed);
 
-        let _guard = lock(output_lock());
-        let mut state = lock(&state_arc);
-        state.active.retain(|t| t.id != self.id);
-        state.completed += 1;
-        if !ok {
-            state.failed += 1;
+                if let Some(active) = guard.as_ref() {
+                    let mut active_state = lock(active);
+                    active_state.erase();
+                    write_stderr_line(&line);
+                    active_state.draw();
+                } else {
+                    write_stderr_line(&line);
+                }
+            }
         }
-        state.draw();
     }
+}
+
+fn write_stderr_line(line: &str) {
+    let mut err = io::stderr().lock();
+    let _ = writeln!(err, "{line}");
+    let _ = err.flush();
 }
 
 impl Drop for TaskGuard {
     fn drop(&mut self) {
         if !self.finished {
             self.finished = true;
-            if let Some(state_arc) = self.state.take() {
+            if let TaskGuardKind::Live { state, id } =
+                std::mem::replace(&mut self.kind, TaskGuardKind::None)
+            {
                 let _guard = lock(output_lock());
-                let mut state = lock(&state_arc);
-                state.active.retain(|t| t.id != self.id);
+                let mut state = lock(&state);
+                state.active.retain(|t| t.id != id);
                 state.draw();
             }
         }
@@ -817,7 +1014,10 @@ impl Drop for TaskGuard {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{ActiveTask, State, format_duration, is_env_truthy, task_label, truncate_str};
+    use super::{
+        ActiveTask, LineState, ProgressMode, State, format_duration, is_env_truthy, select_mode,
+        task_label, truncate_str,
+    };
 
     fn task(id: u64, label: &str, detail: Option<&str>, sub: Option<(usize, usize)>) -> ActiveTask {
         ActiveTask {
@@ -969,5 +1169,71 @@ mod tests {
         assert!(lines[1].contains('·'), "{}", lines[1]);
         assert!(lines[1].contains("building"), "{}", lines[1]);
         assert!(lines[1].contains("[1/2]"), "{}", lines[1]);
+    }
+
+    #[test]
+    fn select_mode_falls_back_to_lines_when_tui_disabled() {
+        assert_eq!(select_mode(false, false, false, true), ProgressMode::Live);
+        assert_eq!(select_mode(true, false, false, true), ProgressMode::Lines);
+        assert_eq!(select_mode(false, true, false, true), ProgressMode::Lines);
+        assert_eq!(select_mode(false, false, true, true), ProgressMode::Lines);
+        assert_eq!(select_mode(false, false, false, false), ProgressMode::Lines);
+    }
+
+    #[test]
+    fn line_completion_multi_step_plain() {
+        let mut state = LineState::new(String::from("check"), 3, false);
+
+        assert_eq!(
+            state.complete("repos/a", true, "0.1s"),
+            "✓ [1/3] check · repos/a (0.1s)"
+        );
+        assert_eq!(
+            state.complete("repos/b", false, "0.4s"),
+            "✗ [2/3] check · repos/b (0.4s)"
+        );
+        assert_eq!(state.complete(".", true, "0.2s"), "✓ [3/3] check (0.2s)");
+        assert_eq!(state.completed, 3);
+        assert_eq!(state.failed, 1);
+    }
+
+    #[test]
+    fn line_completion_single_step_omits_counter() {
+        let mut plain = LineState::new(String::from("install"), 1, false);
+        assert_eq!(plain.complete(".", true, "1.2s"), "✓ install (1.2s)");
+
+        let mut named = LineState::new(String::from("install"), 1, false);
+        assert_eq!(
+            named.complete("repos/a", false, "0.5s"),
+            "✗ install · repos/a (0.5s)"
+        );
+    }
+
+    #[test]
+    fn line_completion_colored_uses_ansi_and_preserves_text() {
+        let mut state = LineState::new(String::from("check"), 2, true);
+
+        let ok = state.complete("repos/a", true, "0.1s");
+        assert!(ok.contains("\x1b[1;32m✓\x1b[0m"), "{ok}");
+        assert!(ok.contains("\x1b[1;32m1\x1b[0m/\x1b[1m2\x1b[0m"), "{ok}");
+        assert!(ok.contains("\x1b[1mcheck\x1b[0m"), "{ok}");
+        assert!(ok.contains("\x1b[36mrepos/a\x1b[0m"), "{ok}");
+        assert!(ok.contains("\x1b[90m(0.1s)\x1b[0m"), "{ok}");
+
+        let err = state.complete("repos/b", false, "0.3s");
+        assert!(err.contains("\x1b[1;31m✗\x1b[0m"), "{err}");
+        assert!(err.contains("\x1b[1;31m2\x1b[0m/\x1b[1m2\x1b[0m"), "{err}");
+        assert!(err.contains("\x1b[36mrepos/b\x1b[0m"), "{err}");
+
+        let mut single = LineState::new(String::from("install"), 1, true);
+        let single_line = single.complete(".", true, "2.0s");
+        assert!(single_line.contains("\x1b[1;32m✓\x1b[0m"), "{single_line}");
+        assert!(
+            single_line.contains("\x1b[1minstall\x1b[0m"),
+            "{single_line}"
+        );
+        assert!(!single_line.contains("1/1"), "{single_line}");
+        assert!(!single_line.contains(']'), "{single_line}");
+        assert!(!single_line.contains('·'), "{single_line}");
     }
 }

@@ -16,7 +16,7 @@
 //! fetch reported before it became visible shows up with it.
 
 use std::fmt;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Instant;
@@ -181,7 +181,12 @@ impl State {
         }
 
         let Some(render) = &self.shared.render else {
-            _ = writeln!(io::stderr(), "Fetching {}", self.label);
+            let line = if crate::tui::is_stderr_colored() {
+                format!("Fetching \x1b[36m{}\x1b[0m\n", self.label)
+            } else {
+                format!("Fetching {}\n", self.label)
+            };
+            crate::tui::write_stderr(line.as_bytes());
             return;
         };
 
@@ -358,7 +363,20 @@ impl Lookup {
         };
 
         if self.state.shared.render.is_none() {
-            _ = writeln!(io::stderr(), "{message}");
+            let line = if crate::tui::is_stderr_colored() {
+                if ok {
+                    format!(
+                        "\x1b[1;32m✓\x1b[0m Looked up \x1b[36m{label}\x1b[0m \x1b[90m({outcome}, {seconds:.1}s)\x1b[0m\n"
+                    )
+                } else {
+                    format!(
+                        "\x1b[1;31m✗\x1b[0m Failed to look up \x1b[36m{label}\x1b[0m \x1b[90m({outcome})\x1b[0m\n"
+                    )
+                }
+            } else {
+                format!("{message}\n")
+            };
+            crate::tui::write_stderr(line.as_bytes());
             return;
         }
 

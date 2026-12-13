@@ -337,7 +337,7 @@ struct SharedOptions {
     /// environment variable.
     #[arg(long, short = 'j', global = true)]
     parallelism: Option<usize>,
-    /// Disable the interactive terminal UI.
+    /// Disable the interactive terminal UI and print lines as tasks complete.
     ///
     /// Can also be disabled by setting the `KICK_NO_TUI` environment variable,
     /// and is automatically disabled when stdout or stderr is not a terminal.
