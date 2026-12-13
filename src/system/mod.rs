@@ -7,10 +7,11 @@ mod wsl;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::env;
-use std::env::consts::EXE_EXTENSION;
+use std::env::consts::{EXE_EXTENSION, EXE_SUFFIX};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
@@ -541,9 +542,52 @@ fn test_windows_ignored(path: &Path, allow: Allow) -> Option<IgnoreReason> {
     None
 }
 
+/// Why there is nothing to start at `path`, if there isn't.
+///
+/// Starting a program also tries its path with `suffix` added, which is `.exe`
+/// on Windows.
+fn missing(
+    path: &Path,
+    suffix: &str,
+    look_up: impl Fn(&Path) -> io::Result<()>,
+) -> Option<io::Error> {
+    let error_if_missing = |path: &Path| {
+        look_up(path).err().filter(|e| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            )
+        })
+    };
+
+    let error = error_if_missing(path)?;
+
+    if !suffix.is_empty() {
+        let mut path = path.as_os_str().to_owned();
+        path.push(suffix);
+        error_if_missing(Path::new(&path))?;
+    }
+
+    Some(error)
+}
+
+/// Fail if there is no such program, so that it isn't shown as a command which
+/// could not be started.
+fn ensure_present(command: &OsStr) -> Result<()> {
+    // NB: A dangling link is there, so starting it gets to say what is wrong.
+    let look_up = |path: &Path| fs::symlink_metadata(path).map(drop);
+
+    match missing(Path::new(command), EXE_SUFFIX, look_up) {
+        Some(error) => Err(error).context(anyhow!("{}", command.to_string_lossy())),
+        None => Ok(()),
+    }
+}
+
 fn probe(command: impl AsRef<OsStr>, arg: impl AsRef<OsStr>) -> Result<bool> {
     let command = command.as_ref();
     let arg = arg.as_ref();
+
+    ensure_present(command)?;
 
     match Command::new(command)
         .arg(arg)
@@ -564,6 +608,8 @@ fn probe(command: impl AsRef<OsStr>, arg: impl AsRef<OsStr>) -> Result<bool> {
 fn probe_with_out(command: impl AsRef<OsStr>, arg: impl AsRef<OsStr>) -> Result<Option<String>> {
     let command = command.as_ref();
     let arg = arg.as_ref();
+
+    ensure_present(command)?;
 
     match Command::new(command)
         .arg(arg)
@@ -612,4 +658,84 @@ fn dpkg_query_list_installed(mut command: Command, mut visit: impl FnMut(&str)) 
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env;
+    use std::io;
+    use std::path::Path;
+
+    use super::{missing, probe, probe_with_out};
+    use crate::tui;
+
+    #[test]
+    fn probing_a_missing_program_shows_nothing() {
+        let path = env::temp_dir().join("kick-test-no-such-program");
+
+        let (result, shown) = tui::capture(2, || probe(&path, "--version"));
+        assert!(result.is_err());
+        assert_eq!(shown, "");
+
+        let (result, shown) = tui::capture(2, || probe_with_out(&path, "--version"));
+        assert!(result.is_err());
+        assert_eq!(shown, "");
+    }
+
+    #[test]
+    fn probing_a_program_shows_its_exit_code() {
+        let path = env::current_exe().unwrap();
+
+        let (result, shown) = tui::capture(2, || probe(&path, "--help"));
+        assert!(result.unwrap());
+        assert!(shown.contains("└ exit code 0 in "), "{shown}");
+
+        let (result, shown) = tui::capture(2, || probe(&path, "--no-such-option"));
+        assert!(!result.unwrap());
+        assert!(shown.contains("└ exit code "), "{shown}");
+
+        let (result, shown) = tui::capture(2, || probe_with_out(&path, "--help"));
+        assert!(result.unwrap().is_some());
+        assert!(shown.contains("└ exit code 0 in "), "{shown}");
+    }
+
+    #[test]
+    fn probing_what_can_not_be_started_says_why() {
+        let directory = env::temp_dir();
+
+        let (result, shown) = tui::capture(2, || probe(&directory, "--version"));
+        assert!(result.is_err());
+        assert!(shown.contains("└ not started: "), "{shown}");
+    }
+
+    #[test]
+    fn only_what_is_not_there_is_missing() {
+        let is_missing = |path: &str, suffix: &str, there: &str, otherwise: io::ErrorKind| {
+            missing(Path::new(path), suffix, |path| {
+                if path == Path::new(there) {
+                    Ok(())
+                } else {
+                    Err(otherwise.into())
+                }
+            })
+            .is_some()
+        };
+
+        let not_found = io::ErrorKind::NotFound;
+
+        assert!(!is_missing("bin/git", "", "bin/git", not_found));
+        assert!(is_missing("bin/git", "", "bin/git.exe", not_found));
+        assert!(!is_missing("bin/git", ".exe", "bin/git.exe", not_found));
+        assert!(!is_missing("bin/git.exe", ".exe", "bin/git.exe", not_found));
+        assert!(is_missing("bin/git", ".exe", "bin/bash.exe", not_found));
+        assert!(is_missing(
+            "file/git",
+            "",
+            "file",
+            io::ErrorKind::NotADirectory
+        ));
+
+        let denied = io::ErrorKind::PermissionDenied;
+        assert!(!is_missing("bin/git", "", "", denied));
+    }
 }
