@@ -292,3 +292,17 @@ fn job_has_matrix_detection() {
     );
     assert!(matrix_include.has_matrix());
 }
+
+#[test]
+fn condition_which_is_a_boolean() {
+    let src = "steps:\n  - if: false\n    run: a\n  - if: true\n    run: b\n  - run: c\n";
+    let doc = nondestructive::yaml::from_slice(src).unwrap();
+    let mapping = doc.as_ref().as_mapping().unwrap();
+    let (steps, _, _) = load_steps(&mapping, Eval::empty()).unwrap();
+    let conditions = steps.iter().map(|step| step.condition.as_deref());
+
+    assert_eq!(
+        conditions.collect::<Vec<_>>(),
+        [Some("false"), Some("true"), None]
+    );
+}

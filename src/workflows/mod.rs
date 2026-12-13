@@ -268,9 +268,15 @@ pub(crate) fn load_steps(
         let mut condition = None;
         let mut condition_mapping = None;
 
-        if let Some((id, expr)) = value.get("if").and_then(|v| Some((v.id(), v.as_str()?))) {
-            condition = Some(expr);
-            condition_mapping = Some(id);
+        if let Some(value) = value.get("if") {
+            condition = match value.as_any() {
+                yaml::Any::Bool(b) => Some(b.to_string()),
+                yaml::Any::Number(n) => Some(n.as_raw().to_str()?.to_owned()),
+                yaml::Any::String(s) => Some(s.to_str()?.to_owned()),
+                _ => None,
+            };
+
+            condition_mapping = condition.is_some().then(|| value.id());
         }
 
         let mut uses = None;
@@ -312,7 +318,7 @@ pub(crate) fn load_steps(
             tree: tree.clone(),
             env,
             working_directory: working_directory.map(str::to_owned),
-            condition: condition.map(str::to_owned),
+            condition,
             with,
             name: name.map(str::to_owned),
             run: run.map(str::to_owned),
