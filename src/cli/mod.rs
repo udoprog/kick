@@ -319,7 +319,8 @@ struct SharedOptions {
     /// Prints each configuration file which is loaded to stderr, in load
     /// order, marking missing ones and the `[repo."<path>"]` sections which
     /// apply. `run`, `github-action`, `msrv`, `deploy` and `install` print
-    /// more as documented for them.
+    /// more as documented for them, and the packaging commands list the files
+    /// they include.
     #[arg(long, short = 'V', action = clap::ArgAction::Count)]
     verbose: u8,
     /// Provide an access token to use to access the Github API.
@@ -1320,9 +1321,7 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
             self::run::entry(&mut with_repos, &action, &execution_store, global_repos).await?;
         }
         Command::Msrv(opts) => {
-            let mut action = opts.action.clone();
-            action.verbose = opts.shared.verbose > 0;
-            self::msrv::entry(&mut with_repos, &action)?;
+            self::msrv::entry(&mut with_repos, &opts.action)?;
         }
         Command::Version(opts) => {
             read_only = opts.action.is_read_only();
@@ -1335,22 +1334,32 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
             self::upgrade::entry(&mut with_repos, &opts.action)?;
         }
         Command::Msi(opts) => {
-            self::msi::entry(&mut with_repos, &opts.action)?;
+            self::msi::entry(&mut with_repos, &opts.action, opts.shared.verbose > 0)?;
         }
         Command::Msix(opts) => {
-            self::msix::entry(&mut with_repos, &opts.action)?;
+            self::msix::entry(&mut with_repos, &opts.action, opts.shared.verbose > 0)?;
         }
         Command::Rpm(opts) => {
-            self::rpm::entry(&mut with_repos, &opts.action)?;
+            self::rpm::entry(&mut with_repos, &opts.action, opts.shared.verbose > 0)?;
         }
         Command::Deb(opts) => {
-            self::deb::entry(&mut with_repos, &opts.action)?;
+            self::deb::entry(&mut with_repos, &opts.action, opts.shared.verbose > 0)?;
         }
         Command::Zip(opts) => {
-            self::compress::entry(&mut with_repos, self::compress::Kind::Zip, &opts.action)?;
+            self::compress::entry(
+                &mut with_repos,
+                self::compress::Kind::Zip,
+                &opts.action,
+                opts.shared.verbose > 0,
+            )?;
         }
         Command::Gzip(opts) => {
-            self::compress::entry(&mut with_repos, self::compress::Kind::Gzip, &opts.action)?;
+            self::compress::entry(
+                &mut with_repos,
+                self::compress::Kind::Gzip,
+                &opts.action,
+                opts.shared.verbose > 0,
+            )?;
         }
         Command::GithubAction(opts) => {
             let mut action = opts.action.clone();

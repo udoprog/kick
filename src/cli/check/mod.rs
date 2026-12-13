@@ -14,6 +14,7 @@ use crate::actions::latest::{self, LatestVersions};
 use crate::changes;
 use crate::ctxt::{Ctxt, Paths};
 use crate::model::{Repo, UpdateParams};
+use crate::tui;
 use crate::urls::{UrlError, Urls};
 use crate::version_groups::{self, ResolvedGroups};
 use crate::workspace::Crates;
@@ -56,8 +57,7 @@ pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts)
     let urls = urls.into_inner().unwrap_or_else(|e| e.into_inner());
 
     let paths = with_repos.cx.paths;
-    let o = std::io::stdout();
-    let mut o = o.lock();
+    let mut o = Vec::new();
     let mut problems = 0;
 
     for (url, test) in urls.bad_urls() {
@@ -75,8 +75,10 @@ pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts)
         writeln!(o, "{string}")?;
     }
 
-    if opts.url_checks {
-        problems += url_checks(&mut o, paths, urls).await?;
+    tui::write_output(&o, &[]);
+
+    if opts.url_checks && urls.check_urls() > 0 {
+        problems += tui::task_async("checking urls", url_checks(paths, urls)).await?;
     }
 
     Ok(problems)
@@ -146,8 +148,7 @@ fn check(
     urls: &mut Urls,
     latest: Option<&LatestVersions>,
 ) -> Result<()> {
-    crate::tui::set_step("opening workspace");
-    let crates = repo.workspace(cx)?;
+    let crates = tui::timed_step("opening workspace", || repo.workspace(cx))?;
     check_crates(cx, repo, crates, urls, latest)
 }
 
@@ -186,82 +187,84 @@ pub(crate) fn check_crates(
     let packages: Vec<_> = crates.packages().collect();
     let pkg_total = packages.len();
 
-    crate::tui::set_step("checking Cargo.toml");
-
-    for (idx, manifest) in packages.iter().enumerate() {
-        if pkg_total > 1 {
-            crate::tui::set_sub_progress(idx + 1, pkg_total);
-        }
-
-        let rust_version = primary_package.rust_version();
-
-        let group_version = match manifest.as_package() {
-            Some(package) => group_versions.get(package.name()?),
-            None => None,
-        };
-
-        cargo::work_cargo_toml(
-            cx,
-            crates,
-            manifest,
-            &update_params,
-            rust_version,
-            group_version,
-        )?;
-    }
-
-    crate::tui::clear_sub_progress();
-
-    if cx.config.is_enabled(repo, crate::lints::CI) {
-        crate::tui::set_step("checking CI workflows");
-        ci::build(cx, primary_manifest, repo, crates, latest).context("ci change")?;
-    }
-
-    if cx.config.is_enabled(repo, crate::lints::README) {
-        crate::tui::set_step("checking README.md");
-        readme::build(
-            cx,
-            repo.path(),
-            repo,
-            crates,
-            primary_manifest,
-            &primary_params,
-            urls,
-            true,
-            false,
-            true,
-        )?;
-
+    tui::timed_step("checking Cargo.toml", || {
         for (idx, manifest) in packages.iter().enumerate() {
-            let Some(package) = manifest.as_package() else {
-                continue;
+            if pkg_total > 1 {
+                tui::set_sub_progress(idx + 1, pkg_total);
+            }
+
+            let rust_version = primary_package.rust_version();
+
+            let group_version = match manifest.as_package() {
+                Some(package) => group_versions.get(package.name()?),
+                None => None,
             };
 
-            if !package.is_publish() {
-                continue;
-            }
-
-            if pkg_total > 1 {
-                crate::tui::set_sub_progress(idx + 1, pkg_total);
-            }
-
-            let params = cx.repo_params(package, repo)?;
-
-            readme::build(
+            cargo::work_cargo_toml(
                 cx,
-                manifest.dir(),
-                repo,
                 crates,
                 manifest,
-                &params,
-                urls,
-                manifest.dir() != repo.path(),
-                true,
-                manifest.dir() == primary_manifest.dir(),
+                &update_params,
+                rust_version,
+                group_version,
             )?;
         }
 
-        crate::tui::clear_sub_progress();
+        Ok::<_, anyhow::Error>(())
+    })?;
+
+    if cx.config.is_enabled(repo, crate::lints::CI) {
+        tui::timed_step("checking CI workflows", || {
+            ci::build(cx, primary_manifest, repo, crates, latest).context("ci change")
+        })?;
+    }
+
+    if cx.config.is_enabled(repo, crate::lints::README) {
+        tui::timed_step("checking README.md", || {
+            readme::build(
+                cx,
+                repo.path(),
+                repo,
+                crates,
+                primary_manifest,
+                &primary_params,
+                urls,
+                true,
+                false,
+                true,
+            )?;
+
+            for (idx, manifest) in packages.iter().enumerate() {
+                let Some(package) = manifest.as_package() else {
+                    continue;
+                };
+
+                if !package.is_publish() {
+                    continue;
+                }
+
+                if pkg_total > 1 {
+                    tui::set_sub_progress(idx + 1, pkg_total);
+                }
+
+                let params = cx.repo_params(package, repo)?;
+
+                readme::build(
+                    cx,
+                    manifest.dir(),
+                    repo,
+                    crates,
+                    manifest,
+                    &params,
+                    urls,
+                    manifest.dir() != repo.path(),
+                    true,
+                    manifest.dir() == primary_manifest.dir(),
+                )?;
+            }
+
+            Ok::<_, anyhow::Error>(())
+        })?;
     }
 
     Ok(())
@@ -313,10 +316,7 @@ fn version_group_mismatches(
 }
 
 /// Perform url checks, returning the number of URLs which failed.
-async fn url_checks<O>(o: &mut O, paths: Paths<'_>, urls: Urls) -> Result<usize>
-where
-    O: Write,
-{
+async fn url_checks(paths: Paths<'_>, urls: Urls) -> Result<usize> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
 
     let total = urls.check_urls();
@@ -325,6 +325,8 @@ where
     let mut count = 1;
     let mut completed = false;
     let mut failed = 0;
+
+    tui::set_sub_progress(0, total);
 
     loop {
         tokio::select! {
@@ -342,6 +344,7 @@ where
                     Ok(_) => {}
                     Err(UrlError { url, status, tests }) => {
                         failed += 1;
+                        let mut o = Vec::new();
                         writeln!(o, "{count:>3}/{total} {url}: {status}")?;
 
                         for test in tests {
@@ -349,12 +352,19 @@ where
                             let (line, column, string) = crate::changes::temporary_line_fix(&test.file, test.range.start, test.line_offset)?;
                             writeln!(o, "  {path}:{line}:{column}: {string}")?;
                         }
+
+                        tui::write_output(&o, &[]);
                     }
                 }
 
+                tui::set_sub_progress(count, total);
                 count += 1;
             }
         }
+    }
+
+    if failed > 0 {
+        tui::set_result(format!("{failed} bad"));
     }
 
     Ok(failed)

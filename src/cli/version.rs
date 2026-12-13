@@ -728,13 +728,13 @@ fn version(
             &version.semver()?,
         )?;
 
-        println!("{}: {line}", cx.display(repo.path()));
+        print_line(cx, repo, &line);
         return Ok(());
     }
 
     if !opts.is_change() {
         for line in listing(&candidates, &groups, filter) {
-            println!("{}: {line}", cx.display(repo.path()));
+            print_line(cx, repo, &line);
         }
 
         return Ok(());
@@ -743,7 +743,7 @@ fn version(
     let plan = plan(&candidates, &groups, filter, version_set)?;
 
     for line in report(&candidates, workspace_version.as_ref(), &plan) {
-        println!("{}: {line}", cx.display(repo.path()));
+        print_line(cx, repo, &line);
     }
 
     let Plan {
@@ -832,7 +832,9 @@ fn version(
         bail!("Cannot set workspace version to {new}: no `[workspace.package] version` found");
     }
 
-    update_locks(cx, workspace, &versions)?;
+    crate::tui::timed_step("updating Cargo.lock", || {
+        update_locks(cx, workspace, &versions)
+    })?;
 
     if opts.commit {
         let per_crate = is_per_crate_release(&candidates, &groups, filter, version_set, &versions);
@@ -878,6 +880,11 @@ fn version(
     }
 
     Ok(())
+}
+
+fn print_line(cx: &Ctxt<'_>, repo: &Repo, line: &str) {
+    let line = format!("{}: {line}\n", cx.display(repo.path()));
+    crate::tui::write_output(line.as_bytes(), &[]);
 }
 
 /// The name of the lock file cargo keeps next to a workspace root.

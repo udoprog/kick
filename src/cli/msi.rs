@@ -1,7 +1,7 @@
 use std::env::consts::{self, EXE_SUFFIX};
 use std::path::Path;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use kolli::msi;
 use relative_path::RelativePath;
@@ -12,7 +12,6 @@ use crate::ctxt::Ctxt;
 use crate::model::Repo;
 use crate::packaging::{self, Packager};
 use crate::release::ReleaseOpts;
-use crate::tilde::Tilde;
 
 use super::output::OutputOpts;
 
@@ -24,17 +23,20 @@ pub(crate) struct Opts {
     output: OutputOpts,
 }
 
-pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
+pub(crate) fn entry<'repo>(
+    with_repos: &mut WithRepos<'repo>,
+    opts: &Opts,
+    verbose: bool,
+) -> Result<()> {
     with_repos.run("build .msi", format_args!("msi: {opts:?}"), |cx, repo| {
-        crate::tui::set_step("building .msi package");
-        msi(cx, repo, opts)
+        msi(cx, repo, opts, verbose)
     })?;
 
     Ok(())
 }
 
 #[tracing::instrument(skip_all)]
-fn msi(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
+fn msi(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) -> Result<()> {
     let release = opts.release.version(cx, repo)?;
     let workspace = repo.workspace(cx)?;
 
@@ -61,22 +63,13 @@ fn msi(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
         builder: &mut builder,
     };
 
-    let n = packaging::install_files(&mut packager, cx, repo)?;
-
-    if n > 0 {
-        bail!("Stopping due to {n} error(s)");
-    };
+    packaging::install_files(&mut packager, cx, repo, verbose)?;
 
     let output = opts.output.make_directory(cx, repo, "msi");
-    let mut f = output.create_file(format_args!(
-        "{name}-{release}-{os}-{arch}.msi",
-        os = consts::OS,
-    ))?;
-
-    builder
-        .write_to(&mut f)
-        .with_context(|| anyhow!("Writing msi to {}", f.path().tilde()))?;
-    Ok(())
+    output.write_package(
+        format_args!("{name}-{release}-{os}-{arch}.msi", os = consts::OS,),
+        |out| Ok(builder.write_to(out)?),
+    )
 }
 
 struct MsiPackager<'a> {

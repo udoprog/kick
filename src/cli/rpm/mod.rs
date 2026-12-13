@@ -1,10 +1,8 @@
 use std::collections::BTreeSet;
 use std::env::consts::{ARCH, EXE_SUFFIX};
-use std::fs::File;
-use std::io::{BufWriter, Write as _};
 use std::path::Path;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result};
 use clap::Parser;
 use kolli::rpm;
 use relative_path::RelativePath;
@@ -15,7 +13,6 @@ use crate::ctxt::Ctxt;
 use crate::model::Repo;
 use crate::packaging::{self, Mode, Packager};
 use crate::release::ReleaseOpts;
-use crate::tilde::Tilde;
 
 use super::output::OutputOpts;
 
@@ -32,17 +29,20 @@ pub(crate) struct Opts {
     output: OutputOpts,
 }
 
-pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
+pub(crate) fn entry<'repo>(
+    with_repos: &mut WithRepos<'repo>,
+    opts: &Opts,
+    verbose: bool,
+) -> Result<()> {
     with_repos.run("build .rpm", format_args!("rpm: {opts:?}"), |cx, repo| {
-        crate::tui::set_step("building .rpm package");
-        rpm(cx, repo, opts)
+        rpm(cx, repo, opts, verbose)
     })?;
 
     Ok(())
 }
 
 #[tracing::instrument(skip_all)]
-fn rpm(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
+fn rpm(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) -> Result<()> {
     let release = opts.release.version(cx, repo)?;
     let workspace = repo.workspace(cx)?;
 
@@ -82,11 +82,7 @@ fn rpm(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
         requires: &mut requires,
     };
 
-    let n = packaging::install_files(&mut packager, cx, repo)?;
-
-    if n > 0 {
-        bail!("Stopping due to {n} error(s)");
-    };
+    packaging::install_files(&mut packager, cx, repo, verbose)?;
 
     for require in cx.config.get_all(repo, rpm_requires) {
         let dep = builder.insert_depends(&require.package);
@@ -118,17 +114,9 @@ fn rpm(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
     }
 
     let output = opts.output.make_directory(cx, repo, "rpm");
-    let output_path = output.make_path(format_args!("{name}-{release}-{ARCH}.rpm"))?;
-
-    let mut out = BufWriter::new(File::create(&output_path)?);
-
-    builder
-        .write_to(&mut out)
-        .with_context(|| anyhow!("Writing rpm to {}", output_path.tilde()))?;
-
-    let mut out = out.into_inner()?;
-    out.flush()?;
-    Ok(())
+    output.write_package(format_args!("{name}-{release}-{ARCH}.rpm"), |out| {
+        Ok(builder.write_to(out)?)
+    })
 }
 
 struct RpmPackager<'a> {

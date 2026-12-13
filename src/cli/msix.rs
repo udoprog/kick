@@ -1,7 +1,7 @@
 use std::env::consts::{self, EXE_SUFFIX};
 use std::path::Path;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use kolli::msix;
 use relative_path::RelativePath;
@@ -12,7 +12,6 @@ use crate::ctxt::Ctxt;
 use crate::model::Repo;
 use crate::packaging::{self, Packager};
 use crate::release::ReleaseOpts;
-use crate::tilde::Tilde;
 
 use super::output::OutputOpts;
 
@@ -34,17 +33,20 @@ pub(crate) struct Opts {
     unsigned: bool,
 }
 
-pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
+pub(crate) fn entry<'repo>(
+    with_repos: &mut WithRepos<'repo>,
+    opts: &Opts,
+    verbose: bool,
+) -> Result<()> {
     with_repos.run("build .msix", format_args!("msix: {opts:?}"), |cx, repo| {
-        crate::tui::set_step("building .msix package");
-        msix(cx, repo, opts)
+        msix(cx, repo, opts, verbose)
     })?;
 
     Ok(())
 }
 
 #[tracing::instrument(skip_all)]
-fn msix(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
+fn msix(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) -> Result<()> {
     let release = opts.release.version(cx, repo)?;
     let workspace = repo.workspace(cx)?;
 
@@ -79,22 +81,13 @@ fn msix(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
         builder: &mut builder,
     };
 
-    let n = packaging::install_files(&mut packager, cx, repo)?;
-
-    if n > 0 {
-        bail!("Stopping due to {n} error(s)");
-    }
+    packaging::install_files(&mut packager, cx, repo, verbose)?;
 
     let output = opts.output.make_directory(cx, repo, "msix");
-    let mut f = output.create_file(format_args!(
-        "{name}-{release}-{os}-{arch}.msix",
-        os = consts::OS,
-    ))?;
-
-    builder
-        .write_to(&mut f)
-        .with_context(|| anyhow!("Writing msix to {}", f.path().tilde()))?;
-    Ok(())
+    output.write_package(
+        format_args!("{name}-{release}-{os}-{arch}.msix", os = consts::OS,),
+        |out| Ok(builder.write_to(out)?),
+    )
 }
 
 struct MsixPackager<'a> {

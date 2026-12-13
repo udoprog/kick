@@ -123,6 +123,16 @@ down the result. It requires `rustup` and installs the toolchains it tests.
 kick msrv
 ```
 
+```text
+✗   2.1s  Rust 1.92 · does not build tool (exit code 101)
+✓   3.4s  Rust 1.96 · builds
+✓   3.2s  Rust 1.94 · builds
+✗   1.9s  Rust 1.93 · does not build tool (exit code 101)
+✓  10.7s  find msrv · Rust 1.94
+```
+
+Pass `--verbose` to see why a version doesn't build.
+
 By default it runs `cargo build --all-features` and tries versions from the
 first with the 2024 edition up to your current `rustc`. `--earliest` and
 `--latest` change the range, and a command after the options replaces the

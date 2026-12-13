@@ -16,6 +16,7 @@ use crate::ctxt::Ctxt;
 use crate::glob::Glob;
 use crate::model::Repo;
 use crate::tilde::Tilde;
+use crate::tui;
 
 /// Filesystem mode for regular files.
 const REGULAR_FILE: u16 = 0o100000;
@@ -31,19 +32,53 @@ pub(crate) trait Packager {
     fn add_file(&mut self, file: &PackageFile, source: &Path, dest: &RelativePath) -> Result<()>;
 }
 
-/// Construct a collection of files to install based on the repo configuration.
+/// Collect the files to install based on the repo configuration, listing them
+/// if `verbose` is set.
 pub(crate) fn install_files(
     packager: &mut dyn Packager,
     cx: &Ctxt<'_>,
     repo: &Repo,
-) -> Result<usize> {
+    verbose: bool,
+) -> Result<()> {
+    tui::timed_step("collecting files", || {
+        let (files, missing) = collect_files(packager, cx, repo, verbose)?;
+
+        if missing > 0 {
+            bail!("Stopping due to {missing} error(s)");
+        }
+
+        tui::set_result(match files {
+            1 => "1 file".to_owned(),
+            files => format!("{files} files"),
+        });
+
+        Ok(())
+    })
+}
+
+/// Returns how many files were added, and how many binaries are missing.
+fn collect_files(
+    packager: &mut dyn Packager,
+    cx: &Ctxt<'_>,
+    repo: &Repo,
+    verbose: bool,
+) -> Result<(usize, usize)> {
+    let add = |path: &Path, dest: &dyn fmt::Display| {
+        tui::set_step(path.tilde().to_string());
+
+        if verbose {
+            tui::show_output(format!("{} -> {dest}", path.tilde()).as_bytes());
+        }
+    };
+
     let workspace = repo.workspace(cx)?;
 
     let config = cx.config.package_binaries(repo);
 
     let mut binaries = Vec::new();
     let mut names = Vec::new();
-    let mut errors = 0;
+    let mut files = 0usize;
+    let mut missing = 0usize;
 
     if config.enabled.unwrap_or(false) {
         for manifest in workspace.packages() {
@@ -69,15 +104,17 @@ pub(crate) fn install_files(
 
                     if !path.is_file() {
                         tracing::error!("Binary not found: {}", path.tilde());
-                        errors += 1;
+                        missing = missing.saturating_add(1);
                         continue;
                     }
 
-                    tracing::info!("Adding binary `{name}`: {}", path.tilde());
+                    add(&path, &format_args!("binary `{name}`"));
 
                     packager
                         .add_binary(&name, &path)
                         .with_context(|| path.tilde().to_string())?;
+
+                    files = files.saturating_add(1);
                 }
             }
         }
@@ -100,14 +137,17 @@ pub(crate) fn install_files(
             let path = cx.to_path(repo.path().join(&relative));
             let dest = dest.join(file_name);
 
-            tracing::info!("Adding regular file {} to {dest}", path.tilde());
+            add(&path, &dest);
+
             packager
                 .add_file(file, &path, &dest)
                 .with_context(|| path.tilde().to_string())?;
+
+            files = files.saturating_add(1);
         }
     }
 
-    Ok(errors)
+    Ok((files, missing))
 }
 
 #[derive(Default, Clone, Copy)]

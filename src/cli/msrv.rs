@@ -16,6 +16,7 @@ use crate::model::Repo;
 use crate::process::Command;
 use crate::restore::Restore;
 use crate::tilde::Tilde;
+use crate::tui;
 use crate::utils::move_paths;
 
 /// Oldest version where rust-version was introduced.
@@ -29,9 +30,6 @@ const DEFAULT_COMMAND: &[&str] = &["cargo", "build", "--all-features"];
 
 #[derive(Default, Debug, Clone, Parser)]
 pub(crate) struct Opts {
-    /// Whether the global `--verbose` flag is set.
-    #[arg(skip)]
-    pub(crate) verbose: bool,
     /// Keep the existing Cargo.lock file. By default this is moved out of the
     /// way, to test that version selection selects a version of all
     /// dependencies which can compile.
@@ -79,7 +77,7 @@ pub(crate) struct Opts {
 
 pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
     with_repos.run("find msrv", format_args!("msrv: {opts:?}"), |cx, repo| {
-        crate::tui::set_step("probing toolchains");
+        tui::set_step("probing toolchains");
         msrv(cx, repo, opts)
     })?;
 
@@ -109,7 +107,7 @@ fn msrv(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
     let cargo_lock = cx.to_path(manifest.dir().join("Cargo.lock"));
     let cargo_lock_original = cargo_lock.with_extension("lock.original");
 
-    tracing::info!("Testing Rust {earliest}-{latest}");
+    tracing::debug!("Testing Rust {earliest}-{latest}");
     let mut candidates = Bisect::new(earliest, latest);
 
     let mut restore = Restore::default();
@@ -138,23 +136,24 @@ fn msrv(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
             .output()?;
 
         if !output.status.success() {
-            tracing::info!("Installing rust {version}");
-            crate::tui::set_step(format!("installing Rust {version}"));
+            tui::timed_step(&format!("installing Rust {version}"), || {
+                let status = Command::new("rustup")
+                    .args([
+                        "toolchain",
+                        "install",
+                        "--profile",
+                        "minimal",
+                        &version_string,
+                    ])
+                    .stdin(Stdio::null())
+                    .status_in_tui()?;
 
-            let status = Command::new("rustup")
-                .args([
-                    "toolchain",
-                    "install",
-                    "--profile",
-                    "minimal",
-                    &version_string,
-                ])
-                .stdin(Stdio::null())
-                .status_in_tui()?;
+                if !status.success() {
+                    bail!("Failed to install Rust {version}");
+                }
 
-            if !status.success() {
-                bail!("Failed to install Rust {version}");
-            }
+                Ok(())
+            })?;
         }
 
         for manifest in crates.manifests() {
@@ -206,9 +205,12 @@ fn msrv(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
             move_aside(&mut restore, &cargo_lock, &cargo_lock_original)?;
         }
 
-        let mut failures = Vec::new();
+        let builds = try_version(version, packages.len(), |index| {
+            let Some((manifest, package)) = packages.get(index) else {
+                return Ok(None);
+            };
 
-        for &(manifest, _) in &packages {
+            let name = package.name()?;
             let manifest_path = cx.to_path(manifest.path());
 
             let mut rustup = Command::new("rustup");
@@ -223,37 +225,25 @@ fn msrv(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
             rustup.args([OsStr::new("--manifest-path"), manifest_path.as_os_str()]);
             rustup.current_dir(&current_dir);
 
-            tracing::info!("{}", rustup.display_with(cx.os.shell()));
-
-            let step_prefix = format!("Rust {version}");
-            crate::tui::set_step(&step_prefix);
-
+            // What is printed is only shown with `--verbose`, since it is
+            // expected for some versions to fail.
             let status = crate::cargo::runner::run_with(
                 &mut rustup,
                 crate::cargo::runner::RunOptions {
-                    step_prefix: Some(&step_prefix),
-                    quiet: !opts.verbose,
+                    step_prefix: Some(name),
+                    quiet: true,
                     ..Default::default()
                 },
             )
             .context("Command through `rustup run`")?
             .status;
 
-            if !status.success() {
-                failures.push((status, rustup));
-            }
-        }
+            Ok((!status.success()).then(|| format!("{name} ({})", tui::describe_status(status))))
+        })?;
 
-        if failures.is_empty() {
-            tracing::info!("Rust {version}: ok");
+        if builds {
             candidates.ok();
         } else {
-            tracing::info!("Rust {version}: failed");
-
-            for (status, failure) in failures {
-                tracing::warn!("{status}: {}", failure.display_with(cx.os.shell()));
-            }
-
             candidates.fail();
         }
 
@@ -263,6 +253,8 @@ fn msrv(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
     let Some(version) = candidates.get() else {
         bail!("No MSRV found");
     };
+
+    tui::set_result(format!("Rust {version}"));
 
     if version >= RUST_VERSION_SUPPORTED {
         cx.change(Change::SetRustVersion {
@@ -277,6 +269,41 @@ fn msrv(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Run `build` for each of `total` packages as a step which tells whether
+/// `version` builds them. It returns a description of those which don't.
+fn try_version(
+    version: RustVersion,
+    total: usize,
+    mut build: impl FnMut(usize) -> Result<Option<String>>,
+) -> Result<bool> {
+    let result = tui::timed_step(&format!("Rust {version}"), || {
+        let mut failed = Vec::new();
+
+        for index in 0..total {
+            if total > 1 {
+                tui::set_sub_progress(index, total);
+            }
+
+            failed.extend(build(index).map_err(Some)?);
+        }
+
+        if !failed.is_empty() {
+            let failed = failed.join(", ");
+            tui::command_failed(format_args!("does not build {failed}"), &[]);
+            return Err(None);
+        }
+
+        tui::set_result("builds");
+        Ok(())
+    });
+
+    match result {
+        Ok(()) => Ok(true),
+        Err(None) => Ok(false),
+        Err(Some(error)) => Err(error),
+    }
 }
 
 /// Move `path` aside to `original`, to be moved back by `restore`.

@@ -1,8 +1,7 @@
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
@@ -12,6 +11,7 @@ use relative_path::{RelativePath, RelativePathBuf};
 use crate::ctxt::{Ctxt, Paths};
 use crate::model::RepoRef;
 use crate::tilde::Tilde;
+use crate::tui;
 
 #[derive(Debug, Default, Parser)]
 pub(super) struct OutputOpts {
@@ -86,7 +86,7 @@ impl OutputDirectory<'_> {
     ///
     /// After calling this function, the output directory is guaranteed to have
     /// been created.
-    pub(super) fn make_path(&self, name: impl fmt::Display) -> Result<PathBuf> {
+    fn make_path(&self, name: impl fmt::Display) -> Result<PathBuf> {
         let mut path = match &self.path {
             Output::Absolute(path) => path.clone(),
             Output::Relative(path) => self.paths.to_path(path),
@@ -98,43 +98,38 @@ impl OutputDirectory<'_> {
         }
 
         path.push(name.to_string());
-
-        tracing::info!("Writing {}", path.tilde());
         Ok(path)
     }
 
-    /// Create a file in the output directory.
-    pub(super) fn create_file(&self, name: impl fmt::Display) -> Result<CreatedFile> {
-        let path = self.make_path(name)?;
+    /// Write a package made by `build` to the output directory, and say where
+    /// it is and how large it is as what came out of the current task.
+    pub(super) fn write_package(
+        &self,
+        name: impl fmt::Display,
+        build: impl FnOnce(&mut Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
+        let name = name.to_string();
 
-        let file =
-            File::create(&path).with_context(|| anyhow!("Creating file: {}", path.tilde()))?;
+        let contents = tui::timed_step("compressing", || {
+            let mut contents = Vec::new();
+            build(&mut contents).with_context(|| anyhow!("Building {name}"))?;
+            Ok::<_, anyhow::Error>(contents)
+        })?;
 
-        Ok(CreatedFile { path, file })
-    }
-}
+        let path = tui::timed_step("writing", || {
+            let path = self.make_path(&name)?;
+            tui::set_step(path.tilde().to_string());
+            fs::write(&path, &contents).with_context(|| anyhow!("Writing {}", path.tilde()))?;
+            Ok::<_, anyhow::Error>(path)
+        })?;
 
-pub(super) struct CreatedFile {
-    path: PathBuf,
-    file: File,
-}
+        tui::set_result(format!(
+            "{}, {}",
+            path.tilde(),
+            tui::format_bytes(contents.len() as u64)
+        ));
 
-impl CreatedFile {
-    /// Get the path to the created file.
-    pub(super) fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Write for CreatedFile {
-    #[inline]
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.file.write(buf)
-    }
-
-    #[inline]
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
+        Ok(())
     }
 }
 
@@ -146,6 +141,8 @@ mod tests {
     use relative_path::RelativePath;
 
     use crate::ctxt::Paths;
+    use crate::tilde::Tilde;
+    use crate::tui;
 
     use super::OutputOpts;
 
@@ -189,5 +186,51 @@ mod tests {
             output.join("archive")
         );
         assert!(output.is_dir());
+    }
+
+    #[test]
+    fn package_is_written_and_told() {
+        let root = tempfile::tempdir().unwrap();
+
+        let paths = Paths {
+            root: root.path(),
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+
+        let output = OutputOpts::default().directory(paths, RelativePath::new("repo"), "zip");
+
+        let (result, shown) = tui::capture(0, || {
+            tui::task("compress zip", || {
+                output.write_package("a.zip", |out| {
+                    out.resize(1500, 0);
+                    Ok(())
+                })
+            })
+        });
+
+        result.unwrap();
+        let path = root.path().join("repo/target/zip/a.zip");
+        assert_eq!(std::fs::read(&path).unwrap().len(), 1500);
+        assert_eq!(
+            shown,
+            format!("✓   0.0s  compress zip · {}, 1.5 kB\n", path.tilde())
+        );
+
+        let (result, shown) = tui::capture(0, || {
+            tui::task("compress zip", || {
+                output.write_package("b.zip", |_| anyhow::bail!("broken"))
+            })
+        });
+
+        assert!(result.is_err());
+        assert!(!path.with_file_name("b.zip").exists());
+        assert_eq!(
+            shown,
+            "✗   0.0s  compressing · failed\n✗   0.0s  compress zip · failed\n"
+        );
     }
 }

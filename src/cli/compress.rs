@@ -1,11 +1,11 @@
 use std::env::consts::{self, EXE_SUFFIX};
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Cursor, Write};
-use std::path::Path;
+use std::io::{self, Cursor};
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use relative_path::RelativePath;
 use time::{OffsetDateTime, PrimitiveDateTime};
@@ -14,11 +14,12 @@ use crate::cli::WithRepos;
 use crate::config::PackageFile;
 use crate::ctxt::Ctxt;
 use crate::model::Repo;
-use crate::packaging::{self, Mode, Packager, infer};
+use crate::packaging::{self, Infer, Mode, Packager, infer};
 use crate::release::ReleaseOpts;
 
 use super::output::OutputOpts;
 use crate::tilde::Tilde;
+use crate::tui;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Kind {
@@ -62,21 +63,23 @@ pub(crate) struct Opts {
     output: OutputOpts,
 }
 
-pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, ty: Kind, opts: &Opts) -> Result<()> {
+pub(crate) fn entry<'repo>(
+    with_repos: &mut WithRepos<'repo>,
+    ty: Kind,
+    opts: &Opts,
+    verbose: bool,
+) -> Result<()> {
     with_repos.run(
         format!("compress {}", ty.extension()),
         format_args!("compress: {opts:?}"),
-        |cx, repo| {
-            crate::tui::set_step(format!("creating {} archive", ty.extension()));
-            compress(cx, ty, opts, repo)
-        },
+        |cx, repo| compress(cx, ty, opts, repo, verbose),
     )?;
 
     Ok(())
 }
 
 #[tracing::instrument(skip_all)]
-fn compress(cx: &Ctxt<'_>, ty: Kind, opts: &Opts, repo: &Repo) -> Result<()> {
+fn compress(cx: &Ctxt<'_>, ty: Kind, opts: &Opts, repo: &Repo, verbose: bool) -> Result<()> {
     let workspace = repo.workspace(cx)?;
 
     let release = opts.release.version(cx, repo)?;
@@ -103,43 +106,81 @@ fn compress(cx: &Ctxt<'_>, ty: Kind, opts: &Opts, repo: &Repo) -> Result<()> {
         }
     };
 
-    let mut packager = CompressPackager { archive };
-    let n = packaging::install_files(&mut packager, cx, repo)?;
+    let mut packager = CompressPackager::default();
+    packaging::install_files(&mut packager, cx, repo, verbose)?;
 
-    if n > 0 {
-        bail!("Stopping due to {n} error(s)");
-    };
-
-    let contents = archive.finish()?;
     let output = opts.output.make_directory(cx, repo, ty.extension());
 
-    let mut f = output.create_file(format!("{archive_name}.{}", ty.extension()))?;
-
-    f.write_all(&contents)
-        .with_context(|| anyhow!("Writing contents to {}", f.path().tilde()))?;
-    Ok(())
+    output.write_package(format_args!("{archive_name}.{}", ty.extension()), |out| {
+        packager.write_to(archive)?;
+        *out = archive.finish()?;
+        Ok(())
+    })
 }
 
-struct CompressPackager<'a> {
-    archive: &'a mut dyn Archive,
+struct ArchiveFile {
+    path: PathBuf,
+    name: String,
+    mode: Mode,
+    infer: Infer,
 }
 
-impl Packager for CompressPackager<'_> {
+#[derive(Default)]
+struct CompressPackager {
+    files: Vec<ArchiveFile>,
+}
+
+impl CompressPackager {
+    /// Files are compressed as they are appended.
+    fn write_to(&self, archive: &mut dyn Archive) -> Result<()> {
+        for (n, file) in self.files.iter().enumerate() {
+            tui::set_sub_progress(n, self.files.len());
+            tui::set_step(&file.name);
+
+            File::open(&file.path)
+                .map_err(anyhow::Error::from)
+                .and_then(|input| {
+                    archive.append_file(
+                        input,
+                        &file.name,
+                        file.mode,
+                        file.infer.size,
+                        file.infer.mtime,
+                    )
+                })
+                .with_context(|| file.path.tilde().to_string())?;
+        }
+
+        tui::clear_sub_progress();
+        tui::set_step("finishing");
+        Ok(())
+    }
+}
+
+impl Packager for CompressPackager {
     fn add_binary(&mut self, name: &str, path: &Path) -> Result<()> {
         let infer = infer(path)?;
-        let input = File::open(path)?;
-        let name = format!("{name}{EXE_SUFFIX}");
-        self.archive
-            .append_file(input, &name, Mode::EXECUTABLE, infer.size, infer.mtime)?;
+
+        self.files.push(ArchiveFile {
+            path: path.to_owned(),
+            name: format!("{name}{EXE_SUFFIX}"),
+            mode: Mode::EXECUTABLE,
+            infer,
+        });
+
         Ok(())
     }
 
     fn add_file(&mut self, file: &PackageFile, path: &Path, dest: &RelativePath) -> Result<()> {
         let infer = infer(path)?;
-        let mode = file.mode.unwrap_or(infer.mode);
-        let input = File::open(path)?;
-        self.archive
-            .append_file(input, dest.as_str(), mode, infer.size, infer.mtime)?;
+
+        self.files.push(ArchiveFile {
+            path: path.to_owned(),
+            name: dest.as_str().to_owned(),
+            mode: file.mode.unwrap_or(infer.mode),
+            infer,
+        });
+
         Ok(())
     }
 }

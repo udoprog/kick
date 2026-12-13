@@ -1,8 +1,7 @@
 use std::env::consts::EXE_SUFFIX;
 use std::path::Path;
 
-use anyhow::bail;
-use anyhow::{Context, Result, anyhow};
+use anyhow::Result;
 use clap::Parser;
 use kolli::deb;
 use relative_path::RelativePath;
@@ -18,7 +17,6 @@ use crate::packaging::{self, Mode, Packager};
 use crate::release::ReleaseOpts;
 
 use super::output::OutputOpts;
-use crate::tilde::Tilde;
 
 #[derive(Default, Debug, Parser)]
 pub(crate) struct Opts {
@@ -28,17 +26,20 @@ pub(crate) struct Opts {
     output: OutputOpts,
 }
 
-pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
+pub(crate) fn entry<'repo>(
+    with_repos: &mut WithRepos<'repo>,
+    opts: &Opts,
+    verbose: bool,
+) -> Result<()> {
     with_repos.run("build .deb", format_args!("deb: {opts:?}"), |cx, repo| {
-        crate::tui::set_step("building .deb package");
-        deb(cx, repo, opts)
+        deb(cx, repo, opts, verbose)
     })?;
 
     Ok(())
 }
 
 #[tracing::instrument(skip_all)]
-fn deb(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
+fn deb(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) -> Result<()> {
     let release = opts.release.version(cx, repo)?;
     let workspace = repo.workspace(cx)?;
 
@@ -59,11 +60,7 @@ fn deb(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
         builder: &mut builder,
     };
 
-    let n = packaging::install_files(&mut packager, cx, repo)?;
-
-    if n > 0 {
-        bail!("Stopping due to {n} error(s)");
-    };
+    packaging::install_files(&mut packager, cx, repo, verbose)?;
 
     for dep in cx.config.get_all(repo, deb_depends) {
         let builder = builder.insert_depends(&dep.package);
@@ -78,11 +75,9 @@ fn deb(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
     }
 
     let output = opts.output.make_directory(cx, repo, "deb");
-    let mut f = output.create_file(format_args!("{name}-{debian_version}-{arch}.deb"))?;
-    builder
-        .write_to(&mut f)
-        .with_context(|| anyhow!("Writing deb to {}", f.path().tilde()))?;
-    Ok(())
+    output.write_package(format_args!("{name}-{debian_version}-{arch}.deb"), |out| {
+        Ok(builder.write_to(out)?)
+    })
 }
 
 /// Debian spells the strict relations `<<` and `>>`.
