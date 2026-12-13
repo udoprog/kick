@@ -194,9 +194,4 @@ impl Run {
             .into_iter()
             .chain(self.temp_path.as_deref())
     }
-
-    /// Iterate over directories that should be empty before the run.
-    pub(super) fn purge_dirs(&self) -> impl Iterator<Item = &Path> {
-        self.temp_path.as_deref().into_iter()
-    }
 }

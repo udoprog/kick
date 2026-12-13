@@ -131,6 +131,8 @@ impl Batch {
         let mut scheduler = Scheduler::new();
 
         for (run_on, os) in self.runners(&c.run_on) {
+            session.start_job()?;
+
             match run_on {
                 RunOn::Same => {
                     if self.prepare_system {

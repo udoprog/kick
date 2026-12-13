@@ -46,10 +46,6 @@ impl Host for System {
                 .with_context(|| anyhow!("Failed to truncate temporary file: {}", path.tilde()))?;
         }
 
-        for path in run.purge_dirs() {
-            self.remove(path)?;
-        }
-
         for path in run.dirs() {
             make_dir(path)?;
         }

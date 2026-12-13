@@ -11,6 +11,9 @@ use crate::workflows::{Eval, ExprError, Tree};
 
 use super::{ActionConfig, ActionRunner, Run, SessionConfig};
 
+/// The name of `$RUNNER_TEMP` in the directory of the session.
+pub(super) const TEMP_DIR: &str = "temp";
+
 /// Evaluate what belongs to a step, which is kept as it is written if that
 /// fails and the step is `skipped`.
 pub(super) fn eval_step<'s>(
@@ -72,7 +75,7 @@ impl Env {
         let env_file = Rc::<Path>::from(session_dir.join("env"));
         let output_file = Rc::<Path>::from(session_dir.join("output"));
         let path_file = Rc::<Path>::from(session_dir.join("path"));
-        let temp_path = Rc::<Path>::from(session_dir.join("temp"));
+        let temp_path = Rc::<Path>::from(session_dir.join(TEMP_DIR));
 
         let tools_path;
         let runner_os;

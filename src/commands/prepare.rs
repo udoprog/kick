@@ -11,6 +11,7 @@ use crate::config::{Distribution, Os};
 use crate::process::Command;
 use crate::workflows::Eval;
 
+use super::env::TEMP_DIR;
 use super::host::{self, Host};
 use super::{ActionRunners, Actions, Remediations, SessionConfig};
 
@@ -59,6 +60,15 @@ impl Session {
             sequence: 0,
             keep: c.keep,
             host: Arc::new(host::System),
+        }
+    }
+
+    /// Get ready for another job, which is not to see what those before it left
+    /// in `$RUNNER_TEMP`.
+    pub(super) fn start_job(&self) -> Result<()> {
+        match &self.dir {
+            Some(dir) => self.host.remove(&dir.join(TEMP_DIR)),
+            None => Ok(()),
         }
     }
 

@@ -106,7 +106,9 @@ A few things to know about how jobs run:
   is used over one you already have.
 * These files, `$RUNNER_TEMP` and the scripts of the steps are in a directory
   which is only for that repo and that run, and is removed at the end also if a
-  step fails. `--keep` leaves it, and `-VV` shows where it is.
+  step fails. `--keep` leaves it, and `-VV` shows where it is. `$RUNNER_TEMP` is
+  emptied as each job starts, so a step can leave files there for later steps of
+  the same job.
 * Numbers and booleans in `env:` and `with:` become text the way they do on
   GitHub. Quote a version such as `"3.10"`, since `3.10` is the number `3.1`.
 * A step whose `if:` doesn't hold is skipped. For an action that covers

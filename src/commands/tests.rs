@@ -50,6 +50,8 @@ struct Fake {
     /// The files and directories which were set up for each of the runs.
     made: Mutex<Vec<BTreeSet<PathBuf>>>,
     removed: Mutex<Vec<PathBuf>>,
+    /// What was in `$RUNNER_TEMP` as each of the runs started.
+    temps: Mutex<Vec<Vec<&'static str>>>,
     /// The `PATH` of the commands which were run, if it was set.
     paths: Mutex<Vec<Option<String>>>,
 }
@@ -60,6 +62,8 @@ enum FileKind {
     Env,
     Output,
     Path,
+    /// A file in `$RUNNER_TEMP`.
+    Temp,
 }
 
 impl Fake {
@@ -113,17 +117,24 @@ impl Host for Fake {
         self.made.lock().unwrap().push(made);
 
         let mut files = self.files.lock().unwrap();
-        files.clear();
+        files.retain(|path, _| run.files().all(|file| file != path));
+
+        let temp = run.temp_path.as_deref();
+        let in_temp = files.iter();
+        let in_temp = in_temp.filter(|(path, _)| temp.is_some_and(|temp| path.starts_with(temp)));
+        let in_temp = in_temp.map(|(_, &contents)| contents).collect();
+        self.temps.lock().unwrap().push(in_temp);
 
         for &(writer, kind, contents) in &self.writes {
             let path = match kind {
-                FileKind::Env => run.env_file.as_deref(),
-                FileKind::Output => run.output_file.as_deref(),
-                FileKind::Path => run.path_file.as_deref(),
+                FileKind::Env => run.env_file.as_deref().map(Path::to_owned),
+                FileKind::Output => run.output_file.as_deref().map(Path::to_owned),
+                FileKind::Path => run.path_file.as_deref().map(Path::to_owned),
+                FileKind::Temp => temp.map(|temp| temp.join("file")),
             };
 
             if source.as_deref() == Some(writer) {
-                files.insert(path.unwrap().to_owned(), contents);
+                files.insert(path.unwrap(), contents);
             }
         }
 
@@ -155,6 +166,8 @@ impl Host for Fake {
     }
 
     fn remove(&self, path: &Path) -> Result<()> {
+        let mut files = self.files.lock().unwrap();
+        files.retain(|file, _| !file.starts_with(path));
         self.removed.lock().unwrap().push(path.to_owned());
         Ok(())
     }
@@ -1644,7 +1657,8 @@ fn sessions_share_nothing_but_tools() {
     block_on(tui::capture_async(0, run));
 
     let removed = host.removed.lock().unwrap();
-    let sessions = removed.iter().collect::<BTreeSet<_>>();
+    let sessions = removed.iter().filter(|path| !path.ends_with("temp"));
+    let sessions = sessions.collect::<BTreeSet<_>>();
     assert_eq!(sessions.len(), REPOS.len(), "{removed:?}");
 
     let made = host.made.lock().unwrap();
@@ -1676,7 +1690,8 @@ fn what_a_session_made_is_removed_unless_kept() {
         assert_eq!(host.errors.lock().unwrap().len(), code as usize);
 
         let session = Path::new("/nonexistent/cache/sessions/1");
-        let removed = if keep { &[][..] } else { &[session][..] };
+        let mut removed = vec![session.join("temp")];
+        removed.extend((!keep).then(|| session.to_owned()));
         assert_eq!(*host.removed.lock().unwrap(), removed);
 
         let made = host.made.lock().unwrap();
@@ -1687,4 +1702,26 @@ fn what_a_session_made_is_removed_unless_kept() {
         assert_eq!(made[0], expected.collect());
         assert!(made[1].contains(&session.join("kick-1.bash")), "{made:?}");
     }
+}
+
+#[test]
+fn temporary_files_are_kept_until_the_next_job() {
+    let writes = [("write it", FileKind::Temp, "left")];
+    let host = Fake::with_writes(&[(0, ""); 10], &writes);
+
+    let steps = || {
+        vec![
+            step(None, "write it"),
+            step(None, "echo after"),
+            uses("me/node@v1", None),
+        ]
+    };
+
+    // The same job on two systems.
+    let configure = |c: &mut SessionConfig<'_, '_>| c.run_on = vec![(RunOn::Same, Os::Mac)];
+    run(0, &["."], &host, configure, job(steps));
+    assert_eq!(*host.errors.lock().unwrap(), [""; 0]);
+
+    let of_job = [&[][..], &["left"], &["left"], &["left"], &["left"]];
+    assert_eq!(*host.temps.lock().unwrap(), [of_job, of_job].concat());
 }
