@@ -10,6 +10,7 @@ use std::fmt::{self, Write as _};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow};
+use sha2::{Digest, Sha256};
 
 use crate::config::{ConfigCommand, Deploy, SystemdScope};
 use crate::packaging::Mode;
@@ -48,6 +49,8 @@ impl Sources<'_> {
 pub(super) struct Install<'a> {
     /// The subcommand of `kick` which installs it.
     pub(super) command: &'a str,
+    /// The selected profile, if any.
+    pub(super) profile: Option<&'a str>,
     pub(super) opts: &'a Common,
     pub(super) config: &'a Deploy,
     /// The prefix of privileged commands.
@@ -120,6 +123,8 @@ pub(super) enum Why {
     Mode(u32),
     Forced,
     MissingUser(String),
+    /// The last deployment installed files, but didn't get to the end.
+    Unfinished,
 }
 
 impl fmt::Display for Why {
@@ -130,6 +135,7 @@ impl fmt::Display for Why {
             Why::Mode(mode) => write!(f, "mode was {mode:o}"),
             Why::Forced => write!(f, "forced"),
             Why::MissingUser(user) => write!(f, "user {user} missing"),
+            Why::Unfinished => write!(f, "didn't finish last time"),
         }
     }
 }
@@ -170,6 +176,10 @@ pub(super) enum Action {
         dest: String,
         why: Why,
     },
+    /// Leave the marker which says that the deployment hasn't finished.
+    Begin,
+    /// Reload systemd since the given units changed, or the last deployment
+    /// didn't finish if there are none.
     Reload {
         changed: Vec<String>,
     },
@@ -181,6 +191,7 @@ pub(super) enum Action {
     Enable {
         unit: String,
     },
+    /// Restart the service for the same reasons as [`Action::Reload`].
     Restart {
         service: String,
         changed: Vec<String>,
@@ -192,6 +203,8 @@ pub(super) enum Action {
     Check {
         service: String,
     },
+    /// Remove the marker left by [`Action::Begin`].
+    Finish,
     /// Remove the uploaded files.
     Cleanup,
 }
@@ -212,13 +225,18 @@ impl Action {
             Action::Stop { changed, .. } => Some(format!("{changed} changed")),
             Action::Install { why, .. } | Action::Sysusers { why, .. } => Some(why.to_string()),
             Action::Reload { changed } | Action::Restart { changed, .. } => {
-                Some(format!("{} changed", changed.join(", ")))
+                Some(match &changed[..] {
+                    [] => Why::Unfinished.to_string(),
+                    changed => format!("{} changed", changed.join(", ")),
+                })
             }
             Action::Start { .. } => Some(String::from("was not running")),
             Action::Check { .. } => Some(String::from("active")),
             Action::Upload { .. }
             | Action::Run { .. }
             | Action::Enable { .. }
+            | Action::Begin
+            | Action::Finish
             | Action::Cleanup => None,
         }
     }
@@ -246,8 +264,19 @@ impl fmt::Display for Action {
             Action::Restart { service, .. } => write!(f, "restarting {service}"),
             Action::Start { service } => write!(f, "starting {service}"),
             Action::Check { service } => write!(f, "checking that {service} is active"),
+            Action::Begin => write!(f, "leaving a marker until everything is done"),
+            Action::Finish => write!(f, "removing the marker"),
             Action::Cleanup => write!(f, "cleaning up the uploaded files"),
         }
+    }
+}
+
+/// Join words as in `a, b and c`.
+fn join(words: &[String], last: &str) -> String {
+    match words {
+        [] => String::new(),
+        [word] => word.clone(),
+        [rest @ .., word] => format!("{} {last} {word}", rest.join(", ")),
     }
 }
 
@@ -264,8 +293,8 @@ pub(super) struct Step {
     /// A command line which tells more about why the last command failed. It is
     /// reported on as the command which comes after it.
     pub(super) on_failure: Option<String>,
-    /// What to tell if the step fails and the next deployment doesn't make up
-    /// for it, since it finds every file in place.
+    /// What to tell if the step fails about what the next deployment does, since
+    /// it finds every file in place.
     pub(super) hint: Option<String>,
 }
 
@@ -280,14 +309,6 @@ impl Step {
     }
 }
 
-/// Whether the service is running once a step has failed.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Running {
-    No,
-    Maybe,
-    Yes,
-}
-
 /// Everything done on the machine being deployed to.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Steps {
@@ -296,6 +317,8 @@ pub(super) struct Steps {
     pub(super) files: Vec<(String, Option<Why>)>,
     /// The staged names of the files which are installed.
     pub(super) installed: Vec<String>,
+    /// Whether the last deployment didn't finish.
+    pub(super) unfinished: bool,
     /// What has been done once every step has succeeded.
     pub(super) summary: String,
 }
@@ -318,6 +341,61 @@ impl<'a> Install<'a> {
 
     pub(super) fn users(&self) -> &'a [String] {
         self.sysusers.map_or(&[], |conf| conf.users)
+    }
+
+    /// The marker which is on the machine for as long as a deployment hasn't
+    /// finished, as a directory and a file name, or `None` if there is nothing
+    /// it would be needed for.
+    ///
+    /// The directory is written for the shell to expand, since only the machine
+    /// knows where the state of the user is. The name is safe to use in double
+    /// quotes.
+    ///
+    /// What is being deployed is told apart by the profile and the path of its
+    /// unit, or else of the first thing installed. Neither depends on where it
+    /// is deployed from, nor on which other files come with it.
+    pub(super) fn marker(&self) -> Option<(String, String)> {
+        let follows = self.unit.is_some()
+            || !self.config.post_install.is_empty()
+            || !self.config.post_start.is_empty();
+
+        if !follows {
+            return None;
+        }
+
+        let items = self.items();
+        let unit = items.iter().find(|item| item.kind == ItemKind::Unit);
+        let item = unit.or(items.first())?;
+
+        let mut hasher = Sha256::new();
+        hasher.update(self.profile.unwrap_or_default());
+        hasher.update([0]);
+        hasher.update(&item.dest);
+
+        let name = item
+            .name
+            .chars()
+            .take(64)
+            .map(|c| match c {
+                'a'..='z' | 'A'..='Z' | '0'..='9' | '.' | '-' | '_' => c,
+                _ => '_',
+            })
+            .collect::<String>();
+
+        let hash = hasher
+            .finalize()
+            .iter()
+            .take(8)
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+
+        Some((
+            format!(
+                "${{XDG_STATE_HOME:-$HOME/.local/state}}/kick/{}",
+                self.command
+            ),
+            format!("{name}-{hash}"),
+        ))
     }
 
     /// The sudo prefix of everything which has to do with units.
@@ -435,6 +513,11 @@ impl<'a> Install<'a> {
     ) -> Result<Steps> {
         let systemctl = self.systemctl();
 
+        // NB: What is left to do is part of starting the service, so a
+        // deployment which leaves the service alone also leaves it to the next
+        // one.
+        let unfinished = state.unfinished && !self.opts.no_restart;
+
         let mut items = Vec::new();
 
         for (index, item) in self.items().into_iter().enumerate() {
@@ -478,6 +561,8 @@ impl<'a> Install<'a> {
             ));
         }
 
+        let begin = steps.len();
+
         steps.extend(self.stop(&systemctl, why(ItemKind::Binary), why(ItemKind::Socket)));
 
         for (item, why) in &items {
@@ -499,7 +584,9 @@ impl<'a> Install<'a> {
         let users_missing = missing.is_some();
 
         if let Some(conf) = self.sysusers
-            && let Some(why) = why(ItemKind::Sysusers).or(missing)
+            && let Some(why) = why(ItemKind::Sysusers)
+                .or(missing)
+                .or(unfinished.then_some(Why::Unfinished))
         {
             let dest = format!("{}/{}", conf.dir, conf.file_name);
             let sudo = self.unit_sudo();
@@ -513,16 +600,16 @@ impl<'a> Install<'a> {
             .map(|item| item.reason())
             .collect::<Vec<_>>();
 
-        if !units.is_empty() {
+        if !units.is_empty() || (unfinished && self.unit.is_some()) {
             let line = format!("{systemctl} daemon-reload");
             steps.push(Step::new(Action::Reload { changed: units }, [line]));
         }
 
         // NB: The configured commands are part of starting the service, so a
         // deployment which leaves the service alone skips them too, and so
-        // does one where nothing changed. With nothing to compare there is no
-        // way to tell, so they always run.
-        let run = !self.opts.no_restart && (items.is_empty() || !changed.is_empty());
+        // does one where nothing changed since the last one which finished. With
+        // nothing to compare there is no way to tell, so they always run.
+        let run = !self.opts.no_restart && (items.is_empty() || !changed.is_empty() || unfinished);
 
         if run {
             self.run(&mut steps, "post_install", &self.config.post_install);
@@ -531,7 +618,7 @@ impl<'a> Install<'a> {
         steps.extend(self.enable(&systemctl));
 
         let reasons = changed.iter().map(|item| item.reason()).collect::<Vec<_>>();
-        let started = self.start(&mut steps, &systemctl, reasons, state.active);
+        let started = self.start(&mut steps, &systemctl, reasons, unfinished, state.active);
 
         // NB: Without a unit there is nothing to start, so the commands run
         // back to back once everything has been installed.
@@ -543,6 +630,8 @@ impl<'a> Install<'a> {
         if run {
             self.run(&mut steps, "post_start", &self.config.post_start);
         }
+
+        let marked = self.mark(&mut steps, begin, state.unfinished);
 
         // NB: Only staged copies are removed, a local deployment installs from
         // the originals.
@@ -559,21 +648,62 @@ impl<'a> Install<'a> {
 
         // NB: With nothing to compare, every deployment does everything.
         if !items.is_empty() {
-            self.hints(&mut steps, state.active, users_missing);
+            self.hints(&mut steps, marked, users_missing);
         }
 
         let installed = changed.iter().map(|item| item.name.to_owned()).collect();
-        let summary = self.summary(items.len(), changed.len(), started);
+        let summary = self.summary(items.len(), changed.len(), unfinished, started);
 
         Ok(Steps {
             steps,
             installed,
+            unfinished: state.unfinished,
             summary,
             files: items
                 .into_iter()
                 .map(|(item, why)| (item.dest, why))
                 .collect(),
         })
+    }
+
+    /// Have the marker on the machine from the step at `begin`, which is ahead
+    /// of everything which changes what is deployed, until everything which the
+    /// next deployment would otherwise skip has succeeded.
+    ///
+    /// Not being able to leave it fails the deployment while there is still
+    /// nothing to make up for.
+    ///
+    /// Returns whether the marker is there if a step in between fails.
+    fn mark(&self, steps: &mut Vec<Step>, begin: usize, unfinished: bool) -> bool {
+        let Some((dir, name)) = self.marker() else {
+            return false;
+        };
+
+        // NB: It would have the next deployment do what this one was told not
+        // to, and one which is there is about more than this one does.
+        if self.opts.no_restart {
+            return unfinished;
+        }
+
+        let forgotten = steps
+            .iter()
+            .any(|step| matches!(step.action, Action::Run { .. } | Action::Restart { .. }));
+
+        if !unfinished && !forgotten {
+            return false;
+        }
+
+        if !unfinished {
+            let commands = [
+                format!("mkdir -p \"{dir}\""),
+                format!("touch \"{dir}/{name}\""),
+            ];
+            steps.insert(begin, Step::new(Action::Begin, commands));
+        }
+
+        let line = format!("rm -f \"{dir}/{name}\"");
+        steps.push(Step::new(Action::Finish, [line]));
+        true
     }
 
     /// Stop the service ahead of installing anything, if it has to be.
@@ -685,20 +815,22 @@ impl<'a> Install<'a> {
         Some(Step::new(Action::Enable { unit }, [line]))
     }
 
-    /// Restart the service if anything changed, or start it if it should be
-    /// running but isn't, and check that it stays up.
+    /// Restart the service if anything changed or the last deployment didn't
+    /// finish, or start it if it should be running but isn't, and check that it
+    /// stays up.
     fn start(
         &self,
         steps: &mut Vec<Step>,
         systemctl: &str,
         changed: Vec<String>,
+        unfinished: bool,
         active: bool,
     ) -> Option<Started> {
         let name = self.service()?;
         let escaped = SHELL.escape(name);
         let service = name.to_owned();
 
-        let started = if !changed.is_empty() {
+        let started = if !changed.is_empty() || unfinished {
             let line = format!("{systemctl} restart {escaped}");
             steps.push(Step::new(Action::Restart { service, changed }, [line]));
             Started::Restarted
@@ -729,123 +861,106 @@ impl<'a> Install<'a> {
         Some(started)
     }
 
-    /// Add hints to the steps which come after every file has been installed.
-    fn hints(&self, steps: &mut [Step], active: bool, users_missing: bool) {
+    /// Add hints to the steps which come after every file has been installed,
+    /// where the marker is on the machine if `marked` is set.
+    fn hints(&self, steps: &mut [Step], marked: bool, users_missing: bool) {
         let first = steps
             .iter()
-            .rposition(|step| matches!(step.action, Action::Install { .. }))
+            .rposition(|step| matches!(step.action, Action::Install { .. } | Action::Begin))
             .map_or(0, |last| last.saturating_add(1));
 
-        let stopped = steps
-            .iter()
-            .any(|step| matches!(step.action, Action::Stop { .. }));
-
         let hints = (first..steps.len())
-            .map(|index| {
-                let left = steps.get(index..).unwrap_or_default();
-                self.hint(left, active, stopped, users_missing)
+            .map(|index| match marked {
+                true => Some(self.resumed()),
+                false => self.skipped(steps.get(index..)?, users_missing),
             })
             .collect::<Vec<_>>();
 
         for (step, hint) in steps.iter_mut().skip(first).zip(hints) {
-            step.hint = hint;
+            if !matches!(step.action, Action::Cleanup) {
+                step.hint = hint;
+            }
         }
     }
 
-    /// What to tell if the first of the steps which are `left` fails, where
-    /// the service was running to begin with if `active` is set.
-    fn hint(
-        &self,
-        left: &[Step],
-        active: bool,
-        stopped: bool,
-        users_missing: bool,
-    ) -> Option<String> {
-        let failed = &left.first()?.action;
-        let was_running = active && !stopped;
+    /// What the next deployment does since it finds the marker.
+    fn resumed(&self) -> String {
+        let mut does = Vec::new();
 
-        // NB: Restarting can be refused, which leaves the old version running,
-        // and a service which failed its check might be restarted by systemd.
-        let running = match failed {
-            Action::Check { .. } => Running::Maybe,
-            Action::Restart { .. } if was_running => Running::Maybe,
-            Action::Restart { .. } | Action::Start { .. } => Running::No,
-            Action::Run {
-                option: "post_start",
-                ..
-            } => Running::Yes,
-            _ if was_running => Running::Yes,
-            _ => Running::No,
-        };
-
-        // Whether the next deployment starts the service, which comes with
-        // everything that follows from it.
-        let starts = self.starts_service() && running == Running::No;
-        let mut skipped = Vec::<String>::new();
-
-        for step in left {
-            let what = match &step.action {
-                // A user which is missing is reason enough to run it.
-                Action::Sysusers { .. } if !users_missing => String::from("run systemd-sysusers"),
-                // NB: `systemctl enable` reloads systemd as well, and is part
-                // of every deployment.
-                Action::Reload { .. } if !self.enabled() => String::from("reload systemd"),
-                Action::Run {
-                    option: "post_start",
-                    ..
-                } if starts => continue,
-                Action::Run { option, .. } => format!("run {option}"),
-                // A service which was stopped along with its socket is started
-                // by the socket, unless that is what failed.
-                Action::Restart { service, .. }
-                    if !starts && (self.socket.is_none() || !stopped || *failed == step.action) =>
-                {
-                    format!("restart {service}")
-                }
-                // Nothing but a restart checks a service with a socket.
-                Action::Check { service } if self.socket.is_some() && *failed == step.action => {
-                    format!("restart {service}")
-                }
-                _ => continue,
-            };
-
-            if !skipped.contains(&what) {
-                skipped.push(what);
-            }
+        if self.sysusers.is_some() {
+            does.push(String::from("runs systemd-sysusers"));
         }
 
-        let last = skipped.pop()?;
+        if self.unit.is_some() {
+            does.push(String::from("reloads systemd"));
+        }
 
-        let skipped = match &skipped[..] {
-            [] => last,
-            rest => format!("{} or {last}", rest.join(", ")),
-        };
+        if !self.config.post_install.is_empty() {
+            does.push(String::from("runs post_install"));
+        }
 
-        let condition = match self.service() {
-            Some(service) if self.starts_service() && running == Running::Maybe => {
-                format!(" if {service} is running")
-            }
-            _ => String::new(),
-        };
+        if let Some((service, _)) = self.unit {
+            does.push(format!("restarts {service}"));
+        }
+
+        if !self.config.post_start.is_empty() {
+            does.push(String::from("runs post_start"));
+        }
+
+        format!(
+            "the next `kick {}` {}, even if no file has changed",
+            self.command,
+            join(&does, "and")
+        )
+    }
+
+    /// What the next deployment won't do if the first of the steps which are
+    /// `left` fails without leaving a marker.
+    ///
+    /// Only `--no-restart` leaves no marker for anything which matters, so this
+    /// has nothing to do with starting the service.
+    fn skipped(&self, left: &[Step], users_missing: bool) -> Option<String> {
+        let skipped = left
+            .iter()
+            .filter_map(|step| match step.action {
+                // A user which is missing is reason enough to run it.
+                Action::Sysusers { .. } if !users_missing => {
+                    Some(String::from("run systemd-sysusers"))
+                }
+                // NB: `systemctl enable` reloads systemd as well, and is part
+                // of every deployment.
+                Action::Reload { .. } if !self.enabled() => Some(String::from("reload systemd")),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+
+        if skipped.is_empty() {
+            return None;
+        }
 
         let command = self.command;
-        let no_restart = if self.opts.no_restart {
-            " --no-restart"
-        } else {
-            ""
-        };
 
         Some(format!(
-            "the files are already installed, so the next `kick {command}` won't \
-            {skipped}{condition}, but `kick {command} --force{no_restart}` does"
+            "the files are already installed, so the next `kick {command}` won't {}, \
+            but `kick {command} --force --no-restart` does",
+            join(&skipped, "or")
         ))
     }
 
-    fn summary(&self, total: usize, changed: usize, started: Option<Started>) -> String {
+    fn summary(
+        &self,
+        total: usize,
+        changed: usize,
+        unfinished: bool,
+        started: Option<Started>,
+    ) -> String {
         let files = plural(total);
 
         let mut summary = match (total, changed) {
             (0, _) => String::from("installed"),
+            (_, 0) if unfinished => {
+                format!("finished what was left, {total} {files} unchanged")
+            }
             (_, 0) => format!("up to date, {total} {files} unchanged"),
             _ => format!("changed {changed} of {total} {files}"),
         };
@@ -877,11 +992,17 @@ impl Steps {
         let total = self.files.len();
         let files = plural(total);
 
-        match self.installed.len() {
-            _ if total == 0 => None,
-            0 => Some(format!("{total} {files} unchanged")),
-            changed => Some(format!("{changed} of {total} {files} to install")),
+        let mut compared = match self.installed.len() {
+            _ if total == 0 => return None,
+            0 => format!("{total} {files} unchanged"),
+            changed => format!("{changed} of {total} {files} to install"),
+        };
+
+        if self.unfinished {
+            compared.push_str(&format!(", {}", Why::Unfinished));
         }
+
+        Some(compared)
     }
 
     /// The script which carries out the steps, reporting each command as it
@@ -947,7 +1068,7 @@ mod tests {
     use crate::config::{CommandLine, ConfigCommand, Deploy, Systemd, SystemdScope};
     use crate::packaging::Mode;
 
-    use super::{Action, Install, Sources, Steps, SysusersInstall};
+    use super::{Action, Install, Sources, Step, Steps, SysusersInstall};
 
     fn checksum(contents: &str) -> Checksum {
         Checksum::of(contents.as_bytes()).unwrap()
@@ -986,6 +1107,7 @@ mod tests {
                 .collect(),
             active: true,
             users: vec![true; install.users().len()],
+            unfinished: false,
         }
     }
 
@@ -997,16 +1119,34 @@ mod tests {
         decide(install, &State::nothing(install))
     }
 
-    fn commands(steps: &Steps) -> Vec<&str> {
-        steps.commands().collect()
+    /// The directory of the marker of a deployment.
+    const STATE: &str = "${XDG_STATE_HOME:-$HOME/.local/state}/kick/deploy";
+
+    fn is_marker(step: &Step) -> bool {
+        matches!(step.action, Action::Begin | Action::Finish)
     }
 
-    /// What each step does and what comes out of it if every command succeeds,
-    /// followed by the summary.
+    /// The commands of every step other than the ones for the marker.
+    fn commands(steps: &Steps) -> Vec<&str> {
+        steps
+            .steps
+            .iter()
+            .filter(|step| !is_marker(step))
+            .flat_map(|step| step.commands.iter().map(String::as_str))
+            .collect()
+    }
+
+    /// What each step does, including the ones for the marker.
+    fn actions(steps: &Steps) -> Vec<String> {
+        steps.steps.iter().map(|s| s.action.to_string()).collect()
+    }
+
+    /// What each step other than the ones for the marker does and what comes
+    /// out of it if every command succeeds, followed by the summary.
     fn report(steps: &Steps) -> String {
         let mut out = String::new();
 
-        for step in &steps.steps {
+        for step in steps.steps.iter().filter(|step| !is_marker(step)) {
             write!(out, "{}", step.action).unwrap();
 
             let line = step.action.line().map(str::to_owned);
@@ -1026,6 +1166,7 @@ mod tests {
     fn track<'a>(opts: &'a Common, config: &'a Deploy) -> Install<'a> {
         Install {
             command: "deploy",
+            profile: None,
             opts,
             config,
             sudo: "sudo -n ",
@@ -1088,49 +1229,58 @@ kick_event 'start 0 1'
 tar -x -f - -C .kick-deploy
 kick_event 'end 0 1 0'
 kick_event 'start 1 0'
-sudo -n systemctl stop track 2>/dev/null || true
+mkdir -p "${XDG_STATE_HOME:-$HOME/.local/state}/kick/deploy"
 kick_event 'end 1 0 0'
+kick_event 'start 1 1'
+touch "${XDG_STATE_HOME:-$HOME/.local/state}/kick/deploy/track.service-71020625c7be6c88"
+kick_event 'end 1 1 0'
 kick_event 'start 2 0'
-sudo -n mkdir -p /usr/local/bin
+sudo -n systemctl stop track 2>/dev/null || true
 kick_event 'end 2 0 0'
-kick_event 'start 2 1'
-sudo -n install -m 0755 .kick-deploy/track /usr/local/bin/track
-kick_event 'end 2 1 0'
 kick_event 'start 3 0'
-sudo -n mkdir -p /etc/systemd/system
+sudo -n mkdir -p /usr/local/bin
 kick_event 'end 3 0 0'
 kick_event 'start 3 1'
-sudo -n install -m 0644 .kick-deploy/track.service /etc/systemd/system/track.service
+sudo -n install -m 0755 .kick-deploy/track /usr/local/bin/track
 kick_event 'end 3 1 0'
 kick_event 'start 4 0'
-sudo -n systemctl daemon-reload
+sudo -n mkdir -p /etc/systemd/system
 kick_event 'end 4 0 0'
+kick_event 'start 4 1'
+sudo -n install -m 0644 .kick-deploy/track.service /etc/systemd/system/track.service
+kick_event 'end 4 1 0'
 kick_event 'start 5 0'
-sudo -n systemctl enable track
+sudo -n systemctl daemon-reload
 kick_event 'end 5 0 0'
 kick_event 'start 6 0'
-sudo -n systemctl restart track
+sudo -n systemctl enable track
 kick_event 'end 6 0 0'
 kick_event 'start 7 0'
-sleep 1
+sudo -n systemctl restart track
 kick_event 'end 7 0 0'
-kick_event 'start 7 1'
-if sudo -n systemctl is-active --quiet track; then :; else
-  kick_code=$?
-  kick_event "end 7 1 $kick_code"
-  kick_event 'start 7 2'
-  kick_more=0
-  sudo -n journalctl -u track -n 20 --no-pager || kick_more=$?
-  kick_event "end 7 2 $kick_more"
-  exit "$kick_code"
-fi
-kick_event 'end 7 1 0'
 kick_event 'start 8 0'
-rm -f .kick-deploy/track
+sleep 1
 kick_event 'end 8 0 0'
 kick_event 'start 8 1'
-rm -f .kick-deploy/track.service
+if sudo -n systemctl is-active --quiet track; then :; else
+  kick_code=$?
+  kick_event "end 8 1 $kick_code"
+  kick_event 'start 8 2'
+  kick_more=0
+  sudo -n journalctl -u track -n 20 --no-pager || kick_more=$?
+  kick_event "end 8 2 $kick_more"
+  exit "$kick_code"
+fi
 kick_event 'end 8 1 0'
+kick_event 'start 9 0'
+rm -f "${XDG_STATE_HOME:-$HOME/.local/state}/kick/deploy/track.service-71020625c7be6c88"
+kick_event 'end 9 0 0'
+kick_event 'start 10 0'
+rm -f .kick-deploy/track
+kick_event 'end 10 0 0'
+kick_event 'start 10 1'
+rm -f .kick-deploy/track.service
+kick_event 'end 10 1 0'
 "#;
 
         let (preamble, rest) = script.split_once("trap ").unwrap();
@@ -1756,302 +1906,497 @@ running post_start: echo started
         assert_eq!(steps.summary, "installed");
     }
 
-    /// What the hint of each step says that the next deployment won't do.
-    fn skipped(steps: &Steps) -> Vec<(String, Option<&str>)> {
+    /// The marker is there from before anything is changed until everything
+    /// which depends on it has succeeded.
+    #[test]
+    fn marker_surrounds_what_it_stands_for() {
+        let (opts, config) = (Common::default(), configured());
+        let install = track(&opts, &config);
+
+        let steps = first(&install);
+        assert_eq!(
+            actions(&steps),
+            [
+                "uploading 2 files",
+                "leaving a marker until everything is done",
+                "stopping track",
+                "installing /usr/local/bin/track",
+                "installing /etc/systemd/system/track.service",
+                "reloading systemd",
+                "running post_install",
+                "running post_install",
+                "enabling track",
+                "restarting track",
+                "checking that track is active",
+                "running post_start",
+                "removing the marker",
+                "cleaning up the uploaded files",
+            ]
+        );
+        assert!(!steps.unfinished);
+
+        let marker = format!("{STATE}/track.service-71020625c7be6c88");
+        assert_eq!(
+            steps.steps[1].commands,
+            [
+                format!("mkdir -p \"{STATE}\""),
+                format!("touch \"{marker}\"")
+            ]
+        );
+        assert_eq!(steps.steps[12].commands, [format!("rm -f \"{marker}\"")]);
+
+        // Failing to leave it changes nothing, so there is nothing to tell.
+        assert_eq!(steps.steps[1].hint, None);
+    }
+
+    /// Nothing is written to the machine if the next deployment makes up for
+    /// any failure without it.
+    #[test]
+    fn marker_is_only_left_when_needed() {
+        let marks = |steps: &Steps| steps.steps.iter().any(is_marker);
+
+        let (opts, hooks, none) = (Common::default(), configured(), Deploy::default());
+        let install = track(&opts, &hooks);
+        let inactive = State {
+            active: false,
+            ..up_to_date(&install)
+        };
+
+        assert!(!marks(&decide(&install, &up_to_date(&install))));
+
+        // Starting the service comes with `post_start`, which wouldn't run
+        // again once it is running.
+        assert!(marks(&decide(&install, &inactive)));
+        assert!(!marks(&decide(&track(&opts, &none), &inactive)));
+
+        // Only a binary.
+        let install = Install {
+            unit: None,
+            ..track(&opts, &none)
+        };
+        assert_eq!(install.marker(), None);
+        assert!(!marks(&first(&install)));
+
+        // With nothing to compare, the commands always run.
+        let install = Install {
+            unit: None,
+            binary: None,
+            ..track(&opts, &hooks)
+        };
+        assert_eq!(install.marker(), None);
+        assert!(!marks(&first(&install)));
+    }
+
+    /// The marker is told apart by what is deployed and how, but not by what
+    /// is deployed along with it.
+    #[test]
+    fn marker_for_each_deployment() {
+        let (opts, config) = (Common::default(), configured());
+        let install = track(&opts, &config);
+        let marker = install.marker().unwrap();
+
+        let files = [(
+            String::from("a \"$b\".conf"),
+            String::from("/etc/a.conf"),
+            Mode::READ_WRITE,
+        )];
+
+        let same = Install {
+            files: &files,
+            bin_dir: "/opt/bin",
+            ..install
+        };
+        assert_eq!(same.marker().unwrap(), marker);
+
+        let others = [
+            Install {
+                command: "install",
+                ..install
+            },
+            Install {
+                profile: Some("staging"),
+                ..install
+            },
+            Install {
+                unit: Some(("other", "other.service")),
+                ..install
+            },
+            Install {
+                unit_dir: "/home/me/.config/systemd/user",
+                ..install
+            },
+            Install {
+                unit: None,
+                ..install
+            },
+            Install {
+                unit: None,
+                bin_dir: "/opt/bin",
+                ..install
+            },
+            Install {
+                unit: None,
+                binary: None,
+                files: &files,
+                ..install
+            },
+        ];
+
+        let mut markers = others
+            .iter()
+            .map(|install| install.marker().unwrap())
+            .chain([marker])
+            .collect::<Vec<_>>();
+
+        // The name is used in double quotes.
+        assert!(markers[6].1.starts_with("a___b_.conf-"), "{markers:?}");
+
+        markers.sort();
+        markers.dedup();
+        assert_eq!(markers.len(), 8, "{markers:?}");
+    }
+
+    /// Everything which comes after installing the files is done again, but
+    /// the files are left alone.
+    #[test]
+    fn finishes_the_last_deployment() {
+        let (opts, config) = (Common::default(), configured());
+        let users = [String::from("track")];
+
+        let install = Install {
+            sysusers: Some(SysusersInstall {
+                dir: "/etc/sysusers.d",
+                file_name: "track.conf",
+                users: &users,
+            }),
+            ..track(&opts, &config)
+        };
+
+        // Whether the service is running makes no difference.
+        for active in [true, false] {
+            let state = State {
+                active,
+                unfinished: true,
+                ..up_to_date(&install)
+            };
+
+            let steps = decide(&install, &state);
+
+            assert_eq!(
+                report(&steps),
+                "\
+running systemd-sysusers /etc/sysusers.d/track.conf: didn't finish last time
+reloading systemd: didn't finish last time
+running post_install: sudo -n systemd-sysusers
+running post_install: track --db ~/track.db install
+enabling track
+restarting track: didn't finish last time
+checking that track is active: active
+running post_start: echo started
+finished what was left, 3 files unchanged, track restarted
+"
+            );
+            assert!(steps.installed.is_empty());
+            assert_eq!(
+                steps.compared().unwrap(),
+                "3 files unchanged, didn't finish last time"
+            );
+
+            // The marker is already there, and goes away once it is done.
+            let actions = actions(&steps);
+            assert!(!actions.contains(&Action::Begin.to_string()));
+            assert_eq!(actions.last(), Some(&Action::Finish.to_string()));
+        }
+
+        // What is left over from the last deployment is done along with what
+        // comes from a change.
+        let mut state = up_to_date(&install);
+        state.files[0] = file("old", 0o755);
+        state.unfinished = true;
+        let steps = decide(&install, &state);
+
+        assert_eq!(
+            report(&steps),
+            "\
+uploading 1 file
+stopping track: binary changed
+installing /usr/local/bin/track: changed
+running systemd-sysusers /etc/sysusers.d/track.conf: didn't finish last time
+reloading systemd: didn't finish last time
+running post_install: sudo -n systemd-sysusers
+running post_install: track --db ~/track.db install
+enabling track
+restarting track: binary changed
+checking that track is active: active
+running post_start: echo started
+cleaning up the uploaded files
+changed 1 of 3 files, track restarted
+"
+        );
+        assert_eq!(
+            steps.compared().unwrap(),
+            "1 of 3 files to install, didn't finish last time"
+        );
+    }
+
+    #[test]
+    fn finishes_the_last_deployment_without_starting_anything() {
+        let (opts, config) = (Common::default(), configured());
+
+        // Without a unit only the commands are left.
+        let install = Install {
+            unit: None,
+            ..track(&opts, &config)
+        };
+        let steps = decide(
+            &install,
+            &State {
+                unfinished: true,
+                ..up_to_date(&install)
+            },
+        );
+        assert_eq!(
+            commands(&steps),
+            [
+                "sudo -n systemd-sysusers",
+                "track --db ~/track.db install",
+                "echo started",
+            ]
+        );
+        assert_eq!(steps.summary, "finished what was left, 1 file unchanged");
+
+        // A service with a socket is restarted, since it might be running the
+        // old version.
+        let install = Install {
+            socket: Some("track.socket"),
+            ..track(&opts, &config)
+        };
+        let steps = decide(
+            &install,
+            &State {
+                unfinished: true,
+                ..up_to_date(&install)
+            },
+        );
+        assert!(commands(&steps).contains(&"sudo -n systemctl restart track"));
+    }
+
+    /// What `--no-restart` skips isn't left for the next deployment to do, and
+    /// what an earlier one left is neither done nor forgotten.
+    #[test]
+    fn no_restart_leaves_the_marker_alone() {
+        let opts = Common {
+            no_restart: true,
+            ..Common::default()
+        };
+        let config = configured();
+        let install = track(&opts, &config);
+
+        for unfinished in [false, true] {
+            for state in [State::nothing(&install), up_to_date(&install)] {
+                let steps = decide(
+                    &install,
+                    &State {
+                        unfinished,
+                        ..state
+                    },
+                );
+                assert!(!steps.steps.iter().any(is_marker));
+                assert_eq!(steps.unfinished, unfinished);
+            }
+        }
+
+        let steps = decide(
+            &install,
+            &State {
+                unfinished: true,
+                ..up_to_date(&install)
+            },
+        );
+        assert_eq!(commands(&steps), ["sudo -n systemctl enable track"]);
+        assert_eq!(
+            steps.summary,
+            "up to date, 2 files unchanged, track not restarted (--no-restart)"
+        );
+    }
+
+    fn hints(steps: &Steps) -> Vec<(String, Option<&str>)> {
         steps
             .steps
             .iter()
-            .filter(|step| !matches!(step.action, Action::Upload { .. } | Action::Cleanup))
-            .map(|step| {
-                let hint = step.hint.as_deref().map(|hint| {
-                    hint.strip_prefix(
-                        "the files are already installed, so the next `kick deploy` won't ",
-                    )
-                    .and_then(|hint| hint.strip_suffix(", but `kick deploy --force` does"))
-                    .unwrap()
-                });
-
-                (step.action.to_string(), hint)
-            })
+            .map(|step| (step.action.to_string(), step.hint.as_deref()))
             .collect()
     }
 
     #[track_caller]
-    fn assert_skipped(steps: &Steps, expected: &[(&str, Option<&str>)]) {
-        let actual = skipped(steps);
+    fn assert_hints(steps: &Steps, expected: &[(&str, Option<&str>)]) {
+        let actual = hints(steps);
         let actual = actual
             .iter()
             .map(|(action, hint)| (action.as_str(), *hint))
             .collect::<Vec<_>>();
         assert_eq!(actual, expected);
-
-        for step in &steps.steps {
-            if matches!(step.action, Action::Upload { .. } | Action::Cleanup) {
-                assert_eq!(step.hint, None, "{}", step.action);
-            }
-        }
     }
 
-    const SYSUSERS: &str = "running systemd-sysusers /etc/sysusers.d/track.conf";
-
-    /// The service is stopped to replace its binary, so the next deployment
-    /// starts it. It also enables the unit, which reloads systemd.
+    /// Once every file is in place, the next deployment only does the rest
+    /// since the marker is there.
     #[test]
-    fn hints_when_the_service_was_stopped() {
+    fn hints_with_a_marker() {
         let (opts, config) = (Common::default(), configured());
         let users = [String::from("track")];
+        let sysusers = SysusersInstall {
+            dir: "/etc/sysusers.d",
+            file_name: "track.conf",
+            users: &users,
+        };
 
-        for scope in [SystemdScope::System, SystemdScope::User] {
-            let install = Install {
-                scope,
-                sysusers: Some(SysusersInstall {
-                    dir: "/etc/sysusers.d",
-                    file_name: "track.conf",
-                    users: &users,
-                }),
-                ..track(&opts, &config)
-            };
+        let install = track(&opts, &config);
+        let hint = Some(
+            "the next `kick deploy` reloads systemd, runs post_install, restarts track and runs post_start, even if no file has changed",
+        );
 
-            let installing = [
+        assert_hints(
+            &first(&install),
+            &[
+                ("uploading 2 files", None),
+                ("leaving a marker until everything is done", None),
                 ("stopping track", None),
                 ("installing /usr/local/bin/track", None),
                 ("installing /etc/systemd/system/track.service", None),
-                ("installing /etc/sysusers.d/track.conf", None),
-            ];
-
-            let rest = [
-                ("reloading systemd", Some("run post_install")),
-                ("running post_install", Some("run post_install")),
-                ("running post_install", Some("run post_install")),
-                ("enabling track", None),
-                ("restarting track", None),
-                (
-                    "checking that track is active",
-                    Some("run post_start if track is running"),
-                ),
-                ("running post_start", Some("run post_start")),
-            ];
-
-            // The user is still missing, so it is created by the next one.
-            let sysusers = [(SYSUSERS, Some("run post_install"))];
-            assert_skipped(
-                &first(&install),
-                &[&installing[..], &sysusers, &rest].concat(),
-            );
-
-            let state = State {
-                active: true,
-                users: vec![true],
-                ..State::nothing(&install)
-            };
-            let sysusers = [(SYSUSERS, Some("run systemd-sysusers or run post_install"))];
-            assert_skipped(
-                &decide(&install, &state),
-                &[&installing[..], &sysusers, &rest].concat(),
-            );
-        }
-    }
-
-    /// A service which is left running while its unit is replaced keeps running
-    /// the old version until it is restarted.
-    #[test]
-    fn hints_when_the_service_is_left_running() {
-        let (opts, config) = (Common::default(), configured());
-        let install = track(&opts, &config);
-        let mut state = up_to_date(&install);
-        state.files[1] = file("old", 0o644);
-
-        let rest = Some("run post_install, restart track or run post_start");
-
-        assert_skipped(
-            &decide(&install, &state),
-            &[
-                ("installing /etc/systemd/system/track.service", None),
-                ("reloading systemd", rest),
-                ("running post_install", rest),
-                ("running post_install", rest),
-                ("enabling track", Some("restart track or run post_start")),
-                (
-                    "restarting track",
-                    Some("restart track or run post_start if track is running"),
-                ),
-                (
-                    "checking that track is active",
-                    Some("run post_start if track is running"),
-                ),
-                ("running post_start", Some("run post_start")),
+                ("reloading systemd", hint),
+                ("running post_install", hint),
+                ("running post_install", hint),
+                ("enabling track", hint),
+                ("restarting track", hint),
+                ("checking that track is active", hint),
+                ("running post_start", hint),
+                ("removing the marker", hint),
+                ("cleaning up the uploaded files", None),
             ],
         );
 
-        // It wasn't running, so the next deployment starts it.
-        state.active = false;
-        let steps = decide(&install, &state);
-        assert_eq!(
-            skipped(&steps)[4..6],
-            [
-                (String::from("enabling track"), None),
-                (String::from("restarting track"), None),
-            ]
+        // Failing again leaves the marker where it is.
+        let steps = decide(
+            &install,
+            &State {
+                unfinished: true,
+                ..up_to_date(&install)
+            },
         );
-    }
+        assert!(hints(&steps).iter().all(|(_, h)| *h == hint));
 
-    /// The next deployment never starts a service with a socket. Once stopped
-    /// it is started by the socket, which the next deployment does start.
-    #[test]
-    fn hints_with_a_socket() {
-        let (opts, config) = (Common::default(), configured());
-
-        let install = Install {
-            socket: Some("track.socket"),
-            ..track(&opts, &config)
+        let of = |install: &Install<'_>| {
+            let steps = first(install);
+            let step = steps.steps.iter().rfind(|step| step.hint.is_some());
+            step.unwrap().hint.clone().unwrap()
         };
 
-        let mut state = up_to_date(&install);
-        state.files[0] = file("old", 0o755);
+        let none = Deploy::default();
 
-        let rest = Some("run post_install, restart track or run post_start");
-        let restart = Some("restart track or run post_start");
-
-        let started = [
-            ("restarting track", restart),
-            ("checking that track is active", restart),
-            ("running post_start", Some("run post_start")),
-        ];
-
-        assert_skipped(
-            &decide(&install, &state),
-            &[
-                &[
-                    ("installing /usr/local/bin/track", None),
-                    ("running post_install", rest),
-                    ("running post_install", rest),
-                    ("enabling track.socket", restart),
-                ][..],
-                &started,
-            ]
-            .concat(),
+        assert_eq!(
+            of(&Install {
+                command: "install",
+                sysusers: Some(sysusers),
+                ..track(&opts, &none)
+            }),
+            "the next `kick install` runs systemd-sysusers, reloads systemd and restarts track, even if no file has changed"
         );
-
-        let rest = Some("run post_install or run post_start");
-
-        assert_skipped(
-            &first(&install),
-            &[
-                &[
-                    ("stopping track", None),
-                    ("installing /usr/local/bin/track", None),
-                    ("installing /etc/systemd/system/track.service", None),
-                    ("installing /etc/systemd/system/track.socket", None),
-                    ("reloading systemd", rest),
-                    ("running post_install", rest),
-                    ("running post_install", rest),
-                    ("enabling track.socket", Some("run post_start")),
-                ][..],
-                &started,
-            ]
-            .concat(),
+        assert_eq!(
+            of(&Install {
+                unit: None,
+                ..track(&opts, &config)
+            }),
+            "the next `kick deploy` runs post_install and runs post_start, even if no file has changed"
         );
     }
 
-    /// Nothing else reloads systemd if the unit isn't enabled.
+    /// Without a marker, the next deployment has nothing which tells it to do
+    /// the rest.
     #[test]
-    fn hints_when_not_enabled() {
+    fn hints_without_a_marker() {
+        let opts = Common {
+            no_restart: true,
+            ..Common::default()
+        };
         let config = Deploy {
             systemd: Some(Systemd {
                 enable: Some(false),
                 ..Systemd::default()
             }),
-            ..Deploy::default()
+            ..configured()
         };
-
-        let opts = Common::default();
-        let steps = first(&track(&opts, &config));
-        assert_eq!(
-            skipped(&steps)[3],
-            (String::from("reloading systemd"), Some("reload systemd"))
-        );
-
-        // What is suggested doesn't restart the service either.
-        let opts = Common {
-            no_restart: true,
-            ..Common::default()
-        };
-        let steps = first(&Install {
-            command: "install",
-            ..track(&opts, &config)
-        });
-        assert_eq!(
-            steps
-                .steps
-                .iter()
-                .filter_map(|s| s.hint.as_deref())
-                .collect::<Vec<_>>(),
-            [
-                "the files are already installed, so the next `kick install` won't reload systemd, but `kick install --force --no-restart` does"
-            ]
-        );
-    }
-
-    /// Nothing changed, so whatever fails is done again, except for what comes
-    /// after the service has been started.
-    #[test]
-    fn hints_when_up_to_date() {
-        let (opts, config) = (Common::default(), configured());
-        let install = track(&opts, &config);
-        let state = State {
-            active: false,
-            ..up_to_date(&install)
-        };
-
-        assert_skipped(
-            &decide(&install, &state),
-            &[
-                ("enabling track", None),
-                ("starting track", None),
-                (
-                    "checking that track is active",
-                    Some("run post_start if track is running"),
-                ),
-                ("running post_start", Some("run post_start")),
-            ],
-        );
-    }
-
-    #[test]
-    fn hints_without_a_unit() {
-        let (opts, config) = (Common::default(), configured());
+        let users = [String::from("track")];
 
         let install = Install {
-            unit: None,
+            command: "install",
+            sysusers: Some(SysusersInstall {
+                dir: "/etc/sysusers.d",
+                file_name: "track.conf",
+                users: &users,
+            }),
             ..track(&opts, &config)
         };
 
-        let both = Some("run post_install or run post_start");
+        let last = |state: State| {
+            let steps = decide(&install, &state);
+            hints(&steps)
+                .into_iter()
+                .filter_map(|(action, hint)| Some((action, hint?.to_owned())))
+                .collect::<Vec<_>>()
+        };
 
-        assert_skipped(
-            &first(&install),
-            &[
-                ("installing /usr/local/bin/track", None),
-                ("running post_install", both),
-                ("running post_install", both),
-                ("running post_start", Some("run post_start")),
-            ],
+        let hint = |what: &str| {
+            format!(
+                "the files are already installed, so the next `kick install` won't {what}, but `kick install --force --no-restart` does"
+            )
+        };
+
+        let sysusers = String::from("running systemd-sysusers /etc/sysusers.d/track.conf");
+        let reload = String::from("reloading systemd");
+
+        assert_eq!(
+            last(State {
+                users: vec![true],
+                ..State::nothing(&install)
+            }),
+            [
+                (
+                    sysusers.clone(),
+                    hint("run systemd-sysusers or reload systemd")
+                ),
+                (reload.clone(), hint("reload systemd")),
+            ]
+        );
+
+        // The user is still missing, so it is created by the next one.
+        assert_eq!(
+            last(State::nothing(&install)),
+            [
+                (sysusers.clone(), hint("reload systemd")),
+                (reload.clone(), hint("reload systemd")),
+            ]
+        );
+
+        // An earlier deployment left the marker, which this one leaves alone.
+        let resumes = String::from(
+            "the next `kick install` runs systemd-sysusers, reloads systemd, runs post_install, restarts track and runs post_start, even if no file has changed",
+        );
+        assert_eq!(
+            last(State {
+                unfinished: true,
+                ..State::nothing(&install)
+            }),
+            [(sysusers, resumes.clone()), (reload, resumes)]
         );
 
         // With nothing to compare, the commands always run.
-        let install = Install {
+        let (opts, config) = (Common::default(), configured());
+        let steps = first(&Install {
+            unit: None,
             binary: None,
-            ..install
-        };
-
-        assert_skipped(
-            &first(&install),
-            &[
-                ("running post_install", None),
-                ("running post_install", None),
-                ("running post_start", None),
-            ],
-        );
+            ..track(&opts, &config)
+        });
+        assert!(steps.steps.iter().all(|step| step.hint.is_none()));
     }
 
     /// Paths and list-form commands are quoted so that the shell reads them

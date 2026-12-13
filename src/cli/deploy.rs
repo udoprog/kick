@@ -151,7 +151,8 @@ pub(crate) struct Common {
     ///
     /// Without it only the files which differ in contents or mode are
     /// installed, and the service is only restarted and the `post_install`
-    /// and `post_start` commands only run when something changed.
+    /// and `post_start` commands only run when something changed, or when the
+    /// last deployment didn't finish.
     #[arg(long)]
     pub(crate) force: bool,
     /// Print the commands which would be run instead of running them.
@@ -1530,6 +1531,7 @@ impl HostDeployment<'_> {
 
         Install {
             command: plan.section.as_str(),
+            profile: plan.selected.as_deref(),
             opts,
             config: &plan.config,
             sudo: plan.sudo_prefix(),
@@ -3755,7 +3757,7 @@ systemd = { scope = "user", sysusers = {} }
                 let host = self.host(&self.targets[0]);
 
                 format!(
-                    "\nkick-state file 0 755 {}\nkick-state file 1 644 {}\nkick-state file 2 644 {}\nkick-state service {active}\n",
+                    "\nkick-state file 0 755 {}\nkick-state file 1 644 {}\nkick-state file 2 644 {}\nkick-state service {active}\nkick-state unfinished no\n",
                     checksum(binary),
                     host.checksums["track.toml"],
                     host.checksums["track.service"],
@@ -3929,6 +3931,8 @@ systemd = { scope = "user", sysusers = {} }
                 [
                     "mkdir -p .kick-deploy",
                     "tar -x -f - -C .kick-deploy",
+                    r#"mkdir -p "${XDG_STATE_HOME:-$HOME/.local/state}/kick/deploy""#,
+                    r#"touch "${XDG_STATE_HOME:-$HOME/.local/state}/kick/deploy/track.service-71020625c7be6c88""#,
                     "sudo -n systemctl stop track 2>/dev/null || true",
                     "sudo -n mkdir -p /usr/local/bin",
                     "sudo -n install -m 0755 .kick-deploy/track /usr/local/bin/track",
@@ -3937,6 +3941,7 @@ systemd = { scope = "user", sysusers = {} }
                     "sudo -n systemctl restart track",
                     "sleep 1",
                     "if sudo -n systemctl is-active --quiet track; then :; else",
+                    r#"rm -f "${XDG_STATE_HOME:-$HOME/.local/state}/kick/deploy/track.service-71020625c7be6c88""#,
                     "rm -f .kick-deploy/track",
                 ]
             );
@@ -3981,7 +3986,7 @@ systemd = { scope = "user", sysusers = {} }
                     "\
 ✗   0.0s  moore › running post_install · track migrate · exit code 7
           │ no such table
-          the files are already installed, so the next `kick deploy` won't run post_install, but `kick deploy --force` does
+          the next `kick deploy` reloads systemd, runs post_install and restarts track, even if no file has changed
 ✗   0.0s  moore · failed
 ✗   0.0s  deploy · failed
 "
@@ -3992,6 +3997,74 @@ systemd = { scope = "user", sysusers = {} }
 
             // Nothing is sent to the second host.
             assert_eq!(client.state.borrow().sent.len(), 1);
+        }
+
+        /// The files which the last deployment installed are left alone, and
+        /// everything after them is done again.
+        #[test]
+        fn finishes_the_last_deployment() {
+            let f = Fixture::new(DeployKind::Ssh, &["moore"]);
+            let answer = f.answer("binary", "active");
+            let client = client(answer.replace("unfinished no", "unfinished yes"));
+            let out = f.deploy(&client, &Opts::default(), true);
+            out.result.unwrap();
+
+            assert_eq!(
+                out.shown,
+                "\
+✓   0.0s  moore › comparing with what is installed · 3 files unchanged, didn't finish last time
+✓   0.0s  moore › reloading systemd · didn't finish last time
+✓   0.0s  moore › running post_install · track migrate
+✓   0.0s  moore › restarting track · didn't finish last time
+✓   0.0s  moore › checking that track is active · active
+✓   0.0s  moore · finished what was left, 3 files unchanged, track restarted
+✓   0.0s  deploy
+"
+            );
+
+            let state = client.state.borrow();
+            assert_eq!(state.sent, [Some(vec![])]);
+            assert_eq!(
+                state.ran,
+                [
+                    "sudo -n systemctl daemon-reload",
+                    "track migrate",
+                    "sudo -n systemctl enable track",
+                    "sudo -n systemctl restart track",
+                    "sleep 1",
+                    "if sudo -n systemctl is-active --quiet track; then :; else",
+                    r#"rm -f "${XDG_STATE_HOME:-$HOME/.local/state}/kick/deploy/track.service-71020625c7be6c88""#,
+                ]
+            );
+        }
+
+        /// The service is still running and nothing has been installed.
+        #[test]
+        fn nothing_is_changed_without_a_marker() {
+            let f = Fixture::new(DeployKind::Ssh, &["moore"]);
+            let client = client(f.answer("old binary", "active"));
+            client.state.borrow_mut().fails = Some(("touch ", 1, "Permission denied"));
+            let out = f.deploy(&client, &Opts::default(), true);
+
+            assert_eq!(
+                out.result.unwrap_err().to_string(),
+                "Failed on `moore` while leaving a marker until everything is done: exit code 1"
+            );
+            assert!(
+                out.shown.ends_with(
+                    "\
+✗   0.0s  moore › leaving a marker until everything is done · exit code 1
+          │ Permission denied
+✗   0.0s  moore · failed
+✗   0.0s  deploy · failed
+"
+                ),
+                "{}",
+                out.shown
+            );
+
+            let state = client.state.borrow();
+            assert!(state.ran.last().unwrap().starts_with("touch "));
         }
 
         #[test]
@@ -4062,6 +4135,8 @@ systemd = { scope = "user", sysusers = {} }
             assert_eq!(
                 state.ran,
                 [
+                    r#"mkdir -p "${XDG_STATE_HOME:-$HOME/.local/state}/kick/deploy""#,
+                    r#"touch "${XDG_STATE_HOME:-$HOME/.local/state}/kick/deploy/track.service-71020625c7be6c88""#,
                     "systemctl --user stop track 2>/dev/null || true",
                     "mkdir -p /usr/local/bin",
                     "install -m 0755 /src/track /usr/local/bin/track",
@@ -4070,6 +4145,7 @@ systemd = { scope = "user", sysusers = {} }
                     "systemctl --user restart track",
                     "sleep 1",
                     "if systemctl --user is-active --quiet track; then :; else",
+                    r#"rm -f "${XDG_STATE_HOME:-$HOME/.local/state}/kick/deploy/track.service-71020625c7be6c88""#,
                 ]
             );
         }

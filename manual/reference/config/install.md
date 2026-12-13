@@ -79,6 +79,11 @@ In addition `[install]` takes:
   installed and run afterwards. This is the escape hatch for a project which
   doesn't build a binary with cargo, or which wants to use `cargo install`.
 
+If one of the steps after installing the files fails, such as a `post_install`
+command, the next `kick install` does them again even if nothing has changed. That
+works the same as [after a failed deployment](./deploy.md#after-a-failure), with the
+marker in `~/.local/state/kick/install/` (or `$XDG_STATE_HOME/kick/install/`).
+
 Commands are [configured](./build.md#commands) as a string, a list of arguments
 or a table, the same as everywhere else.
 

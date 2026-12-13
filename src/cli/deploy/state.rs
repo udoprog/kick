@@ -88,6 +88,8 @@ pub(super) struct State {
     pub(super) active: bool,
     /// Whether each user of the sysusers.d file exists.
     pub(super) users: Vec<bool>,
+    /// Whether the last deployment left its [`Install::marker`] behind.
+    pub(super) unfinished: bool,
 }
 
 impl State {
@@ -97,6 +99,7 @@ impl State {
             files: vec![Installed::Missing; install.items().len()],
             active: false,
             users: vec![false; install.users().len()],
+            unfinished: false,
         }
     }
 }
@@ -168,6 +171,11 @@ kick_file() {
             ask(condition, &format!("user {index}"), "present", "missing");
         }
 
+        if let Some((dir, name)) = self.marker() {
+            let condition = format!("test -e \"{dir}/{name}\"");
+            ask(condition, "unfinished", "yes", "no");
+        }
+
         Some(script)
     }
 
@@ -182,6 +190,7 @@ kick_file() {
         let mut files = vec![None; items.len()];
         let mut active = None;
         let mut users = vec![None; self.users().len()];
+        let mut unfinished = None;
 
         for line in answer.lines() {
             let Some(rest) = line.strip_prefix(ANSWER) else {
@@ -199,6 +208,10 @@ kick_file() {
                 ["user", index, value] => {
                     set(&mut users, index, parse_bool(value, "present", "missing"))
                 }
+                ["unfinished", value] => match parse_bool(value, "yes", "no") {
+                    Some(value) => unfinished.replace(value).is_none(),
+                    None => false,
+                },
                 _ => false,
             };
 
@@ -224,10 +237,19 @@ kick_file() {
             .map(|(name, user)| user.with_context(|| anyhow!("No answer for the user {name}")))
             .collect::<Result<_>>()?;
 
+        let unfinished = match unfinished {
+            Some(unfinished) => unfinished,
+            None if self.marker().is_some() => {
+                bail!("No answer for whether the last deployment finished")
+            }
+            None => false,
+        };
+
         Ok(State {
             files,
             active,
             users,
+            unfinished,
         })
     }
 }
@@ -294,6 +316,7 @@ mod tests {
 
         f(&Install {
             command: "deploy",
+            profile: None,
             opts: &Common::default(),
             config: &Deploy::default(),
             sudo: "sudo -n ",
@@ -340,6 +363,7 @@ kick_file 3 'sudo -n' /etc/sysusers.d/track.conf
 if sudo -n systemctl is-active --quiet track; then echo 'kick-state service active'; else echo 'kick-state service inactive'; fi
 if getent passwd track >/dev/null 2>&1; then echo 'kick-state user 0 present'; else echo 'kick-state user 0 missing'; fi
 if getent passwd 'o'\''brien' >/dev/null 2>&1; then echo 'kick-state user 1 present'; else echo 'kick-state user 1 missing'; fi
+if test -e "${XDG_STATE_HOME:-$HOME/.local/state}/kick/deploy/track.service-71020625c7be6c88"; then echo 'kick-state unfinished yes'; else echo 'kick-state unfinished no'; fi
 "#;
 
         assert_eq!(with(|install| install.question()).unwrap(), expected);
@@ -369,6 +393,7 @@ if getent passwd 'o'\''brien' >/dev/null 2>&1; then echo 'kick-state user 1 pres
 kick_file 0 'sudo -n' /usr/local/bin/track
 kick_file 1 '' /etc/systemd/system/track.service
 if systemctl --user is-active --quiet track; then echo 'kick-state service active'; else echo 'kick-state service inactive'; fi
+if test -e \"${XDG_STATE_HOME:-$HOME/.local/state}/kick/deploy/track.service-71020625c7be6c88\"; then echo 'kick-state unfinished yes'; else echo 'kick-state unfinished no'; fi
 "
             )
         );
@@ -377,6 +402,7 @@ if systemctl --user is-active --quiet track; then echo 'kick-state service activ
             "\
 kick_file 1 '' /etc/systemd/system/track.service
 kick_file 2 '' /etc/systemd/system/track.socket
+if test -e \"${XDG_STATE_HOME:-$HOME/.local/state}/kick/deploy/track.service-71020625c7be6c88\"; then echo 'kick-state unfinished yes'; else echo 'kick-state unfinished no'; fi
 "
         ));
     }
@@ -409,7 +435,8 @@ kick_file 2 '' /etc/systemd/system/track.socket
             kick-state file 3 600 {EMPTY}\n\
             kick-state service active\n\
             kick-state user 0 present\n\
-            kick-state user 1 missing\n"
+            kick-state user 1 missing\n\
+            kick-state unfinished yes\n"
         );
 
         let checksum = Checksum::of(&b""[..]).unwrap();
@@ -432,6 +459,7 @@ kick_file 2 '' /etc/systemd/system/track.socket
                 ],
                 active: true,
                 users: vec![true, false],
+                unfinished: true,
             }
         );
     }
@@ -446,6 +474,7 @@ kick_file 2 '' /etc/systemd/system/track.socket
             "kick-state service inactive",
             "kick-state user 0 present",
             "kick-state user 1 present",
+            "kick-state unfinished no",
         ];
 
         let error = |lines: &[&str]| {
@@ -461,6 +490,7 @@ kick_file 2 '' /etc/systemd/system/track.socket
             (0, "No answer for /usr/local/bin/track"),
             (4, "No answer for whether the service is active"),
             (6, "No answer for the user o'brien"),
+            (7, "No answer for whether the last deployment finished"),
         ] {
             let mut lines = lines.to_vec();
             lines.remove(index);
@@ -481,6 +511,8 @@ kick_file 2 '' /etc/systemd/system/track.socket
             "kick-state service",
             "kick-state service 1",
             "kick-state user 2 present",
+            "kick-state unfinished",
+            "kick-state unfinished 1",
             "kick-state other",
             &short,
             &garbled,

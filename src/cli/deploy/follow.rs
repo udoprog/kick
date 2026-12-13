@@ -650,6 +650,7 @@ mod tests {
             ],
             files: Vec::new(),
             installed: Vec::new(),
+            unfinished: false,
             summary: String::from("done"),
         }
     }

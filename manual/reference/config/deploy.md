@@ -53,7 +53,8 @@ changing anything. Then:
 
 * If nothing differs, nothing is uploaded or installed, the service is not stopped
   or restarted, and the [`post_install` and `post_start`](#target-commands)
-  commands are skipped. A service which is not running is still started.
+  commands are skipped. A service which is not running is still started. If the
+  last deployment failed, the rest of it is [done again](#after-a-failure).
 * Otherwise only what differs is uploaded and installed. The service is stopped
   before its binary is replaced, and restarted once everything is in place.
   `systemctl daemon-reload` only runs if a unit changed.
@@ -87,30 +88,54 @@ And one where nothing changed:
 ✓   0.3s  moore · up to date, 2 files unchanged, track not restarted
 ```
 
+<br>
+
+### After a failure
+
 A step which fails is followed by what the command printed, and ends the
 deployment:
 
 ```text
 ✗   0.2s  moore › running post_install · tool migrate · exit code 1
           │ no such table: users
-          the files are already installed, so the next `kick deploy` won't run post_install, but `kick deploy --force` does
+          the next `kick deploy` reloads systemd, runs post_install and restarts tool, even if no file has changed
 ✗   1.9s  moore · failed
 ```
 
-The last line is there since the next deployment finds every file in place, and
-so [has nothing to change](#only-what-changed). Once the cause is fixed, use
-`--force` to do the rest. The line names what the next deployment would skip:
+The files are already in place by then, so the next deployment might find
+[nothing which differs](#only-what-changed). So that it still does the rest,
+`kick` leaves a marker on the host before it changes anything, and removes it once
+every step has succeeded. It is also left if the connection is lost or `kick` is
+interrupted. Once the cause is fixed, deploy again:
 
-* `post_install`, and `post_start` unless the next deployment starts the service.
-* Restarting a service which is still running the old version, such as when only
-  its unit changed. A service which was stopped or failed to start is started by
-  the next deployment, unless it has a [socket](#socket-units).
-* `systemd-sysusers`, unless a user it creates is missing.
-* Reloading systemd with `enable = false`. Otherwise the next deployment does so
-  as part of `systemctl enable`.
+```text
+✓   0.1s  moore › comparing with what is installed · 2 files unchanged, didn't finish last time
+✓   0.1s  moore › reloading systemd · didn't finish last time
+✓   0.4s  moore › running post_install · tool migrate
+✓   0.1s  moore › enabling tool
+✓   0.1s  moore › restarting tool · didn't finish last time
+✓   1.1s  moore › checking that tool is active · active
+✓   2.1s  moore · finished what was left, 2 files unchanged, tool restarted
+```
 
-There is no such line if the next deployment makes up for the failure by itself,
-such as when a file couldn't be installed.
+That runs `systemd-sysusers` if there is a [sysusers.d file](#system-users),
+reloads systemd, runs every `post_install` command, restarts the service and runs
+every `post_start` command. The commands which had already succeeded run again, so
+they have to put up with that. Files which are the same aren't installed again.
+
+The marker is an empty file in `~/.local/state/kick/deploy/`, or in
+`$XDG_STATE_HOME/kick/deploy/` if that is set on the host. It belongs to the user
+logging in, so deploy again as the same user. There is one for each profile and
+unit (or binary, without a unit), named like `tool.service-0f3a52c1b7d94e68`.
+Remove it to have the next deployment forget about the failure.
+
+* If the marker can't be written, the deployment fails before the service is
+  stopped or anything is installed.
+* There is no marker if nothing would be skipped, such as when only a binary is
+  installed.
+* `--no-restart` skips the commands and the restart on purpose, so it leaves no
+  marker, and doesn't remove one which is there. If `systemd-sysusers` or reloading
+  systemd fails with it, the failure says when `--force` is needed to do that again.
 
 A configured command which ends the script early, such as by running `exit 0`,
 also fails the deployment. Pass `--verbose` to list the files which are
@@ -562,10 +587,11 @@ has none) there is nothing to start, so both run once everything has been
 installed, `post_install` first. Since they are part of starting the service,
 `--no-restart` skips them.
 
-Both only run when the deployment [changed something](#only-what-changed), or
-with `--force`. `post_start` also runs when an unchanged service which wasn't
-running is started. A deployment with nothing to compare, such as one where
-`commands` install the binary and nothing else is deployed, always runs them.
+Both only run when the deployment [changed something](#only-what-changed), when
+the last one [didn't finish](#after-a-failure), or with `--force`. `post_start`
+also runs when an unchanged service which wasn't running is started. A deployment
+with nothing to compare, such as one where `commands` install the binary and
+nothing else is deployed, always runs them.
 
 An entry is [configured](./build.md#commands) as a string, a list of arguments
 or a table:
@@ -887,10 +913,11 @@ unit, the deployment:
 * Installs whichever of the binary, the files, the service unit and the socket
   unit changed, and runs `systemctl daemon-reload` once if either unit was
   written.
-* Runs any [`post_install`](#target-commands) commands, if anything changed.
+* Runs any [`post_install`](#target-commands) commands, if anything changed or
+  the last deployment [didn't finish](#after-a-failure).
 * Runs `systemctl enable --now <name>.socket`. It is the socket which is
   enabled, not the service. With `enable = false` the socket is only started.
-* If anything changed, runs `systemctl restart <service>`, checks that it is
+* In the same cases, runs `systemctl restart <service>`, checks that it is
   active, and runs any [`post_start`](#target-commands) commands. Otherwise the
   service is left to the socket.
 
@@ -1429,7 +1456,8 @@ by `kick install`:
 * `--dry-run` prints the profile being deployed, the unit which would be
   installed and every command which would be run without changing anything.
   The host is not asked for what is already installed, so the commands are those
-  of a deployment where everything is new. The command which runs them refers to
+  of a deployment where everything is new, and a [marker](#after-a-failure) left
+  by a failure isn't looked for. The command which runs them refers to
   them by size, as in `ssh moore <remote script, 3275 bytes>`. Logs and errors
   abbreviate long arguments the same way.
 * `--verbose` / `-V` prints what is deployed, the unit being installed and how
