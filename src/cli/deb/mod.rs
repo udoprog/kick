@@ -4,6 +4,7 @@ use std::path::Path;
 use anyhow::bail;
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
+use kolli::deb;
 use relative_path::RelativePath;
 
 use crate::cli::WithRepos;

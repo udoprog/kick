@@ -210,6 +210,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
+name = "because"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ea3930fade2ae3dce3f3bb2076eb5258f31abb2659947fe1ce7eaf8c9d686fb"
+dependencies = [
+ "because-macros",
+]
+
+[[package]]
+name = "because-macros"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2d730271ecba21b90787e7156d6bf20355c9fa29346c2b57d5a6edd783ccac7"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "bitflags"
 version = "1.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -662,18 +682,6 @@ name = "data-encoding"
 version = "2.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
-
-[[package]]
-name = "deb"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "ar",
- "liblzma",
- "md5",
- "relative-path",
- "tar",
-]
 
 [[package]]
 name = "deflate64"
@@ -2727,7 +2735,6 @@ dependencies = [
  "chrono",
  "clap",
  "ctrlc",
- "deb",
  "directories",
  "dylib",
  "flate2",
@@ -2735,9 +2742,8 @@ dependencies = [
  "futures-util",
  "gix",
  "handlebars",
+ "kolli",
  "minijinja",
- "msi",
- "msix",
  "musli",
  "nondestructive",
  "prodash",
@@ -2746,7 +2752,6 @@ dependencies = [
  "regex",
  "relative-path",
  "reqwest",
- "rpm",
  "semver",
  "serde",
  "serde_json",
@@ -2763,6 +2768,28 @@ dependencies = [
  "tracing-subscriber",
  "unicycle",
  "url",
+ "zip",
+]
+
+[[package]]
+name = "kolli"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84d76d0e7754fd05275664518ff8c48cce6a6e5db346972ac1df6e0fcb08fe0d"
+dependencies = [
+ "ar",
+ "base64",
+ "because",
+ "bitflags 2.13.2",
+ "flate2",
+ "liblzma",
+ "md5",
+ "quick-xml",
+ "relative-path",
+ "ruzstd",
+ "sha1",
+ "sha2",
+ "tar",
  "zip",
 ]
 
@@ -3001,29 +3028,6 @@ dependencies = [
  "smallvec",
  "tagptr",
  "uuid",
-]
-
-[[package]]
-name = "msi"
-version = "0.0.0"
-dependencies = [
- "relative-path",
- "sha2",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "msix"
-version = "0.0.0"
-dependencies = [
- "base64",
- "flate2",
- "relative-path",
- "sha2",
- "tempfile",
- "thiserror",
- "zip",
 ]
 
 [[package]]
@@ -3425,6 +3429,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "007d8adb5ddab6f8e3f491ac63566a7d5002cc7ed73901f72057943fa71ae1ae"
 
 [[package]]
+name = "quick-xml"
+version = "0.42.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "quinn"
 version = "0.11.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3656,19 +3669,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rpm"
-version = "0.0.0"
-dependencies = [
- "bitflags 2.13.2",
- "flate2",
- "relative-path",
- "sha1",
- "sha2",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
 name = "rustc-hash"
 version = "2.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3776,6 +3776,15 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
+dependencies = [
+ "twox-hash",
+]
 
 [[package]]
 name = "ryu"

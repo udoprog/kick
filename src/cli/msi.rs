@@ -3,6 +3,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
+use kolli::msi;
 use relative_path::RelativePath;
 
 use crate::cli::WithRepos;

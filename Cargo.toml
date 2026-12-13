@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/deb", "crates/dylib", "crates/msi", "crates/msix", "crates/rpm"]
+members = [".", "crates/dylib"]
 exclude = ["site"]
 
 [package]
@@ -27,16 +27,14 @@ bytes = "1.5.0"
 chrono = { version = "0.4.24", features = ["serde"] }
 clap = { version = "4.2.2", features = ["derive", "wrap_help", "unicode"] }
 ctrlc = "3.4.5"
-deb = { path = "crates/deb" }
 directories = "6.0.0"
 dylib = { path = "crates/dylib" }
 flate2 = "1.0.25"
 futures-core = "0.3.31"
 futures-util = { version = "0.3.31", default-features = false }
 handlebars = "6.2.0"
+kolli = "0.2.1"
 minijinja = { version = "3.0.4", features = ["serde"] }
-msi = { path = "crates/msi" }
-msix = { path = "crates/msix" }
 musli = { version = "0.2.0", features = ["json", "serde", "storage"] }
 nondestructive = { version = "0.2", features = ["musli02", "toml"] }
 # The version gix uses, for its progress tree and line renderer.
@@ -46,7 +44,6 @@ rand = "0.10.0"
 regex = "1.7.3"
 relative-path = { version = "2.0.3", features = ["musli02", "serde"] }
 reqwest = { version = "0.13.1", features = ["json", "stream"] }
-rpm = { path = "crates/rpm" }
 semver = { version = "1.0.17", features = ["serde"] }
 serde = { version = "1.0.160", features = ["derive", "rc"] }
 serde_json = "1.0.96"
