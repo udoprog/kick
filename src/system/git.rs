@@ -13,13 +13,7 @@ use reqwest::Url;
 use crate::env::SecretString;
 use crate::process::Command;
 use crate::tilde::Tilde;
-
-/// The outcome of a merge operation.
-pub(crate) struct MergeOutcome {
-    pub(crate) stdout: String,
-    pub(crate) stderr: String,
-    pub(crate) success: bool,
-}
+use crate::tui;
 
 #[derive(Debug)]
 pub(crate) struct Git {
@@ -57,18 +51,9 @@ impl Git {
         &self,
         dir: impl AsRef<Path>,
         revspec: impl AsRef<str>,
-    ) -> Result<MergeOutcome> {
-        let output = Command::new(&self.path)
-            .args(["merge", "--ff-only", revspec.as_ref()])
-            .stdin(Stdio::null())
-            .current_dir(dir)
-            .output()?;
-
-        Ok(MergeOutcome {
-            stdout: String::from_utf8(output.stdout)?,
-            stderr: String::from_utf8(output.stderr)?,
-            success: output.status.success(),
-        })
+    ) -> Result<()> {
+        self.run_checked(dir.as_ref(), &["merge", "--ff-only", revspec.as_ref()])?;
+        Ok(())
     }
 
     /// Get the full ref name `HEAD` points to, or `None` if it is detached.
@@ -296,19 +281,10 @@ impl Git {
     }
 
     fn remote_update(&self, dir: &Path) -> Result<()> {
-        tracing::info!("Updating remote");
-
-        let args = ["remote", "update"];
-
-        let status = Command::new(&self.path)
-            .args(args)
-            .stdin(Stdio::null())
-            .current_dir(dir)
-            .status()
-            .with_context(|| running(dir, &args))?;
-
-        ensure!(status.success(), "{}: {status}", running(dir, &args));
-        Ok(())
+        tui::timed_step("fetching", || {
+            self.run_checked(dir, &["remote", "update"])?;
+            Ok(())
+        })
     }
 
     /// Get the current local branch and the upstream branch it tracks.

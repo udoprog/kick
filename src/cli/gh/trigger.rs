@@ -7,6 +7,7 @@ use crate::cli::WithRepos;
 use crate::ctxt::Ctxt;
 use crate::model::Repo;
 use crate::octokit;
+use crate::tui;
 
 #[derive(Debug, Parser)]
 pub(super) struct Opts {
@@ -83,7 +84,7 @@ pub(super) async fn entry(
 
     with_repos
         .run_async(
-            "Github API (trigger)",
+            "gh trigger",
             format_args!("Github API (trigger): {opts:?}"),
             async |cx, repo| run(cx, repo, opts, &workflow, &inputs, client).await,
             |_| Ok(()),
@@ -110,6 +111,8 @@ async fn run(
     let git_ref = match &opts.r#ref {
         Some(git_ref) => git_ref.clone(),
         None => {
+            tui::set_step("fetching the default branch");
+
             let repository = client
                 .repository(r.owner, r.name)
                 .await
@@ -122,6 +125,8 @@ async fn run(
             repository.default_branch
         }
     };
+
+    tui::set_step(format!("triggering {workflow} on {git_ref}"));
 
     client
         .workflow_dispatch(r.owner, r.name, workflow, &git_ref, inputs)
@@ -140,7 +145,7 @@ async fn run(
         line.push_str(&format!(" with {inputs}"));
     }
 
-    println!("{line}");
+    tui::write_output(line.as_bytes(), &[]);
     Ok(())
 }
 

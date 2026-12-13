@@ -886,7 +886,7 @@ fn sync_locations(cx: &Cx<'_>, global: &Global, scope: Option<Location<'_>>) -> 
     };
 
     let single = targets.len() == 1;
-    let progress = tui::Progress::new("Synchronizing configuration", targets.len());
+    let progress = tui::Progress::new("config sync", targets.len());
 
     let results: Vec<(String, PathBuf, Result<SyncOutcome>)> = thread::scope(|s| {
         let handles: Vec<_> = targets
@@ -1059,8 +1059,6 @@ fn sync_checkout(git: &Git, dir: &Path) -> Result<SyncOutcome> {
         );
     }
 
-    tui::set_step("checking status");
-
     if git.is_dirty(dir)? {
         bail!(
             "{} has uncommitted changes, commit or discard them before syncing",
@@ -1095,9 +1093,10 @@ fn sync_checkout(git: &Git, dir: &Path) -> Result<SyncOutcome> {
                 );
             };
 
-            tui::set_step(format!("fetching {remote}"));
-            git.fetch_remote(dir, remote)
-                .with_context(|| format!("Fetching {remote}"))?;
+            tui::timed_step(&format!("fetching {remote}"), || {
+                git.fetch_remote(dir, remote)
+            })
+            .with_context(|| format!("Fetching {remote}"))?;
 
             if git.has_remote_refs(dir, remote)? {
                 bail!(
@@ -1122,13 +1121,21 @@ fn sync_checkout(git: &Git, dir: &Path) -> Result<SyncOutcome> {
     );
 
     if !already_fetched {
-        tui::set_step(format!("fetching {upstream}"));
-        git.fetch_remote(dir, &remote)
-            .with_context(|| format!("Fetching {upstream}"))?;
+        tui::timed_step(&format!("fetching {upstream}"), || {
+            git.fetch_remote(dir, &remote)
+        })
+        .with_context(|| format!("Fetching {upstream}"))?;
     }
 
     let has_head = git.rev_exists(dir, "HEAD")?;
     let has_upstream = !set_upstream && git.rev_exists(dir, "@{upstream}")?;
+
+    let fast_forward = || {
+        tui::timed_step(&format!("fast-forwarding to {upstream}"), || {
+            git.fast_forward_upstream(dir)
+        })
+        .with_context(|| format!("Fast-forwarding to {upstream}"))
+    };
 
     match (has_head, has_upstream) {
         (false, false) => Ok(SyncOutcome::Empty { upstream }),
@@ -1136,18 +1143,17 @@ fn sync_checkout(git: &Git, dir: &Path) -> Result<SyncOutcome> {
             let ahead = git
                 .commit_count(dir, "HEAD")
                 .with_context(|| format!("Counting commits on `{}`", tracking.branch))?;
-            tui::set_step(format!("pushing {} to {upstream}", commits(ahead)));
-            git.push_head_set_upstream(dir, &remote, &merge)
-                .with_context(|| format!("Pushing `{}` to {upstream}", tracking.branch))?;
+            tui::timed_step(&format!("pushing {} to {upstream}", commits(ahead)), || {
+                git.push_head_set_upstream(dir, &remote, &merge)
+            })
+            .with_context(|| format!("Pushing `{}` to {upstream}", tracking.branch))?;
             Ok(SyncOutcome::Pushed { upstream, ahead })
         }
         (false, true) => {
             let behind = git
                 .commit_count(dir, "@{upstream}")
                 .with_context(|| format!("Counting commits on {upstream}"))?;
-            tui::set_step(format!("fast-forwarding from {upstream}"));
-            git.fast_forward_upstream(dir)
-                .with_context(|| format!("Fast-forwarding to {upstream}"))?;
+            fast_forward()?;
             Ok(SyncOutcome::FastForwarded { upstream, behind })
         }
         (true, true) => {
@@ -1156,17 +1162,16 @@ fn sync_checkout(git: &Git, dir: &Path) -> Result<SyncOutcome> {
                 .with_context(|| format!("Comparing `{}` with {upstream}", tracking.branch))?;
 
             let push = || {
-                tui::set_step(format!("pushing {} to {upstream}", commits(ahead)));
-                git.push_head(dir, &remote, &merge)
-                    .with_context(|| format!("Pushing `{}` to {upstream}", tracking.branch))
+                tui::timed_step(&format!("pushing {} to {upstream}", commits(ahead)), || {
+                    git.push_head(dir, &remote, &merge)
+                })
+                .with_context(|| format!("Pushing `{}` to {upstream}", tracking.branch))
             };
 
             match (ahead, behind) {
                 (0, 0) => Ok(SyncOutcome::UpToDate { upstream }),
                 (0, behind) => {
-                    tui::set_step(format!("fast-forwarding from {upstream}"));
-                    git.fast_forward_upstream(dir)
-                        .with_context(|| format!("Fast-forwarding to {upstream}"))?;
+                    fast_forward()?;
                     Ok(SyncOutcome::FastForwarded { upstream, behind })
                 }
                 (ahead, 0) => {
@@ -1174,15 +1179,17 @@ fn sync_checkout(git: &Git, dir: &Path) -> Result<SyncOutcome> {
                     Ok(SyncOutcome::Pushed { upstream, ahead })
                 }
                 (ahead, behind) => {
-                    tui::set_step(format!("rebasing onto {upstream}"));
+                    tui::timed_step(&format!("rebasing onto {upstream}"), || {
+                        if let Some(output) = git.rebase_upstream(dir)? {
+                            bail!(
+                                "Rebasing {} in {} onto {upstream} conflicts, the rebase was aborted and nothing was changed; resolve it by hand:\n{output}",
+                                commits(ahead),
+                                dir.tilde()
+                            );
+                        }
 
-                    if let Some(output) = git.rebase_upstream(dir)? {
-                        bail!(
-                            "Rebasing {} in {} onto {upstream} conflicts, the rebase was aborted and nothing was changed; resolve it by hand:\n{output}",
-                            commits(ahead),
-                            dir.tilde()
-                        );
-                    }
+                        Ok(())
+                    })?;
 
                     push()?;
                     Ok(SyncOutcome::Rebased {
@@ -1197,7 +1204,7 @@ fn sync_checkout(git: &Git, dir: &Path) -> Result<SyncOutcome> {
 }
 
 /// Describe a number of commits.
-fn commits(n: usize) -> String {
+pub(super) fn commits(n: usize) -> String {
     if n == 1 {
         String::from("1 commit")
     } else {
@@ -1694,7 +1701,12 @@ mod tests {
         s.commit_local("user.d/local.toml", "");
         let other = s.head(&s.other);
 
-        s.sync().unwrap();
+        let (result, shown) = crate::tui::capture(1, || s.sync());
+        result.unwrap();
+
+        for command in ["fetch --quiet origin", "rebase --quiet", "push --quiet"] {
+            assert!(shown.contains(&format!("git {command}")), "{shown}");
+        }
 
         let dir = s.f.dir();
         assert_eq!(s.remote_head(), s.head(dir));

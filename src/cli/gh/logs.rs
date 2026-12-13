@@ -8,6 +8,7 @@ use crate::cli::WithRepos;
 use crate::ctxt::{Ctxt, DisplayPath};
 use crate::model::{Repo, RepoPath};
 use crate::octokit;
+use crate::tui;
 
 /// The number of jobs to request per page of a run's jobs.
 const JOBS_PER_PAGE: &str = "100";
@@ -67,7 +68,7 @@ pub(super) async fn entry(
 ) -> Result<()> {
     with_repos
         .run_async(
-            "Github API (logs)",
+            "gh logs",
             format_args!("Github API (logs): {opts:?}"),
             async |cx, repo| do_logs(cx, repo, opts, client).await,
             |outcome| {
@@ -117,6 +118,8 @@ async fn workflow_logs(
     path: RepoPath<'_>,
     client: &octokit::Client,
 ) -> Result<Option<WorkflowLogs>> {
+    tui::set_step(format!("fetching the latest run of {file}"));
+
     let Some(mut res) = client
         .workflow_runs(path.owner, path.name, file, true, Some(1))
         .await?
@@ -139,6 +142,8 @@ async fn workflow_logs(
 
     let jobs = match &run.jobs_url {
         Some(jobs_url) => {
+            tui::set_step(format!("fetching the jobs of {file}"));
+
             let mut jobs_url = jobs_url.clone();
             jobs_url
                 .query_pairs_mut()
@@ -159,6 +164,8 @@ async fn workflow_logs(
         if !opts.includes_job(&job) {
             continue;
         }
+
+        tui::set_step(format!("fetching the log of `{}` in {file}", job.name));
 
         let log = client
             .job_logs(path.owner, path.name, job.id)

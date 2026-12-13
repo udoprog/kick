@@ -7,22 +7,35 @@ use anyhow::{Context, Result, bail};
 
 use super::SharedOptions;
 use crate::ctxt::Ctxt;
-use crate::octokit::Asset;
+use crate::octokit::{Asset, Client};
 use crate::tilde::Tilde;
+use crate::tui;
 
 pub(crate) async fn entry(cx: &mut Ctxt<'_>, _: &SharedOptions) -> Result<()> {
     let current = crate::VERSION;
     let client = cx.octokit()?;
 
-    let Some(release) = client.latest_release(crate::OWNER, crate::REPO).await? else {
-        bail!("No release found");
-    };
+    match tui::task_async("self-update", update(&client, current)).await? {
+        Some(latest) => println!("kick updated from {current} to {latest}"),
+        None => println!("kick {current} is up to date"),
+    }
+
+    Ok(())
+}
+
+/// Update to the latest release, returning its version unless it is no newer
+/// than `current`.
+async fn update(client: &Client, current: &str) -> Result<Option<String>> {
+    let release = tui::timed_step_async("looking up the latest release", async {
+        let release = client.latest_release(crate::OWNER, crate::REPO).await?;
+        release.context("No release found")
+    })
+    .await?;
 
     let latest = release.tag_name.trim_start_matches('v');
 
     if !is_newer(latest, current)? {
-        println!("kick {current} is up to date");
-        return Ok(());
+        return Ok(None);
     }
 
     let asset = select_asset(&release.assets, ARCH, OS)?;
@@ -38,25 +51,32 @@ pub(crate) async fn entry(cx: &mut Ctxt<'_>, _: &SharedOptions) -> Result<()> {
     _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work).with_context(|| work.tilde().to_string())?;
 
-    println!("Downloading {}", asset.name);
-
     let result = async {
-        let bytes = client
-            .download(&asset.browser_download_url)
-            .await
-            .with_context(|| asset.browser_download_url.clone())?;
         let archive = work.join(&asset.name);
-        fs::write(&archive, &bytes).with_context(|| archive.tilde().to_string())?;
+
+        tui::timed_step_async(&format!("downloading {}", asset.name), async {
+            let bytes = client
+                .download(&asset.browser_download_url, tui::set_byte_progress)
+                .await
+                .with_context(|| asset.browser_download_url.clone())?;
+
+            fs::write(&archive, &bytes).with_context(|| archive.tilde().to_string())?;
+            tui::set_result(tui::format_bytes(bytes.len() as u64));
+            anyhow::Ok(())
+        })
+        .await?;
+
         let new = work.join(format!("kick{EXE_SUFFIX}"));
-        extract_binary(&archive, &new)?;
-        replace(&new, &exe)
+        tui::timed_step("unpacking", || extract_binary(&archive, &new))?;
+        tui::timed_step(&format!("replacing {}", exe.tilde()), || {
+            replace(&new, &exe)
+        })
     }
     .await;
 
     _ = fs::remove_dir_all(&work);
     result?;
-    println!("kick updated from {current} to {latest}");
-    Ok(())
+    Ok(Some(latest.to_owned()))
 }
 
 /// Whether `latest` is newer than `current`, comparing the leading numeric

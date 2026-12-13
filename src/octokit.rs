@@ -1,6 +1,10 @@
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
@@ -16,6 +20,8 @@ use crate::env::SecretString;
 
 const UPLOADS_URL: &str = "https://uploads.github.com";
 const API_URL: &str = "https://api.github.com";
+/// How often the progress of an upload is reported.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 static ACCEPT: header::HeaderValue = header::HeaderValue::from_static("application/json");
 static OCTET_STREAM: header::HeaderValue =
     header::HeaderValue::from_static("application/octet-stream");
@@ -63,6 +69,18 @@ impl Client {
             url,
             auth,
             client,
+        })
+    }
+
+    /// A client which makes every request of the API to `url`.
+    #[cfg(test)]
+    pub(crate) fn with_url(url: &str) -> Result<Self> {
+        let url = Url::parse(url)?;
+
+        Ok(Self {
+            uploads_url: url.clone(),
+            url,
+            ..Self::new(Auth::None)?
         })
     }
 
@@ -502,7 +520,8 @@ impl Client {
         Ok(update)
     }
 
-    /// Upload a release asset.
+    /// Upload a release asset, reporting the number of bytes sent to `progress`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn upload_release_asset<I>(
         &self,
         owner: &str,
@@ -511,6 +530,7 @@ impl Client {
         name: &str,
         input: I,
         len: u64,
+        progress: impl FnMut(u64),
     ) -> Result<Asset>
     where
         I: 'static + AsyncRead + Send + Sync,
@@ -526,7 +546,8 @@ impl Client {
 
         url.query_pairs_mut().append_pair("name", name);
 
-        let body = reqwest::Body::wrap_stream(stream_body(input));
+        let sent = Arc::new(AtomicU64::new(0));
+        let body = reqwest::Body::wrap_stream(stream_body(input, sent.clone()));
 
         let req = self
             .request(Method::POST, url.clone())?
@@ -535,7 +556,7 @@ impl Client {
             .body(body)
             .build()?;
 
-        let res = self.client.execute(req).await?;
+        let res = report_while(&sent, progress, self.client.execute(req)).await?;
 
         let res = ensure(res).await?;
         Ok(res.json().await?)
@@ -580,9 +601,26 @@ impl Client {
     }
 
     /// Download a public url, such as a release asset, without credentials.
-    pub(crate) async fn download(&self, url: &str) -> Result<Bytes> {
-        let res = self.client.get(url).send().await?.error_for_status()?;
-        Ok(res.bytes().await?)
+    ///
+    /// The number of bytes received, and how many there are in total if that is
+    /// known, is reported to `progress`.
+    pub(crate) async fn download(
+        &self,
+        url: &str,
+        mut progress: impl FnMut(u64, Option<u64>),
+    ) -> Result<Vec<u8>> {
+        let mut res = self.client.get(url).send().await?.error_for_status()?;
+        let total = res.content_length();
+
+        let mut out = Vec::new();
+        progress(0, total);
+
+        while let Some(chunk) = res.chunk().await? {
+            out.extend_from_slice(&chunk);
+            progress(out.len() as u64, total);
+        }
+
+        Ok(out)
     }
 
     /// Fetch the next page of results.
@@ -839,8 +877,31 @@ where
     }
 }
 
-/// Helper method to construct a stream out of a body.
-fn stream_body<I>(input: I) -> impl Stream<Item = Result<Bytes>>
+/// Report `done` to `progress` now and then until `future` completes.
+///
+/// A request body is read by a task of the client rather than by `future`, so
+/// what it does can't be reported from there.
+async fn report_while<F>(done: &AtomicU64, mut progress: impl FnMut(u64), future: F) -> F::Output
+where
+    F: Future,
+{
+    let mut future = pin!(future);
+    let mut interval = tokio::time::interval(PROGRESS_INTERVAL);
+
+    loop {
+        tokio::select! {
+            output = &mut future => {
+                progress(done.load(Ordering::Relaxed));
+                return output;
+            }
+            _ = interval.tick() => progress(done.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+/// Helper method to construct a stream out of a body, which adds what has been
+/// read from it to `sent`.
+fn stream_body<I>(input: I, sent: Arc<AtomicU64>) -> impl Stream<Item = Result<Bytes>>
 where
     I: 'static + AsyncRead + Send + Sync,
 {
@@ -855,7 +916,44 @@ where
                 break;
             }
 
-            yield Bytes::copy_from_slice(&buf[..n]);
+            yield Bytes::copy_from_slice(buf.get(..n).unwrap_or_default());
+            sent.fetch_add(n as u64, Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+
+    use futures_util::StreamExt;
+
+    use super::{report_while, stream_body};
+
+    #[tokio::test]
+    async fn upload_reports_what_is_sent() {
+        let input = vec![7u8; 20_000];
+        let sent = Arc::new(AtomicU64::new(0));
+        let mut reported = Vec::new();
+
+        let read = report_while(&sent, |n| reported.push(n), async {
+            let mut body = std::pin::pin!(stream_body(
+                std::io::Cursor::new(input.clone()),
+                sent.clone()
+            ));
+            let mut read = Vec::new();
+
+            while let Some(chunk) = body.next().await {
+                read.extend_from_slice(&chunk.unwrap());
+            }
+
+            read
+        })
+        .await;
+
+        assert_eq!(read, input);
+        assert_eq!(reported.last(), Some(&20_000));
+        assert!(reported.is_sorted(), "{reported:?}");
     }
 }

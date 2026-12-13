@@ -1,6 +1,9 @@
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::thread::{self, JoinHandle};
 
 use anyhow::Result;
 use clap::Parser;
@@ -15,6 +18,7 @@ use crate::overlay::Overlay;
 use crate::repo_sets::RepoSets;
 use crate::system::System;
 use crate::templates::Templating;
+use crate::tui;
 
 use super::{Command, Opts};
 
@@ -37,6 +41,12 @@ fn discovered(name: &str) -> Repo {
 /// Run `kick gh` with the given arguments as if it was interrupted, so that
 /// it stops ahead of the first repo and never contacts GitHub.
 fn gh(repos: &[Repo], args: &[&str]) -> Result<()> {
+    run(repos, args, None)
+}
+
+/// Run `kick gh` with the given arguments against `server`, or as if it was
+/// interrupted if there is none.
+fn run(repos: &[Repo], args: &[&str], server: Option<&Server>) -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("root");
 
@@ -51,6 +61,7 @@ fn gh(repos: &[Repo], args: &[&str]) -> Result<()> {
             ),
         )
         .unwrap();
+        fs::write(path.join("a.zip"), [7; 20_000]).unwrap();
     }
 
     let templating = Templating::new().unwrap();
@@ -71,7 +82,7 @@ fn gh(repos: &[Repo], args: &[&str]) -> Result<()> {
     let mut sets = RepoSets::new(dir.path().join("sets"), dir.path().join("tmp-sets")).unwrap();
 
     let cx = Ctxt {
-        term: Arc::new(AtomicBool::new(true)),
+        term: Arc::new(AtomicBool::new(server.is_none())),
         system: &System::default(),
         git_credentials: &None,
         os: Os::Linux,
@@ -87,10 +98,11 @@ fn gh(repos: &[Repo], args: &[&str]) -> Result<()> {
         overlay: Overlay::new(),
     };
 
-    assert!(cx.is_terminated());
-
     let mut with_repos = WithRepos::new(cx, 1);
-    let client = octokit::Client::new(octokit::Auth::None).unwrap();
+    let client = match server {
+        Some(server) => octokit::Client::with_url(&server.url).unwrap(),
+        None => octokit::Client::new(octokit::Auth::None).unwrap(),
+    };
     let opts = Opts::try_parse_from(["gh"].iter().chain(args)).unwrap();
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -108,6 +120,167 @@ fn gh(repos: &[Repo], args: &[&str]) -> Result<()> {
             _ => panic!("not a command which changes anything"),
         }
     })
+}
+
+/// Answers each request with the next of the given responses.
+struct Server {
+    url: String,
+    handle: JoinHandle<Vec<String>>,
+}
+
+impl Server {
+    fn new(responses: &'static [(u16, &'static str)]) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+
+        let handle = thread::spawn(move || {
+            responses
+                .iter()
+                .map(|&(status, body)| respond(&listener, status, body))
+                .collect()
+        });
+
+        Self { url, handle }
+    }
+
+    /// The method, path and size of the body of each request.
+    fn requests(self) -> Vec<String> {
+        self.handle.join().unwrap()
+    }
+}
+
+fn respond(listener: &TcpListener, status: u16, body: &str) -> String {
+    let (stream, _) = listener.accept().unwrap();
+    let mut stream = BufReader::new(stream);
+    let mut request = String::new();
+    stream.read_line(&mut request).unwrap();
+
+    let mut len = 0;
+
+    loop {
+        let mut header = String::new();
+        stream.read_line(&mut header).unwrap();
+
+        if header.trim().is_empty() {
+            break;
+        }
+
+        if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+            len = value.trim().parse().unwrap();
+        }
+    }
+
+    stream.read_exact(&mut vec![0; len]).unwrap();
+
+    write!(
+        stream.get_mut(),
+        "HTTP/1.1 {status} Status\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+
+    let request = request.trim_end().trim_end_matches(" HTTP/1.1");
+    format!("{request} {len}")
+}
+
+/// What is shown without the times.
+fn untimed(shown: &str) -> Vec<&str> {
+    shown
+        .lines()
+        .map(|line| line.split_once("s  ").map_or(line, |(_, rest)| rest))
+        .collect()
+}
+
+const RELEASE: &str = r#"{
+    "id": 1, "tag_name": "0.1.0", "draft": false, "prerelease": false,
+    "target_commitish": "abc", "assets": [{"name": "a.zip", "id": 2}]
+}"#;
+
+const RELEASE_ARGS: &[&str] = &["release", "--sha", "abc", "--upload", "*.zip"];
+
+#[test]
+fn release_shows_uploads() {
+    let server = Server::new(&[
+        (404, ""),
+        (201, r#"{"object": {"sha": "abc"}}"#),
+        (404, ""),
+        (201, RELEASE),
+        (204, ""),
+        (201, r#"{"name": "a.zip", "id": 3}"#),
+    ]);
+
+    let repos = [github("alpha")];
+    let (result, shown) = tui::capture(0, || run(&repos, RELEASE_ARGS, Some(&server)));
+    result.unwrap();
+
+    let shown = untimed(&shown);
+
+    for line in [
+        "~/alpha  tagging 0.1.0 · created",
+        "~/alpha  uploading a.zip · 20.0 kB",
+        "~/alpha  gh release · released 0.1.0 with 1 asset uploaded",
+    ] {
+        assert!(shown.contains(&line), "{line}: {shown:#?}");
+    }
+
+    let requests = server.requests();
+    let repo = "/repos/example/alpha";
+
+    let expected = [
+        format!("GET {repo}/git/refs/tags%2F0.1.0 0"),
+        format!("POST {repo}/git/refs "),
+        format!("GET {repo}/releases 0"),
+        format!("POST {repo}/releases "),
+        format!("DELETE {repo}/releases/assets/2 0"),
+        format!("POST {repo}/releases/1/assets?name=a.zip 20000"),
+    ];
+
+    assert_eq!(requests.len(), expected.len());
+
+    for (request, expected) in requests.iter().zip(&expected) {
+        assert!(request.starts_with(expected), "{request} != {expected}");
+    }
+}
+
+#[test]
+fn failed_upload_stands_out() {
+    let server = Server::new(&[
+        (200, r#"{"object": {"sha": "abc"}}"#),
+        (404, ""),
+        (201, RELEASE),
+        (204, ""),
+        (500, "no room"),
+    ]);
+
+    let repos = [github("alpha")];
+    let (_, shown) = tui::capture(0, || run(&repos, RELEASE_ARGS, Some(&server)));
+    let shown = untimed(&shown);
+
+    for line in [
+        "~/alpha  tagging 0.1.0 · up to date",
+        "~/alpha  uploading a.zip · failed",
+        "~/alpha  gh release · failed",
+    ] {
+        assert!(shown.contains(&line), "{line}: {shown:#?}");
+    }
+
+    server.requests();
+}
+
+#[tokio::test]
+async fn download_reports_what_is_received() {
+    let server = Server::new(&[(200, "hello")]);
+    let client = octokit::Client::with_url(&server.url).unwrap();
+    let mut reported = Vec::new();
+
+    let bytes = client
+        .download(&server.url, |done, total| reported.push((done, total)))
+        .await
+        .unwrap();
+
+    assert_eq!(bytes, b"hello");
+    assert_eq!(reported.first(), Some(&(0, Some(5))));
+    assert_eq!(reported.last(), Some(&(5, Some(5))));
 }
 
 fn error(repos: &[Repo], args: &[&str]) -> String {

@@ -10,7 +10,7 @@ use gix::protocol::handshake::Ref;
 use gix::remote::fetch::refmap::Source;
 use gix::{ObjectId, Repository};
 
-pub(crate) use self::progress::{Fetch, Fetches};
+pub(crate) use self::progress::{Fetch, fetch};
 
 /// Sync the local repo by fetching the specified refspecs, reporting to
 /// `progress`.

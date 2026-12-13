@@ -156,7 +156,7 @@ impl<'repo, 'a> GitCache<'repo, 'a> {
 
     pub(crate) fn dirty_set(&mut self) -> Result<&[&'repo RelativePath]> {
         if !self.dirty_init {
-            self.dirty = self.evaluate_parallel("Checking @dirty", "is dirty", |git, path| {
+            self.dirty = self.evaluate_parallel("checking @dirty", "is dirty", |git, path| {
                 git.is_dirty(path)
             })?;
             self.dirty_init = true;
@@ -168,7 +168,7 @@ impl<'repo, 'a> GitCache<'repo, 'a> {
     pub(crate) fn cached_set(&mut self) -> Result<&[&'repo RelativePath]> {
         if !self.cached_init {
             self.cached =
-                self.evaluate_parallel("Checking @cached", "has cached changes", |git, path| {
+                self.evaluate_parallel("checking @cached", "has cached changes", |git, path| {
                     git.is_cached(path)
                 })?;
             self.cached_init = true;
@@ -181,9 +181,9 @@ impl<'repo, 'a> GitCache<'repo, 'a> {
         if !self.outdated_init {
             let fetch = self.fetch;
             let label = if fetch {
-                "Fetching & checking @outdated"
+                "fetching & checking @outdated"
             } else {
-                "Checking @outdated"
+                "checking @outdated"
             };
 
             self.outdated = self.evaluate_parallel(label, "is outdated", |git, path| {
@@ -199,9 +199,9 @@ impl<'repo, 'a> GitCache<'repo, 'a> {
         if !self.unreleased_init {
             let fetch = self.fetch;
             let label = if fetch {
-                "Fetching & checking @unreleased"
+                "fetching & checking @unreleased"
             } else {
-                "Checking @unreleased"
+                "checking @unreleased"
             };
 
             self.unreleased = self.evaluate_parallel(label, "is unreleased", |git, path| {

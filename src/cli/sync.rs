@@ -1,5 +1,6 @@
 use core::str::FromStr;
 
+use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ use clap::Parser;
 use relative_path::RelativePathBuf;
 
 use crate::cli::WithRepos;
+use crate::cli::config::commits;
 use crate::cli::dangerous::{Affected, Dangerous};
 use crate::ctxt::Ctxt;
 use crate::execution::{
@@ -18,6 +20,7 @@ use crate::execution::{
 use crate::model::Repo;
 use crate::system::Git;
 use crate::tilde::Tilde;
+use crate::tui;
 
 const DIRS: &[(&str, Kind)] = &[(".git", Kind::Git)];
 
@@ -122,7 +125,7 @@ async fn run_plan<'repo>(
 
     with_repos
         .run_async(
-            "Synchronizing repos",
+            "sync",
             format_args!("sync: {opts:?}"),
             async |cx, repo| {
                 let started = Instant::now();
@@ -273,13 +276,16 @@ async fn sync_async(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
     let repo_path = repo.path().to_owned();
     let init = opts.init;
 
-    tokio::task::spawn_blocking(move || {
-        sync_blocking(path, git, branch, url, push_url, repo_path, init)
-    })
+    tokio::task::spawn_blocking(tui::inherit(move || {
+        let outcome = sync_blocking(path, git, branch, url, push_url, repo_path, init)?;
+        tui::set_result(outcome);
+        Ok(())
+    }))
     .await
     .context("Sync worker panicked")?
 }
 
+/// Returns what came out of it, in a few words.
 fn sync_blocking(
     path: PathBuf,
     git: Git,
@@ -288,7 +294,7 @@ fn sync_blocking(
     push_url: Option<String>,
     repo_path: relative_path::RelativePathBuf,
     init: Option<Kind>,
-) -> Result<()> {
+) -> Result<String> {
     let kind = 'kind: {
         if let Some(kind) = find_kind(&path)? {
             break 'kind kind;
@@ -305,7 +311,6 @@ fn sync_blocking(
                     let created = !path.is_dir();
 
                     if created {
-                        tracing::info!("creating directory at {}", path.tilde());
                         fs::create_dir_all(&path).with_context(|| path.tilde().to_string())?;
                     }
 
@@ -321,8 +326,7 @@ fn sync_blocking(
                         return Err(error);
                     }
 
-                    tracing::info!("initialized git repository at {}", path.tilde());
-                    return Ok(());
+                    return Ok(format!("cloned `{branch}`"));
                 }
             }
         }
@@ -338,39 +342,107 @@ fn sync_blocking(
 
     match kind {
         Kind::Git => {
-            ensure!(!git.is_dirty(&path)?, "repository is dirty");
+            ensure!(
+                !git.is_dirty(&path)?,
+                "left alone since the repository is dirty"
+            );
             let branch = branch.as_deref().context("no branch configured")?;
-            git.fetch(&path, "origin", branch)?;
+
+            tui::timed_step(&format!("fetching origin/{branch}"), || {
+                git.fetch(&path, "origin", branch)
+            })?;
+
             let rev = git.rev_parse(&path, "FETCH_HEAD")?;
             let head = git.head_ref(&path)?;
+            let change = Change::of(&git, &path, branch, &rev)?;
 
-            if head
+            let checked_out = head
                 .as_deref()
-                .and_then(|head| head.strip_prefix("refs/heads/"))
-                == Some(branch)
-            {
-                fast_forward_checkout(&git, &path, &rev)?;
+                .map(|head| head.strip_prefix("refs/heads/").unwrap_or(head));
+
+            let mut outcome = change.to_string();
+
+            if checked_out == Some(branch) {
+                tui::timed_step(&format!("fast-forwarding `{branch}`"), || {
+                    git.merge_fast_forward(&path, &rev)
+                })?;
             } else {
-                update_branch(&git, &path, branch, &rev, head.as_deref())?;
+                update_branch(&git, &path, branch, &rev)?;
+
+                let checked_out = match checked_out {
+                    Some(name) => format!("`{name}`"),
+                    None => String::from("a detached HEAD"),
+                };
+
+                outcome = format!("`{branch}` {outcome}, {checked_out} is checked out");
             }
 
             if let Some(push_url) = push_url.as_deref() {
                 set_push_url(&git, &path, push_url)?;
             }
 
-            tracing::info!(?branch, ?rev, "synchronized repo");
+            Ok(outcome)
         }
     }
+}
 
-    Ok(())
+/// How a local branch differs from the one it is synchronized with.
+enum Change {
+    /// The local branch has no commits yet.
+    Missing,
+    Counted {
+        ahead: usize,
+        behind: usize,
+    },
+}
+
+impl Change {
+    /// Compare the local `branch` to `rev`.
+    fn of(git: &Git, path: &Path, branch: &str, rev: &str) -> Result<Self> {
+        let local = format!("refs/heads/{branch}");
+
+        if !git.rev_exists(path, &local)? {
+            return Ok(Self::Missing);
+        }
+
+        Ok(Self::Counted {
+            ahead: git.commit_count(path, &format!("{rev}..{local}"))?,
+            behind: git.commit_count(path, &format!("{local}..{rev}"))?,
+        })
+    }
+}
+
+impl fmt::Display for Change {
+    /// What came out of fast-forwarding, if it went well.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Missing => write!(f, "created"),
+            Self::Counted {
+                ahead: 0,
+                behind: 0,
+            } => write!(f, "up to date"),
+            Self::Counted { ahead, behind: 0 } => {
+                write!(f, "left alone since it is {} ahead", commits(ahead))
+            }
+            Self::Counted { behind, .. } => write!(f, "updated by {}", commits(behind)),
+        }
+    }
 }
 
 /// Initialize a repository in `path` and check out `branch` from `url`.
 fn init_git(git: &Git, path: &Path, branch: &str, url: &str, push_url: Option<&str>) -> Result<()> {
-    git.init(path)?;
-    git.remote_add(path, "origin", url)?;
-    git.fetch(path, "origin", branch)?;
-    git.force_checkout(path, branch)?;
+    tui::timed_step("initializing", || {
+        git.init(path)?;
+        git.remote_add(path, "origin", url)
+    })?;
+
+    tui::timed_step(&format!("fetching origin/{branch}"), || {
+        git.fetch(path, "origin", branch)
+    })?;
+
+    tui::timed_step(&format!("checking out `{branch}`"), || {
+        git.force_checkout(path, branch)
+    })?;
 
     if let Some(push_url) = push_url {
         set_push_url(git, path, push_url)?;
@@ -408,54 +480,19 @@ fn remove_init(path: &Path, created: bool) {
     }
 }
 
-/// Fast-forward the checked out branch to `rev`.
-fn fast_forward_checkout(git: &Git, path: &Path, rev: &str) -> Result<()> {
-    let outcome = git.merge_fast_forward(path, rev)?;
-
-    if !outcome.success {
-        if !outcome.stdout.is_empty() {
-            tracing::error!("stdout:\n{}", outcome.stdout.trim());
-        }
-
-        if !outcome.stderr.is_empty() {
-            tracing::error!("stderr:\n{}", outcome.stderr.trim());
-        }
-
-        bail!("fast-forward merge failed");
-    }
-
-    Ok(())
-}
-
 /// Fast-forward `branch` while something else is checked out.
-fn update_branch(
-    git: &Git,
-    path: &Path,
-    branch: &str,
-    rev: &str,
-    head: Option<&str>,
-) -> Result<()> {
-    let checked_out = match head {
-        Some(head) => head.strip_prefix("refs/heads/").unwrap_or(head),
-        None => "detached HEAD",
-    };
-
+fn update_branch(git: &Git, path: &Path, branch: &str, rev: &str) -> Result<()> {
     // Like a merge, a branch which is only ahead has nothing to do.
     if git.branch_contains(path, branch, rev)? {
-        tracing::info!(?branch, ?checked_out, "branch is already up to date");
         return Ok(());
     }
 
-    git.fetch_branch(path, "origin", branch).with_context(|| {
+    tui::timed_step(&format!("fast-forwarding `{branch}`"), || {
+        git.fetch_branch(path, "origin", branch)
+    })
+    .with_context(|| {
         anyhow!("failed to fast-forward branch `{branch}`, which is not checked out here")
-    })?;
-
-    tracing::info!(
-        ?branch,
-        ?checked_out,
-        "updated branch without checking it out"
-    );
-    Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -481,6 +518,7 @@ mod tests {
     use crate::repo_sets::RepoSets;
     use crate::system::{Git, System};
     use crate::templates::Templating;
+    use crate::tui;
     use crate::worktree::tests::{git, init};
 
     /// An `origin` which is one commit ahead of the `main` branch of a clone.
@@ -510,7 +548,7 @@ mod tests {
             }
         }
 
-        fn sync(&self) -> anyhow::Result<()> {
+        fn sync(&self) -> anyhow::Result<String> {
             sync_blocking(
                 self.local.clone(),
                 Git::new("git".into()),
@@ -523,7 +561,7 @@ mod tests {
         }
     }
 
-    fn sync_init(path: &Path, origin: &Path) -> anyhow::Result<()> {
+    fn sync_init(path: &Path, origin: &Path) -> anyhow::Result<String> {
         sync_blocking(
             path.to_owned(),
             Git::new("git".into()),
@@ -562,7 +600,8 @@ mod tests {
     fn fast_forwards_checked_out_branch() {
         let f = Fixture::new();
 
-        f.sync().unwrap();
+        assert_eq!(f.sync().unwrap(), "updated by 1 commit");
+        assert_eq!(f.sync().unwrap(), "up to date");
 
         assert_eq!(head(&f.local).as_deref(), Some("refs/heads/main"));
         assert_eq!(rev(&f.local, "HEAD"), rev(&f.origin, "main"));
@@ -574,7 +613,10 @@ mod tests {
         git(&f.local, &["checkout", "-q", "-b", "feature"]);
         let before = rev(&f.local, "HEAD");
 
-        f.sync().unwrap();
+        assert_eq!(
+            f.sync().unwrap(),
+            "`main` updated by 1 commit, `feature` is checked out"
+        );
 
         assert_eq!(head(&f.local).as_deref(), Some("refs/heads/feature"));
         assert_eq!(rev(&f.local, "HEAD"), before);
@@ -587,7 +629,10 @@ mod tests {
         git(&f.local, &["checkout", "-q", "--detach"]);
         let before = rev(&f.local, "HEAD");
 
-        f.sync().unwrap();
+        assert_eq!(
+            f.sync().unwrap(),
+            "`main` updated by 1 commit, a detached HEAD is checked out"
+        );
 
         assert_eq!(head(&f.local), None);
         assert_eq!(rev(&f.local, "HEAD"), before);
@@ -600,7 +645,10 @@ mod tests {
         git(&f.local, &["checkout", "-q", "-b", "feature"]);
         git(&f.local, &["branch", "-q", "-D", "main"]);
 
-        f.sync().unwrap();
+        assert_eq!(
+            f.sync().unwrap(),
+            "`main` created, `feature` is checked out"
+        );
 
         assert_eq!(head(&f.local).as_deref(), Some("refs/heads/feature"));
         assert_eq!(rev(&f.local, "main"), rev(&f.origin, "main"));
@@ -629,9 +677,15 @@ mod tests {
         git(&f.local, &["pull", "-q"]);
         commit(&f.local, "local");
         let before = rev(&f.local, "main");
+
+        assert_eq!(f.sync().unwrap(), "left alone since it is 1 commit ahead");
+
         git(&f.local, &["checkout", "-q", "-b", "feature"]);
 
-        f.sync().unwrap();
+        assert_eq!(
+            f.sync().unwrap(),
+            "`main` left alone since it is 1 commit ahead, `feature` is checked out"
+        );
 
         assert_eq!(rev(&f.local, "main"), before);
     }
@@ -691,7 +745,7 @@ mod tests {
         assert!(sync_init(&path, &broken).is_err());
         assert!(!path.exists());
 
-        sync_init(&path, &origin).unwrap();
+        assert_eq!(sync_init(&path, &origin).unwrap(), "cloned `main`");
         assert_eq!(rev(&path, "HEAD"), rev(&origin, "main"));
         assert!(path.join("README").is_file());
     }
@@ -757,6 +811,37 @@ mod tests {
 
         sync_init(&path, &origin).unwrap();
         assert_eq!(rev(&path, "HEAD"), rev(&origin, "main"));
+    }
+
+    #[test]
+    fn shows_what_happened_to_each_repo() {
+        let root = Root::new();
+        let repos = [root.repo("a"), root.repo("b"), root.broken("c")];
+
+        let shown = root.shown(0, &repos, &["--init"]);
+        assert!(
+            shown.contains("~/a  sync  1/3 · cloned `main`\n"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("~/c  fetching origin/main · failed\n"),
+            "{shown}"
+        );
+        assert!(shown.contains("~/c  sync  3/3 · failed\n"), "{shown}");
+
+        let repos = [root.repo("a"), root.repo("b")];
+        commit(&root.origin, "upstream");
+        fs::write(root.root.join("b/README"), "mine").unwrap();
+
+        let shown = root.shown(1, &repos, &[]);
+        assert!(
+            shown.contains("~/a  sync  1/2 · updated by 1 commit\n"),
+            "{shown}"
+        );
+        assert!(shown.contains("~/b  sync  2/2 · failed\n"), "{shown}");
+        assert!(shown.contains("git fetch origin main"), "{shown}");
+        assert!(shown.contains("└ exit code 0 in "), "{shown}");
+        assert_eq!(root.readme("b"), "mine");
     }
 
     /// A root where each repo is cloned from the same origin.
@@ -874,6 +959,13 @@ mod tests {
             self.run(repos, async |r| {
                 super::entry(r, &opts, &self.store, false).await
             })
+        }
+
+        /// Sync and return what is shown.
+        fn shown(&self, verbose: u8, repos: &[Repo], args: &[&str]) -> String {
+            let (result, shown) = tui::capture(verbose, || self.sync(repos, args));
+            result.unwrap();
+            shown
         }
 
         fn refused(&self, repos: &[Repo], args: &[&str]) -> String {

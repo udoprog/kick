@@ -10,6 +10,7 @@ use crate::cli::WithRepos;
 use crate::ctxt::Ctxt;
 use crate::model::{Repo, RepoPath};
 use crate::octokit;
+use crate::tui;
 
 #[derive(Debug, Default, Parser)]
 pub(super) struct Opts {
@@ -32,7 +33,7 @@ pub(super) async fn entry(
 
     with_repos
         .run_async(
-            "Github API (status)",
+            "gh status",
             format_args!("Github API (status): {opts:?}"),
             async |cx, repo| do_status(cx, repo, opts, client).await,
             |outcome| {
@@ -65,6 +66,8 @@ async fn do_status(
 
     if let Some(repo_path) = repo.repo() {
         for (id, file) in super::workflow_files(cx, repo)? {
+            tui::set_step(format!("fetching the latest run of {file}"));
+
             let run = status(&file, opts, repo_path, client)
                 .await
                 .with_context(|| format!("Workflow `{id}`"))?;
@@ -116,6 +119,8 @@ async fn status(
         let Some(jobs_url) = &run.jobs_url else {
             break 'jobs Vec::new();
         };
+
+        tui::set_step(format!("fetching the jobs of {file}"));
 
         let Some(jobs) = client.get::<octokit::Jobs>(jobs_url).await? else {
             break 'jobs Vec::new();

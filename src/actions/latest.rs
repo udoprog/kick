@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use crate::ctxt::Ctxt;
 use crate::model::Repo;
 use crate::tilde::Tilde;
+use crate::tui;
 use crate::workflows::WorkflowManifests;
 
 /// Where action repos are looked up.
@@ -511,8 +512,7 @@ fn lookup_all(options: &Options<'_>, names: &[String]) -> Result<Vec<Result<Late
     let workers = MAX_CONCURRENT_LOOKUPS.min(names.len());
     let parent = tracing::Span::current();
 
-    // Rendered until every lookup is done, which is when this is dropped.
-    let progress = crate::gix::Fetches::new();
+    let progress = tui::Progress::new("looking up actions", names.len());
 
     let done = thread::scope(|s| {
         let handles = (0..workers)
@@ -532,20 +532,23 @@ fn lookup_all(options: &Options<'_>, names: &[String]) -> Result<Vec<Result<Late
                         };
 
                         let url = format!("{}/{name}", options.base);
-                        let lookup = progress.lookup(name.clone());
-                        let result = crate::gix::ls_refs(&repo, &url);
+                        let task = progress.start_task(name);
+                        let current = task.enter();
 
-                        let result = match result {
-                            Ok(refs) => {
-                                let latest = Latest::from_refs(refs.iter().map(|r| r.as_ref()));
-                                lookup.finish(true, &latest.describe());
-                                Ok(latest)
-                            }
-                            Err(error) => {
-                                lookup.finish(false, &format!("{error:#}"));
-                                Err(error)
-                            }
-                        };
+                        let result = crate::gix::ls_refs(&repo, &url)
+                            .map(|refs| Latest::from_refs(refs.iter().map(|r| r.as_ref())));
+
+                        tui::set_result(match &result {
+                            Ok(latest) => latest.describe(),
+                            Err(error) => format!("{error:#}"),
+                        });
+
+                        drop(current);
+
+                        match &result {
+                            Ok(..) => task.finish_ok(),
+                            Err(..) => task.finish_err(),
+                        }
 
                         done.push((index, result));
                     }

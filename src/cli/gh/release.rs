@@ -9,10 +9,11 @@ use tokio::fs::File;
 use crate::cli::WithRepos;
 use crate::ctxt::Ctxt;
 use crate::glob::Glob;
-use crate::model::Repo;
+use crate::model::{Repo, RepoPath};
 use crate::octokit;
 use crate::release::ReleaseOpts;
 use crate::tilde::Tilde;
+use crate::tui;
 
 #[derive(Default, Debug, Clone, Parser)]
 pub(super) struct Opts {
@@ -111,7 +112,7 @@ pub(super) async fn entry(
 
     with_repos
         .run_async(
-            "Github API (release)",
+            "gh release",
             format_args!("Github API (release): {opts:?}"),
             async |cx, repo| run(cx, repo, opts, client, env_sha).await,
             |_| Ok(()),
@@ -147,85 +148,50 @@ async fn run(
             let git = cx.require_git()?;
             let dir = cx.to_path(repo.path());
             git_sha = git.rev_parse(dir, "HEAD")?;
-            tracing::info!("Using HEAD commit from git (sha: {git_sha})");
+            tracing::debug!("Using HEAD commit from git (sha: {git_sha})");
             &git_sha
         }
     };
 
-    tracing::info! {
+    tracing::debug! {
         owner = path.owner,
         name = path.name,
         name,
         sha,
-        name,
         body = opts.body.as_deref(),
         prerelease,
         draft = opts.draft,
         "Creating release"
     };
 
-    if cx.env.github_tag() == Some(name.as_str()) {
-        tracing::info!("Not updating '{name}' which is being built through GITHUB_REF");
-    } else {
-        let r#ref = format!("tags/{name}");
-
-        let existing = client
-            .git_ref_get(path.owner, path.name, &r#ref)
-            .await
-            .with_context(|| anyhow!("Getting tag '{}'", r#ref))?;
-
-        if let Some(existing) = existing {
-            if existing.object.sha != sha {
-                tracing::info!("Updating tag '{}' (sha: {sha})", name);
-                let r#ref = format!("tags/{name}");
-
-                client
-                    .git_ref_update(path.owner, path.name, &r#ref, sha, true)
-                    .await
-                    .with_context(|| anyhow!("Updating tag '{}'", r#ref))?;
-            }
+    tui::timed_step_async(&format!("tagging {name}"), async {
+        let result = if cx.env.github_tag() == Some(name.as_str()) {
+            "left alone since it is being built"
         } else {
-            tracing::info!("Creating tag '{}' (sha: {sha})", name);
-            let r#ref = format!("refs/tags/{name}");
-
-            client
-                .git_ref_create(path.owner, path.name, &r#ref, sha)
-                .await
-                .with_context(|| anyhow!("Creating tag '{}'", r#ref))?;
-        }
-    }
-
-    let releases = client.releases(path.owner, path.name).await?;
-
-    let mut release = 'out: {
-        let Some(mut releases) = releases else {
-            break 'out None;
+            tag(client, path, &name, sha).await?
         };
 
-        while let Some(page) = client
-            .next_page(&mut releases)
-            .await
-            .context("Downloading releases")?
-        {
-            for release in page {
-                if release.tag_name == name {
-                    break 'out Some(release);
-                }
-            }
-        }
+        tui::set_result(result);
+        anyhow::Ok(())
+    })
+    .await?;
 
-        None
-    };
+    let mut release = tui::timed_step_async(
+        "looking for an existing release",
+        find_release(client, path, &name),
+    )
+    .await?;
 
     if opts.delete
         && let Some(release) = release.take()
     {
-        tracing::info!("Deleting release '{name}' (id: {})", release.id);
-
-        client
-            .delete_release(path.owner, path.name, release.id)
-            .await
-            .with_context(|| anyhow!("Deleting release '{name}'"))?;
+        tui::timed_step_async("deleting the existing release", async {
+            client
+                .delete_release(path.owner, path.name, release.id)
+                .await
+                .with_context(|| anyhow!("Deleting release '{name}'"))
+        })
+        .await?;
     }
 
     let release = if let Some(release) = release {
@@ -233,9 +199,9 @@ async fn run(
             || release.prerelease != prerelease
             || release.target_commitish != sha
         {
-            tracing::info!("Updating existing release '{name}' (id: {})", release.id);
-            client
-                .update_release(
+            tui::timed_step_async(
+                "updating the release",
+                client.update_release(
                     path.owner,
                     path.name,
                     release.id,
@@ -245,15 +211,16 @@ async fn run(
                     opts.body.as_deref(),
                     prerelease,
                     opts.draft,
-                )
-                .await?
+                ),
+            )
+            .await?
         } else {
             release
         }
     } else {
-        tracing::info!("Creating release '{name}'");
-        client
-            .create_release(
+        tui::timed_step_async(
+            "creating the release",
+            client.create_release(
                 path.owner,
                 path.name,
                 &name,
@@ -262,26 +229,38 @@ async fn run(
                 opts.body.as_deref(),
                 prerelease,
                 opts.draft,
-            )
-            .await?
+            ),
+        )
+        .await?
     };
 
     let mut existing = HashMap::new();
 
-    if opts.delete_assets {
-        for asset in &release.assets {
-            tracing::info!("Deleting asset '{}' (id: {})", asset.name, asset.id);
-
-            client
-                .delete_release_asset(path.owner, path.name, asset.id)
-                .await
-                .with_context(|| anyhow!("Deleting asset {}", asset.name))?;
-        }
-    } else {
+    if !opts.delete_assets {
         for asset in &release.assets {
             existing.insert(asset.name.clone(), asset.id);
         }
+    } else if !release.assets.is_empty() {
+        tui::timed_step_async("deleting existing assets", async {
+            let total = release.assets.len();
+
+            for (n, asset) in release.assets.iter().enumerate() {
+                tui::set_sub_progress(n, total);
+                tui::set_step(asset.name.as_str());
+
+                client
+                    .delete_release_asset(path.owner, path.name, asset.id)
+                    .await
+                    .with_context(|| anyhow!("Deleting asset {}", asset.name))?;
+            }
+
+            tui::set_result(assets(total));
+            anyhow::Ok(())
+        })
+        .await?;
     }
+
+    let mut uploaded = 0usize;
 
     for upload in &opts.upload {
         let root = cx.to_path(repo.path());
@@ -307,20 +286,102 @@ async fn run(
                 .with_context(|| m.tilde().to_string())?;
 
             if let Some(&asset_id) = existing.get(name) {
-                tracing::info!("Deleting existing asset {}", m.tilde());
-                client
-                    .delete_release_asset(path.owner, path.name, asset_id)
-                    .await?;
+                tui::timed_step_async(
+                    &format!("deleting existing {name}"),
+                    client.delete_release_asset(path.owner, path.name, asset_id),
+                )
+                .await?;
             }
 
-            tracing::info!("Uploading new asset {}", m.tilde());
+            let len = meta.len();
 
-            client
-                .upload_release_asset(path.owner, path.name, release.id, name, f, meta.len())
-                .await
-                .with_context(|| anyhow!("Uploading asset {}", m.tilde()))?;
+            tui::timed_step_async(&format!("uploading {name}"), async {
+                client
+                    .upload_release_asset(path.owner, path.name, release.id, name, f, len, |sent| {
+                        tui::set_byte_progress(sent, Some(len))
+                    })
+                    .await
+                    .with_context(|| anyhow!("Uploading asset {}", m.tilde()))?;
+
+                tui::set_result(tui::format_bytes(len));
+                anyhow::Ok(())
+            })
+            .await?;
+
+            uploaded = uploaded.saturating_add(1);
         }
     }
 
+    tui::set_result(if opts.upload.is_empty() {
+        format!("released {name}")
+    } else {
+        format!("released {name} with {} uploaded", assets(uploaded))
+    });
+
     Ok(())
+}
+
+/// Make the tag `name` point to `sha`, returning what was done.
+async fn tag(
+    client: &octokit::Client,
+    path: RepoPath<'_>,
+    name: &str,
+    sha: &str,
+) -> Result<&'static str> {
+    let r#ref = format!("tags/{name}");
+
+    let existing = client
+        .git_ref_get(path.owner, path.name, &r#ref)
+        .await
+        .with_context(|| anyhow!("Getting tag '{}'", r#ref))?;
+
+    let Some(existing) = existing else {
+        let r#ref = format!("refs/tags/{name}");
+
+        client
+            .git_ref_create(path.owner, path.name, &r#ref, sha)
+            .await
+            .with_context(|| anyhow!("Creating tag '{}'", r#ref))?;
+
+        return Ok("created");
+    };
+
+    if existing.object.sha == sha {
+        return Ok("up to date");
+    }
+
+    client
+        .git_ref_update(path.owner, path.name, &r#ref, sha, true)
+        .await
+        .with_context(|| anyhow!("Updating tag '{}'", r#ref))?;
+
+    Ok("moved")
+}
+
+/// Find the release of the tag `name`.
+async fn find_release(
+    client: &octokit::Client,
+    path: RepoPath<'_>,
+    name: &str,
+) -> Result<Option<octokit::Release>> {
+    let Some(mut releases) = client.releases(path.owner, path.name).await? else {
+        return Ok(None);
+    };
+
+    while let Some(page) = client
+        .next_page(&mut releases)
+        .await
+        .context("Downloading releases")?
+    {
+        if let Some(release) = page.into_iter().find(|r| r.tag_name == name) {
+            return Ok(Some(release));
+        }
+    }
+
+    Ok(None)
+}
+
+fn assets(n: usize) -> String {
+    let s = if n == 1 { "" } else { "s" };
+    format!("{n} asset{s}")
 }

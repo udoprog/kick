@@ -337,13 +337,11 @@ fn fetch_all(
 
     let mut results = (0..groups.len()).map(|_| None).collect::<Vec<Fetched>>();
 
+    let progress = crate::tui::Progress::new("fetching actions", jobs.len());
     let next = Mutex::new(jobs.into_iter());
     let workers = MAX_CONCURRENT_FETCHES.min(groups.len());
 
     let parent = tracing::Span::current();
-
-    // Rendered until every fetch is done, which is when this is dropped.
-    let progress = crate::gix::Fetches::new();
 
     let done = thread::scope(|s| {
         let handles = (0..workers)
@@ -392,7 +390,7 @@ fn fetch_all(
 ///
 /// Returns `None` if the fetch failed.
 fn fetch(
-    progress: &crate::gix::Fetches,
+    progress: &crate::tui::Progress,
     group: &RepoGroup<'_>,
     r: &gix::ThreadSafeRepository,
     open: bool,
@@ -412,15 +410,15 @@ fn fetch(
 
     tracing::debug!(git_dir = ?r.git_dir(), "Syncing");
 
-    let mut progress = progress.fetch(group.label());
-    let result = crate::gix::sync(
-        &r.to_thread_local(),
-        &url,
-        &group.refspecs(),
-        open,
-        &mut progress,
-    );
-    progress.finish(result.is_ok());
+    let result = crate::gix::fetch(progress, &group.label(), |progress| {
+        crate::gix::sync(
+            &r.to_thread_local(),
+            &url,
+            &group.refspecs(),
+            open,
+            progress,
+        )
+    });
 
     match result {
         Ok(remotes) => {

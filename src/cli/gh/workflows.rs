@@ -7,6 +7,7 @@ use crate::cli::WithRepos;
 use crate::ctxt::Ctxt;
 use crate::model::Repo;
 use crate::octokit;
+use crate::tui;
 
 #[derive(Debug, Default, Parser)]
 pub(super) struct Opts {
@@ -50,8 +51,8 @@ pub(super) async fn entry(
 
     with_repos
         .run_async(
-            "Github API (release)",
-            format_args!("Github API (release): {opts:?}"),
+            "gh workflows",
+            format_args!("Github API (workflows): {opts:?}"),
             async |cx, repo| run(cx, repo, opts, client).await,
             |_| Ok(()),
         )
@@ -65,19 +66,22 @@ async fn run(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, client: &octokit::Client) 
         return Ok(());
     };
 
+    tui::set_step("fetching workflows");
+
     let Some(workflows) = client.workflows_list(r.owner, r.name).await? else {
         bail!("No workflows found");
     };
 
     if opts.list {
-        println!("{}:", cx.display(repo.path()));
-
-        let mut o = std::io::stdout().lock();
+        let mut o = Vec::new();
+        writeln!(o, "{}:", cx.display(repo.path()))?;
 
         for w in &workflows.workflows {
             serde_json::to_writer_pretty(&mut o, &w)?;
             writeln!(o)?;
         }
+
+        tui::write_output(&o, &[]);
     }
 
     if opts.enable {
@@ -88,13 +92,17 @@ async fn run(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, client: &octokit::Client) 
         );
 
         for w in &workflows.workflows {
+            tui::set_step(format!("enabling `{}`", w.name));
+
             let (status, body) = client.workflows_enable(r.owner, r.name, w.id).await?;
 
-            println!(
-                "{}: Enabling workflow `{}`: {status}: {body}",
+            let line = format!(
+                "{}: Enabling workflow `{}`: {status}: {body}\n",
                 cx.display(repo.path()),
                 w.name
             );
+
+            tui::write_output(line.as_bytes(), &[]);
         }
     }
 
@@ -106,13 +114,17 @@ async fn run(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, client: &octokit::Client) 
         );
 
         for w in &workflows.workflows {
+            tui::set_step(format!("disabling `{}`", w.name));
+
             let (status, body) = client.workflows_disable(r.owner, r.name, w.id).await?;
 
-            println!(
-                "{}: Disabling workflow `{}`: {status}: {body}",
+            let line = format!(
+                "{}: Disabling workflow `{}`: {status}: {body}\n",
                 cx.display(repo.path()),
                 w.name
             );
+
+            tui::write_output(line.as_bytes(), &[]);
         }
     }
 

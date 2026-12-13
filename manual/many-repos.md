@@ -329,6 +329,9 @@ fast-forwards to it, refusing repositories with uncommitted changes. Both need a
 for every repo. A repo with a different branch overrides it in its own
 `[repo."<path>"]` section.
 
+For each repository it says what came out of it, such as `updated by 3 commits`,
+`up to date` or `left alone since it is 1 commit ahead`.
+
 Syncing a repository fails if fetching from its remote does. When `--init` fails,
 it removes the `.git` it created, so running it again starts over. It doesn't
 remove any files, including ones written by a checkout which failed partway.
