@@ -1381,6 +1381,122 @@ fn release_commit_has_fixes_from_check() {
     assert_eq!(files, ["Cargo.toml", "README.md", "src/lib.rs"]);
 }
 
+/// A readme which kick generates is in the commit whose manifest refers to it.
+#[test]
+fn release_commit_has_created_files() {
+    let project = Project::new();
+    fs::remove_file(project.path("README.md")).unwrap();
+    init_git(&project);
+    fs::write(project.path("untracked.txt"), "untracked\n").unwrap();
+
+    let ((), cx) =
+        project.with_cx(|r| crate::cli::version::entry(r, &version(&["--minor", "--commit"])));
+
+    let (log, failed) = apply_logged(&cx, false, false);
+    assert_eq!(failed, 0, "{log}");
+    assert!(!log.contains("out of the commit"), "{log}");
+
+    let (log, failed) = apply_logged(&cx, true, false);
+    assert_eq!(failed, 0, "{log}");
+    assert!(!log.contains("out of the commit"), "{log}");
+
+    let (_, files) = last_commit(&project);
+    assert_eq!(files, ["Cargo.toml", "README.md", "src/lib.rs"]);
+    assert_eq!(
+        git_lines(&project, &["show", "0.2.0:README.md"]).join("\n"),
+        project.read("README.md").trim_end()
+    );
+    assert_eq!(
+        git_lines(&project, &["status", "--porcelain"]),
+        ["?? untracked.txt"]
+    );
+}
+
+/// A created file is still in the commit when an earlier attempt failed after
+/// git was told about it.
+#[test]
+fn release_commit_is_retried_with_created_files() {
+    let project = Project::new();
+    fs::remove_file(project.path("README.md")).unwrap();
+    init_git(&project);
+
+    // Git can't commit without the program which signs the commit.
+    let proj = project.path("");
+    git(&proj, &["config", "gpg.program", "/nonexistent/gpg"]);
+    git(&proj, &["config", "commit.gpgsign", "true"]);
+
+    let ((), cx) =
+        project.with_cx(|r| crate::cli::version::entry(r, &version(&["--minor", "--commit"])));
+
+    let (log, failed) = apply_logged(&cx, true, false);
+    assert_eq!(failed, 1, "{log}");
+    assert!(project.path("README.md").is_file());
+    assert_eq!(last_commit(&project).0, "initial");
+
+    git(&proj, &["config", "commit.gpgsign", "false"]);
+
+    let (log, failed) = apply_logged(&cx, true, false);
+    assert_eq!(failed, 0, "{log}");
+
+    let (_, files) = last_commit(&project);
+    assert_eq!(files, ["Cargo.toml", "README.md", "src/lib.rs"]);
+    assert!(git_lines(&project, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn release_commit_leaves_out_ignored_files() {
+    let project = Project::new();
+    fs::remove_file(project.path("README.md")).unwrap();
+    fs::write(project.path(".gitignore"), "/README.md\n").unwrap();
+    init_git(&project);
+
+    let ((), cx) =
+        project.with_cx(|r| crate::cli::version::entry(r, &version(&["--minor", "--commit"])));
+
+    let warning = "Leaving files which git ignores out of the commit: README.md\n";
+
+    let (log, failed) = apply_logged(&cx, false, false);
+    assert_eq!(failed, 0, "{log}");
+    assert!(log.contains(warning), "{log}");
+
+    let (log, failed) = apply_logged(&cx, true, false);
+    assert_eq!(failed, 0, "{log}");
+    assert!(log.contains(warning), "{log}");
+    assert!(project.path("README.md").is_file());
+    assert_eq!(last_commit(&project).1, ["Cargo.toml", "src/lib.rs"]);
+}
+
+/// A new file is found in the checkout also when it is reached through a
+/// symbolic link, before and after it is written.
+#[cfg(unix)]
+#[test]
+fn release_files_are_found_through_symbolic_links() {
+    let project = Project::new();
+    fs::write(project.path(".gitignore"), "*.log\nCargo.lock\n").unwrap();
+    init_git(&project);
+
+    let link = project.home.join("link");
+    std::os::unix::fs::symlink(project.path(""), &link).unwrap();
+
+    let files = ["new/a[b].txt", "new/a.log", "new/Cargo.lock"].map(|path| link.join(path));
+    let git = Git::new("git".into());
+
+    let release = super::ReleaseFiles::find(&git, &link, &files).unwrap();
+    assert!(release.commit.is_empty());
+    assert_eq!(release.ignored, ["new/a.log"]);
+
+    fs::create_dir(project.path("new")).unwrap();
+
+    for path in &files {
+        fs::write(path, "").unwrap();
+    }
+
+    let release = super::ReleaseFiles::find(&git, &link, &files).unwrap();
+    assert_eq!(release.commit, ["new/a[b].txt"]);
+    assert_eq!(release.untracked, ["new/a[b].txt"]);
+    assert_eq!(release.ignored, ["new/a.log"]);
+}
+
 #[test]
 fn release_commit_of_workspace_has_lock() {
     let project = Project::new();

@@ -93,6 +93,19 @@ fn canonicalize(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_owned())
 }
 
+/// Canonicalize a path to a file which might not exist yet, nor the directories
+/// it is in.
+fn canonicalize_new(path: &Path) -> PathBuf {
+    if let Ok(path) = path.canonicalize() {
+        return path;
+    }
+
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => canonicalize_new(parent).join(name),
+        _ => path.to_owned(),
+    }
+}
+
 /// Where staged changes are kept for a project.
 pub(crate) struct ChangesFile {
     /// The file staged changes are written to.
@@ -2077,13 +2090,21 @@ fn release_tag(package: &ReleasePackage) -> String {
 struct ReleaseFiles {
     /// The files which are committed.
     commit: Vec<String>,
-    /// The files which are not, since kick did not write them.
+    /// The files in `commit` which git does not track yet.
+    untracked: Vec<String>,
+    /// The files which are not committed, since kick did not write them.
     left_out: Vec<String>,
+    /// The files kick writes which are not committed, since git ignores them.
+    /// This doesn't mention any `Cargo.lock`.
+    ignored: Vec<String>,
 }
 
 impl ReleaseFiles {
     /// Tell the `files` written by kick from everything else which is
     /// modified or staged in the checkout `dir` is in.
+    ///
+    /// The files may be yet to be written, in which case those which are new
+    /// are only looked at to tell if they are ignored.
     fn find(git: &Git, dir: &Path, files: &[PathBuf]) -> Result<Self> {
         let root = canonicalize(&git.toplevel(dir)?);
 
@@ -2092,17 +2113,37 @@ impl ReleaseFiles {
             .filter_map(|path| {
                 // NB: Files are written through symbolic links, so it is what
                 // they point to which is modified.
-                let path = canonicalize(path);
+                let path = canonicalize_new(path);
                 RelativePathBuf::from_path(path.strip_prefix(&root).ok()?).ok()
             })
             .collect::<BTreeSet<_>>();
 
-        let (commit, left_out) = git
+        let (mut commit, left_out): (Vec<_>, Vec<_>) = git
             .modified_paths(dir)?
             .into_iter()
             .partition(|path| files.contains(RelativePath::new(path)));
 
-        Ok(Self { commit, left_out })
+        // NB: A submodule with files written by kick is itself modified, and
+        // git refuses to look at paths inside of it.
+        let rest = files
+            .iter()
+            .filter(|path| !commit.iter().any(|p| path.as_str() == p))
+            .filter(|path| !left_out.iter().any(|p| path.starts_with(p)))
+            .map(|path| path.as_str())
+            .collect::<Vec<_>>();
+
+        let untracked = git.untracked_paths(&root, &rest)?;
+        let mut ignored = git.ignored_paths(&root, &rest)?;
+        // NB: Libraries often ignore theirs, so there is nothing odd about it.
+        ignored.retain(|path| RelativePath::new(path).file_name() != Some("Cargo.lock"));
+        commit.extend(untracked.iter().cloned());
+
+        Ok(Self {
+            commit,
+            untracked,
+            left_out,
+            ignored,
+        })
     }
 
     fn warn_left_out(&self, dir: &impl fmt::Display) {
@@ -2110,6 +2151,13 @@ impl ReleaseFiles {
             tracing::warn!(
                 "{dir}: Leaving modified files which kick did not write out of the commit: {}",
                 self.left_out.join(", ")
+            );
+        }
+
+        if !self.ignored.is_empty() {
+            tracing::warn!(
+                "{dir}: Leaving files which git ignores out of the commit: {}",
+                self.ignored.join(", ")
             );
         }
     }

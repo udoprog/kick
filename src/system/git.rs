@@ -239,6 +239,68 @@ impl Git {
         Ok(parse_status(&String::from_utf8_lossy(&output.stdout)))
     }
 
+    /// Those of `paths` which exist and are neither tracked nor ignored. Paths
+    /// are relative to `root`, which is the root of the repository.
+    #[tracing::instrument(skip_all, fields(root = ?root.as_ref(), command = ?self.path))]
+    pub(crate) fn untracked_paths(
+        &self,
+        root: impl AsRef<Path>,
+        paths: &[&str],
+    ) -> Result<Vec<String>> {
+        // NB: Without any paths, git would list every untracked file.
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut args = vec![
+            "--literal-pathspecs",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+        ];
+
+        args.extend(paths);
+
+        let output = self.query_checked(root.as_ref(), &args)?;
+
+        // NB: A repository inside of this one is listed as its directory.
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .split('\0')
+            .filter(|path| paths.contains(path))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// Those of `paths` which are ignored and not tracked, whether or not they
+    /// exist. Paths are relative to `root`, which is the root of the
+    /// repository, and those with special characters are returned quoted.
+    #[tracing::instrument(skip_all, fields(root = ?root.as_ref(), command = ?self.path))]
+    pub(crate) fn ignored_paths(
+        &self,
+        root: impl AsRef<Path>,
+        paths: &[&str],
+    ) -> Result<Vec<String>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let root = root.as_ref();
+        let mut args = vec!["-c", "core.quotePath=false", "check-ignore", "--"];
+        args.extend(paths);
+        let output = self.query(root, &args)?;
+
+        // NB: `check-ignore` exits with 1 if none of the paths are ignored.
+        match output.status.code() {
+            Some(0 | 1) => Ok(String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::to_owned)
+                .collect()),
+            _ => Err(failed(&output)).with_context(|| running(root, &args)),
+        }
+    }
+
     /// The root of the checkout `dir` is in.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
     pub(crate) fn toplevel(&self, dir: impl AsRef<Path>) -> Result<PathBuf> {
@@ -523,6 +585,21 @@ impl Git {
         Ok(true)
     }
 
+    /// Track the `paths`, relative to the root of the repository, without
+    /// staging what is in them.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn intend_to_add(&self, dir: impl AsRef<Path>, paths: &[String]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+
+        let paths = top_literal(paths);
+        let mut args = vec!["add", "--intent-to-add", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        self.run_checked(dir.as_ref(), &args)?;
+        Ok(())
+    }
+
     /// Commit the tracked `paths`, relative to the root of the repository, as
     /// they are in the working tree, leaving anything else which is staged
     /// alone.
@@ -533,11 +610,7 @@ impl Git {
         message: &str,
         paths: &[String],
     ) -> Result<()> {
-        let paths = paths
-            .iter()
-            .map(|path| format!(":(top,literal){path}"))
-            .collect::<Vec<_>>();
-
+        let paths = top_literal(paths);
         let mut args = vec!["commit", "--quiet", "-m", message, "--only", "--"];
         args.extend(paths.iter().map(String::as_str));
         self.run_checked(dir.as_ref(), &args)?;
@@ -960,6 +1033,14 @@ fn parse_upstream(output: &str) -> Option<Upstream> {
         local: head.to_owned(),
         remote: upstream.to_owned(),
     })
+}
+
+/// Pathspecs for exactly the `paths` relative to the root of the repository.
+fn top_literal(paths: &[String]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|path| format!(":(top,literal){path}"))
+        .collect()
 }
 
 /// Parse the paths from the output of `git status --porcelain=v1 -z`.

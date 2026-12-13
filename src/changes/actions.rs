@@ -350,6 +350,7 @@ where
                 bail!("{dir}: not making commit `{message}` since kick wrote no changes to commit");
             }
 
+            git.intend_to_add(&path, &release.untracked)?;
             git.commit_only(&path, &message, &release.commit)?;
 
             let count = release.commit.len();

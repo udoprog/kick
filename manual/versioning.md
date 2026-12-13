@@ -69,13 +69,17 @@ kick version --minor --commit --save
 Nothing is pushed. Look the commit over and push it, and the tag, yourself.
 
 The commit has only the files kick wrote: those with the new versions, and
-those it fixed when checking the repo, described below. If other tracked files
-are modified or already staged, kick lists them in a warning, also with
-`--dry-run`, and leaves them as they are:
+those it fixed when checking the repo, described below. This includes files it
+created, such as a missing `README.md`. If other tracked files are modified or
+already staged, kick lists them in a warning, also with `--dry-run`, and leaves
+them as they are:
 
 ```text
 WARN kick::changes: .: Leaving modified files which kick did not write out of the commit: notes.txt
 ```
+
+A file kick wrote which git ignores is not committed either, and is listed in a
+warning of its own unless it is a `Cargo.lock`.
 
 A file kick writes is committed whole, so if you had other edits in, say,
 `Cargo.toml`, they become part of the release commit.
