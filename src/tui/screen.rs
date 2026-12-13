@@ -36,6 +36,14 @@ pub(super) struct Settings {
     pub(super) verbose: u8,
     /// The columns and rows of the terminal, which are detected if not set.
     pub(super) size: Option<(u16, u16)>,
+    /// The time, which stands still if it is set.
+    pub(super) now: Option<Instant>,
+}
+
+impl Settings {
+    fn now(&self) -> Instant {
+        self.now.unwrap_or_else(Instant::now)
+    }
 }
 
 pub(super) struct Screen {
@@ -101,6 +109,17 @@ impl Screen {
         self.lock().settings.verbose
     }
 
+    pub(super) fn now(&self) -> Instant {
+        self.lock().settings.now()
+    }
+
+    /// Whether the time passes, so that what is running has to be drawn anew
+    /// every so often.
+    pub(super) fn is_ticking(&self) -> bool {
+        let inner = self.lock();
+        inner.settings.mode == Mode::Live && inner.settings.now.is_none()
+    }
+
     /// Whether anything is being drawn.
     pub(super) fn is_active(&self) -> bool {
         let inner = self.lock();
@@ -111,9 +130,8 @@ impl Screen {
         let mut inner = self.lock();
         let id = inner.next_id;
         inner.next_id = inner.next_id.wrapping_add(1);
-        inner
-            .displays
-            .push(Display::new(id, label, total, Instant::now()));
+        let now = inner.settings.now();
+        inner.displays.push(Display::new(id, label, total, now));
         inner.print(&[]);
         id
     }
@@ -140,9 +158,11 @@ impl Screen {
             f(node);
         }
 
+        let now = inner.settings.now();
+
         if inner
             .last_drawn
-            .is_none_or(|last| last.elapsed() >= REDRAW_INTERVAL)
+            .is_none_or(|last| now.saturating_duration_since(last) >= REDRAW_INTERVAL)
         {
             inner.print(&[]);
         }
@@ -291,7 +311,7 @@ impl Inner {
             // once it is written to.
             let width = usize::from(columns).saturating_sub(1).max(1);
             let max = MAX_ACTIVE_LINES.min(usize::from(rows).saturating_sub(3));
-            let now = Instant::now();
+            let now = self.settings.now();
             self.last_drawn = Some(now);
 
             for display in &self.displays {

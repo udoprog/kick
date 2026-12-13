@@ -79,7 +79,13 @@ impl Write for Buf {
     }
 }
 
-fn screen_with(mode: Mode, verbose: u8, columns: u16, colored: bool) -> (Arc<Screen>, Buf) {
+fn screen_at(
+    mode: Mode,
+    verbose: u8,
+    columns: u16,
+    colored: bool,
+    now: Option<Instant>,
+) -> (Arc<Screen>, Buf) {
     let buf = Buf::default();
 
     let settings = Settings {
@@ -89,21 +95,51 @@ fn screen_with(mode: Mode, verbose: u8, columns: u16, colored: bool) -> (Arc<Scr
         stdout_is_terminal: true,
         verbose,
         size: Some((columns, 24)),
+        now,
     };
 
     (Screen::new(settings, buf.clone(), buf.clone()), buf)
 }
 
-thread_local! {
-    static CAPTURED: RefCell<Option<Arc<Screen>>> = const { RefCell::new(None) };
+fn screen_with(mode: Mode, verbose: u8, columns: u16, colored: bool) -> (Arc<Screen>, Buf) {
+    screen_at(mode, verbose, columns, colored, None)
 }
 
-/// The screen which takes the place of the terminal on this thread.
-pub(super) fn captured() -> Option<Arc<Screen>> {
+/// What takes the place of the terminal on a thread.
+#[derive(Clone)]
+pub(super) struct Captured {
+    pub(super) screen: Arc<Screen>,
+    out: Buf,
+    columns: u16,
+}
+
+impl Captured {
+    /// The time stands still, so that what is shown is the same every time.
+    fn new(mode: Mode, verbose: u8, columns: u16) -> Self {
+        let (screen, out) = screen_at(mode, verbose, columns, false, Some(Instant::now()));
+
+        Self {
+            screen,
+            out,
+            columns,
+        }
+    }
+
+    fn run<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _captured = enter_captured(Some(self.clone()));
+        f()
+    }
+}
+
+thread_local! {
+    static CAPTURED: RefCell<Option<Captured>> = const { RefCell::new(None) };
+}
+
+pub(super) fn captured() -> Option<Captured> {
     CAPTURED.with(|cell| cell.borrow().clone())
 }
 
-pub(super) struct CapturedGuard(Option<Arc<Screen>>);
+pub(super) struct CapturedGuard(Option<Captured>);
 
 impl Drop for CapturedGuard {
     fn drop(&mut self) {
@@ -111,13 +147,14 @@ impl Drop for CapturedGuard {
     }
 }
 
-pub(super) fn enter_captured(screen: Option<Arc<Screen>>) -> CapturedGuard {
-    CapturedGuard(CAPTURED.with(|cell| cell.replace(screen)))
+pub(super) fn enter_captured(captured: Option<Captured>) -> CapturedGuard {
+    CapturedGuard(CAPTURED.with(|cell| cell.replace(captured)))
 }
 
 /// Run `f` as if without a terminal and with `--verbose` given `verbose` times,
 /// returning what it shows: the lines of tasks, steps and commands, and
-/// anything written with [`write_output`] and [`write_stderr`].
+/// anything written with [`write_output`] and [`write_stderr`]. No time passes
+/// in the meantime.
 ///
 /// This goes for the current thread, for those which enter a task started while
 /// `f` runs, and for what is wrapped with [`inherit`].
@@ -125,28 +162,34 @@ pub(super) fn enter_captured(screen: Option<Arc<Screen>>) -> CapturedGuard {
 /// [`write_output`]: super::write_output
 /// [`write_stderr`]: super::write_stderr
 pub(crate) fn capture<T>(verbose: u8, f: impl FnOnce() -> T) -> (T, String) {
-    let (screen, out) = screen(Mode::Lines, verbose);
+    let captured = Captured::new(Mode::Lines, verbose, 80);
+    let result = captured.run(f);
+    (result, captured.out.text())
+}
 
-    let result = {
-        let _captured = enter_captured(Some(screen));
-        f()
-    };
+/// Like [`capture`], but as if on a terminal which is `columns` wide, returning
+/// what it ends up showing. See [`on_terminal`] for what it shows until then.
+pub(crate) fn capture_live<T>(columns: u16, verbose: u8, f: impl FnOnce() -> T) -> (T, String) {
+    let captured = Captured::new(Mode::Live, verbose, columns);
+    let result = captured.run(f);
+    (result, captured.out.terminal(usize::from(columns)))
+}
 
-    (result, out.text())
+/// What the terminal of [`capture_live`] shows right now, including what is
+/// running.
+pub(crate) fn on_terminal() -> String {
+    let captured = captured().expect("not called within `capture_live`");
+    // NB: Not every change is drawn right away.
+    captured.screen.write(&[], &[]);
+    captured.out.terminal(usize::from(captured.columns))
 }
 
 /// Like [`capture`], for a future.
 pub(crate) async fn capture_async<T>(verbose: u8, f: impl Future<Output = T>) -> (T, String) {
-    let (screen, out) = screen(Mode::Lines, verbose);
+    let captured = Captured::new(Mode::Lines, verbose, 80);
     let mut f = pin!(f);
-
-    let result = future::poll_fn(|cx| {
-        let _captured = enter_captured(Some(screen.clone()));
-        f.as_mut().poll(cx)
-    })
-    .await;
-
-    (result, out.text())
+    let result = future::poll_fn(|cx| captured.run(|| f.as_mut().poll(cx))).await;
+    (result, captured.out.text())
 }
 
 #[test]
@@ -182,6 +225,44 @@ fn captures_what_is_shown() {
     );
 
     assert!(captured().is_none());
+}
+
+#[test]
+fn captures_what_a_terminal_shows() {
+    let (during, after) = capture_live(40, 0, || {
+        super::task("deploy", || {
+            timed_step("stopping web", || {
+                set_result("changed");
+                Ok::<_, ()>(())
+            })?;
+
+            timed_step("uploading", || {
+                for done in 1..=5 {
+                    set_byte_progress(done * 1000, Some(5000));
+                }
+
+                set_step("a name which is too long to fit");
+                let during = on_terminal();
+                assert_eq!(on_terminal(), during);
+                set_result("5.0 kB");
+                Ok::<_, ()>(during)
+            })
+        })
+    });
+
+    assert_eq!(
+        during.unwrap(),
+        "✓   0.0s  stopping web · changed\n\
+         ▸   0.0s  uploading 5.0 kB/5.0 kB · a …\n\
+         ⠋   0.0s  deploy\n"
+    );
+
+    assert_eq!(
+        after,
+        "✓   0.0s  stopping web · changed\n\
+         ✓   0.0s  uploading · 5.0 kB\n\
+         ✓   0.0s  deploy\n"
+    );
 }
 
 #[tokio::test]
@@ -837,6 +918,7 @@ fn lines_can_go_to_stdout() {
             stdout_is_terminal: false,
             verbose: 1,
             size: Some((80, 24)),
+            now: None,
         };
 
         let screen = Screen::new(settings, err.clone(), out.clone());
@@ -980,6 +1062,7 @@ fn output_is_left_whole_on_stdout() {
             stdout_is_terminal: terminal,
             verbose: 1,
             size: Some((80, 24)),
+            now: None,
         };
 
         let screen = Screen::new(settings, err, out.clone());

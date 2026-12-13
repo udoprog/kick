@@ -59,7 +59,7 @@ mod tests;
 
 #[cfg(test)]
 #[allow(unused_imports)]
-pub(crate) use self::tests::{capture, capture_async};
+pub(crate) use self::tests::{capture, capture_async, capture_live, on_terminal};
 
 /// How often what is running is drawn anew.
 const TICK_INTERVAL: Duration = Duration::from_millis(80);
@@ -73,6 +73,7 @@ static SCREEN: LazyLock<Arc<Screen>> = LazyLock::new(|| {
             stdout_is_terminal: false,
             verbose: 0,
             size: None,
+            now: None,
         },
         io::stderr(),
         io::stdout(),
@@ -82,8 +83,8 @@ static SCREEN: LazyLock<Arc<Screen>> = LazyLock::new(|| {
 /// The screen used by the current thread.
 fn screen() -> Arc<Screen> {
     #[cfg(test)]
-    if let Some(screen) = self::tests::captured() {
-        return screen;
+    if let Some(captured) = self::tests::captured() {
+        return captured.screen;
     }
 
     current().map_or_else(|| SCREEN.clone(), |node| node.screen)
@@ -113,6 +114,7 @@ pub(crate) fn configure(no_tui: bool, verbose: u8) {
         stdout_is_terminal: io::stdout().is_terminal(),
         verbose,
         size: None,
+        now: None,
     });
 }
 
@@ -278,8 +280,10 @@ impl NodeRef {
     }
 
     fn start_step(&self, name: &str) -> Option<NodeRef> {
+        let now = self.screen.now();
+
         let node = self.screen.update(self.display, |display| {
-            display.start_step(self.node, name, Instant::now())
+            display.start_step(self.node, name, now)
         })?;
 
         Some(NodeRef {
@@ -290,8 +294,10 @@ impl NodeRef {
     }
 
     fn finish_step(&self, ok: bool, took: Option<Duration>) {
+        let now = self.screen.now();
+
         self.screen.finish(self.display, |display, _| {
-            display.finish_step(self.node, ok, took, Instant::now())
+            display.finish_step(self.node, ok, took, now)
         });
     }
 
@@ -572,10 +578,10 @@ impl CommandLog {
         }
 
         let inner = CommandLogInner {
+            started: screen.now(),
             screen,
             node: node.as_ref().map(|node| (node.display, node.node)),
             host: host.map(str::to_owned),
-            started: Instant::now(),
             ended: AtomicBool::new(false),
         };
 
@@ -624,7 +630,8 @@ impl CommandLog {
         if let Some(inner) = &self.inner
             && !inner.ended.swap(true, Ordering::Relaxed)
         {
-            inner.show(&[CommandEvent::Ended(status, ok, inner.started.elapsed())]);
+            let took = inner.screen.now().saturating_duration_since(inner.started);
+            inner.show(&[CommandEvent::Ended(status, ok, took)]);
         }
     }
 }
@@ -746,7 +753,7 @@ impl Progress {
 
         let id = screen.open(label.into(), total);
 
-        let ticker = (mode == Mode::Live).then(|| {
+        let ticker = screen.is_ticking().then(|| {
             let stop = Arc::new(AtomicBool::new(false));
 
             let handle = thread::spawn({
@@ -786,9 +793,9 @@ impl Progress {
     /// one.
     pub(crate) fn start_task(&self, repo: impl AsRef<str>) -> TaskGuard {
         let node = self.open.as_ref().and_then(|(screen, display)| {
-            let node = screen.update(*display, |display| {
-                display.start_task(repo.as_ref(), Instant::now())
-            })?;
+            let now = screen.now();
+
+            let node = screen.update(*display, |display| display.start_task(repo.as_ref(), now))?;
 
             Some(NodeRef {
                 screen: screen.clone(),
@@ -857,8 +864,10 @@ impl TaskGuard {
 
     fn finish(mut self, ok: bool) {
         if let Some(node) = self.node.take() {
+            let now = node.screen.now();
+
             node.screen.finish(node.display, |display, mode| {
-                display.finish_task(node.node, ok, mode == Mode::Lines, Instant::now())
+                display.finish_task(node.node, ok, mode == Mode::Lines, now)
             });
         }
     }
