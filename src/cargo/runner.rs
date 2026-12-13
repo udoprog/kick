@@ -2,7 +2,7 @@
 //! kick's TUI.
 
 use std::ffi::OsStr;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -191,7 +191,7 @@ pub(crate) fn run(command: &mut Command) -> Result<RunOutput> {
 
 /// Run a `cargo` command with stdout and stderr piped so output never
 /// interleaves with kick's TUI, decoding Cargo's JSON messages via `musli::json`.
-pub(crate) fn run_with(command: &mut Command, mut opts: RunOptions<'_>) -> Result<RunOutput> {
+pub(crate) fn run_with(command: &mut Command, opts: RunOptions<'_>) -> Result<RunOutput> {
     let colored = tui::is_colored();
     let (mut cmd, json_mode) = prepare_command(command, colored);
 
@@ -205,6 +205,20 @@ pub(crate) fn run_with(command: &mut Command, mut opts: RunOptions<'_>) -> Resul
     let stdout = child.stdout()?;
     let stderr = child.stderr()?;
 
+    let messages = read_output(stdout, stderr, json_mode, opts)?;
+    let status = child.wait()?;
+
+    Ok(RunOutput { status, messages })
+}
+
+/// Read stdout and stderr to their end at the same time, returning the messages
+/// in stdout if `json_mode` is set.
+fn read_output(
+    stdout: impl Read,
+    stderr: impl Read + Send,
+    json_mode: bool,
+    mut opts: RunOptions<'_>,
+) -> Result<Vec<Message>> {
     let task = TaskHandle::current();
     let quiet = opts.quiet;
     let step_prefix = opts.step_prefix;
@@ -346,9 +360,7 @@ pub(crate) fn run_with(command: &mut Command, mut opts: RunOptions<'_>) -> Resul
 
     let messages = stdout_res?;
     stderr_res?;
-    let status = child.wait()?;
-
-    Ok(RunOutput { status, messages })
+    Ok(messages)
 }
 
 fn write_stderr_line(bytes: &[u8]) {
@@ -878,22 +890,20 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
-    fn runs_command_and_captures_stderr_lines() {
-        let mut cmd = Command::new("sh");
-        cmd.args([
-            "-c",
-            r#"printf '   Compiling demo v0.1.0\nwarning: test\n' >&2; printf '{"reason":"build-finished","success":true}\n'"#,
-        ]);
+    fn reads_messages_and_captures_stderr_lines() {
+        let stdout = "{\"reason\":\"build-finished\",\"success\":true}\n";
+        let stderr = "   Compiling demo v0.1.0\nwarning: test\n";
 
         let mut seen = Vec::new();
         let mut on_line = |line: &str| {
             seen.push(line.to_owned());
         };
 
-        let out = run_with(
-            &mut cmd,
+        let messages = read_output(
+            stdout.as_bytes(),
+            stderr.as_bytes(),
+            true,
             RunOptions {
                 quiet: true,
                 on_stderr_line: Some(&mut on_line),
@@ -902,7 +912,10 @@ mod tests {
         )
         .unwrap();
 
-        assert!(out.status.success());
+        assert_eq!(
+            messages,
+            [Message::BuildFinished(BuildFinished { success: true })]
+        );
         assert_eq!(seen, ["   Compiling demo v0.1.0\n", "warning: test\n"]);
     }
 

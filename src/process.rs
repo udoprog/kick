@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fmt::Write;
-use std::io::{self, Read};
+use std::io::{self, PipeReader, PipeWriter, Read};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, ChildStdin, ChildStdout, ExitStatus, Output, Stdio};
 use std::rc::Rc;
@@ -316,17 +316,7 @@ impl Command {
             return self.status();
         }
 
-        let mut output = self.merged_output()?;
-
-        if !output.status.success() && !output.output.is_empty() {
-            if !output.output.ends_with(b"\n") {
-                output.output.push(b'\n');
-            }
-
-            on_failure(&output.output);
-        }
-
-        Ok(output.status)
+        Ok(self.merged_output()?.report_failure(on_failure))
     }
 
     pub(crate) fn stdin<T>(&mut self, stdin: T) -> &mut Self
@@ -558,50 +548,96 @@ pub(crate) struct MergedOutput {
     pub(crate) output: Vec<u8>,
 }
 
-fn run_merged(mut command: std::process::Command) -> io::Result<MergedOutput> {
-    let (mut reader, writer) = io::pipe()?;
-    let writer_err = writer.try_clone()?;
+impl MergedOutput {
+    /// Hand any output to `on_failure` if the process failed, ending it with a
+    /// newline.
+    fn report_failure(mut self, on_failure: impl FnOnce(&[u8])) -> ExitStatus {
+        if !self.status.success() && !self.output.is_empty() {
+            if !self.output.ends_with(b"\n") {
+                self.output.push(b'\n');
+            }
 
-    command.stdout(Stdio::from(writer));
-    command.stderr(Stdio::from(writer_err));
+            on_failure(&self.output);
+        }
+
+        self.status
+    }
+}
+
+/// A pipe with one write end for stdout and one for stderr.
+fn merged_pipe() -> io::Result<(PipeReader, PipeWriter, PipeWriter)> {
+    let (reader, stdout) = io::pipe()?;
+    let stderr = stdout.try_clone()?;
+    Ok((reader, stdout, stderr))
+}
+
+fn run_merged(mut command: std::process::Command) -> io::Result<MergedOutput> {
+    let (reader, stdout, stderr) = merged_pipe()?;
+
+    command.stdout(Stdio::from(stdout));
+    command.stderr(Stdio::from(stderr));
 
     let mut child = command.spawn()?;
     // Drop the parent's copies of the pipe write ends so `read_to_end` observes
     // EOF once the child exits.
     drop(command);
 
+    read_merged(reader, || child.wait())
+}
+
+fn read_merged(
+    mut reader: impl Read,
+    wait: impl FnOnce() -> io::Result<ExitStatus>,
+) -> io::Result<MergedOutput> {
     let mut output = Vec::new();
     reader.read_to_end(&mut output)?;
-    let status = child.wait()?;
+    let status = wait()?;
 
     Ok(MergedOutput { status, output })
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
+    #[cfg(unix)]
+    use std::process::ExitStatus;
+
     use super::Command;
+    #[cfg(unix)]
+    use super::{MergedOutput, merged_pipe, read_merged};
     use crate::shell::Shell;
 
     #[cfg(unix)]
+    fn exit(code: i32) -> ExitStatus {
+        ExitStatus::from_raw(code << 8)
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn captured_status_prints_output_only_on_failure() {
-        let mut printed = None;
+    fn captured_output_is_reported_only_on_failure() {
+        let report = |code, output: &[u8]| {
+            let mut printed = None;
 
-        let status = Command::new("sh")
-            .args(["-c", "echo '   Compiling demo v0.1.0' >&2; echo done"])
-            .status_captured_if(true, |bytes| printed = Some(bytes.to_vec()))
-            .unwrap();
+            let status = MergedOutput {
+                status: exit(code),
+                output: output.to_vec(),
+            }
+            .report_failure(|bytes| printed = Some(bytes.to_vec()));
 
-        assert!(status.success());
-        assert_eq!(printed, None);
+            assert_eq!(status.code(), Some(code));
+            printed
+        };
 
-        let status = Command::new("sh")
-            .args(["-c", "echo out; echo err >&2; printf tail; exit 3"])
-            .status_captured_if(true, |bytes| printed = Some(bytes.to_vec()))
-            .unwrap();
-
-        assert_eq!(status.code(), Some(3));
-        assert_eq!(printed.as_deref(), Some(&b"out\nerr\ntail\n"[..]));
+        assert_eq!(report(0, b"   Compiling demo v0.1.0\ndone\n"), None);
+        assert_eq!(report(3, b""), None);
+        assert_eq!(
+            report(3, b"out\nerr\ntail").as_deref(),
+            Some(&b"out\nerr\ntail\n"[..])
+        );
+        assert_eq!(report(3, b"out\n").as_deref(), Some(&b"out\n"[..]));
     }
 
     #[test]
@@ -638,12 +674,16 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn merged_output_combines_stdout_and_stderr() {
-        let mut command = Command::new("sh");
-        command.args(["-c", "echo out1; echo err1 >&2; echo out2; exit 3"]);
+    #[test]
+    fn merged_output_combines_stdout_and_stderr() {
+        let (reader, mut stdout, mut stderr) = merged_pipe().unwrap();
 
-        let merged = command.merged_output_async().await.unwrap();
+        stdout.write_all(b"out1\n").unwrap();
+        stderr.write_all(b"err1\n").unwrap();
+        stdout.write_all(b"out2\n").unwrap();
+        drop((stdout, stderr));
+
+        let merged = read_merged(reader, || Ok(exit(3))).unwrap();
         assert_eq!(merged.status.code(), Some(3));
         assert_eq!(
             String::from_utf8(merged.output).unwrap(),

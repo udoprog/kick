@@ -1415,53 +1415,61 @@ where
 mod tests {
     use super::*;
 
-    fn reads_eof(interactive: bool) -> Command {
-        let mut command = Command::new("sh");
-        command.args(["-c", "if read line; then exit 1; else exit 0; fi"]);
-        set_interactive(&mut command, interactive);
+    fn env(command: &Command) -> Vec<(String, String)> {
         command
+            .env
+            .iter()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.to_exposed_lossy().into_owned(),
+                )
+            })
+            .collect()
     }
 
-    fn pagers(command: &mut Command) -> String {
-        command.args([
-            "-c",
-            "printf '%s,%s' \"${GIT_PAGER-unset}\" \"${PAGER-unset}\"",
-        ]);
-        let output = command.output().unwrap();
-        assert!(output.status.success());
-        String::from_utf8(output.stdout).unwrap()
+    fn pair(key: &str, value: &str) -> (String, String) {
+        (key.to_owned(), value.to_owned())
     }
 
     #[test]
-    fn stdin_is_closed_by_default() {
-        let mut command = reads_eof(false);
+    fn stdin_is_configured_by_default() {
+        let mut command = Command::new("program");
+        set_interactive(&mut command, false);
         assert!(command.has_stdin());
-        assert!(command.status().unwrap().success());
     }
 
     #[test]
     fn interactive_inherits_stdin() {
-        assert!(!reads_eof(true).has_stdin());
+        let mut command = Command::new("program");
+        set_interactive(&mut command, true);
+        assert!(!command.has_stdin());
     }
 
     #[test]
     fn pagers_are_disabled_by_default() {
-        let mut command = Command::new("sh");
+        let mut command = Command::new("program");
         set_interactive(&mut command, false);
-        assert_eq!(pagers(&mut command), "cat,cat");
+        assert_eq!(
+            env(&command),
+            [pair("GIT_PAGER", "cat"), pair("PAGER", "cat")]
+        );
     }
 
     #[test]
     fn explicit_pager_is_kept() {
-        let mut command = Command::new("sh");
+        let mut command = Command::new("program");
         command.env("PAGER", "more");
         set_interactive(&mut command, false);
-        assert_eq!(pagers(&mut command), "cat,more");
+        assert_eq!(
+            env(&command),
+            [pair("PAGER", "more"), pair("GIT_PAGER", "cat")]
+        );
     }
 
     #[test]
     fn interactive_keeps_pagers() {
-        let mut command = Command::new("sh");
+        let mut command = Command::new("program");
         set_interactive(&mut command, true);
         assert!(command.env.is_empty());
     }

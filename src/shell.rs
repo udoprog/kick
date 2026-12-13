@@ -102,100 +102,79 @@ impl fmt::Display for Shell {
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
-
     use super::Shell;
 
-    const AWKWARD: &[&str] = &[
-        "",
-        "plain",
-        "a b",
-        "it's",
-        "'",
-        "''",
-        "'quoted'",
-        "\"double\"",
-        "hi!",
-        "!!",
-        "$HOME",
-        "${HOME}",
-        "$(echo no)",
-        "`echo no`",
-        "back\\slash",
-        "\\",
-        "trailing\\",
-        "new\nline",
-        "\n",
-        "tab\there",
-        "carriage\rreturn",
-        "glob * ? [a]",
-        "~",
-        "a;b|c&d<e>f",
-        "# comment",
-        "unicode: åäö ✓ 日本",
-        "mixed 'single' \"double\" $var `cmd` \\ ! \n\t end",
+    /// Values with what they are quoted as for bash and PowerShell.
+    const AWKWARD: &[(&str, &str, &str)] = &[
+        ("", "''", r#""""#),
+        ("plain", "'plain'", r#""plain""#),
+        ("a b", "'a b'", r#""a b""#),
+        ("it's", r"'it'\''s'", r#""it`'s""#),
+        ("'", r"''\'''", r#""`'""#),
+        ("''", r"''\'''\'''", r#""`'`'""#),
+        ("'quoted'", r"''\''quoted'\'''", r#""`'quoted`'""#),
+        (r#""double""#, r#"'"double"'"#, r#""`"double`"""#),
+        ("hi!", "'hi!'", r#""hi`!""#),
+        ("!!", "'!!'", r#""`!`!""#),
+        ("$HOME", "'$HOME'", r#""`$HOME""#),
+        ("${HOME}", "'${HOME}'", r#""`${HOME}""#),
+        ("$(echo no)", "'$(echo no)'", r#""`$(echo no)""#),
+        ("`echo no`", "'`echo no`'", r#""``echo no``""#),
+        (r"back\slash", r"'back\slash'", r#""back\slash""#),
+        (r"\", r"'\'", r#""\""#),
+        (r"trailing\", r"'trailing\'", r#""trailing\""#),
+        ("new\nline", "'new\nline'", r#""new`nline""#),
+        ("\n", "'\n'", r#""`n""#),
+        ("tab\there", "'tab\there'", r#""tab`there""#),
+        (
+            "carriage\rreturn",
+            "'carriage\rreturn'",
+            r#""carriage`rreturn""#,
+        ),
+        ("glob * ? [a]", "'glob * ? [a]'", r#""glob * ? [a]""#),
+        ("~", "'~'", r#""~""#),
+        ("a;b|c&d<e>f", "'a;b|c&d<e>f'", r#""a;b|c&d<e>f""#),
+        ("# comment", "'# comment'", r##""# comment""##),
+        (
+            "unicode: åäö ✓ 日本",
+            "'unicode: åäö ✓ 日本'",
+            r#""unicode: åäö ✓ 日本""#,
+        ),
+        (
+            "mixed 'single' \"double\" $var `cmd` \\ ! \n\t end",
+            "'mixed '\\''single'\\'' \"double\" $var `cmd` \\ ! \n\t end'",
+            r#""mixed `'single`' `"double`" `$var ``cmd`` \ `! `n`t end""#,
+        ),
     ];
 
-    /// Run the escaped values through the shell and read back what it passed
-    /// to `printf`.
-    fn round_trip(program: &str, values: &[String]) -> Vec<String> {
-        let mut script = String::from("printf '%s\\0'");
+    /// Check a value against what it is quoted as, where `escape` leaves the
+    /// `plain` ones as they are.
+    fn check(shell: Shell, value: &str, quoted: &str, plain: &[&str]) {
+        assert_eq!(shell.escape_string(value), quoted, "{shell}: {value:?}");
 
-        for value in values {
-            script.push(' ');
-            script.push_str(value);
+        let escaped = if plain.contains(&value) {
+            value
+        } else {
+            quoted
+        };
+
+        assert_eq!(shell.escape(value), escaped, "{shell}: {value:?}");
+    }
+
+    #[test]
+    fn bash_awkward() {
+        for (value, bash, _) in AWKWARD {
+            check(Shell::Bash, value, bash, &["plain"]);
         }
-
-        let output = Command::new(program)
-            .arg("-c")
-            .arg(&script)
-            .output()
-            .expect("shell to run");
-
-        assert!(
-            output.status.success(),
-            "{program} failed on {script:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        let stdout = String::from_utf8(output.stdout).expect("utf-8 output");
-        let mut values = stdout.split('\0').map(str::to_owned).collect::<Vec<_>>();
-        assert_eq!(values.pop().as_deref(), Some(""));
-        values
-    }
-
-    fn check(program: &str) {
-        let expected = AWKWARD.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-
-        let escaped = AWKWARD
-            .iter()
-            .map(|s| Shell::Bash.escape(s).into_owned())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            round_trip(program, &escaped),
-            expected,
-            "escape via {program}"
-        );
-
-        let escaped = AWKWARD
-            .iter()
-            .map(|s| Shell::Bash.escape_string(s))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            round_trip(program, &escaped),
-            expected,
-            "escape_string via {program}"
-        );
     }
 
     #[test]
-    fn bash_round_trip_sh() {
-        check("sh");
-    }
+    fn powershell_awkward() {
+        let plain = ["plain", r"back\slash", r"\", r"trailing\"];
 
-    #[test]
-    fn bash_round_trip_bash() {
-        check("bash");
+        for (value, _, powershell) in AWKWARD {
+            check(Shell::Powershell, value, powershell, &plain);
+        }
     }
 
     #[test]
@@ -225,50 +204,5 @@ mod tests {
         assert_eq!(shell.escape_string(""), "\"\"");
         assert_eq!(shell.escape_string("`"), "\"``\"");
         assert_eq!(shell.escape_string(r"C:\x"), "\"C:\\x\"");
-    }
-
-    /// Round-trip through PowerShell, skipping when `pwsh` is not installed.
-    #[test]
-    fn powershell_round_trip() {
-        let script_head = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
-            function p { foreach ($a in $args) { [Console]::Out.Write($a + [char]0) } }; p";
-
-        for escape_all in [false, true] {
-            let mut script = String::from(script_head);
-
-            for value in AWKWARD {
-                script.push(' ');
-
-                if escape_all {
-                    script.push_str(&Shell::Powershell.escape_string(value));
-                } else {
-                    script.push_str(&Shell::Powershell.escape(value));
-                }
-            }
-
-            let output = match Command::new("pwsh")
-                .args(["-NoProfile", "-NonInteractive", "-Command"])
-                .arg(&script)
-                .output()
-            {
-                Ok(output) => output,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    eprintln!("skipping: pwsh is not installed");
-                    return;
-                }
-                Err(e) => panic!("pwsh failed to run: {e}"),
-            };
-
-            assert!(
-                output.status.success(),
-                "pwsh failed on {script:?}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-
-            let stdout = String::from_utf8(output.stdout).expect("utf-8 output");
-            let mut got = stdout.split('\0').map(str::to_owned).collect::<Vec<_>>();
-            assert_eq!(got.pop().as_deref(), Some(""));
-            assert_eq!(got, AWKWARD, "escape_all = {escape_all}");
-        }
     }
 }

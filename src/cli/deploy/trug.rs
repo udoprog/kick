@@ -8,7 +8,7 @@
 
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::thread;
 use std::time::Duration;
 
@@ -84,6 +84,18 @@ fn run(command: &mut Command, task: &TaskHandle, repr: &str) -> Result<()> {
     let stdout = child.stdout()?;
     let stderr = child.stderr()?;
 
+    read_output(stdout, stderr, || child.wait(), task, repr)
+}
+
+/// Follow a build through its output, calling `wait` for its status once both
+/// streams have ended.
+fn read_output(
+    stdout: impl io::Read,
+    stderr: impl io::Read + Send,
+    wait: impl FnOnce() -> Result<ExitStatus>,
+    task: &TaskHandle,
+    repr: &str,
+) -> Result<()> {
     let mut reader = Reader::default();
 
     // NB: Both pipes are drained at once, since trug stalls if either fills up.
@@ -103,7 +115,7 @@ fn run(command: &mut Command, task: &TaskHandle, repr: &str) -> Result<()> {
         (stdout, stderr)
     });
 
-    let status = child.wait()?;
+    let status = wait()?;
     stdout?;
     stderr?;
 
@@ -577,48 +589,62 @@ mod tests {
 
     #[cfg(unix)]
     mod run {
+        use std::io::{self, Read, Write};
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+        use std::thread;
+
         use crate::process::Command;
         use crate::tui::TaskHandle;
 
-        fn run(script: &str) -> Result<(), String> {
-            let mut command = Command::new("sh");
-            command.args(["-c", script]);
-            super::super::run(&mut command, &TaskHandle::current(), "trug build")
+        use super::super::read_output;
+
+        fn read(stdout: impl Read, stderr: impl Read + Send, code: i32) -> Result<(), String> {
+            let wait = || Ok(ExitStatus::from_raw(code << 8));
+
+            read_output(stdout, stderr, wait, &TaskHandle::current(), "trug build")
                 .map_err(|e| e.to_string())
         }
 
         #[test]
         fn failure_is_the_message() {
+            let stdout = r#"{"reason":"build_failed","message":"no such thing"}"#;
+
             assert_eq!(
-                run(
-                    r#"echo '{"reason":"build_failed","message":"no such thing"}'; echo diagnostics >&2; exit 1"#
-                )
-                .unwrap_err(),
+                read(stdout.as_bytes(), &b"diagnostics\n"[..], 1).unwrap_err(),
                 "trug build failed: no such thing"
             );
         }
 
         #[test]
         fn failure_without_messages_mentions_the_version() {
-            let error = run("exit 2").unwrap_err();
+            let error = read(io::empty(), io::empty(), 2).unwrap_err();
             assert!(error.contains("trug 0.4.0"), "{error}");
 
-            let error = run(r#"echo '{"reason":"trug_version","format":1}'; exit 2"#).unwrap_err();
+            let stdout = r#"{"reason":"trug_version","format":1}"#;
+            let error = read(stdout.as_bytes(), io::empty(), 2).unwrap_err();
             assert!(!error.contains("trug 0.4.0"), "{error}");
         }
 
         /// More than a pipe holds is written to each of them in turn.
         #[test]
         fn neither_pipe_stalls() {
-            run(r#"
-                i=0
-                while [ $i -lt 3000 ]; do
-                    echo '{"reason":"unknown","padding":"0123456789012345678901234567890123456789"}'
-                    echo '   Compiling padding v0.1.0 (/0123456789012345678901234567890123456789)' >&2
-                    i=$((i + 1))
-                done
-            "#)
-            .unwrap();
+            const STDOUT: &[u8] = b"{\"reason\":\"unknown\",\"padding\":\"0123456789012345678901234567890123456789\"}\n";
+            const STDERR: &[u8] =
+                b"   Compiling padding v0.1.0 (/0123456789012345678901234567890123456789)\n";
+
+            let (stdout, mut stdout_writer) = io::pipe().unwrap();
+            let (stderr, mut stderr_writer) = io::pipe().unwrap();
+
+            let writer = thread::spawn(move || {
+                for _ in 0..3000 {
+                    stdout_writer.write_all(STDOUT).unwrap();
+                    stderr_writer.write_all(STDERR).unwrap();
+                }
+            });
+
+            read(stdout, stderr, 0).unwrap();
+            writer.join().unwrap();
         }
 
         #[test]
