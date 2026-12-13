@@ -384,12 +384,12 @@ Commands which take a while show what each repo is on as they run, with the
 whole at the bottom. `kick upgrade` looks like this halfway through:
 
 ```text
-✗   1.1s  repos/beta   cargo upgrade · exit code 101
-          repos/beta   │ error: the crate `serde-jsn` could not be found in registry index.
-✗   1.1s  repos/beta   upgrade  1/3 · failed
-▸   1.2s  repos/alpha  cargo upgrade · checking alpha's dependencies
-▸   1.2s  repos/gamma  cargo upgrade · checking gamma's dependencies
-⠴   1.2s  upgrade  ━━━━━━──────────────  1/3 · 1 failed
+✗   1.1s repos/beta  cargo upgrade · exit code 101
+error: the crate `serde-jsn` could not be found in registry index.
+✗   1.1s repos/beta  upgrade 1/3 · failed
+▸   1.2s repos/alpha cargo upgrade · checking alpha's dependencies
+▸   1.2s repos/gamma cargo upgrade · checking gamma's dependencies
+⠴   1.2s upgrade ━━━━━━────────────── 1/3 · 1 failed
 ```
 
 Every line starts with what came of it and how long it took, followed by the
@@ -416,10 +416,10 @@ kick upgrade -V
 ```
 
 ```text
-          repos/alpha  $ (cd repos/alpha && cargo upgrade)
-          repos/alpha  │     Updating 'https://github.com/rust-lang/crates.io-index' index
-          repos/alpha  └ exit code 0 in 1.6s
-✓   1.6s  repos/alpha  cargo upgrade · 1 file changed
+         repos/alpha $ (cd repos/alpha && cargo upgrade)
+    Updating 'https://github.com/rust-lang/crates.io-index' index
+         repos/alpha └ exit code 0 in 1.6s
+✓   1.6s repos/alpha cargo upgrade · 1 file changed
 ```
 
 What comes after the `$` is the command as it was run, quoted so that you can

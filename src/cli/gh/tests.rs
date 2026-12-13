@@ -187,7 +187,7 @@ fn respond(listener: &TcpListener, status: u16, body: &str) -> String {
 fn untimed(shown: &str) -> Vec<&str> {
     shown
         .lines()
-        .map(|line| line.split_once("s  ").map_or(line, |(_, rest)| rest))
+        .map(|line| line.split_once("s ").map_or(line, |(_, rest)| rest))
         .collect()
 }
 
@@ -216,9 +216,9 @@ fn release_shows_uploads() {
     let shown = untimed(&shown);
 
     for line in [
-        "~/alpha  tagging 0.1.0 · created",
-        "~/alpha  uploading a.zip · 20.0 kB",
-        "~/alpha  gh release · released 0.1.0 with 1 asset uploaded",
+        "~/alpha tagging 0.1.0 · created",
+        "~/alpha uploading a.zip · 20.0 kB",
+        "~/alpha gh release · released 0.1.0 with 1 asset uploaded",
     ] {
         assert!(shown.contains(&line), "{line}: {shown:#?}");
     }
@@ -257,9 +257,9 @@ fn failed_upload_stands_out() {
     let shown = untimed(&shown);
 
     for line in [
-        "~/alpha  tagging 0.1.0 · up to date",
-        "~/alpha  uploading a.zip · failed",
-        "~/alpha  gh release · failed",
+        "~/alpha tagging 0.1.0 · up to date",
+        "~/alpha uploading a.zip · failed",
+        "~/alpha gh release · failed",
     ] {
         assert!(shown.contains(&line), "{line}: {shown:#?}");
     }

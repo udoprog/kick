@@ -42,9 +42,9 @@ kick zip --output dist
 ```
 
 ```text
-✓   0.0s  collecting files · 2 files
-✓   0.2s  compressing
-✓   0.2s  compress tar.gz · ./dist/tool-0.1.0-x86_64-linux.tar.gz, 1.2 MB
+✓   0.0s collecting files · 2 files
+✓   0.2s compressing
+✓   0.2s compress tar.gz · ./dist/tool-0.1.0-x86_64-linux.tar.gz, 1.2 MB
 ```
 
 The last line says where the package is and how large it is. Every packaging

@@ -57,10 +57,10 @@ kick run --job fmt --dry-run
 ```
 
 ```text
-          $ cargo fmt --check
-○         ci / fmt › cargo fmt --check · skipped: dry run
-✓   0.3s  ci / fmt · nothing run, 1 skipped
-✓   0.3s  job fmt
+         $ cargo fmt --check
+○        ci / fmt › cargo fmt --check · skipped: dry run
+✓   0.3s ci / fmt · nothing run, 1 skipped
+✓   0.3s job fmt
 ```
 
 Drop `--dry-run` and the steps run, in the repository, with your own toolchain.
@@ -70,13 +70,13 @@ Every step leaves a line with its result and time, or why it was skipped. What a
 step prints is only shown if it fails:
 
 ```text
-○         ci / test › actions/checkout@v4 · skipped: already in the checkout
-          $ cargo test
-          │ error: test failed, to rerun pass `--lib`
-          └ exit code 101 in 3.2s
-✗   3.2s  ci / test › cargo test · exit code 101
-✗   3.5s  ci / test · failed
-✗   3.5s  job test · failed
+○        ci / test › actions/checkout@v4 · skipped: already in the checkout
+         $ cargo test
+error: test failed, to rerun pass `--lib`
+         └ exit code 101 in 3.2s
+✗   3.2s ci / test › cargo test · exit code 101
+✗   3.5s ci / test · failed
+✗   3.5s job test · failed
 ```
 
 With `--verbose` (`-V`) it is always shown, along with the commands run by

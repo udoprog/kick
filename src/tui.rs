@@ -9,11 +9,11 @@
 //! [`set_result`].
 //!
 //! ```text
-//! ✓   0.4s  repos/a  reading manifests
-//! ✗   3.2s  repos/b  cargo upgrade · exit code 101
-//!           repos/b  │ error: no such crate
-//! ▸   1.2s  repos/a  cargo upgrade · updating index
-//! ⠹   3.4s  upgrade  ──────────────────── 0/2 · 1 failed
+//! ✓   0.4s repos/a reading manifests
+//! ✗   3.2s repos/b cargo upgrade · exit code 101
+//! error: no such crate
+//! ▸   1.2s repos/a cargo upgrade · updating index
+//! ⠹   3.4s upgrade ──────────────────── 0/2 · 1 failed
 //! ```
 //!
 //! None of these take a handle. They apply to the innermost step running on the

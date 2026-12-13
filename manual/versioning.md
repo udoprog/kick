@@ -60,10 +60,10 @@ kick version --minor --commit --save
 ```
 
 ```text
-✓   0.0s  saving files · 1 file saved
-✓   0.0s  committing · `Release 0.2.0`, 1 file
-✓   0.0s  tagging · `0.2.0`
-✓   0.0s  release
+✓   0.0s saving files · 1 file saved
+✓   0.0s committing · `Release 0.2.0`, 1 file
+✓   0.0s tagging · `0.2.0`
+✓   0.0s release
 ```
 
 Nothing is pushed. Look the commit over and push it, and the tag, yourself.
@@ -98,9 +98,9 @@ kick version --patch hello hello-cli --commit --save
 ```
 
 ```text
-✓   0.0s  committing · `Release hello-0.1.1, hello-cli-0.3.2`, 2 files
-✓   0.0s  tagging · `hello-0.1.1`
-✓   0.0s  tagging · `hello-cli-0.3.2`
+✓   0.0s committing · `Release hello-0.1.1, hello-cli-0.3.2`, 2 files
+✓   0.0s tagging · `hello-0.1.1`
+✓   0.0s tagging · `hello-cli-0.3.2`
 ```
 
 The same per-crate naming is used whenever updated crates end up at different
@@ -118,8 +118,8 @@ kick version --patch hello-macros --commit --save
 ```
 
 ```text
-✓   0.0s  committing · `Release hello-0.1.1`, 2 files
-✓   0.0s  tagging · `hello-0.1.1`
+✓   0.0s committing · `Release hello-0.1.1`, 2 files
+✓   0.0s tagging · `hello-0.1.1`
 ```
 
 After changing the versions, kick checks the repo the way
@@ -257,12 +257,12 @@ ends with what became of each crate. A crate which depends on one that failed is
 not published, the others still are:
 
 ```text
-✓  21.4s  publishing hello-core 0.2.0 · 1/4 · published
-✗   3.2s  publishing hello-macros 0.2.0 · 2/4 · exit code 101
-          │ error: failed to verify package tarball
-✗   0.0s  publishing hello 0.2.0 · 3/4 · not published, since `hello-macros` was not
-✓  19.8s  publishing hello-cli 0.2.0 · 4/4 · published
-✗  44.4s  publish · 2 published, 1 failed, 1 not published
+✓  21.4s publishing hello-core 0.2.0 · 1/4 · published
+✗   3.2s publishing hello-macros 0.2.0 · 2/4 · exit code 101
+error: failed to verify package tarball
+✗   0.0s publishing hello 0.2.0 · 3/4 · not published, since `hello-macros` was not
+✓  19.8s publishing hello-cli 0.2.0 · 4/4 · published
+✗  44.4s publish · 2 published, 1 failed, 1 not published
 Published (2 crates):
   hello-core 0.2.0
   hello-cli 0.2.0

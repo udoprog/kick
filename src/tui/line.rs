@@ -19,6 +19,7 @@ pub(super) enum Style {
     Active,
     Success,
     Failure,
+    Hint,
 }
 
 impl Style {
@@ -31,6 +32,7 @@ impl Style {
             Style::Active => "\x1b[1;36m",
             Style::Success => "\x1b[1;32m",
             Style::Failure => "\x1b[1;31m",
+            Style::Hint => "\x1b[1;34m",
         }
     }
 }

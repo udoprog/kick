@@ -217,7 +217,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap().len(), 1500);
         assert_eq!(
             shown,
-            format!("✓   0.0s  compress zip · {}, 1.5 kB\n", path.tilde())
+            format!("✓   0.0s compress zip · {}, 1.5 kB\n", path.tilde())
         );
 
         let (result, shown) = tui::capture(0, || {
@@ -230,7 +230,7 @@ mod tests {
         assert!(!path.with_file_name("b.zip").exists());
         assert_eq!(
             shown,
-            "✗   0.0s  compressing · failed\n✗   0.0s  compress zip · failed\n"
+            "✗   0.0s compressing · failed\n✗   0.0s compress zip · failed\n"
         );
     }
 }

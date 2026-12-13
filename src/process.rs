@@ -1029,19 +1029,19 @@ mod tests {
 
         assert_eq!(
             report(0, b"   Compiling demo v0.1.0\ndone\n", false),
-            "✓   0.0s  install\n"
+            "✓   0.0s install\n"
         );
-        assert_eq!(report(3, b"", false), "✗   0.0s  install · exit code 3\n");
+        assert_eq!(report(3, b"", false), "✗   0.0s install · exit code 3\n");
         assert_eq!(
             report(3, b"out\nerr\ntail", false),
-            "✗   0.0s  install · exit code 3\n\
-             \x20         │ out\n\
-             \x20         │ err\n\
-             \x20         │ tail\n"
+            "✗   0.0s install · exit code 3\n\
+             out\n\
+             err\n\
+             tail\n"
         );
         assert_eq!(
             report(3, b"already\n", true),
-            "✗   0.0s  install · exit code 3\n"
+            "✗   0.0s install · exit code 3\n"
         );
     }
 

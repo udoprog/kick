@@ -1700,7 +1700,7 @@ fn shown<T>(project: &Project, f: impl FnOnce() -> T) -> (T, String) {
     let text = text
         .lines()
         .map(|line| {
-            let mut columns = line.splitn(2, "s  ");
+            let mut columns = line.splitn(2, "s ");
 
             match (line.starts_with(['✓', '✗']), columns.next(), columns.next()) {
                 (true, Some(start), Some(rest)) => {
@@ -1760,16 +1760,16 @@ fn publish_tells_what_went_out() {
 
     assert_eq!(
         text,
-        "✓ ws     publishing a 0.3.0 · 1/5 · already published, skipped\n\
-         ws     │ error: no\n\
-         ✗ ws     publishing b 0.3.0 · 2/5 · exit code 101\n\
-         ws     │ error: no\n\
-         ✓ other  publishing f 0.3.0 · published\n\
-         ✓ other  publish  1/2 · 1 published\n\
-         ✗ ws     publishing c 0.3.0 · 3/5 · not published, since `b` was not\n\
-         ✗ ws     publishing d 0.3.0 · 4/5 · not published, since `c` was not\n\
-         ✓ ws     publishing e 0.3.0 · 5/5 · published\n\
-         ✗ ws     publish  2/2 · 1 published, 1 already published, 1 failed, 2 not published\n"
+        "✓ ws    publishing a 0.3.0 · 1/5 · already published, skipped\n\
+         error: no\n\
+         ✗ ws    publishing b 0.3.0 · 2/5 · exit code 101\n\
+         error: no\n\
+         ✓ other publishing f 0.3.0 · published\n\
+         ✓ other publish 1/2 · 1 published\n\
+         ✗ ws    publishing c 0.3.0 · 3/5 · not published, since `b` was not\n\
+         ✗ ws    publishing d 0.3.0 · 4/5 · not published, since `c` was not\n\
+         ✓ ws    publishing e 0.3.0 · 5/5 · published\n\
+         ✗ ws    publish 2/2 · 1 published, 1 already published, 1 failed, 2 not published\n"
     );
 
     assert_eq!(
@@ -1815,10 +1815,10 @@ fn interrupted_publish_stops_between_crates() {
 
     assert_eq!(
         text,
-        "✓ ws  publishing a 0.3.0 · 1/3 · published\n\
-         ✗ ws  publishing b 0.3.0 · 2/3 · not published, since kick was interrupted\n\
-         ✗ ws  publishing c 0.3.0 · 3/3 · not published, since kick was interrupted\n\
-         ✗ ws  publish · 1 published, 2 not published\n"
+        "✓ ws publishing a 0.3.0 · 1/3 · published\n\
+         ✗ ws publishing b 0.3.0 · 2/3 · not published, since kick was interrupted\n\
+         ✗ ws publishing c 0.3.0 · 3/3 · not published, since kick was interrupted\n\
+         ✗ ws publish · 1 published, 2 not published\n"
     );
 
     assert_eq!(
@@ -1876,11 +1876,11 @@ fn publish_without_dev_dependencies_restores_manifest() {
     assert_eq!(fs::read_to_string(&path).unwrap(), manifest);
     assert_eq!(
         text,
-        "✓ ws  publishing a 0.3.0 › building trug module · trug/module.wasm\n\
-         ✓ ws  publishing a 0.3.0 › removing dev-dependencies · all dev-dependencies due to `--remove-dev`\n\
-         ✗ ws  publishing a 0.3.0 · exit code 101\n\
-         ws  │ error: no\n\
-         ✗ ws  publish · 1 failed\n"
+        "✓ ws publishing a 0.3.0 › building trug module · trug/module.wasm\n\
+         ✓ ws publishing a 0.3.0 › removing dev-dependencies · all dev-dependencies due to `--remove-dev`\n\
+         ✗ ws publishing a 0.3.0 · exit code 101\n\
+         error: no\n\
+         ✗ ws publish · 1 failed\n"
     );
 }
 
@@ -1894,10 +1894,10 @@ fn saving_and_releasing_are_shown_per_repo() {
     assert_eq!(failed, 0);
     assert_eq!(
         text,
-        "✓ proj  saving files · 2 files saved\n\
-         ✓ proj  committing · `Release 0.2.0`, 2 files\n\
-         ✓ proj  tagging · `0.2.0`\n\
-         ✓ proj  release\n"
+        "✓ proj saving files · 2 files saved\n\
+         ✓ proj committing · `Release 0.2.0`, 2 files\n\
+         ✓ proj tagging · `0.2.0`\n\
+         ✓ proj release\n"
     );
 }
 
@@ -1911,5 +1911,5 @@ fn files_which_are_not_saved_are_shown() {
 
     let ((_, failed), text) = shown(&project, || apply(&cx, true, true));
     assert_eq!(failed, 1);
-    assert_eq!(text, "✗ proj  saving files · 1 of 2 files saved\n");
+    assert_eq!(text, "✗ proj saving files · 1 of 2 files saved\n");
 }

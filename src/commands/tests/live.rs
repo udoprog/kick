@@ -169,29 +169,29 @@ fn job_and_its_steps() {
         seen,
         [
             "\
-▸   0.0s  ci / test › me/node@v1 (pre)
-⠋   0.0s  run
+▸   0.0s ci / test › me/node@v1 (pre)
+⠋   0.0s run
 ",
             "\
-✓   0.0s  ci / test › me/node@v1 (pre) · exit code 0
-▸   0.0s  ci / test › me/node@v1
-⠋   0.0s  run
+✓   0.0s ci / test › me/node@v1 (pre) · exit code 0
+▸   0.0s ci / test › me/node@v1
+⠋   0.0s run
 ",
             "\
-✓   0.0s  ci / test › me/node@v1 (pre) · exit code 0
-✓   0.0s  ci / test › me/node@v1 · exit code 0
-○         ci / test › Publish · skipped: if: false
-          $ cargo build
+✓   0.0s ci / test › me/node@v1 (pre) · exit code 0
+✓   0.0s ci / test › me/node@v1 · exit code 0
+○        ci / test › Publish · skipped: if: false
+         $ cargo build
 ",
             "\
-✓   0.0s  ci / test › me/node@v1 (pre) · exit code 0
-✓   0.0s  ci / test › me/node@v1 · exit code 0
-○         ci / test › Publish · skipped: if: false
-          $ cargo build
-          └ exit code 0 in 0.0s
-✓   0.0s  ci / test › Build · exit code 0
-▸   0.0s  ci / test › me/node@v1 (post)
-⠋   0.0s  run
+✓   0.0s ci / test › me/node@v1 (pre) · exit code 0
+✓   0.0s ci / test › me/node@v1 · exit code 0
+○        ci / test › Publish · skipped: if: false
+         $ cargo build
+         └ exit code 0 in 0.0s
+✓   0.0s ci / test › Build · exit code 0
+▸   0.0s ci / test › me/node@v1 (post)
+⠋   0.0s run
 ",
         ]
     );
@@ -199,15 +199,15 @@ fn job_and_its_steps() {
     assert_eq!(
         left,
         "\
-✓   0.0s  ci / test › me/node@v1 (pre) · exit code 0
-✓   0.0s  ci / test › me/node@v1 · exit code 0
-○         ci / test › Publish · skipped: if: false
-          $ cargo build
-          └ exit code 0 in 0.0s
-✓   0.0s  ci / test › Build · exit code 0
-✓   0.0s  ci / test › me/node@v1 (post) · exit code 0
-✓   0.0s  ci / test · 4 steps run, 1 skipped
-✓   0.0s  run
+✓   0.0s ci / test › me/node@v1 (pre) · exit code 0
+✓   0.0s ci / test › me/node@v1 · exit code 0
+○        ci / test › Publish · skipped: if: false
+         $ cargo build
+         └ exit code 0 in 0.0s
+✓   0.0s ci / test › Build · exit code 0
+✓   0.0s ci / test › me/node@v1 (post) · exit code 0
+✓   0.0s ci / test · 4 steps run, 1 skipped
+✓   0.0s run
 "
     );
 }
@@ -222,21 +222,21 @@ fn output_of_a_shown_command_is_shown_once() {
 
         // It is only shown as it comes if asked for.
         let streamed = match verbose {
-            0 => "          $ cargo test\n",
-            _ => "          $ cargo test\n          │ one\n          │ FAILED\n",
+            0 => "         $ cargo test\n",
+            _ => "         $ cargo test\none\nFAILED\n",
         };
 
         assert_eq!(seen, [streamed]);
 
         assert_eq!(
             left,
-            "          $ cargo test
-          │ one
-          │ FAILED
-          └ exit code 101 in 0.0s
-✗   0.0s  ci / test › Test · exit code 101
-✗   0.0s  ci / test · failed
-✗   0.0s  run · failed
+            "         $ cargo test
+one
+FAILED
+         └ exit code 101 in 0.0s
+✗   0.0s ci / test › Test · exit code 101
+✗   0.0s ci / test · failed
+✗   0.0s run · failed
 "
         );
     }
@@ -246,10 +246,10 @@ fn output_of_a_shown_command_is_shown_once() {
 fn plain_command() {
     let results = &[(0, "one\ntwo")];
     let (seen, left) = watch(80, 0, ".", results, command(&["status"]));
-    let shown = "          $ git status\n          │ one\n          │ two\n";
+    let shown = "         $ git status\none\ntwo\n";
 
     assert_eq!(seen, [shown]);
-    assert_eq!(left, format!("{shown}          └ exit code 0 in 0.0s\n"));
+    assert_eq!(left, format!("{shown}         └ exit code 0 in 0.0s\n"));
 }
 
 #[test]
@@ -262,14 +262,14 @@ fn failing_step_on_a_narrow_terminal() {
         seen,
         [
             "\
-▸   0.0s  repos/a  me/node@v1 (p…
-⠋   0.0s  run
+▸   0.0s repos/a me/node@v1 (pre)
+⠋   0.0s run
 ",
             "\
-✓   0.0s  repos/a  ci / test › me/
-node@v1 (pre) · exit code 0
-▸   0.0s  repos/a  me/node@v1
-⠋   0.0s  run
+✓   0.0s repos/a ci / test › me/no
+de@v1 (pre) · exit code 0
+▸   0.0s repos/a …st › me/node@v1
+⠋   0.0s run
 ",
         ]
     );
@@ -277,14 +277,14 @@ node@v1 (pre) · exit code 0
     assert_eq!(
         left,
         "\
-✓   0.0s  repos/a  ci / test › me/
-node@v1 (pre) · exit code 0
-✗   0.0s  repos/a  ci / test › me/
-node@v1 · exit code 1
-          repos/a  │ error: no
-✗   0.0s  repos/a  ci / test · fai
-led
-✗   0.0s  repos/a  run · failed
+✓   0.0s repos/a ci / test › me/no
+de@v1 (pre) · exit code 0
+✗   0.0s repos/a ci / test › me/no
+de@v1 · exit code 1
+error: no
+✗   0.0s repos/a ci / test · faile
+d
+✗   0.0s repos/a run · failed
 "
     );
 }
@@ -312,24 +312,24 @@ second
         seen,
         [
             "\
-▸   0.0s  repos/a  running git status
-▸   0.0s  repos/b  running git status
-▸   0.0s  repos/c  running git status
-⠋   0.0s  run  ────────────────────  0/3
+▸   0.0s repos/a running git status
+▸   0.0s repos/b running git status
+▸   0.0s repos/c running git status
+⠋   0.0s run ──────────────────── 0/3
 ",
             "\
 ✗ 0.0s repos/b 1/3 · exit code 2
 two
-▸   0.0s  repos/a  running git status
-▸   0.0s  repos/c  running git status
-⠋   0.0s  run  ━━━━━━──────────────  1/3 · 1 failed
+▸   0.0s repos/a running git status
+▸   0.0s repos/c running git status
+⠋   0.0s run ━━━━━━────────────── 1/3 · 1 failed
 ",
             "\
 ✗ 0.0s repos/b 1/3 · exit code 2
 two
 ✓ 0.0s repos/c 2/3 · exit code 0
-▸   0.0s  repos/a  running git status
-⠋   0.0s  run  ━━━━━━━━━━━━━───────  2/3 · 1 failed
+▸   0.0s repos/a running git status
+⠋   0.0s run ━━━━━━━━━━━━━─────── 2/3 · 1 failed
 ",
             last,
         ]
@@ -347,37 +347,37 @@ fn job_over_several_repos() {
     assert_eq!(
         seen[..2],
         [
-            "          repos/a  $ cargo build
-          repos/b  $ cargo build
-▸   0.0s  repos/a  ci / test › Build
-▸   0.0s  repos/b  ci / test › Build
-⠋   0.0s  run  ────────────────────  0/2
+            "         repos/a $ cargo build
+         repos/b $ cargo build
+▸   0.0s repos/a ci / test › Build
+▸   0.0s repos/b ci / test › Build
+⠋   0.0s run ──────────────────── 0/2
 ",
-            "          repos/a  $ cargo build
-          repos/b  $ cargo build
-          repos/a  └ exit code 0 in 0.0s
-✓   0.0s  repos/a  ci / test › Build · exit code 0
-✓   0.0s  repos/a  ci / test · 1 step run
-✓   0.0s  repos/a  run  1/2
-▸   0.0s  repos/b  ci / test › Build
-⠋   0.0s  run  ━━━━━━━━━━──────────  1/2
+            "         repos/a $ cargo build
+         repos/b $ cargo build
+         repos/a └ exit code 0 in 0.0s
+✓   0.0s repos/a ci / test › Build · exit code 0
+✓   0.0s repos/a ci / test · 1 step run
+✓   0.0s repos/a run 1/2
+▸   0.0s repos/b ci / test › Build
+⠋   0.0s run ━━━━━━━━━━────────── 1/2
 ",
         ]
     );
 
     assert_eq!(
         left,
-        "          repos/a  $ cargo build
-          repos/b  $ cargo build
-          repos/a  └ exit code 0 in 0.0s
-✓   0.0s  repos/a  ci / test › Build · exit code 0
-✓   0.0s  repos/a  ci / test · 1 step run
-✓   0.0s  repos/a  run  1/2
-          repos/b  │ error: no
-          repos/b  └ exit code 1 in 0.0s
-✗   0.0s  repos/b  ci / test › Build · exit code 1
-✗   0.0s  repos/b  ci / test · failed
-✗   0.0s  repos/b  run  2/2 · failed
+        "         repos/a $ cargo build
+         repos/b $ cargo build
+         repos/a └ exit code 0 in 0.0s
+✓   0.0s repos/a ci / test › Build · exit code 0
+✓   0.0s repos/a ci / test · 1 step run
+✓   0.0s repos/a run 1/2
+error: no
+         repos/b └ exit code 1 in 0.0s
+✗   0.0s repos/b ci / test › Build · exit code 1
+✗   0.0s repos/b ci / test · failed
+✗   0.0s repos/b run 2/2 · failed
 "
     );
 }

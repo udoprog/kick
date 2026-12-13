@@ -120,9 +120,9 @@ far along a download is. Each step leaves a line with how long it took, unless
 it was close to instant, and the last one tells the size of what was built:
 
 ```text
-✓   3.1s  building › trug › cargo
-✓   4.9s  building › trug › wasm-opt
-✓   8.0s  building › trug · dist: wasm 17.2 kB, js 5.1 kB, css 20 B
+✓   3.1s building › trug › cargo
+✓   4.9s building › trug › wasm-opt
+✓   8.0s building › trug · dist: wasm 17.2 kB, js 5.1 kB, css 20 B
 ```
 
 This needs trug 0.4.0 or later, which is

@@ -70,22 +70,22 @@ goes, and ends with a summary for the host. A deployment where only the binary
 changed prints:
 
 ```text
-✓   0.1s  moore › comparing with what is installed · 1 of 2 files to install
-✓   1.3s  moore › uploading 1 file · 12.4 MB
-✓   0.1s  moore › stopping track · binary changed
-✓   0.0s  moore › installing /usr/local/bin/track · changed
-✓   0.1s  moore › enabling track
-✓   0.1s  moore › restarting track · binary changed
-✓   1.1s  moore › checking that track is active · active
-✓   2.9s  moore · changed 1 of 2 files, track restarted
+✓   0.1s moore › comparing with what is installed · 1 of 2 files to install
+✓   1.3s moore › uploading 1 file · 12.4 MB
+✓   0.1s moore › stopping track · binary changed
+✓   0.0s moore › installing /usr/local/bin/track · changed
+✓   0.1s moore › enabling track
+✓   0.1s moore › restarting track · binary changed
+✓   1.1s moore › checking that track is active · active
+✓   2.9s moore · changed 1 of 2 files, track restarted
 ```
 
 And one where nothing changed:
 
 ```text
-✓   0.1s  moore › comparing with what is installed · 2 files unchanged
-✓   0.1s  moore › enabling track
-✓   0.3s  moore · up to date, 2 files unchanged, track not restarted
+✓   0.1s moore › comparing with what is installed · 2 files unchanged
+✓   0.1s moore › enabling track
+✓   0.3s moore · up to date, 2 files unchanged, track not restarted
 ```
 
 <br>
@@ -96,10 +96,10 @@ A step which fails is followed by what the command printed, and ends the
 deployment:
 
 ```text
-✗   0.2s  moore › running post_install · tool migrate · exit code 1
-          │ no such table: users
-          the next `kick deploy` reloads systemd, runs post_install and restarts tool, even if no file has changed
-✗   1.9s  moore · failed
+✗   0.2s moore › running post_install · tool migrate · exit code 1
+no such table: users
+Hint: the next `kick deploy` reloads systemd, runs post_install and restarts tool, even if no file has changed
+✗   1.9s moore · failed
 ```
 
 The files are already in place by then, so the next deployment might find
@@ -109,13 +109,13 @@ every step has succeeded. It is also left if the connection is lost or `kick` is
 interrupted. Once the cause is fixed, deploy again:
 
 ```text
-✓   0.1s  moore › comparing with what is installed · 2 files unchanged, didn't finish last time
-✓   0.1s  moore › reloading systemd · didn't finish last time
-✓   0.4s  moore › running post_install · tool migrate
-✓   0.1s  moore › enabling tool
-✓   0.1s  moore › restarting tool · didn't finish last time
-✓   1.1s  moore › checking that tool is active · active
-✓   2.1s  moore · finished what was left, 2 files unchanged, tool restarted
+✓   0.1s moore › comparing with what is installed · 2 files unchanged, didn't finish last time
+✓   0.1s moore › reloading systemd · didn't finish last time
+✓   0.4s moore › running post_install · tool migrate
+✓   0.1s moore › enabling tool
+✓   0.1s moore › restarting tool · didn't finish last time
+✓   1.1s moore › checking that tool is active · active
+✓   2.1s moore · finished what was left, 2 files unchanged, tool restarted
 ```
 
 That runs `systemd-sysusers` if there is a [sysusers.d file](#system-users),

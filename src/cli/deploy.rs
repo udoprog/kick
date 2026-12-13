@@ -3912,15 +3912,15 @@ systemd = { scope = "user", sysusers = {} }
             assert_eq!(
                 out.shown,
                 "\
-✓   0.0s  moore › comparing with what is installed · 1 of 3 files to install
-✓   0.0s  moore › uploading 1 file · 12.3 MB
-✓   0.0s  moore › stopping track · binary changed
-✓   0.0s  moore › installing /usr/local/bin/track · changed
-✓   0.0s  moore › running post_install · track migrate
-✓   0.0s  moore › restarting track · binary changed
-✓   0.0s  moore › checking that track is active · active
-✓   0.0s  moore · changed 1 of 3 files, track restarted
-✓   0.0s  deploy
+✓   0.0s moore › comparing with what is installed · 1 of 3 files to install
+✓   0.0s moore › uploading 1 file · 12.3 MB
+✓   0.0s moore › stopping track · binary changed
+✓   0.0s moore › installing /usr/local/bin/track · changed
+✓   0.0s moore › running post_install · track migrate
+✓   0.0s moore › restarting track · binary changed
+✓   0.0s moore › checking that track is active · active
+✓   0.0s moore · changed 1 of 3 files, track restarted
+✓   0.0s deploy
 "
             );
 
@@ -3957,9 +3957,9 @@ systemd = { scope = "user", sysusers = {} }
             assert_eq!(
                 out.shown,
                 "\
-✓   0.0s  moore › comparing with what is installed · 3 files unchanged
-✓   0.0s  moore · up to date, 3 files unchanged, track not restarted
-✓   0.0s  deploy
+✓   0.0s moore › comparing with what is installed · 3 files unchanged
+✓   0.0s moore · up to date, 3 files unchanged, track not restarted
+✓   0.0s deploy
 "
             );
 
@@ -3984,11 +3984,11 @@ systemd = { scope = "user", sysusers = {} }
             assert!(
                 out.shown.ends_with(
                     "\
-✗   0.0s  moore › running post_install · track migrate · exit code 7
-          │ no such table
-          the next `kick deploy` reloads systemd, runs post_install and restarts track, even if no file has changed
-✗   0.0s  moore · failed
-✗   0.0s  deploy · failed
+✗   0.0s moore › running post_install · track migrate · exit code 7
+no such table
+Hint: the next `kick deploy` reloads systemd, runs post_install and restarts track, even if no file has changed
+✗   0.0s moore · failed
+✗   0.0s deploy · failed
 "
                 ),
                 "{}",
@@ -4012,13 +4012,13 @@ systemd = { scope = "user", sysusers = {} }
             assert_eq!(
                 out.shown,
                 "\
-✓   0.0s  moore › comparing with what is installed · 3 files unchanged, didn't finish last time
-✓   0.0s  moore › reloading systemd · didn't finish last time
-✓   0.0s  moore › running post_install · track migrate
-✓   0.0s  moore › restarting track · didn't finish last time
-✓   0.0s  moore › checking that track is active · active
-✓   0.0s  moore · finished what was left, 3 files unchanged, track restarted
-✓   0.0s  deploy
+✓   0.0s moore › comparing with what is installed · 3 files unchanged, didn't finish last time
+✓   0.0s moore › reloading systemd · didn't finish last time
+✓   0.0s moore › running post_install · track migrate
+✓   0.0s moore › restarting track · didn't finish last time
+✓   0.0s moore › checking that track is active · active
+✓   0.0s moore · finished what was left, 3 files unchanged, track restarted
+✓   0.0s deploy
 "
             );
 
@@ -4053,10 +4053,10 @@ systemd = { scope = "user", sysusers = {} }
             assert!(
                 out.shown.ends_with(
                     "\
-✗   0.0s  moore › leaving a marker until everything is done · exit code 1
-          │ Permission denied
-✗   0.0s  moore · failed
-✗   0.0s  deploy · failed
+✗   0.0s moore › leaving a marker until everything is done · exit code 1
+Permission denied
+✗   0.0s moore · failed
+✗   0.0s deploy · failed
 "
                 ),
                 "{}",
@@ -4094,7 +4094,7 @@ systemd = { scope = "user", sysusers = {} }
 
             let out = f.deploy(&client, &opts, false);
             out.result.unwrap();
-            assert_eq!(out.shown, "✓   0.0s  deploy\n");
+            assert_eq!(out.shown, "✓   0.0s deploy\n");
             assert_eq!(client.state.borrow().log, ["login moore "]);
             assert!(client.state.borrow().sent.is_empty());
 
@@ -4124,7 +4124,7 @@ systemd = { scope = "user", sysusers = {} }
 
             assert!(
                 out.shown
-                    .contains("✓   0.0s  localhost · changed 1 of 3 files, track restarted\n"),
+                    .contains("✓   0.0s localhost · changed 1 of 3 files, track restarted\n"),
                 "{}",
                 out.shown
             );

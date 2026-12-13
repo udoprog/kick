@@ -820,14 +820,14 @@ mod tests {
 
         let shown = root.shown(0, &repos, &["--init"]);
         assert!(
-            shown.contains("~/a  sync  1/3 · cloned `main`\n"),
+            shown.contains("~/a sync 1/3 · cloned `main`\n"),
             "{shown}"
         );
         assert!(
-            shown.contains("~/c  fetching origin/main · failed\n"),
+            shown.contains("~/c fetching origin/main · failed\n"),
             "{shown}"
         );
-        assert!(shown.contains("~/c  sync  3/3 · failed\n"), "{shown}");
+        assert!(shown.contains("~/c sync 3/3 · failed\n"), "{shown}");
 
         let repos = [root.repo("a"), root.repo("b")];
         commit(&root.origin, "upstream");
@@ -835,10 +835,10 @@ mod tests {
 
         let shown = root.shown(1, &repos, &[]);
         assert!(
-            shown.contains("~/a  sync  1/2 · updated by 1 commit\n"),
+            shown.contains("~/a sync 1/2 · updated by 1 commit\n"),
             "{shown}"
         );
-        assert!(shown.contains("~/b  sync  2/2 · failed\n"), "{shown}");
+        assert!(shown.contains("~/b sync 2/2 · failed\n"), "{shown}");
         assert!(shown.contains("git fetch origin main"), "{shown}");
         assert!(shown.contains("└ exit code 0 in "), "{shown}");
         assert_eq!(root.readme("b"), "mine");

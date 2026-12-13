@@ -713,12 +713,12 @@ mod tests {
     #[test]
     fn success() {
         let expected = "\
-✓   0.0s  moore › uploading 1 file · 4.0 MB
-✓   0.0s  moore › installing /etc/track.toml · changed
-✓   0.0s  moore › running post_install · track migrate
-✓   0.0s  moore › checking that track is active · active
-✓   0.0s  moore · done
-✓   0.0s  deploy
+✓   0.0s moore › uploading 1 file · 4.0 MB
+✓   0.0s moore › installing /etc/track.toml · changed
+✓   0.0s moore › running post_install · track migrate
+✓   0.0s moore › checking that track is active · active
+✓   0.0s moore · done
+✓   0.0s deploy
 ";
 
         let streams = [UPLOADED, INSTALLED, MIGRATED, CHECKED];
@@ -747,29 +747,29 @@ mod tests {
         assert_eq!(error, None);
         assert_eq!(
             shown,
-            "          $ ssh moore '...'
-          │ Welcome!
-          moore $ tar -x -f - -C 'a b'
-          moore └ exit code 0 in 0.0s
-✓   0.0s  moore › uploading 1 file · 4.0 MB
-          moore $ mkdir
-          moore └ exit code 0 in 0.0s
-          moore $ install
-          moore └ exit code 0 in 0.0s
-✓   0.0s  moore › installing /etc/track.toml · changed
-          │ debug1: hello
-          moore $ track migrate
-          moore │ migrated
-          moore └ exit code 0 in 0.0s
-✓   0.0s  moore › running post_install · track migrate
-          moore $ sleep 1
-          moore └ exit code 0 in 0.0s
-          moore $ systemctl is-active track
-          moore └ exit code 0 in 0.0s
-✓   0.0s  moore › checking that track is active · active
-          └ exit code 0 in 0.0s
-✓   0.0s  moore · done
-✓   0.0s  deploy
+            "         $ ssh moore '...'
+Welcome!
+         moore $ tar -x -f - -C 'a b'
+         moore └ exit code 0 in 0.0s
+✓   0.0s moore › uploading 1 file · 4.0 MB
+         moore $ mkdir
+         moore └ exit code 0 in 0.0s
+         moore $ install
+         moore └ exit code 0 in 0.0s
+✓   0.0s moore › installing /etc/track.toml · changed
+debug1: hello
+         moore $ track migrate
+migrated
+         moore └ exit code 0 in 0.0s
+✓   0.0s moore › running post_install · track migrate
+         moore $ sleep 1
+         moore └ exit code 0 in 0.0s
+         moore $ systemctl is-active track
+         moore └ exit code 0 in 0.0s
+✓   0.0s moore › checking that track is active · active
+         └ exit code 0 in 0.0s
+✓   0.0s moore · done
+✓   0.0s deploy
 "
         );
     }
@@ -788,10 +788,10 @@ mod tests {
         assert!(
             shown.ends_with(
                 "\
-✗   0.0s  moore › checking that track is active · not active, exit code 3
-          │ track[1]: out of cheese
-✗   0.0s  moore · failed
-✗   0.0s  deploy · failed
+✗   0.0s moore › checking that track is active · not active, exit code 3
+track[1]: out of cheese
+✗   0.0s moore · failed
+✗   0.0s deploy · failed
 "
             ),
             "{shown}"
@@ -802,15 +802,15 @@ mod tests {
         assert!(
             shown.ends_with(
                 "\
-          moore $ systemctl is-active track
-          moore └ exit code 3 in 0.0s
-          moore $ journalctl -u track
-          moore │ track[1]: out of cheese
-          moore └ exit code 0 in 0.0s
-          └ exit code 3 in 0.0s
-✗   0.0s  moore › checking that track is active · not active, exit code 3
-✗   0.0s  moore · failed
-✗   0.0s  deploy · failed
+         moore $ systemctl is-active track
+         moore └ exit code 3 in 0.0s
+         moore $ journalctl -u track
+track[1]: out of cheese
+         moore └ exit code 0 in 0.0s
+         └ exit code 3 in 0.0s
+✗   0.0s moore › checking that track is active · not active, exit code 3
+✗   0.0s moore · failed
+✗   0.0s deploy · failed
 "
             ),
             "{shown}"
@@ -830,10 +830,10 @@ mod tests {
         assert!(
             shown.ends_with(
                 "\
-✗   0.0s  moore › running post_install · track migrate · exit code 7
-          │ no such table
-✗   0.0s  moore · failed
-✗   0.0s  deploy · failed
+✗   0.0s moore › running post_install · track migrate · exit code 7
+no such table
+✗   0.0s moore · failed
+✗   0.0s deploy · failed
 "
             ),
             "{shown}"
@@ -851,11 +851,11 @@ mod tests {
         steps.steps[2].hint = Some(String::from("use `--force`"));
 
         let expected = "\
-✗   0.0s  moore › running post_install · track migrate · exit code 7
-          │ no such table
-          use `--force`
-✗   0.0s  moore · failed
-✗   0.0s  deploy · failed
+✗   0.0s moore › running post_install · track migrate · exit code 7
+no such table
+Hint: use `--force`
+✗   0.0s moore · failed
+✗   0.0s deploy · failed
 ";
 
         let (_, shown) = tui::capture(0, || follow_steps(&steps, receive(&streams)));
@@ -865,7 +865,7 @@ mod tests {
         assert!(shown.ends_with(expected), "{shown}");
 
         let (_, shown) = tui::capture(1, || follow_steps(&steps, receive(&streams)));
-        let expected = expected.replace("          │ no such table\n", "");
+        let expected = expected.replace("no such table\n", "");
         assert!(shown.ends_with(&expected), "{shown}");
     }
 
@@ -882,7 +882,7 @@ mod tests {
         );
         assert!(
             shown.contains(
-                "installing /etc/track.toml · cut short, exit code 255\n          │ Broken pipe\n"
+                "installing /etc/track.toml · cut short, exit code 255\nBroken pipe\n"
             ),
             "{shown}"
         );
@@ -974,23 +974,23 @@ mod tests {
             shown,
             [
                 "\
-▸   0.0s  moore › uploading 1 file 0 B/4.0 MB
-⠋   0.0s  deploy
+▸   0.0s moore › uploading 1 file 0 B/4.0 MB
+⠋   0.0s deploy
 ",
                 "\
-▸   0.0s  moore › uploading 1 file 1.0 MB/4.0 MB
-⠋   0.0s  deploy
+▸   0.0s moore › uploading 1 file 1.0 MB/4.0 MB
+⠋   0.0s deploy
 ",
                 "\
-✓   0.0s  moore › uploading 1 file · 4.0 MB
-▸   0.0s  moore › installing /etc/track.toml 2/4
-⠋   0.0s  deploy
+✓   0.0s moore › uploading 1 file · 4.0 MB
+▸   0.0s moore › installing /etc/track.toml 2/4
+⠋   0.0s deploy
 ",
                 "\
-✓   0.0s  moore › uploading 1 file · 4.0 MB
-✓   0.0s  moore › installing /etc/track.toml · changed
-▸   0.0s  moore › running post_install 3/4 · track migrate
-⠋   0.0s  deploy
+✓   0.0s moore › uploading 1 file · 4.0 MB
+✓   0.0s moore › installing /etc/track.toml · changed
+▸   0.0s moore › running post_install 3/4 · track migrate
+⠋   0.0s deploy
 ",
             ]
         );
@@ -1005,8 +1005,8 @@ mod tests {
         assert_eq!(
             running,
             "\
-▸   0.0s  moore › running post_install 3/4…
-⠋   0.0s  deploy
+▸   0.0s moore › running post_install 3/4 …
+⠋   0.0s deploy
 "
         );
 

@@ -34,7 +34,7 @@ kick changes --save
 ```text
 ./Cargo.toml:
 ...
-✓   0.0s  saving files · 2 files saved
+✓   0.0s saving files · 2 files saved
 ```
 
 `git status` now shows the changed `Cargo.toml` and a new `README.md`. Look the

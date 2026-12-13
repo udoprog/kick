@@ -192,10 +192,17 @@ impl Screen {
 
         let lines = events
             .iter()
-            .map(|event| {
-                let mut line = start.clone();
-                push_command(&mut line, host, event);
-                line
+            .map(|event| match *event {
+                CommandEvent::Output(output) => {
+                    let mut line = Line::default();
+                    line.push_output(output);
+                    line
+                }
+                _ => {
+                    let mut line = start.clone();
+                    push_command(&mut line, host, event);
+                    line
+                }
             })
             .collect::<Vec<_>>();
 

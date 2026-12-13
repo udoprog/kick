@@ -25,7 +25,7 @@ const MIN_LABEL_WIDTH: usize = 8;
 const TIME_WIDTH: usize = 6;
 
 /// Where the repo starts, after the symbol and the time.
-const INDENT: usize = 1 + 1 + TIME_WIDTH + 2;
+const INDENT: usize = 1 + 1 + TIME_WIDTH + 1;
 
 /// Longer names of repos are not padded for.
 const MAX_REPO_WIDTH: usize = 32;
@@ -60,8 +60,6 @@ enum Attachment {
     },
     /// Output printed verbatim on its own lines below the completion line.
     Output(Vec<u8>),
-    /// Failure output indented with a gutter below a failed step.
-    FailureOutput(Vec<u8>),
 }
 
 /// Compact completion line for a command run across repos:
@@ -138,8 +136,7 @@ impl Node {
         self.failures.push(status);
 
         if !output.is_empty() {
-            self.attachments
-                .push(Attachment::FailureOutput(output.to_owned()));
+            self.attachments.push(Attachment::Output(output.to_owned()));
         }
     }
 
@@ -292,7 +289,7 @@ impl Display {
 
         let end = INDENT.saturating_add(self.repo_width.min(width));
         line.push(Style::Repo, repo).pad_to(end);
-        line.push(Style::Plain, "  ");
+        line.push(Style::Plain, " ");
     }
 
     /// End a step, returning the lines it leaves behind.
@@ -431,7 +428,7 @@ impl Display {
                 line.push(if ok { Style::Bold } else { Style::Failure }, &self.label);
 
                 if self.total > 1 {
-                    line.push(Style::Dim, format!("  {}/{}", self.completed, self.total));
+                    line.push(Style::Dim, format!(" {}/{}", self.completed, self.total));
                 }
 
                 if skipped {
@@ -513,29 +510,13 @@ impl Display {
                         lines.push(line);
                     }
                 }
-                Attachment::FailureOutput(output) => {
-                    let output = output.strip_suffix(b"\n").unwrap_or(output);
-
-                    if output.is_empty() {
-                        continue;
-                    }
-
-                    for text in output.split(|&b| b == b'\n') {
-                        let mut line = Line::default();
-                        line.pad_to(INDENT);
-                        self.push_repo(&mut line, task, MAX_REPO_WIDTH);
-                        push_gutter(&mut line, None, text);
-                        lines.push(line);
-                    }
-                }
             }
         }
 
         if let Some(hint) = node.hint.as_ref().filter(|_| !ok) {
             let mut line = Line::default();
-            line.pad_to(INDENT);
-            self.push_repo(&mut line, task, MAX_REPO_WIDTH);
-            line.push(Style::Bold, hint);
+            line.push(Style::Hint, "Hint:");
+            line.push(Style::Plain, format!(" {hint}"));
             lines.push(line);
         }
     }
@@ -596,7 +577,7 @@ impl Display {
             let max = MAX_REPO_WIDTH.min(width / 3).max(1);
             line.push(Style::Repo, shorten_start(repo, max));
             line.pad_to(INDENT.saturating_add(self.repo_width.min(max)));
-            line.push(Style::Plain, "  ");
+            line.push(Style::Plain, " ");
         }
 
         let mut separate = false;
@@ -658,7 +639,7 @@ impl Display {
             let room = width
                 .saturating_sub(line.width())
                 .saturating_sub(counts.width())
-                .saturating_sub(2);
+                .saturating_sub(1);
 
             label.truncate(room.max(MIN_LABEL_WIDTH));
         }
@@ -669,7 +650,7 @@ impl Display {
             let room = width
                 .saturating_sub(line.width())
                 .saturating_sub(counts.width())
-                .saturating_sub(4)
+                .saturating_sub(2)
                 .min(BAR_WIDTH);
 
             if room >= MIN_BAR_WIDTH {
@@ -680,14 +661,14 @@ impl Display {
                     .checked_div(self.total)
                     .unwrap_or(room);
 
-                line.push(Style::Plain, "  ");
+                line.push(Style::Plain, " ");
                 line.push(Style::Success, "━".repeat(filled));
                 line.push(Style::Dim, "─".repeat(room.saturating_sub(filled)));
             }
         }
 
         if counts.width() > 0 {
-            line.push(Style::Plain, "  ");
+            line.push(Style::Plain, " ");
             line.append(counts);
         }
 
@@ -732,7 +713,7 @@ fn finished(ok: bool, took: Duration) -> Line {
 
 fn push_time(line: &mut Line, time: Duration) {
     let time = format_duration(time);
-    line.push(Style::Dim, format!(" {time:>TIME_WIDTH$}  "));
+    line.push(Style::Dim, format!(" {time:>TIME_WIDTH$} "));
 }
 
 fn push_outcome(line: &mut Line, outcome: Option<String>, ok: bool) {
@@ -760,7 +741,9 @@ pub(super) fn push_command(line: &mut Line, host: Option<&str>, event: &CommandE
             line.push(Style::Plain, " ");
             line.push_command(command);
         }
-        CommandEvent::Output(output) => push_gutter(line, host, output),
+        CommandEvent::Output(output) => {
+            line.push_output(output);
+        }
         CommandEvent::Ended(status, ok, took) => {
             push_host(line, host);
             line.push(Style::Dim, "└ ");
@@ -780,10 +763,4 @@ fn push_host(line: &mut Line, host: Option<&str>) {
         line.push(Style::Repo, host);
         line.push(Style::Plain, " ");
     }
-}
-
-fn push_gutter(line: &mut Line, host: Option<&str>, output: &[u8]) {
-    push_host(line, host);
-    line.push(Style::Dim, "│ ");
-    line.push_output(output);
 }

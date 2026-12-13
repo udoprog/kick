@@ -79,9 +79,9 @@ fn every_package_is_tried() -> Result<()> {
     assert_eq!(tried, [0, 1, 2]);
     assert_eq!(
         shown,
-        "✗   0.0s  Rust 1.70 · does not build b (exit code 101)\n\
-         ✓   0.0s  Rust 1.70 · builds\n\
-         ✓   0.0s  find msrv\n"
+        "✗   0.0s Rust 1.70 · does not build b (exit code 101)\n\
+         ✓   0.0s Rust 1.70 · builds\n\
+         ✓   0.0s find msrv\n"
     );
 
     let error = try_version(version, 1, |_| bail!("no rustup")).unwrap_err();

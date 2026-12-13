@@ -236,7 +236,7 @@ impl Printed {
         let held = held.trim_ascii_end();
 
         if status.success() {
-            tui::show_output(held);
+            tui::attach_output(held);
         } else if !self.quiet {
             tui::command_failed(tui::describe_status(status), held);
         }
@@ -981,13 +981,13 @@ mod tests {
 
         assert_eq!(
             run(0, false),
-            "          │ warning: unused\n✓   0.0s  build · ran\n"
+            "✓   0.0s build · ran\nwarning: unused\n"
         );
         assert_eq!(
             run(101, false),
-            "✗   0.0s  build · ran · exit code 101\n          │ warning: unused\n"
+            "✗   0.0s build · ran · exit code 101\nwarning: unused\n"
         );
-        assert_eq!(run(101, true), "✗   0.0s  build · ran · failed\n");
+        assert_eq!(run(101, true), "✗   0.0s build · ran · failed\n");
     }
 
     fn write_temp_crate(dir: &Path, main_rs: &str, build_rs: Option<&str>) {

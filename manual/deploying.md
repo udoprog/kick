@@ -48,11 +48,11 @@ Run it for real and you see what kick is on. Each step leaves a line with how
 long it took as it completes, followed by the total:
 
 ```text
-✓  48.1s  building · release profile
-✓   0.0s  localhost › comparing with what is installed · 1 of 1 file to install
-✓   0.0s  localhost › installing /home/me/.local/bin/tool · changed
-✓   0.1s  localhost · changed 1 of 1 file
-✓  48.2s  install
+✓  48.1s building · release profile
+✓   0.0s localhost › comparing with what is installed · 1 of 1 file to install
+✓   0.0s localhost › installing /home/me/.local/bin/tool · changed
+✓   0.1s localhost · changed 1 of 1 file
+✓  48.2s install
 ```
 
 See [follow what kick is doing](many-repos.md#follow-what-kick-is-doing) for how
@@ -158,17 +158,17 @@ the service while its binary is replaced, starts the service again and checks
 that it's running:
 
 ```text
-✓   0.4s  checking access to moore · logged in as integration
-✓  48.1s  building · release profile
-✓   0.1s  moore › comparing with what is installed · 1 of 2 files to install
-✓   1.3s  moore › uploading 1 file · 12.4 MB
-✓   0.1s  moore › stopping tool · binary changed
-✓   0.0s  moore › installing /usr/local/bin/tool · changed
-✓   0.1s  moore › enabling tool
-✓   0.1s  moore › restarting tool · binary changed
-✓   1.1s  moore › checking that tool is active · active
-✓   2.9s  moore · changed 1 of 2 files, tool restarted
-✓  51.4s  deploy
+✓   0.4s checking access to moore · logged in as integration
+✓  48.1s building · release profile
+✓   0.1s moore › comparing with what is installed · 1 of 2 files to install
+✓   1.3s moore › uploading 1 file · 12.4 MB
+✓   0.1s moore › stopping tool · binary changed
+✓   0.0s moore › installing /usr/local/bin/tool · changed
+✓   0.1s moore › enabling tool
+✓   0.1s moore › restarting tool · binary changed
+✓   1.1s moore › checking that tool is active · active
+✓   2.9s moore · changed 1 of 2 files, tool restarted
+✓  51.4s deploy
 ```
 
 Deploy again without changing anything, and nothing is installed or restarted.

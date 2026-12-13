@@ -232,12 +232,12 @@ fn captures_what_is_shown() {
 
     assert_eq!(
         text,
-        "          $ cargo publish\n\
-         \x20         └ exit code 0 in 0.0s\n\
+        "         $ cargo publish\n\
+         \x20        └ exit code 0 in 0.0s\n\
          log\n\
          out\n\
          err\n\
-         ✓   0.0s  publish\n"
+         ✓   0.0s publish\n"
     );
 
     assert!(captured().is_none());
@@ -268,16 +268,16 @@ fn captures_what_a_terminal_shows() {
 
     assert_eq!(
         during.unwrap(),
-        "✓   0.0s  stopping web · changed\n\
-         ▸   0.0s  uploading 5.0 kB/5.0 kB · a …\n\
-         ⠋   0.0s  deploy\n"
+        "✓   0.0s stopping web · changed\n\
+         ▸   0.0s uploading 5.0 kB/5.0 kB · a n…\n\
+         ⠋   0.0s deploy\n"
     );
 
     assert_eq!(
         after,
-        "✓   0.0s  stopping web · changed\n\
-         ✓   0.0s  uploading · 5.0 kB\n\
-         ✓   0.0s  deploy\n"
+        "✓   0.0s stopping web · changed\n\
+         ✓   0.0s uploading · 5.0 kB\n\
+         ✓   0.0s deploy\n"
     );
 }
 
@@ -294,7 +294,7 @@ async fn captures_what_a_future_shows() {
     .await;
 
     assert_eq!(result, Ok(1));
-    assert_eq!(text, "✓   0.0s  fetch · got 12.3 MB\n");
+    assert_eq!(text, "✓   0.0s fetch · got 12.3 MB\n");
 }
 
 fn screen(mode: Mode, verbose: u8) -> (Arc<Screen>, Buf) {
@@ -344,9 +344,9 @@ fn lines_of_several_repos() {
     assert_eq!(
         plain(&display.render(now, 0, 80, 8)),
         [
-            "▸  1m05s  repos/alpha  cargo upgrade · updating index",
-            "▸  1m05s  repos/b      reading manifests 2/5",
-            "⠋  1m05s  upgrade  ────────────────────  0/3",
+            "▸  1m05s repos/alpha cargo upgrade · updating index",
+            "▸  1m05s repos/b     reading manifests 2/5",
+            "⠋  1m05s upgrade ──────────────────── 0/3",
         ]
     );
 
@@ -354,7 +354,7 @@ fn lines_of_several_repos() {
 
     assert_eq!(
         plain(&display.finish_step(step_a, true, None, now)),
-        ["✓  1m05s  repos/alpha  cargo upgrade · 2 files changed"]
+        ["✓  1m05s repos/alpha cargo upgrade · 2 files changed"]
     );
 
     display
@@ -365,29 +365,29 @@ fn lines_of_several_repos() {
     assert_eq!(
         plain(&display.finish_step(step_b, false, None, now)),
         [
-            "✗  1m05s  repos/b      reading manifests · exit code 101",
-            "          repos/b      │ error: no",
-            "          repos/b      │",
-            "          repos/b      │   help",
+            "✗  1m05s repos/b     reading manifests · exit code 101",
+            "error: no",
+            "",
+            "  help",
         ]
     );
 
     assert_eq!(
         plain(&display.finish_task(b, false, false, now)),
-        ["✗  1m05s  repos/b      upgrade  1/3 · failed"]
+        ["✗  1m05s repos/b     upgrade 1/3 · failed"]
     );
 
     assert_eq!(
         plain(&display.render(now, 1, 80, 8)),
         [
-            "▸  1m05s  repos/alpha",
-            "⠙  1m05s  upgrade  ━━━━━━──────────────  1/3 · 1 failed",
+            "▸  1m05s repos/alpha",
+            "⠙  1m05s upgrade ━━━━━━────────────── 1/3 · 1 failed",
         ]
     );
 
     assert_eq!(
         plain(&display.finish_task(a, true, false, now)),
-        ["✓  1m05s  repos/alpha  upgrade  2/3"]
+        ["✓  1m05s repos/alpha upgrade 2/3"]
     );
 
     // Even the current directory is named among several.
@@ -396,7 +396,7 @@ fn lines_of_several_repos() {
 
     assert_eq!(
         plain(&display.finish_step(step, true, Some(secs(3)), now)),
-        ["✓   3.0s  .            building"]
+        ["✓   3.0s .           building"]
     );
 }
 
@@ -409,7 +409,7 @@ fn lines_of_one_project() {
     // There is nothing to say about it yet.
     assert_eq!(
         plain(&display.render(start, 0, 80, 8)),
-        ["⠋   0.0s  install"]
+        ["⠋   0.0s install"]
     );
 
     let step = display.start_step(task, "building", start);
@@ -422,27 +422,27 @@ fn lines_of_one_project() {
     assert_eq!(
         plain(&display.render(now, 0, 80, 8)),
         [
-            "▸   4.0s  building › trug 1.5 MB/12.0 MB",
-            "▸   3.0s  building › cargo",
-            "⠋   4.0s  install",
+            "▸   4.0s building › trug 1.5 MB/12.0 MB",
+            "▸   3.0s building › cargo",
+            "⠋   4.0s install",
         ]
     );
 
     assert_eq!(
         plain(&display.finish_step(part, true, None, now)),
-        ["✓   4.0s  building › trug"]
+        ["✓   4.0s building › trug"]
     );
 
     // Whatever was still running in it is gone with it.
     assert_eq!(
         plain(&display.finish_step(step, false, None, now)),
-        ["✗   4.0s  building · failed"]
+        ["✗   4.0s building · failed"]
     );
     assert!(display.get_mut(other).is_none());
 
     assert_eq!(
         plain(&display.finish_task(task, false, false, now)),
-        ["✗   4.0s  install · failed"]
+        ["✗   4.0s install · failed"]
     );
 }
 
@@ -462,20 +462,20 @@ fn quick_steps_are_only_told_if_worth_it() {
     let told = display.start_task(".", now);
     assert_eq!(
         plain(&display.finish_task(told, true, true, now)),
-        ["✓   0.0s  check"]
+        ["✓   0.0s check"]
     );
 
     let step = display.start_step(task, "reading", now);
     assert_eq!(
         plain(&display.finish_step(step, false, took, now)),
-        ["✗   0.0s  reading · failed"]
+        ["✗   0.0s reading · failed"]
     );
 
     let step = display.start_step(task, "reading", now);
     display.get_mut(step).unwrap().result = Some(String::from("3 files"));
     assert_eq!(
         plain(&display.finish_step(step, true, took, now)),
-        ["✓   0.0s  reading · 3 files"]
+        ["✓   0.0s reading · 3 files"]
     );
 }
 
@@ -494,15 +494,20 @@ fn narrow_terminals() {
     assert_eq!(
         plain(&display.render(now, 0, 48, 8)),
         [
-            "▸   0.0s  …ith-a-long-name  cargo upgrade · upd…",
-            "▸   0.0s  a                 cargo upgrade · upd…",
-            "⠋   0.0s  upgrade  ────────────────────  0/12",
+            "▸   0.0s …ith-a-long-name cargo upgrade · updat…",
+            "▸   0.0s a                cargo upgrade · updat…",
+            "⠋   0.0s upgrade ──────────────────── 0/12",
         ]
     );
 
     assert_eq!(
         plain(&display.render(now, 0, 28, 8))[2],
-        "⠋   0.0s  upgrade  0/12"
+        "⠋   0.0s upgrade ────── 0/12"
+    );
+
+    assert_eq!(
+        plain(&display.render(now, 0, 24, 8))[2],
+        "⠋   0.0s upgrade 0/12"
     );
 
     for width in 1..60 {
@@ -513,7 +518,7 @@ fn narrow_terminals() {
 
     // Only what doesn't fit is told as a number.
     let lines = plain(&display.render(now, 0, 48, 1));
-    assert_eq!(lines[0], "          … and 2 more");
+    assert_eq!(lines[0], "         … and 2 more");
     assert_eq!(lines.len(), 2);
 }
 
@@ -531,24 +536,24 @@ fn what_tells_most_is_kept_if_narrow() {
     assert_eq!(
         plain(&display.render(start, 0, 79, 8)),
         [
-            "▸   0.0s  repos/a  ci / test (os=ubuntu-latest) › cargo test",
-            "⠋   0.0s  cargo clippy --workspace --all-features --all-targe…  1/12 · 1 failed",
+            "▸   0.0s repos/a ci / test (os=ubuntu-latest) › cargo test",
+            "⠋   0.0s cargo clippy --workspace --all-features --all-targets… 1/12 · 1 failed",
         ]
     );
 
     assert_eq!(
         plain(&display.render(start, 0, 40, 8)),
         [
-            "▸   0.0s  repos/a  …latest) › cargo test",
-            "⠋   0.0s  cargo clippy…  1/12 · 1 failed",
+            "▸   0.0s repos/a …u-latest) › cargo test",
+            "⠋   0.0s cargo clippy -… 1/12 · 1 failed",
         ]
     );
 
     assert_eq!(
         plain(&display.render(start, 0, 30, 8)),
         [
-            "▸   0.0s  repos/a  cargo test",
-            "⠋   0.0s  cargo c…  1/12 · 1 …",
+            "▸   0.0s repos/a cargo test",
+            "⠋   0.0s cargo c… 1/12 · 1 fa…",
         ]
     );
 }
@@ -577,10 +582,10 @@ fn more_active_than_fits() {
     assert_eq!(
         plain(&display.render(now, 0, 80, 3)),
         [
-            "▸   0.0s  repos/r0  checking Cargo.toml",
-            "▸   0.0s  repos/r1  2/5",
-            "          … and 3 more",
-            "⠋   0.0s  Checking @outdated  ━━━━━━━━────────────  4/10 · 1 failed",
+            "▸   0.0s repos/r0 checking Cargo.toml",
+            "▸   0.0s repos/r1 2/5",
+            "         … and 3 more",
+            "⠋   0.0s Checking @outdated ━━━━━━━━──────────── 4/10 · 1 failed",
         ]
     );
 
@@ -598,7 +603,7 @@ fn one_task_has_no_bar() {
 
     assert_eq!(
         plain(&display.render(now, 0, 80, 8)),
-        ["⠋   0.0s  install  1 failed"]
+        ["⠋   0.0s install 1 failed"]
     );
 }
 
@@ -697,11 +702,11 @@ fn upgrade_two_repos(mode: Mode, verbose: u8, columns: u16) -> (Arc<Screen>, Buf
 #[test]
 fn the_same_is_left_behind_with_and_without_a_terminal() {
     let expected = "\
-✓   0.0s  repos/alpha  cargo upgrade · 1 file changed
-✓   0.0s  repos/alpha  upgrade  1/2
-✗   0.0s  repos/b      cargo upgrade · exit code 101
-          repos/b      │ Updating index
-✗   0.0s  repos/b      upgrade  2/2 · failed
+✓   0.0s repos/alpha cargo upgrade · 1 file changed
+✓   0.0s repos/alpha upgrade 1/2
+✗   0.0s repos/b     cargo upgrade · exit code 101
+Updating index
+✗   0.0s repos/b     upgrade 2/2 · failed
 ";
 
     let (_, out) = upgrade_two_repos(Mode::Lines, 0, 80);
@@ -715,16 +720,16 @@ fn the_same_is_left_behind_with_and_without_a_terminal() {
 
 #[test]
 fn verbose_shows_commands_in_place() {
-    let expected = "          repos/alpha  $ cargo upgrade
-          repos/alpha  │ Updating index
-          repos/alpha  └ exit code 0 in 0.0s
-✓   0.0s  repos/alpha  cargo upgrade · 1 file changed
-✓   0.0s  repos/alpha  upgrade  1/2
-          repos/b      $ cargo upgrade
-          repos/b      │ Updating index
-          repos/b      └ exit code 101 in 0.0s
-✗   0.0s  repos/b      cargo upgrade · exit code 101
-✗   0.0s  repos/b      upgrade  2/2 · failed
+    let expected = "         repos/alpha $ cargo upgrade
+Updating index
+         repos/alpha └ exit code 0 in 0.0s
+✓   0.0s repos/alpha cargo upgrade · 1 file changed
+✓   0.0s repos/alpha upgrade 1/2
+         repos/b     $ cargo upgrade
+Updating index
+         repos/b     └ exit code 101 in 0.0s
+✗   0.0s repos/b     cargo upgrade · exit code 101
+✗   0.0s repos/b     upgrade 2/2 · failed
 ";
 
     let (_, out) = upgrade_two_repos(Mode::Lines, 1, 80);
@@ -756,7 +761,7 @@ fn nothing_is_drawn_while_suspended() {
     let _current = task.enter();
 
     _ = timed_step("checking access", || {
-        assert!(out.terminal(80).contains("▸   0.0s  checking access\n"));
+        assert!(out.terminal(80).contains("▸   0.0s checking access\n"));
 
         suspend_screen(&screen, || {
             assert_eq!(out.terminal(80), "");
@@ -770,7 +775,7 @@ fn nothing_is_drawn_while_suspended() {
             // While lines are still left behind.
             out.clone().write_all(b"Password: \n").unwrap();
             show_output(b"note\n");
-            assert_eq!(out.terminal(80), "Password: \n          │ note\n");
+            assert_eq!(out.terminal(80), "Password: \nnote\n");
         });
 
         assert!(out.terminal(80).contains("checking access · not drawn"));
@@ -865,10 +870,10 @@ fn parts_reported_by_a_reader() {
 
     assert_eq!(
         out.terminal(80),
-        "✓  1m02s  trug › cargo\n\
-         ✗   1.0s  trug › never-started · failed\n\
-         ✗   0.0s  trug · failed\n\
-         ✗   0.0s  install · failed\n"
+        "✓  1m02s trug › cargo\n\
+         ✗   1.0s trug › never-started · failed\n\
+         ✗   0.0s trug · failed\n\
+         ✗   0.0s install · failed\n"
     );
 }
 
@@ -881,15 +886,17 @@ fn colors_only_add_to_the_text() {
     {
         let _current = task.enter();
         show_output(b"\x1b[33mwarning\x1b[0m: \x1b[2Kunused\n");
+        super::set_hint("try --force");
     }
 
     task.finish_err();
 
     assert_eq!(
         out.text(),
-        "          \x1b[36ma\x1b[0m  \x1b[90m│ \x1b[0m\x1b[33mwarning\x1b[0m: unused\x1b[0m\n\
-         \x1b[1;31m✗\x1b[0m\x1b[90m   0.0s  \x1b[0m\x1b[36ma\x1b[0m  \x1b[1;31mupgrade\x1b[0m\
-         \x1b[90m  1/2\x1b[0m\x1b[90m · \x1b[0m\x1b[1;31mfailed\x1b[0m\n"
+        "\x1b[33mwarning\x1b[0m: unused\x1b[0m\n\
+         \x1b[1;31m✗\x1b[0m\x1b[90m   0.0s \x1b[0m\x1b[36ma\x1b[0m \x1b[1;31mupgrade\x1b[0m\
+         \x1b[90m 1/2\x1b[0m\x1b[90m · \x1b[0m\x1b[1;31mfailed\x1b[0m\n\
+         \x1b[1;34mHint:\x1b[0m try --force\n"
     );
 }
 
@@ -922,7 +929,7 @@ fn text_stays_on_its_line() {
 
     assert_eq!(
         plain(&display.render(now, 0, 80, 8))[0],
-        "▸   0.0s  a b [2J"
+        "▸   0.0s a b [2J"
     );
 }
 
@@ -992,11 +999,11 @@ fn lines_can_go_to_stdout() {
 
         assert_eq!(
             out.text(),
-            "          repos/a  $ git log\n\
-             \x20         repos/a  │ commit\n\
-             \x20         repos/a  └ exit code 0 in 0.0s\n\
-             ○         repos/a  clippy · skipped: not on a tag\n\
-             ✗   0.0s  repos/a  run · failed\n"
+            "         repos/a $ git log\n\
+             commit\n\
+             \x20        repos/a └ exit code 0 in 0.0s\n\
+             ○        repos/a clippy · skipped: not on a tag\n\
+             ✗   0.0s repos/a run · failed\n"
         );
 
         match mode {
@@ -1021,13 +1028,13 @@ fn what_is_drawn_is_gone_before_lines_go_to_stdout() {
     }
 
     let text = both.text();
-    let line = "○         repos/a  test · skipped: draft\n";
+    let line = "○        repos/a test · skipped: draft\n";
     // Other than by a tick, nothing is written between these.
     assert!(
         text[before..].contains(&format!("\x1b[J{line}")),
         "{text:?}"
     );
-    assert!(text[before..].contains(&format!("{line}▸   0.0s  repos/a\n")));
+    assert!(text[before..].contains(&format!("{line}▸   0.0s repos/a\n")));
 }
 
 #[test]
@@ -1066,15 +1073,15 @@ fn skipped_is_not_done() {
     assert_eq!(
         text,
         "\
-○         a  ci › clippy · skipped: incompatible with distro
-○         a  test · skipped: draft
-○   0.0s  a  run  1/3 · skipped
-○         b  ci › clippy · skipped: incompatible with distro
-○         b  test · skipped: draft
-✓   0.0s  b  run  2/3
-○         c  ci › clippy · skipped: incompatible with distro
-○         c  test · skipped: draft
-✓   0.0s  c  run  3/3 · nothing to do
+○        a ci › clippy · skipped: incompatible with distro
+○        a test · skipped: draft
+○   0.0s a run 1/3 · skipped
+○        b ci › clippy · skipped: incompatible with distro
+○        b test · skipped: draft
+✓   0.0s b run 2/3
+○        c ci › clippy · skipped: incompatible with distro
+○        c test · skipped: draft
+✓   0.0s c run 3/3 · nothing to do
 "
     );
 }
@@ -1128,13 +1135,6 @@ fn output_is_left_whole_on_stdout() {
         let mut all = Vec::new();
 
         for line in expected {
-            all.extend_from_slice("          a  │".as_bytes());
-
-            // An empty line has no trailing space on a terminal.
-            if !terminal || !line.is_empty() {
-                all.push(b' ');
-            }
-
             all.extend_from_slice(&line);
             all.push(b'\n');
         }
@@ -1172,9 +1172,9 @@ fn parts_of_threads_belong_to_their_step() {
 
     assert_eq!(
         out.text(),
-        "✓   0.0s  copying › one · 2 files\n\
-         ✗   0.0s  copying · all of it · failed\n\
-         ✗   0.0s  deploy · failed\n"
+        "✓   0.0s copying › one · 2 files\n\
+         ✗   0.0s copying · all of it · failed\n\
+         ✗   0.0s deploy · failed\n"
     );
 }
 
@@ -1212,10 +1212,10 @@ async fn async_bodies_keep_to_their_task() {
 
     assert_eq!(
         out.text(),
-        "✓   0.0s  a  fetching · got a\n\
-         ✓   0.0s  a  sync  1/2\n\
-         ✓   0.0s  b  fetching · got b\n\
-         ✓   0.0s  b  sync  2/2\n"
+        "✓   0.0s a fetching · got a\n\
+         ✓   0.0s a sync 1/2\n\
+         ✓   0.0s b fetching · got b\n\
+         ✓   0.0s b sync 2/2\n"
     );
 }
 
@@ -1236,10 +1236,10 @@ fn command_on_another_host() {
 
     assert_eq!(
         out.text(),
-        "          moore $ systemctl restart web\n\
-         \x20         moore │ one\n\
-         \x20         moore │ two\n\
-         \x20         moore └ exit code 0 in 0.0s\n"
+        "         moore $ systemctl restart web\n\
+         one\n\
+         two\n\
+         \x20        moore └ exit code 0 in 0.0s\n"
     );
 }
 

@@ -90,10 +90,10 @@ kick upgrade
 ```
 
 ```text
-✓   1.6s  repos/alpha  cargo upgrade · 1 file changed
-✓   1.6s  repos/alpha  upgrade  1/2
-✓   1.6s  repos/gamma  cargo upgrade · nothing to upgrade
-✓   1.6s  repos/gamma  upgrade  2/2
+✓   1.6s repos/alpha cargo upgrade · 1 file changed
+✓   1.6s repos/alpha upgrade 1/2
+✓   1.6s repos/gamma cargo upgrade · nothing to upgrade
+✓   1.6s repos/gamma upgrade 2/2
 ```
 
 See [Follow what kick is doing](many-repos.md#follow-what-kick-is-doing) for how
@@ -134,11 +134,11 @@ kick msrv
 ```
 
 ```text
-✗   2.1s  Rust 1.92 · does not build tool (exit code 101)
-✓   3.4s  Rust 1.96 · builds
-✓   3.2s  Rust 1.94 · builds
-✗   1.9s  Rust 1.93 · does not build tool (exit code 101)
-✓  10.7s  find msrv · Rust 1.94
+✗   2.1s Rust 1.92 · does not build tool (exit code 101)
+✓   3.4s Rust 1.96 · builds
+✓   3.2s Rust 1.94 · builds
+✗   1.9s Rust 1.93 · does not build tool (exit code 101)
+✓  10.7s find msrv · Rust 1.94
 ```
 
 Pass `--verbose` to see why a version doesn't build.

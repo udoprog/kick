@@ -491,11 +491,11 @@ fn command_and_what_it_prints() {
 
     assert_eq!(
         shown,
-        "          $ git status 'a b'\n\
-         \x20         │  M a\n\
-         \x20         │  M b\n\
-         \x20         └ exit code 0 in 0.0s\n\
-         ✓   0.0s  run\n"
+        "         $ git status 'a b'\n\
+         \x20M a\n\
+         \x20M b\n\
+         \x20        └ exit code 0 in 0.0s\n\
+         ✓   0.0s run\n"
     );
 
     assert_eq!(recorded, "$ git status 'a b'\n M a\n M b\n└ exit code 0\n");
@@ -606,9 +606,9 @@ fn verbose_command_tells_directory_and_environment() {
 
     assert_eq!(
         shown,
-        "          a  $ (cd a && KEY='a b' GIT_PAGER=cat PAGER=cat git status)\n\
-         \x20         a  └ exit code 0 in 0.0s\n\
-         ✓   0.0s  a  run\n"
+        "         a $ (cd a && KEY='a b' GIT_PAGER=cat PAGER=cat git status)\n\
+         \x20        a └ exit code 0 in 0.0s\n\
+         ✓   0.0s a run\n"
     );
 }
 
@@ -617,7 +617,7 @@ fn long_lines_are_left_whole() {
     let line: &'static str = Box::leak("x".repeat(5000).into_boxed_str());
     let host = Fake::new(&[(0, line)]);
     let (shown, _) = run(0, &["a"], &host, |_| {}, command(&["show"]));
-    let expected = format!("          a  │ {line}\n");
+    let expected = format!("\n{line}\n");
     assert!(shown.contains(&expected), "{shown:?}");
 
     let host = Fake::new(&[(0, line), (0, "")]);
@@ -646,18 +646,18 @@ fn job_and_its_steps() {
 
     assert_eq!(
         shown,
-        "          $ cargo build\n\
-         \x20         $ cargo doc\n\
-         \x20         └ exit code 0 in 0.0s\n\
-         ✓   0.0s  ci / test › Build · exit code 0\n\
-         ○         ci / test › Publish · skipped: if: false\n\
-         ○         ci / test › apt install gcc · skipped: incompatible with distro\n\
-         \x20         $ cargo test\n\
-         \x20         │ FAILED\n\
-         \x20         └ exit code 101 in 0.0s\n\
-         ✗   0.0s  ci / test › cargo test · exit code 101\n\
-         ✗   0.0s  ci / test · failed\n\
-         ✗   0.0s  run · failed\n"
+        "         $ cargo build\n\
+         \x20        $ cargo doc\n\
+         \x20        └ exit code 0 in 0.0s\n\
+         ✓   0.0s ci / test › Build · exit code 0\n\
+         ○        ci / test › Publish · skipped: if: false\n\
+         ○        ci / test › apt install gcc · skipped: incompatible with distro\n\
+         \x20        $ cargo test\n\
+         FAILED\n\
+         \x20        └ exit code 101 in 0.0s\n\
+         ✗   0.0s ci / test › cargo test · exit code 101\n\
+         ✗   0.0s ci / test · failed\n\
+         ✗   0.0s run · failed\n"
     );
 
     assert_eq!(
@@ -686,12 +686,12 @@ fn verbose_job_shows_what_is_printed() {
 
     assert_eq!(
         shown,
-        "          $ cargo build\n\
-         \x20         │ built\n\
-         \x20         └ exit code 0 in 0.0s\n\
-         ✓   0.0s  ci / test › Build · exit code 0\n\
-         ✓   0.0s  ci / test · 1 step run\n\
-         ✓   0.0s  run\n"
+        "         $ cargo build\n\
+         built\n\
+         \x20        └ exit code 0 in 0.0s\n\
+         ✓   0.0s ci / test › Build · exit code 0\n\
+         ✓   0.0s ci / test · 1 step run\n\
+         ✓   0.0s run\n"
     );
 }
 
@@ -703,17 +703,14 @@ fn more_verbose_job_shows_what_runs_the_script() {
     let (shown, _) = run(2, &["."], &host, configure, job(steps));
 
     let command = shown.lines().next().unwrap();
-    assert!(command.starts_with("          $ GITHUB_ENV="), "{shown}");
+    assert!(command.starts_with("         $ GITHUB_ENV="), "{shown}");
 
     assert!(
         command.ends_with("bash -i /nonexistent/cache/sessions/1/kick-0.bash"),
         "{shown}"
     );
 
-    assert!(
-        shown.contains("          │ # bash script:\n          │ cargo build\n"),
-        "{shown}"
-    );
+    assert!(shown.contains("# bash script:\ncargo build\n"), "{shown}");
 }
 
 #[test]
@@ -725,19 +722,19 @@ fn dry_run_shows_commands_without_running_them() {
 
     assert_eq!(
         shown,
-        "          $ cargo build\n\
-         ○         ci / test › Build · skipped: dry run\n\
-         ✓   0.0s  ci / test · nothing run, 1 skipped\n\
-         ✓   0.0s  run\n"
+        "         $ cargo build\n\
+         ○        ci / test › Build · skipped: dry run\n\
+         ✓   0.0s ci / test · nothing run, 1 skipped\n\
+         ✓   0.0s run\n"
     );
 
     let (shown, _) = run(0, &["."], &host, configure, command(&["push"]));
 
     assert_eq!(
         shown,
-        "          $ git push\n\
-         ○         git push · skipped: dry run\n\
-         ○   0.0s  run · skipped\n"
+        "         $ git push\n\
+         ○        git push · skipped: dry run\n\
+         ○   0.0s run · skipped\n"
     );
 
     assert!(host.ran.lock().unwrap().is_empty());
@@ -802,11 +799,11 @@ fn node_action_runs_if_its_condition_holds() {
 
         assert_eq!(
             shown,
-            "✓   0.0s  ci / test › me/node@v1 (pre) · exit code 0\n\
-             ✓   0.0s  ci / test › me/node@v1 · exit code 0\n\
-             ✓   0.0s  ci / test › me/node@v1 (post) · exit code 0\n\
-             ✓   0.0s  ci / test · 3 steps run\n\
-             ✓   0.0s  run\n"
+            "✓   0.0s ci / test › me/node@v1 (pre) · exit code 0\n\
+             ✓   0.0s ci / test › me/node@v1 · exit code 0\n\
+             ✓   0.0s ci / test › me/node@v1 (post) · exit code 0\n\
+             ✓   0.0s ci / test · 3 steps run\n\
+             ✓   0.0s run\n"
         );
 
         assert_eq!(ran, ["node", "node", "node"]);
@@ -819,11 +816,11 @@ fn node_action_is_skipped_unless_its_condition_holds() {
 
     assert_eq!(
         shown,
-        "○         ci / test › me/node@v1 (pre) · skipped: if: runner.os == 'Windows'\n\
-         ○         ci / test › me/node@v1 · skipped: if: runner.os == 'Windows'\n\
-         ○         ci / test › me/node@v1 (post) · skipped: if: runner.os == 'Windows'\n\
-         ✓   0.0s  ci / test · nothing run, 3 skipped\n\
-         ✓   0.0s  run\n"
+        "○        ci / test › me/node@v1 (pre) · skipped: if: runner.os == 'Windows'\n\
+         ○        ci / test › me/node@v1 · skipped: if: runner.os == 'Windows'\n\
+         ○        ci / test › me/node@v1 (post) · skipped: if: runner.os == 'Windows'\n\
+         ✓   0.0s ci / test · nothing run, 3 skipped\n\
+         ✓   0.0s run\n"
     );
 
     assert!(ran.is_empty(), "{ran:?}");
@@ -835,11 +832,11 @@ fn pre_and_post_have_conditions_of_their_own() {
 
     assert_eq!(
         shown,
-        "○         ci / test › me/picky@v1 (pre) · skipped: if: false\n\
-         ✓   0.0s  ci / test › me/picky@v1 · exit code 0\n\
-         ○         ci / test › me/picky@v1 (post) · skipped: if: failure()\n\
-         ✓   0.0s  ci / test · 1 step run, 2 skipped\n\
-         ✓   0.0s  run\n"
+        "○        ci / test › me/picky@v1 (pre) · skipped: if: false\n\
+         ✓   0.0s ci / test › me/picky@v1 · exit code 0\n\
+         ○        ci / test › me/picky@v1 (post) · skipped: if: failure()\n\
+         ✓   0.0s ci / test · 1 step run, 2 skipped\n\
+         ✓   0.0s run\n"
     );
 
     assert_eq!(ran, ["node"]);
@@ -892,14 +889,14 @@ fn skipped_step_needs_nothing() {
             ..step(None, "dir")
         });
 
-        let expected = "○         ci / test › dir · skipped: if: runner.os == 'Windows'\n";
+        let expected = "○        ci / test › dir · skipped: if: runner.os == 'Windows'\n";
         assert!(shown.starts_with(expected), "{shown}");
         assert_eq!(*host.ran.lock().unwrap(), ["echo next", "bash"]);
     }
 
     for action in ["me/old@v1", "me/docker@v1", "./path", "docker://alpine:3"] {
         let (shown, host) = run_before_another(|| uses(action, Some("false")));
-        let expected = format!("○         ci / test › {action} · skipped: if: false\n");
+        let expected = format!("○        ci / test › {action} · skipped: if: false\n");
         assert!(shown.starts_with(&expected), "{shown}");
         assert_eq!(*host.ran.lock().unwrap(), ["echo next", "bash"]);
     }
@@ -976,7 +973,7 @@ fn skipped_step_is_shown_as_written_if_it_cannot_be_evaluated() {
             ..step.clone()
         });
 
-        let expected = format!("○         ci / test › {expected} · skipped: if: ");
+        let expected = format!("○        ci / test › {expected} · skipped: if: ");
         assert!(shown.starts_with(&expected), "{shown}");
         assert!(host.errors.lock().unwrap().is_empty(), "{shown}");
         assert_eq!(*host.ran.lock().unwrap(), ["echo next", "bash"]);
@@ -1646,14 +1643,14 @@ fn single_action_gets_its_inputs() {
 
     assert_eq!(
         shown,
-        "          $ echo ${{ you }}\n\
-         \x20         └ exit code 0 in 0.0s\n\
-         ✓   0.0s  me/composite@v1 · exit code 0\n\
-         ○         me/composite@v1 · skipped: if: inputs.who == 'you'\n\
-         ✓   0.0s  me/composite@v1 › me/node@v1 (pre) · exit code 0\n\
-         ✓   0.0s  me/composite@v1 › me/node@v1 · exit code 0\n\
-         ✓   0.0s  me/node@v1 (post) · exit code 0\n\
-         ✓   0.0s  run\n"
+        "         $ echo ${{ you }}\n\
+         \x20        └ exit code 0 in 0.0s\n\
+         ✓   0.0s me/composite@v1 · exit code 0\n\
+         ○        me/composite@v1 · skipped: if: inputs.who == 'you'\n\
+         ✓   0.0s me/composite@v1 › me/node@v1 (pre) · exit code 0\n\
+         ✓   0.0s me/composite@v1 › me/node@v1 · exit code 0\n\
+         ✓   0.0s me/node@v1 (post) · exit code 0\n\
+         ✓   0.0s run\n"
     );
 
     let host = Fake::new(&[(0, ""); 3]);
@@ -1672,7 +1669,7 @@ fn single_action_can_be_dry_run() {
     let (shown, _) = run(0, &["."], &host, configure, batch);
 
     assert_eq!(shown.matches(" · skipped: dry run\n").count(), 3, "{shown}");
-    assert!(shown.ends_with("○   0.0s  run · skipped\n"), "{shown}");
+    assert!(shown.ends_with("○   0.0s run · skipped\n"), "{shown}");
     assert!(host.ran.lock().unwrap().is_empty());
 }
 
