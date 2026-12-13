@@ -375,6 +375,73 @@ the run, and with `PAGER` and `GIT_PAGER` set to `cat`, so `git log` prints
 straight through instead of opening a pager per repo. Pass `--interactive` when
 you do want to answer prompts.
 
+## Follow what kick is doing
+
+Commands which take a while show what each repo is on as they run, with the
+whole at the bottom. `kick upgrade` looks like this halfway through:
+
+```text
+✗   1.1s  repos/beta   cargo upgrade · exit code 101
+          repos/beta   │ error: the crate `serde-jsn` could not be found in registry index.
+✗   1.1s  repos/beta   upgrade  1/3 · failed
+▸   1.2s  repos/alpha  cargo upgrade · checking alpha's dependencies
+▸   1.2s  repos/gamma  cargo upgrade · checking gamma's dependencies
+⠴   1.2s  upgrade  ━━━━━━──────────────  1/3 · 1 failed
+```
+
+Every line starts with what came of it and how long it took, followed by the
+repo, unless there is only one:
+
+* `▸` is running. What it is on right now comes after the `·`, along with how
+  far it has come if that is known, such as `3/12`. These lines are gone once
+  kick is done.
+* `✓` is done, followed by what came out of it if there is something to tell. A
+  step which takes no time leaves no line.
+* `✗` failed. What the command printed is shown below it.
+* `○` was skipped, followed by why.
+
+A step can have parts, which are named after it, as in `building › trug`.
+
+### See the commands
+
+kick runs other programs to do its work, such as `cargo` and `git`. Pass
+`--verbose` (`-V`) to print each of them as it starts, what it prints as it
+comes, and its exit code and time:
+
+```sh
+kick upgrade -V
+```
+
+```text
+          repos/alpha  $ (cd repos/alpha && cargo upgrade)
+          repos/alpha  │     Updating 'https://github.com/rust-lang/crates.io-index' index
+          repos/alpha  └ exit code 0 in 1.6s
+✓   1.6s  repos/alpha  cargo upgrade · 1 file changed
+```
+
+What comes after the `$` is the command as it was run, quoted so that you can
+paste it into a shell to run it again. It includes the directory if that isn't
+the one you are in, and any environment variables kick sets. Secrets are
+replaced in it, so a command which takes one can't be pasted as it is.
+
+Small things kick looks up for itself, such as `git rev-parse` or `rustc
+--version`, are left out. Pass `-VV` to see those too.
+
+`--verbose` also prints which configuration files are loaded.
+
+### Without a terminal
+
+When the output of kick goes to a file or another program, as it does on CI,
+only the lines which are left behind are printed, in order and without colors.
+The same goes if `TERM` is `dumb`. To get that on a terminal, pass `--no-tui`
+or set `KICK_NO_TUI=1`:
+
+```sh
+kick upgrade --no-tui
+```
+
+Set `NO_COLOR=1` to only turn off the colors.
+
 ## Pick the repos to run over
 
 Inside one of the repos, kick runs only over that repo. Elsewhere it runs over

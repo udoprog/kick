@@ -314,9 +314,13 @@ struct SharedOptions {
     /// Enable debug level logging.
     #[arg(long)]
     debug: bool,
-    /// Print verbose information, repeated for more.
+    /// Print the commands which are run, repeated for more.
     ///
-    /// Prints each configuration file which is loaded to stderr, in load
+    /// Prints each command as it starts, quoted so that it can be pasted into a
+    /// shell, what it prints as it comes, and its exit code and time. Small
+    /// lookups such as `git rev-parse` are only printed with `-VV`.
+    ///
+    /// Also prints each configuration file which is loaded to stderr, in load
     /// order, marking missing ones and the `[repo."<path>"]` sections which
     /// apply. `run`, `github-action`, `msrv`, `deploy` and `install` print
     /// more as documented for them, and the packaging commands list the files
@@ -338,10 +342,10 @@ struct SharedOptions {
     /// environment variable.
     #[arg(long, short = 'j', global = true)]
     parallelism: Option<usize>,
-    /// Disable the interactive terminal UI and print lines as tasks complete.
+    /// Don't draw what is running, only print lines as steps complete.
     ///
-    /// Can also be disabled by setting the `KICK_NO_TUI` environment variable,
-    /// and is automatically disabled when stdout or stderr is not a terminal.
+    /// Can also be set through the `KICK_NO_TUI` environment variable, and is
+    /// the default when stdout or stderr is not a terminal.
     #[arg(long, global = true)]
     no_tui: bool,
 }

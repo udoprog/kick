@@ -25,7 +25,8 @@ directly to the task you need.
 ## Working with many repositories
 
 5. [Managing many repositories](many-repos.md): declare repositories, choose
-   which ones a command targets, and run commands across all of them.
+   which ones a command targets, run commands across all of them, and follow
+   what they do with `--verbose`.
 6. [Repo sets](sets.md): save named groups of repositories, retry the ones
    that failed, and combine sets into expressions.
 

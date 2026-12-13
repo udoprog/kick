@@ -89,6 +89,16 @@ that first (`cargo install cargo-edit`). Like everything else in kick, it
 kick upgrade
 ```
 
+```text
+✓   1.6s  repos/alpha  cargo upgrade · 1 file changed
+✓   1.6s  repos/alpha  upgrade  1/2
+✓   1.6s  repos/gamma  cargo upgrade · nothing to upgrade
+✓   1.6s  repos/gamma  upgrade  2/2
+```
+
+See [Follow what kick is doing](many-repos.md#follow-what-kick-is-doing) for how
+to read this, and pass `--verbose` to see the commands.
+
 The manifests and lock files `cargo upgrade` changed are put back as they
 were, and the changes are shown as diffs. Apply them with `kick changes --save`
 once you've looked them over, or pass `--save` straight away. Anything after
