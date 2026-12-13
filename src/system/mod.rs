@@ -12,7 +12,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command as StdCommand, Stdio};
+use std::process::Stdio;
 use std::sync::Mutex;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -546,8 +546,9 @@ fn probe(command: impl AsRef<OsStr>, arg: impl AsRef<OsStr>) -> Result<bool> {
     let command = command.as_ref();
     let arg = arg.as_ref();
 
-    match StdCommand::new(command)
+    match Command::new(command)
         .arg(arg)
+        .lookup()
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -565,8 +566,9 @@ fn probe_with_out(command: impl AsRef<OsStr>, arg: impl AsRef<OsStr>) -> Result<
     let command = command.as_ref();
     let arg = arg.as_ref();
 
-    match StdCommand::new(command)
+    match Command::new(command)
         .arg(arg)
+        .lookup()
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .output()
@@ -589,6 +591,7 @@ fn probe_with_out(command: impl AsRef<OsStr>, arg: impl AsRef<OsStr>) -> Result<
 
 fn dpkg_query_list_installed(mut command: Command, mut visit: impl FnMut(&str)) -> Result<()> {
     let output = command
+        .lookup()
         .args(["-W", "-f", "\\${db:Status-Status} \\${Package}\n"])
         .stdout(Stdio::piped())
         .output()?;

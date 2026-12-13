@@ -3,7 +3,7 @@ use std::env;
 use std::iter::Peekable;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
@@ -20,6 +20,7 @@ use crate::cli::deps::{self, LockedPackage};
 use crate::ctxt::Ctxt;
 use crate::file::{File, Lines};
 use crate::model::{Repo, RepoParams};
+use crate::process::Command;
 use crate::tilde::Tilde;
 use crate::urls::Urls;
 use crate::workspace::Crates;
@@ -166,6 +167,7 @@ fn sysroot() -> Option<PathBuf> {
 
     let output = Command::new(rustc)
         .args(["--print", "sysroot"])
+        .lookup()
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()

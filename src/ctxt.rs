@@ -376,6 +376,7 @@ impl<'a> Ctxt<'a> {
 pub(crate) fn rustc_version() -> Option<RustVersion> {
     let output = Command::new("rustc")
         .arg("--version")
+        .lookup()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

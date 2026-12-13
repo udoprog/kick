@@ -34,6 +34,7 @@ impl Wsl {
     pub(crate) fn list(&self) -> Result<Vec<String>> {
         let output = Command::new(&self.path)
             .args(["--list", "--quiet"])
+            .lookup()
             .output()?;
 
         ensure!(output.status.success(), output.status);

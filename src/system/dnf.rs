@@ -23,7 +23,7 @@ impl Dnf {
         let mut out = Vec::new();
 
         let mut dnf = Command::new(&self.path);
-        dnf.args(["list", "--installed"]);
+        dnf.args(["list", "--installed"]).lookup();
         dnf.stdout(Stdio::piped());
 
         let output = dnf.output()?.stdout;

@@ -2,9 +2,10 @@
 //! kick's TUI.
 
 use std::ffi::OsStr;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
@@ -12,7 +13,7 @@ use anyhow::{Result, anyhow};
 use musli::Decode;
 
 use crate::process::{Command, OsArg};
-use crate::tui::{self, TaskHandle};
+use crate::tui::{self, CommandLog, TaskHandle};
 
 const JSON_SUBCOMMANDS: &[&str] = &[
     "build", "b", "check", "c", "test", "t", "bench", "doc", "d", "clippy", "fix", "install",
@@ -189,6 +190,56 @@ pub(crate) fn run(command: &mut Command) -> Result<RunOutput> {
     run_with(command, RunOptions::default())
 }
 
+/// Takes care of what a command prints: shown as it comes with `--verbose`,
+/// and otherwise held back until it is known whether the command failed.
+struct Printed {
+    log: CommandLog,
+    quiet: bool,
+    held: Mutex<Vec<u8>>,
+}
+
+impl Printed {
+    fn new(log: CommandLog, quiet: bool) -> Self {
+        Self {
+            log,
+            quiet,
+            held: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn print(&self, bytes: &[u8]) {
+        if self.log.is_shown() {
+            _ = self.log.output().write_all(bytes);
+        } else if !self.quiet {
+            let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            held.extend_from_slice(bytes);
+
+            if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+                held.push(b'\n');
+            }
+        }
+    }
+
+    /// Print what cargo is doing, which the live display already shows.
+    fn print_status(&self, bytes: &[u8]) {
+        if self.log.is_shown() {
+            self.print(bytes);
+        } else if !self.quiet && !tui::is_enabled() {
+            tui::show_output(bytes);
+        }
+    }
+
+    fn finish(self, status: ExitStatus) {
+        let held = self.held.into_inner().unwrap_or_else(|e| e.into_inner());
+
+        if status.success() {
+            tui::show_output(&held);
+        } else if !self.quiet {
+            tui::command_failed(tui::describe_status(status), &held);
+        }
+    }
+}
+
 /// Run a `cargo` command with stdout and stderr piped so output never
 /// interleaves with kick's TUI, decoding Cargo's JSON messages via `musli::json`.
 pub(crate) fn run_with(command: &mut Command, opts: RunOptions<'_>) -> Result<RunOutput> {
@@ -205,8 +256,11 @@ pub(crate) fn run_with(command: &mut Command, opts: RunOptions<'_>) -> Result<Ru
     let stdout = child.stdout()?;
     let stderr = child.stderr()?;
 
-    let messages = read_output(stdout, stderr, json_mode, opts)?;
+    let printed = Printed::new(child.log().clone(), opts.quiet);
+    let messages = read_output(stdout, stderr, json_mode, opts, &printed);
     let status = child.wait()?;
+    printed.finish(status);
+    let messages = messages?;
 
     Ok(RunOutput { status, messages })
 }
@@ -218,11 +272,10 @@ fn read_output(
     stderr: impl Read + Send,
     json_mode: bool,
     mut opts: RunOptions<'_>,
+    printed: &Printed,
 ) -> Result<Vec<Message>> {
     let task = TaskHandle::current();
-    let quiet = opts.quiet;
     let step_prefix = opts.step_prefix;
-    let tui_enabled = tui::is_enabled();
     let warnings = AtomicUsize::new(0);
     let errors = AtomicUsize::new(0);
 
@@ -232,7 +285,7 @@ fn read_output(
         let warnings_ref = &warnings;
         let errors_ref = &errors;
 
-        let stderr_handle = scope.spawn(move || -> Result<()> {
+        let stderr_handle = scope.spawn(tui::inherit(move || -> Result<()> {
             let mut reader = BufReader::new(stderr);
             let mut buf = Vec::new();
 
@@ -256,17 +309,14 @@ fn read_output(
                     let w = warnings_ref.load(Ordering::Relaxed);
                     let e = errors_ref.load(Ordering::Relaxed);
                     stderr_task.set_step(format_step(step_prefix, &status, w, e));
-
-                    if !tui_enabled && !quiet {
-                        write_stderr_line(&buf);
-                    }
-                } else if !quiet {
-                    write_stderr_line(&buf);
+                    printed.print_status(&buf);
+                } else {
+                    printed.print(&buf);
                 }
             }
 
             Ok(())
-        });
+        }));
 
         let stdout_res = (|| -> Result<Vec<Message>> {
             let mut reader = BufReader::new(stdout);
@@ -299,11 +349,8 @@ fn read_output(
                                 _ => {}
                             }
 
-                            if !quiet
-                                && let Some(rendered) = &msg.message.rendered
-                                && !rendered.is_empty()
-                            {
-                                write_stderr_line(rendered.as_bytes());
+                            if let Some(rendered) = &msg.message.rendered {
+                                printed.print(rendered.as_bytes());
                             }
 
                             messages.push(Message::CompilerMessage(msg));
@@ -337,14 +384,10 @@ fn read_output(
                             messages.push(Message::BuildFinished(finished));
                         }
                         Ok(Message::Other) => {}
-                        Err(_) => {
-                            if !quiet {
-                                tui::write_output(line.as_bytes(), &[]);
-                            }
-                        }
+                        Err(_) => printed.print(line.as_bytes()),
                     }
-                } else if !quiet {
-                    tui::write_output(line.as_bytes(), &[]);
+                } else {
+                    printed.print(line.as_bytes());
                 }
             }
 
@@ -361,21 +404,6 @@ fn read_output(
     let messages = stdout_res?;
     stderr_res?;
     Ok(messages)
-}
-
-fn write_stderr_line(bytes: &[u8]) {
-    if bytes.is_empty() {
-        return;
-    }
-
-    if bytes.ends_with(b"\n") {
-        tui::write_stderr(bytes);
-    } else {
-        let mut owned = Vec::with_capacity(bytes.len().saturating_add(1));
-        owned.extend_from_slice(bytes);
-        owned.push(b'\n');
-        tui::write_stderr(&owned);
-    }
 }
 
 /// Prepare a cloned command with `--message-format=json*` injected for
@@ -909,6 +937,7 @@ mod tests {
                 on_stderr_line: Some(&mut on_line),
                 ..Default::default()
             },
+            &Printed::new(CommandLog::default(), true),
         )
         .unwrap();
 

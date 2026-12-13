@@ -108,7 +108,12 @@ impl<'repo, 'a> GitCache<'repo, 'a> {
                         let task = progress.start_task(display);
                         let path = paths.to_path(repo_path);
 
-                        match check(git, &path).with_context(|| checking(paths, repo_path, what)) {
+                        let result = {
+                            let _current = task.enter();
+                            check(git, &path).with_context(|| checking(paths, repo_path, what))
+                        };
+
+                        match result {
                             Ok(matched) => {
                                 if matched {
                                     let mut guard =

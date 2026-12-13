@@ -55,6 +55,15 @@ pub(super) fn repo_label(cx: &Ctxt<'_>, path: &RelativePath) -> String {
     }
 }
 
+fn align(progress: &Progress, cx: &Ctxt<'_>) {
+    let labels = cx
+        .repos()
+        .map(|repo| repo_label(cx, repo.path()))
+        .collect::<Vec<_>>();
+
+    progress.align(labels.iter().map(String::as_str));
+}
+
 /// Run over repos asynchronously in parallel with live TUI progress and a
 /// reporting callback invoked as each repo completes.
 async fn with_repos_async<'repo, T>(
@@ -71,6 +80,7 @@ async fn with_repos_async<'repo, T>(
     let total = cx.repos().count();
     let parallelism = parallelism.max(1);
     let progress = Progress::new(what.to_string(), total);
+    align(&progress, cx);
 
     {
         let (cx, what, f, progress) = (&*cx, &what, &f, &progress);
@@ -99,7 +109,7 @@ async fn with_repos_async<'repo, T>(
 
                 futures.push(async move {
                     tracing::trace!("Running `{what}`");
-                    let result = f(cx, repo).instrument(span.clone()).await;
+                    let result = task.scope(f(cx, repo).instrument(span.clone())).await;
                     (result, repo, span, task)
                 });
 
@@ -227,6 +237,7 @@ fn with_repos<'repo, T>(
 
     let workers = parallelism.max(1).min(total);
     let progress = Progress::new(what.to_string(), total);
+    align(&progress, cx);
 
     let good = Mutex::new(crate::repo_sets::RepoSet::default());
     let bad = Mutex::new(crate::repo_sets::RepoSet::default());

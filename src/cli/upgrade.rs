@@ -31,7 +31,6 @@ pub(crate) struct Opts {
 
 pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
     with_repos.run("upgrade", format_args!("upgrade: {opts:?}"), |cx, repo| {
-        crate::tui::set_step("upgrading dependencies");
         upgrade(cx, opts, repo)
     })?;
 

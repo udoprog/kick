@@ -96,7 +96,7 @@ impl Git {
         }
 
         let args = ["merge-base", "--is-ancestor", rev, &name];
-        let output = self.run(dir, &args)?;
+        let output = self.query(dir, &args)?;
 
         match output.status.code() {
             Some(0) => Ok(true),
@@ -143,25 +143,44 @@ impl Git {
     /// Errors raised while running the command name the command and the
     /// directory it was run in.
     fn run(&self, dir: &Path, args: &[&str]) -> Result<Output> {
-        Command::new(&self.path)
+        self.command(dir, args)
+            .output()
+            .with_context(|| running(dir, args))
+    }
+
+    /// Like [`Git::run`], for looking something up.
+    fn query(&self, dir: &Path, args: &[&str]) -> Result<Output> {
+        self.command(dir, args)
+            .lookup()
+            .output()
+            .with_context(|| running(dir, args))
+    }
+
+    fn command(&self, dir: &Path, args: &[&str]) -> Command {
+        let mut command = Command::new(&self.path);
+
+        command
             .args(args.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .current_dir(dir)
-            .output()
-            .with_context(|| running(dir, args))
+            .current_dir(dir);
+
+        command
     }
 
     /// Run git with the given arguments in `dir`, capturing its output and
     /// erroring with what git printed to stderr if it fails.
     fn run_checked(&self, dir: &Path, args: &[&str]) -> Result<Output> {
         let output = self.run(dir, args)?;
+        check(dir, args, &output)?;
+        Ok(output)
+    }
 
-        if !output.status.success() {
-            return Err(failed(&output)).with_context(|| running(dir, args));
-        }
-
+    /// Like [`Git::run_checked`], for looking something up.
+    fn query_checked(&self, dir: &Path, args: &[&str]) -> Result<Output> {
+        let output = self.query(dir, args)?;
+        check(dir, args, &output)?;
         Ok(output)
     }
 
@@ -171,7 +190,7 @@ impl Git {
         let dir = dir.as_ref();
         let path = path.to_str().context("path is not valid UTF-8")?;
         let args = ["ls-files", "--error-unmatch", "--", path];
-        let output = self.run(dir, &args)?;
+        let output = self.query(dir, &args)?;
 
         // NB: `--error-unmatch` exits with 1 if the path is not tracked.
         match output.status.code() {
@@ -185,7 +204,7 @@ impl Git {
     pub(crate) fn is_cached(&self, dir: impl AsRef<Path>) -> Result<bool> {
         let dir = dir.as_ref();
         let args = ["diff", "--cached", "--exit-code", "--quiet"];
-        let output = self.run(dir, &args)?;
+        let output = self.query(dir, &args)?;
 
         // NB: With `--exit-code`, git exits with 1 if there are differences
         // and with some other non-zero code on errors.
@@ -223,7 +242,7 @@ impl Git {
 
         args.extend(exclude.iter().map(String::as_str));
 
-        let output = self.run_checked(dir, &args)?;
+        let output = self.query_checked(dir, &args)?;
         Ok(parse_status(&String::from_utf8_lossy(&output.stdout)))
     }
 
@@ -240,7 +259,7 @@ impl Git {
             "--no-renames",
         ];
 
-        let output = self.run_checked(dir.as_ref(), &args)?;
+        let output = self.query_checked(dir.as_ref(), &args)?;
         Ok(parse_status(&String::from_utf8_lossy(&output.stdout)))
     }
 
@@ -249,7 +268,7 @@ impl Git {
     pub(crate) fn toplevel(&self, dir: impl AsRef<Path>) -> Result<PathBuf> {
         let dir = dir.as_ref();
         let args = ["rev-parse", "--show-toplevel"];
-        let output = self.run_checked(dir, &args)?;
+        let output = self.query_checked(dir, &args)?;
 
         let path = str::from_utf8(&output.stdout)
             .context("Output is not valid UTF-8")
@@ -262,7 +281,7 @@ impl Git {
     pub(crate) fn is_dirty(&self, dir: impl AsRef<Path>) -> Result<bool> {
         let dir = dir.as_ref();
         let args = ["status", "--short"];
-        let output = self.run(dir, &args)?;
+        let output = self.query(dir, &args)?;
 
         if !output.status.success() {
             tracing::warn!(
@@ -305,7 +324,7 @@ impl Git {
             "--branch",
             "--untracked-files=no",
         ];
-        let output = self.run_checked(dir, &args)?;
+        let output = self.query_checked(dir, &args)?;
 
         let stdout = str::from_utf8(&output.stdout)
             .context("Output is not valid UTF-8")
@@ -335,7 +354,7 @@ impl Git {
         };
 
         let args = ["diff", "--quiet", &local, &remote];
-        let output = self.run(dir, &args)?;
+        let output = self.query(dir, &args)?;
 
         match output.status.code() {
             Some(0) => Ok(false),
@@ -381,6 +400,7 @@ impl Git {
     pub(crate) fn remote_get_push_url(&self, dir: impl AsRef<Path>, name: &str) -> Result<String> {
         let output = Command::new(&self.path)
             .args(["remote", "get-url", "--push", name])
+            .lookup()
             .current_dir(dir.as_ref())
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -416,6 +436,7 @@ impl Git {
     pub(crate) fn rev_parse(&self, dir: impl AsRef<Path>, rev: impl AsRef<str>) -> Result<String> {
         let output = Command::new(&self.path)
             .args(["rev-parse", rev.as_ref()])
+            .lookup()
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -440,7 +461,7 @@ impl Git {
         }
 
         let args = ["describe", "--tags"];
-        let output = self.run(dir, &args)?;
+        let output = self.query(dir, &args)?;
 
         if !output.status.success() {
             tracing::trace!("{}: {}", running(dir, &args), failed(&output));
@@ -477,7 +498,7 @@ impl Git {
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
     pub(crate) fn is_work_tree(&self, dir: impl AsRef<Path>) -> Result<bool> {
         let dir = dir.as_ref();
-        let output = self.run(dir, &["rev-parse", "--is-inside-work-tree"])?;
+        let output = self.query(dir, &["rev-parse", "--is-inside-work-tree"])?;
         Ok(output.status.success() && output.stdout.trim() == b"true")
     }
 
@@ -487,7 +508,7 @@ impl Git {
         let dir = dir.as_ref();
         let path = path.to_str().context("path is not valid UTF-8")?;
         let args = ["check-ignore", "--quiet", "--", path];
-        let output = self.run(dir, &args)?;
+        let output = self.query(dir, &args)?;
 
         // NB: `check-ignore` exits with 1 if the path is not ignored.
         match output.status.code() {
@@ -515,11 +536,11 @@ impl Git {
 
         // NB: Without a `HEAD` there is something to commit, since the path
         // was just added.
-        let head = self.run(dir, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
+        let head = self.query(dir, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
 
         if head.status.success() {
             let args = ["diff", "--cached", "--quiet", "HEAD", "--", path];
-            let output = self.run(dir, &args)?;
+            let output = self.query(dir, &args)?;
 
             match output.status.code() {
                 Some(0) => return Ok(false),
@@ -598,7 +619,7 @@ impl Git {
     /// with 1, which is how the commands this is used with say there is
     /// nothing.
     fn output_line(&self, dir: &Path, args: &[&str]) -> Result<Option<String>> {
-        let output = self.run(dir, args)?;
+        let output = self.query(dir, args)?;
 
         match output.status.code() {
             Some(0) => {
@@ -624,7 +645,7 @@ impl Git {
     pub(crate) fn ahead_behind(&self, dir: impl AsRef<Path>) -> Result<(usize, usize)> {
         let dir = dir.as_ref();
         let args = ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"];
-        let output = self.run_checked(dir, &args)?;
+        let output = self.query_checked(dir, &args)?;
 
         let stdout = str::from_utf8(&output.stdout)
             .context("Output is not valid UTF-8")
@@ -687,7 +708,7 @@ impl Git {
     /// Test if `rev` resolves to an existing object in `dir`.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
     pub(crate) fn rev_exists(&self, dir: impl AsRef<Path>, rev: &str) -> Result<bool> {
-        let output = self.run(dir.as_ref(), &["rev-parse", "--verify", "--quiet", rev])?;
+        let output = self.query(dir.as_ref(), &["rev-parse", "--verify", "--quiet", rev])?;
         Ok(output.status.success())
     }
 
@@ -696,7 +717,7 @@ impl Git {
     pub(crate) fn commit_count(&self, dir: impl AsRef<Path>, rev: &str) -> Result<usize> {
         let dir = dir.as_ref();
         let args = ["rev-list", "--count", rev];
-        let output = self.run_checked(dir, &args)?;
+        let output = self.query_checked(dir, &args)?;
 
         let stdout = str::from_utf8(&output.stdout)
             .context("Output is not valid UTF-8")
@@ -716,7 +737,7 @@ impl Git {
     pub(crate) fn remotes(&self, dir: impl AsRef<Path>) -> Result<Vec<String>> {
         let dir = dir.as_ref();
         let args = ["remote"];
-        let output = self.run_checked(dir, &args)?;
+        let output = self.query_checked(dir, &args)?;
 
         let stdout = str::from_utf8(&output.stdout)
             .context("Output is not valid UTF-8")
@@ -735,7 +756,7 @@ impl Git {
     pub(crate) fn has_remote_refs(&self, dir: impl AsRef<Path>, remote: &str) -> Result<bool> {
         let dir = dir.as_ref();
         let prefix = format!("refs/remotes/{remote}");
-        let output = self.run_checked(dir, &["for-each-ref", "--count=1", &prefix])?;
+        let output = self.query_checked(dir, &["for-each-ref", "--count=1", &prefix])?;
         Ok(!output.stdout.is_empty())
     }
 
@@ -783,7 +804,7 @@ impl Git {
     ) -> Result<Option<String>> {
         let dir = dir.as_ref();
         let args = ["remote", "get-url", remote];
-        let output = self.run(dir, &args)?;
+        let output = self.query(dir, &args)?;
 
         if !output.status.success() {
             // NB: git exits with 2 when the remote does not exist.
@@ -807,7 +828,7 @@ impl Git {
     pub(crate) fn unpushed(&self, dir: impl AsRef<Path>) -> Result<usize> {
         let dir = dir.as_ref();
         let args = ["rev-list", "--count", "--branches", "--not", "--remotes"];
-        let output = self.run_checked(dir, &args)?;
+        let output = self.query_checked(dir, &args)?;
 
         let stdout = str::from_utf8(&output.stdout)
             .context("Output is not valid UTF-8")
@@ -840,7 +861,7 @@ impl Git {
     pub(crate) fn remote_url(&self, dir: impl AsRef<Path>, remote: &str) -> Result<Option<Url>> {
         let dir = dir.as_ref();
         let args = ["remote", "get-url", remote];
-        let output = self.run(dir, &args)?;
+        let output = self.query(dir, &args)?;
 
         if !output.status.success() {
             // NB: git exits with 2 when the remote does not exist.
@@ -862,6 +883,8 @@ impl Git {
     pub(crate) fn get_credentials(&self, host: &str, protocol: &str) -> Result<Credentials> {
         let mut child = Command::new(&self.path)
             .args(["credential-manager-core", "get"])
+            .lookup()
+            .secret_output()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1003,6 +1026,14 @@ fn running(dir: &Path, args: &[&str]) -> String {
 /// Make `dir` absolute for diagnostics.
 fn absolute(dir: &Path) -> PathBuf {
     std::path::absolute(dir).unwrap_or_else(|_| dir.to_owned())
+}
+
+fn check(dir: &Path, args: &[&str], output: &Output) -> Result<()> {
+    if !output.status.success() {
+        return Err(failed(output)).with_context(|| running(dir, args));
+    }
+
+    Ok(())
 }
 
 /// Build an error describing a failed git command from its output.

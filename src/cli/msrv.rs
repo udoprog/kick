@@ -133,6 +133,7 @@ fn msrv(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
 
         let output = Command::new("rustup")
             .args(["run", &version_string, "rustc", "--version"])
+            .lookup()
             .stdout(Stdio::null())
             .output()?;
 

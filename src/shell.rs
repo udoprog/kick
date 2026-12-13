@@ -17,6 +17,58 @@ pub(crate) enum Shell {
 }
 
 impl Shell {
+    /// The shell which is common on this system.
+    pub(crate) fn native() -> Self {
+        if cfg!(windows) {
+            Self::Powershell
+        } else {
+            Self::Bash
+        }
+    }
+
+    /// Like [`Shell::escape`], but control characters other than line breaks and
+    /// tabs are also written as escape sequences, so that the result can be
+    /// printed.
+    pub(crate) fn quote<'a>(&self, source: &'a str) -> Cow<'a, str> {
+        let is_control = |c: char| c.is_control() && !matches!(c, '\n' | '\t');
+
+        if !source.contains(is_control) {
+            return self.escape(source);
+        }
+
+        let mut out = String::new();
+
+        match *self {
+            Shell::Bash => {
+                out.push_str("$'");
+
+                for c in source.chars() {
+                    match c {
+                        '\'' => out.push_str("\\'"),
+                        '\\' => out.push_str("\\\\"),
+                        c if is_control(c) => {
+                            out.push_str(&format!("\\u{:04x}", u32::from(c)));
+                        }
+                        c => out.push(c),
+                    }
+                }
+
+                out.push('\'');
+            }
+            Shell::Powershell => {
+                for c in self.escape_string(source).chars() {
+                    if is_control(c) {
+                        out.push_str(&format!("$([char]{})", u32::from(c)));
+                    } else {
+                        out.push(c);
+                    }
+                }
+            }
+        }
+
+        Cow::Owned(out)
+    }
+
     /// Escape a value so that the shell reads it back as a single, literal
     /// word, leaving values which need no quoting as they are.
     pub(crate) fn escape<'a>(&self, source: &'a str) -> Cow<'a, str> {

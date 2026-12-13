@@ -159,6 +159,7 @@ impl Session {
 
                 let status = command
                     .args(["rustup", "--version"])
+                    .lookup()
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status()?;

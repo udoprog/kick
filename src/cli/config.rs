@@ -14,7 +14,6 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::thread;
 
 use anyhow::{Context, Result, bail};
@@ -23,6 +22,7 @@ use termcolor::{Color, ColorSpec, WriteColor};
 
 use crate::config;
 use crate::global::{self, Global, Location, Project, Projects, REPOS_D, USER_D};
+use crate::process::Command;
 use crate::system::Git;
 use crate::system::git::strip_git_suffix;
 use crate::tilde::Tilde;

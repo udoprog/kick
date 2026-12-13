@@ -444,6 +444,7 @@ impl Batch {
                 }
 
                 set_interactive(&mut run_command, c.interactive);
+                run_command.shown_by_caller();
 
                 let status = if c.interactive {
                     if is_plain_command {

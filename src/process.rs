@@ -2,16 +2,18 @@ use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fmt::Write;
-use std::io::{self, PipeReader, PipeWriter, Read};
-use std::path::{Path, PathBuf};
+use std::io::{self, PipeReader, PipeWriter, Read, Write as _};
+use std::path::{Component, Path, PathBuf};
 use std::process::{ChildStderr, ChildStdin, ChildStdout, ExitStatus, Output, Stdio};
 use std::rc::Rc;
+use std::thread;
 
 use anyhow::{Context, Result, anyhow};
 
 use crate::rstr::{RStr, RString};
 use crate::shell::Shell;
 use crate::tilde::{self, Tilde};
+use crate::tui::{self, CommandLog, CommandOutput};
 
 #[derive(Clone)]
 enum OsArgKind {
@@ -146,6 +148,20 @@ from!(Str, str, String);
 from!(RStr, RStr, RString);
 from!(OsStr, OsStr, OsString);
 
+/// How a command is shown with `--verbose`.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Shown {
+    /// With `-V`.
+    #[default]
+    Work,
+    /// With `-VV`.
+    Lookup,
+    /// By whoever runs it.
+    Never,
+}
+
+/// A command, which is shown with `--verbose` however it is run: as it starts,
+/// what it prints as it comes, and how it ended.
 pub(crate) struct Command {
     pub(crate) command: OsArg,
     pub(crate) args: Vec<OsArg>,
@@ -155,6 +171,8 @@ pub(crate) struct Command {
     stderr: Option<Stdio>,
     pub(crate) env: Vec<(OsString, OsArg)>,
     pub(crate) env_remove: Vec<OsString>,
+    shown: Shown,
+    secret_output: bool,
 }
 
 impl Command {
@@ -171,7 +189,29 @@ impl Command {
             stderr: None,
             env: Vec::new(),
             env_remove: Vec::new(),
+            shown: Shown::default(),
+            secret_output: false,
         }
+    }
+
+    /// Mark this as something kick looks up for itself, such as `git rev-parse`
+    /// or `rustc --version`, rather than the work which was asked for. It takes
+    /// `-VV` to show it.
+    pub(crate) fn lookup(&mut self) -> &mut Self {
+        self.shown = Shown::Lookup;
+        self
+    }
+
+    /// Leave it to the caller to show the command, its output and its status.
+    pub(crate) fn shown_by_caller(&mut self) -> &mut Self {
+        self.shown = Shown::Never;
+        self
+    }
+
+    /// Never show what the command prints, since it contains secrets.
+    pub(crate) fn secret_output(&mut self) -> &mut Self {
+        self.secret_output = true;
+        self
     }
 
     /// Add an argument to the command.
@@ -234,6 +274,8 @@ impl Command {
             stderr: None,
             env: self.env.clone(),
             env_remove: self.env_remove.clone(),
+            shown: self.shown,
+            secret_output: self.secret_output,
         }
     }
 
@@ -242,31 +284,96 @@ impl Command {
         self.stdin.take()
     }
 
-    #[tracing::instrument(skip_all, fields(command = self.display().abbreviated().to_string(), current_dir = ?self.current_dir_repr()))]
-    pub(crate) fn spawn(&mut self) -> Result<Child> {
-        let mut command = self.command();
-        let result = command.spawn();
-        let child =
-            result.with_context(|| anyhow!("Spawning `{}`", self.display().abbreviated()))?;
-        Ok(Child { child })
+    /// Show that the command starts, unless it isn't to be shown.
+    fn log(&self) -> CommandLog {
+        let level = match self.shown {
+            Shown::Work => 1,
+            Shown::Lookup => 2,
+            Shown::Never => return CommandLog::default(),
+        };
+
+        let log = CommandLog::start(level, None, || self.command_line(Shell::native()));
+
+        if log.is_shown() && self.secret_output {
+            _ = log.output().write_all(b"<secret>\n");
+        }
+
+        log
     }
 
+    /// Where what the command prints is shown as it comes, if it is.
+    fn tee(&self, log: &CommandLog) -> Option<CommandOutput> {
+        (log.is_shown() && !self.secret_output).then(|| log.output())
+    }
+
+    /// Start the command.
+    ///
+    /// It ends once waited for. Showing what it prints in the meantime is up to
+    /// whoever reads it, through [`Child::log`].
+    #[tracing::instrument(skip_all, fields(command = self.display().abbreviated().to_string(), current_dir = ?self.current_dir_repr()))]
+    pub(crate) fn spawn(&mut self) -> Result<Child> {
+        let log = self.log();
+        let secret_output = self.secret_output;
+
+        let child = self
+            .command()
+            .spawn()
+            .inspect_err(|error| log.not_started(error))
+            .with_context(|| anyhow!("Spawning `{}`", self.display().abbreviated()))?;
+
+        Ok(Child {
+            child,
+            log,
+            secret_output,
+        })
+    }
+
+    /// Run the command, which writes straight to the terminal unless its output
+    /// is redirected, so nothing is drawn while it runs.
     #[tracing::instrument(skip_all, fields(command = self.display().abbreviated().to_string(), current_dir = ?self.current_dir_repr()))]
     pub(crate) fn status(&mut self) -> Result<ExitStatus> {
+        let inherits = self.stdout.is_none() || self.stderr.is_none();
+        let log = self.log();
         let mut command = self.command();
-        let result = command.status();
-        let status =
-            result.with_context(|| anyhow!("Executing `{}`", self.display().abbreviated()))?;
+
+        let result = if inherits && tui::is_active() {
+            tui::suspend(|| command.status())
+        } else {
+            command.status()
+        };
+
+        let status = result
+            .inspect_err(|error| log.not_started(error))
+            .with_context(|| anyhow!("Executing `{}`", self.display().abbreviated()))?;
+
+        log.finish(status);
         tracing::trace!(status = status.to_string());
         Ok(status)
     }
 
     #[tracing::instrument(skip_all, fields(command = self.display().abbreviated().to_string(), current_dir = ?self.current_dir_repr()))]
     pub(crate) fn output(&mut self) -> Result<Output> {
-        let mut command = self.command();
-        let output = command.output();
-        let output =
-            output.with_context(|| anyhow!("Executing `{}`", self.display().abbreviated()))?;
+        let log = self.log();
+
+        let result = match (self.tee(&log), self.tee(&log)) {
+            (Some(stdout), Some(stderr)) => {
+                // NB: These are the defaults of `std::process::Command::output`.
+                self.stdin.get_or_insert_with(Stdio::null);
+                self.stdout.get_or_insert_with(Stdio::piped);
+                self.stderr.get_or_insert_with(Stdio::piped);
+
+                self.command()
+                    .spawn()
+                    .and_then(|child| output_of(child, stdout, stderr))
+            }
+            _ => self.command().output(),
+        };
+
+        let output = result
+            .inspect_err(|error| log.not_started(error))
+            .with_context(|| anyhow!("Executing `{}`", self.display().abbreviated()))?;
+
+        log.finish(output.status);
         tracing::trace!(status = output.status.to_string());
         Ok(output)
     }
@@ -275,48 +382,53 @@ impl Command {
     /// byte stream in chronological order.
     #[tracing::instrument(skip_all, fields(command = self.display().abbreviated().to_string(), current_dir = ?self.current_dir_repr()))]
     pub(crate) async fn merged_output_async(&mut self) -> Result<MergedOutput> {
+        let log = self.log();
+        let tee = self.tee(&log);
         let command = self.command();
-        let display = self.display().abbreviated().to_string();
-        let output = tokio::task::spawn_blocking(move || run_merged(command))
+
+        let output = tokio::task::spawn_blocking(move || run_merged(command, tee))
             .await
             .context("Command worker panicked")?
-            .with_context(|| anyhow!("Executing `{display}`"))?;
-        tracing::trace!(status = output.status.to_string());
-        Ok(output)
-    }
-
-    /// Run the command and capture its stdout and stderr merged into a single
-    /// byte stream in chronological order.
-    #[tracing::instrument(skip_all, fields(command = self.display().abbreviated().to_string(), current_dir = ?self.current_dir_repr()))]
-    pub(crate) fn merged_output(&mut self) -> Result<MergedOutput> {
-        let command = self.command();
-        let output = run_merged(command)
+            .inspect_err(|error| log.not_started(error))
             .with_context(|| anyhow!("Executing `{}`", self.display().abbreviated()))?;
+
+        log.finish(output.status);
         tracing::trace!(status = output.status.to_string());
         Ok(output)
     }
 
-    /// Run the command like [`Command::status`] without disturbing a live TUI
-    /// progress display.
-    ///
-    /// While one is shown the output of the command is captured, and only
-    /// printed if the command fails. Otherwise it is passed through as is.
-    pub(crate) fn status_in_tui(&mut self) -> Result<ExitStatus> {
-        self.status_captured_if(crate::tui::is_active(), crate::tui::write_stderr)
+    /// Like [`Command::merged_output_async`], along with how it was shown.
+    #[tracing::instrument(skip_all, fields(command = self.display().abbreviated().to_string(), current_dir = ?self.current_dir_repr()))]
+    fn merged_output(&mut self) -> Result<(MergedOutput, CommandLog)> {
+        let log = self.log();
+        let tee = self.tee(&log);
+
+        let output = run_merged(self.command(), tee)
+            .inspect_err(|error| log.not_started(error))
+            .with_context(|| anyhow!("Executing `{}`", self.display().abbreviated()))?;
+
+        log.finish(output.status);
+        tracing::trace!(status = output.status.to_string());
+        Ok((output, log))
     }
 
-    /// Run the command, capturing its output if `capture` is set and handing
-    /// it to `on_failure` if the command fails.
-    fn status_captured_if(
-        &mut self,
-        capture: bool,
-        on_failure: impl FnOnce(&[u8]),
-    ) -> Result<ExitStatus> {
-        if !capture {
+    /// Run the command as part of a task, whose step shows what it printed if
+    /// it fails. Outside of a task it writes straight to the terminal.
+    pub(crate) fn status_in_tui(&mut self) -> Result<ExitStatus> {
+        if !tui::in_task() && !tui::is_active() {
             return self.status();
         }
 
-        Ok(self.merged_output()?.report_failure(on_failure))
+        let secret_output = self.secret_output;
+        let (merged, log) = self.merged_output()?;
+
+        if !merged.status.success() {
+            let shown = log.is_shown() || secret_output;
+            let output = if shown { &[][..] } else { &merged.output };
+            tui::command_failed(tui::describe_status(merged.status), output);
+        }
+
+        Ok(merged.status)
     }
 
     pub(crate) fn stdin<T>(&mut self, stdin: T) -> &mut Self
@@ -396,7 +508,78 @@ impl Command {
             shell,
             exposed: false,
             abbreviate: false,
+            quoted: false,
             label: None,
+        }
+    }
+
+    /// The command as a line which can be pasted into a shell, including its
+    /// directory unless it is the current one, and the environment set for it.
+    /// Secrets are redacted.
+    pub(crate) fn command_line(&self, shell: Shell) -> String {
+        self.command_line_from(shell, std::env::current_dir().ok().as_deref())
+    }
+
+    fn command_line_from(&self, shell: Shell, current_dir: Option<&Path>) -> String {
+        let env = self
+            .env
+            .iter()
+            .map(|(key, value)| (key.to_string_lossy(), value.to_string_lossy()))
+            .collect::<Vec<_>>();
+
+        let unset = self.env_remove.iter().map(|key| key.to_string_lossy());
+
+        let dir = self
+            .current_dir
+            .as_deref()
+            .filter(|dir| !current_dir.is_some_and(|current| is_same_dir(current, dir)))
+            .map(|dir| shell.quote(&dir.to_string_lossy()).into_owned());
+
+        let mut out = String::new();
+
+        match shell {
+            Shell::Bash => {
+                // NB: Only `env` can unset variables, or set ones which bash
+                // has no syntax for.
+                if !self.env_remove.is_empty() || !env.iter().all(|(key, _)| is_identifier(key)) {
+                    out.push_str("env ");
+
+                    for key in unset {
+                        _ = write!(out, "-u {} ", shell.quote(&key));
+                    }
+
+                    for (key, value) in &env {
+                        _ = write!(out, "{} ", shell.quote(&format!("{key}={value}")));
+                    }
+                } else {
+                    for (key, value) in &env {
+                        _ = write!(out, "{key}={} ", shell.quote(value));
+                    }
+                }
+
+                _ = write!(out, "{}", self.display_with(shell).quoted());
+
+                match dir {
+                    Some(dir) => format!("(cd {dir} && {out})"),
+                    None => out,
+                }
+            }
+            Shell::Powershell => {
+                if let Some(dir) = dir {
+                    _ = write!(out, "cd {dir}; ");
+                }
+
+                for key in unset {
+                    _ = write!(out, "${{env:{key}}} = $null; ");
+                }
+
+                for (key, value) in &env {
+                    _ = write!(out, "${{env:{key}}} = {}; ", shell.escape_string(value));
+                }
+
+                _ = write!(out, "{}", self.display_with(shell).quoted());
+                out
+            }
         }
     }
 
@@ -416,11 +599,33 @@ impl fmt::Debug for Command {
     }
 }
 
+/// Whether `dir`, which might be relative to `current`, is the same directory.
+fn is_same_dir(current: &Path, dir: &Path) -> bool {
+    fn components(path: &Path) -> impl Iterator<Item = Component<'_>> {
+        path.components().filter(|c| *c != Component::CurDir)
+    }
+
+    components(&current.join(dir)).eq(components(current))
+}
+
+fn is_identifier(name: &str) -> bool {
+    !name.starts_with(|c: char| c.is_ascii_digit())
+        && !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 pub(crate) struct Child {
     child: std::process::Child,
+    log: CommandLog,
+    secret_output: bool,
 }
 
 impl Child {
+    /// How the command is shown, through which a reader of its output shows it.
+    pub(crate) fn log(&self) -> &CommandLog {
+        &self.log
+    }
+
     pub(crate) fn stdin(&mut self) -> Result<ChildStdin> {
         self.child.stdin.take().context("Missing stdin")
     }
@@ -435,12 +640,19 @@ impl Child {
 
     pub(crate) fn wait(&mut self) -> Result<ExitStatus> {
         let status = self.child.wait()?;
+        self.log.finish(status);
         tracing::trace!(?status);
         Ok(status)
     }
 
     pub(crate) fn wait_with_output(self) -> Result<Output> {
-        let output = self.child.wait_with_output()?;
+        let output = if self.log.is_shown() && !self.secret_output {
+            output_of(self.child, self.log.output(), self.log.output())?
+        } else {
+            self.child.wait_with_output()?
+        };
+
+        self.log.finish(output.status);
         tracing::trace!(?output.status);
         Ok(output)
     }
@@ -455,6 +667,7 @@ pub(crate) struct Display<'a> {
     shell: Shell,
     exposed: bool,
     abbreviate: bool,
+    quoted: bool,
     label: Option<&'a str>,
 }
 
@@ -462,6 +675,22 @@ impl<'a> Display<'a> {
     /// Configure display to be exposed.
     pub(crate) fn with_exposed(self, exposed: bool) -> Self {
         Self { exposed, ..self }
+    }
+
+    /// Quote control characters too, so that the command can be printed as it is.
+    fn quoted(self) -> Self {
+        Self {
+            quoted: true,
+            ..self
+        }
+    }
+
+    fn escape<'b>(&self, source: &'b str) -> Cow<'b, str> {
+        if self.quoted {
+            self.shell.quote(source)
+        } else {
+            self.shell.escape(source)
+        }
     }
 
     /// Abbreviate long arguments, such as scripts, as a placeholder like
@@ -502,7 +731,7 @@ impl fmt::Display for Display<'_> {
             lossy
         };
 
-        let escaped = self.shell.escape(lossy.as_ref());
+        let escaped = self.escape(lossy.as_ref());
 
         if let (Shell::Powershell, Cow::Owned(..)) = (self.shell, &escaped) {
             "& ".fmt(f)?;
@@ -534,7 +763,7 @@ impl fmt::Display for Display<'_> {
                 lossy
             };
 
-            let escaped = self.shell.escape(lossy.as_ref());
+            let escaped = self.escape(lossy.as_ref());
             f.write_str(&escaped)?;
         }
 
@@ -548,22 +777,6 @@ pub(crate) struct MergedOutput {
     pub(crate) output: Vec<u8>,
 }
 
-impl MergedOutput {
-    /// Hand any output to `on_failure` if the process failed, ending it with a
-    /// newline.
-    fn report_failure(mut self, on_failure: impl FnOnce(&[u8])) -> ExitStatus {
-        if !self.status.success() && !self.output.is_empty() {
-            if !self.output.ends_with(b"\n") {
-                self.output.push(b'\n');
-            }
-
-            on_failure(&self.output);
-        }
-
-        self.status
-    }
-}
-
 /// A pipe with one write end for stdout and one for stderr.
 fn merged_pipe() -> io::Result<(PipeReader, PipeWriter, PipeWriter)> {
     let (reader, stdout) = io::pipe()?;
@@ -571,29 +784,88 @@ fn merged_pipe() -> io::Result<(PipeReader, PipeWriter, PipeWriter)> {
     Ok((reader, stdout, stderr))
 }
 
-fn run_merged(mut command: std::process::Command) -> io::Result<MergedOutput> {
+fn run_merged(
+    mut command: std::process::Command,
+    tee: Option<impl io::Write>,
+) -> io::Result<MergedOutput> {
     let (reader, stdout, stderr) = merged_pipe()?;
 
     command.stdout(Stdio::from(stdout));
     command.stderr(Stdio::from(stderr));
 
     let mut child = command.spawn()?;
-    // Drop the parent's copies of the pipe write ends so `read_to_end` observes
+    // Drop the parent's copies of the pipe write ends so that reading observes
     // EOF once the child exits.
     drop(command);
 
-    read_merged(reader, || child.wait())
+    read_merged(reader, tee, || child.wait())
 }
 
 fn read_merged(
-    mut reader: impl Read,
+    reader: impl Read,
+    tee: Option<impl io::Write>,
     wait: impl FnOnce() -> io::Result<ExitStatus>,
 ) -> io::Result<MergedOutput> {
-    let mut output = Vec::new();
-    reader.read_to_end(&mut output)?;
+    let output = read_tee(reader, tee)?;
     let status = wait()?;
 
     Ok(MergedOutput { status, output })
+}
+
+/// Read to the end, writing to `tee` as it comes.
+fn read_tee(mut reader: impl Read, tee: Option<impl io::Write>) -> io::Result<Vec<u8>> {
+    let mut output = Vec::new();
+
+    let Some(mut tee) = tee else {
+        reader.read_to_end(&mut output)?;
+        return Ok(output);
+    };
+
+    let mut buf = vec![0; 8192];
+
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => return Ok(output),
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+
+        let read = buf.get(..n).unwrap_or_default();
+        tee.write_all(read)?;
+        output.extend_from_slice(read);
+    }
+}
+
+/// Wait for a process, reading whichever of its streams are piped at the same
+/// time and writing them to `stdout` and `stderr` as they come.
+fn output_of(
+    mut child: std::process::Child,
+    stdout: impl io::Write,
+    stderr: impl io::Write + Send,
+) -> io::Result<Output> {
+    drop(child.stdin.take());
+
+    let (child_stdout, child_stderr) = (child.stdout.take(), child.stderr.take());
+
+    let (stdout, stderr) = thread::scope(|scope| {
+        let stderr = scope.spawn(|| child_stderr.map(|r| read_tee(r, Some(stderr))).transpose());
+        let stdout = child_stdout.map(|r| read_tee(r, Some(stdout))).transpose();
+
+        let stderr = stderr
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("stderr reader panicked")));
+
+        (stdout, stderr)
+    });
+
+    let status = child.wait()?;
+
+    Ok(Output {
+        status,
+        stdout: stdout?.unwrap_or_default(),
+        stderr: stderr?.unwrap_or_default(),
+    })
 }
 
 #[cfg(test)]
@@ -607,37 +879,12 @@ mod tests {
 
     use super::Command;
     #[cfg(unix)]
-    use super::{MergedOutput, merged_pipe, read_merged};
+    use super::{merged_pipe, read_merged};
     use crate::shell::Shell;
 
     #[cfg(unix)]
     fn exit(code: i32) -> ExitStatus {
         ExitStatus::from_raw(code << 8)
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn captured_output_is_reported_only_on_failure() {
-        let report = |code, output: &[u8]| {
-            let mut printed = None;
-
-            let status = MergedOutput {
-                status: exit(code),
-                output: output.to_vec(),
-            }
-            .report_failure(|bytes| printed = Some(bytes.to_vec()));
-
-            assert_eq!(status.code(), Some(code));
-            printed
-        };
-
-        assert_eq!(report(0, b"   Compiling demo v0.1.0\ndone\n"), None);
-        assert_eq!(report(3, b""), None);
-        assert_eq!(
-            report(3, b"out\nerr\ntail").as_deref(),
-            Some(&b"out\nerr\ntail\n"[..])
-        );
-        assert_eq!(report(3, b"out\n").as_deref(), Some(&b"out\n"[..]));
     }
 
     #[test]
@@ -683,7 +930,7 @@ mod tests {
         stdout.write_all(b"out2\n").unwrap();
         drop((stdout, stderr));
 
-        let merged = read_merged(reader, || Ok(exit(3))).unwrap();
+        let merged = read_merged(reader, None::<Vec<u8>>, || Ok(exit(3))).unwrap();
         assert_eq!(merged.status.code(), Some(3));
         assert_eq!(
             String::from_utf8(merged.output).unwrap(),

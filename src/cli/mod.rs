@@ -684,7 +684,8 @@ struct Opts {
 pub(crate) async fn main() -> Result<ExitCode> {
     let opts = Opts::parse();
 
-    tui::configure(opts.action.shared().no_tui);
+    let shared = opts.action.shared();
+    tui::configure(shared.no_tui, shared.verbose);
 
     let default_directive = opts.action.shared().directive();
     let filter = tracing_subscriber::EnvFilter::builder();

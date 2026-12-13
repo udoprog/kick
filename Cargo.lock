@@ -2767,6 +2767,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "unicode-width",
  "unicycle",
  "url",
  "zip",

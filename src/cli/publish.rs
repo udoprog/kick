@@ -978,6 +978,7 @@ fn check_wasm_target(dir: &Path) -> Result<()> {
 
     let output = Command::new(rustc)
         .args(["--print", "sysroot"])
+        .lookup()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1058,6 +1059,7 @@ pub(crate) fn check_trug_packaged(dir: &Path, name: &str, wasm: &RelativePathBuf
     // The wasm is not committed, so cargo would count it as dirty.
     let output = Command::new("cargo")
         .args(["package", "--list", "--allow-dirty", "-p", name])
+        .lookup()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .current_dir(dir)
