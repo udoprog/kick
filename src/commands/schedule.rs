@@ -83,6 +83,7 @@ impl Schedule {
 /// Add jobs from a workflows, matrix, and associated steps.
 ///
 /// If the action `c` which the steps are part of is skipped, so is every step.
+/// Every step gets `env`, unless it sets the same variables itself.
 pub(super) fn build_steps(
     batch: &SessionConfig<'_, '_>,
     c: Option<&ActionConfig<'_>>,
@@ -90,8 +91,9 @@ pub(super) fn build_steps(
     name: Option<&RStr>,
     steps: &[Rc<Step>],
     runner: Option<&ActionRunner>,
+    env: &BTreeMap<String, RString>,
 ) -> Result<Schedule> {
-    let env = Env::new(batch, runner, c)?;
+    let env = Env::new(batch, runner, c, env)?;
     let skipped = c.and_then(ActionConfig::skipped);
 
     let mut group = Vec::new();

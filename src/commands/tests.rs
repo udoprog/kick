@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
@@ -14,7 +14,7 @@ use crate::action::ActionKind;
 use crate::cli::WithRepos;
 use crate::config::{self, Distribution, Os};
 use crate::ctxt::{Ctxt, Paths};
-use crate::env::Env;
+use crate::env::{Env, GithubToken, SecretString};
 use crate::model::{Repo, RepoSource};
 use crate::overlay::Overlay;
 use crate::process::{Command, MergedOutput};
@@ -250,6 +250,10 @@ async fn run_repos(
 
     system.node.push(Node::new("node".into(), version));
 
+    let mut env = Env::new();
+    let token = SecretString::new(String::from("hunter2"));
+    env.github_tokens.push(GithubToken::cli(token));
+
     let cx = Ctxt {
         term: Arc::new(AtomicBool::new(false)),
         system: &system,
@@ -263,7 +267,7 @@ async fn run_repos(
         warnings: Mutex::default(),
         changes: Mutex::default(),
         sets: &mut sets,
-        env: &Env::new(),
+        env: &env,
         overlay: Overlay::new(),
     };
 
@@ -333,7 +337,7 @@ fn uses(action: &str, condition: Option<&str>) -> Step {
 fn job(steps: impl Fn() -> Vec<Step>) -> impl Fn(&SessionConfig<'_, '_>) -> Batch {
     move |c| {
         let steps = steps().into_iter().map(Rc::new).collect::<Vec<_>>();
-        let steps = build_steps(c, None, None, None, &steps, None).unwrap();
+        let steps = build_steps(c, None, None, None, &steps, None, &BTreeMap::new()).unwrap();
 
         Batch::new(
             RunOn::Same,
@@ -793,6 +797,130 @@ fn builtin_action_sees_the_environment_of_its_step() {
     let env = [("RUSTUP_HOME", "/rustup")];
     let shown = run_use_with_env("dtolnay/rust-toolchain@stable", &env);
     assert!(shown.contains("RUSTUP_HOME=/rustup "), "{shown}");
+}
+
+/// The only job of the given workflow, which is the only one of the repo.
+fn workflow(source: &'static str) -> impl Fn(&SessionConfig<'_, '_>) -> Batch {
+    move |c| {
+        let repo = c.cx.repos().next().unwrap();
+        let path = c.cx.to_path(repo.path().join(".github/workflows/ci.yml"));
+        let source = source.as_bytes().to_vec();
+        c.cx.overlay.write(&path, source, 0).unwrap();
+
+        let workflows = c.load_github_workflows(repo).unwrap();
+        let workflow = workflows.iter().next().unwrap();
+        let job = workflow.jobs().next().unwrap();
+        let matrix = job.matrices().next().unwrap();
+        matrix.build(None, true, &Os::Linux).unwrap()
+    }
+}
+
+const ENV_OF_EVERY_LEVEL: &str = "
+env: {WORKFLOW: 1, JOB: workflow, STEP: workflow, WHO: workflow}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy: {matrix: {kind: [a]}}
+    env: {JOB: 'job ${{ matrix.kind }} ${{ env.WORKFLOW }}', STEP: job}
+    steps:
+    - run: echo '${{ env.WORKFLOW }}, ${{ env.JOB }}, ${{ env.STEP }}'
+      env: {STEP: step}
+    - uses: me/node@v1
+      env: {STEP: step}
+    - uses: me/env@v1
+    - uses: dtolnay/rust-toolchain@stable
+";
+
+#[test]
+fn environment_of_the_workflow_and_the_job_reaches_every_step() {
+    let host = Fake::new(&[(0, ""); 10]);
+    let batch = workflow(ENV_OF_EVERY_LEVEL);
+    let (shown, _) = run(2, &["nonexistent"], &host, |_| {}, batch);
+
+    let commands = shown.lines().filter(|line| line.contains(" $ "));
+    let commands = commands.collect::<Vec<_>>();
+    assert_eq!(commands.len(), 10, "{shown}");
+
+    let count = |variable: &str| {
+        let variable = format!(" {variable} ");
+        commands.iter().filter(|c| c.contains(&variable)).count()
+    };
+
+    assert_eq!(count("WORKFLOW=1"), 10, "{shown}");
+    assert_eq!(count("JOB='job a 1'"), 10, "{shown}");
+    assert_eq!(count("STEP=step"), 4, "{shown}");
+    assert_eq!(count("STEP=job"), 6, "{shown}");
+
+    // Two of the steps in the composite action set it themselves, of which one
+    // uses an action that runs three commands.
+    assert_eq!(count("WHO=me"), 4, "{shown}");
+    assert_eq!(count("WHO=workflow"), 6, "{shown}");
+
+    let ran = host.ran.lock().unwrap();
+    assert_eq!(ran[0], "echo '1, job a 1, step'");
+}
+
+#[test]
+fn environment_asked_for_replaces_that_of_the_workflow() {
+    const SOURCE: &str = "
+env: {A: workflow, CARGO_MANIFEST_DIR: workflow, UNSET_BY_KICK_TESTS: workflow, STEP: workflow}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - run: echo '${{ env.A }} ${{ env.UNSET_BY_KICK_TESTS }} ${{ env.STEP }}'
+      env: {STEP: step}
+";
+
+    let configure = |c: &mut SessionConfig<'_, '_>| {
+        c.set_env("A", "asked");
+        c.set_env("STEP", "asked");
+        c.env_passthrough = BTreeSet::from([
+            String::from("CARGO_MANIFEST_DIR"),
+            String::from("UNSET_BY_KICK_TESTS"),
+        ]);
+    };
+
+    let host = Fake::new(&[(0, "")]);
+    let (shown, _) = run(2, &["nonexistent"], &host, configure, workflow(SOURCE));
+
+    assert!(shown.contains(" A=asked "), "{shown}");
+    assert!(shown.contains(" STEP=step "), "{shown}");
+    assert!(!shown.contains("CARGO_MANIFEST_DIR=workflow "), "{shown}");
+    assert_eq!(host.ran.lock().unwrap()[0], "echo 'asked workflow step'");
+}
+
+#[test]
+fn secrets_in_the_environment_of_a_workflow_are_redacted() {
+    const SOURCE: &str = "
+env: {TOKEN: 'a ${{ secrets.GITHUB_TOKEN }}'}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env: {SAME: '${{ github.token }}', NESTED: '${{ env.TOKEN }}'}
+    steps:
+    - run: echo
+    - uses: me/node@v1
+";
+
+    for exposed in [false, true] {
+        let configure = |c: &mut SessionConfig<'_, '_>| c.exposed = exposed;
+        let host = Fake::new(&[(0, ""); 4]);
+        let (shown, recorded) = run(2, &["nonexistent"], &host, configure, workflow(SOURCE));
+
+        let expected = if exposed {
+            ["TOKEN='a hunter2'", "NESTED='a hunter2'", "SAME=hunter2"]
+        } else {
+            ["TOKEN='a ***'", "NESTED='a ***'", "SAME='***'"]
+        };
+
+        for expected in expected {
+            assert_eq!(shown.matches(expected).count(), 4, "{shown}");
+        }
+
+        assert_eq!(shown.contains("hunter2"), exposed, "{shown}");
+        assert_eq!(recorded.contains("hunter2"), exposed, "{recorded}");
+    }
 }
 
 /// Run a single action as `kick github-action` does.

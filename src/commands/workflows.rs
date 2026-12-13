@@ -153,7 +153,17 @@ impl<'a, 'cx> LoadedWorkflows<'a, 'cx> {
             (RunOn::from_os(self.batch, &os, dist)?, os)
         };
 
-        let commands = build_steps(self.batch, None, parent_step_id, None, &steps.steps, None)?;
+        let env = self.batch.job_env(&steps.env);
+
+        let commands = build_steps(
+            self.batch,
+            None,
+            parent_step_id,
+            None,
+            &steps.steps,
+            None,
+            &env,
+        )?;
 
         Ok(Batch::new(
             run_on,

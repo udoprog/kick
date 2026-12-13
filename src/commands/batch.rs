@@ -82,7 +82,7 @@ impl Batch {
         c: &ActionConfig<'_>,
         id: impl AsRef<RStr>,
     ) -> Result<Self> {
-        let env = Env::new(batch, None, Some(c))?;
+        let env = Env::new(batch, None, Some(c), c.env())?;
 
         let inputs = c
             .inputs()

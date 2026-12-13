@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::env;
 use std::path::PathBuf;
 use std::str;
 
@@ -97,6 +98,29 @@ impl<'a, 'cx> SessionConfig<'a, 'cx> {
         }
 
         Ok(())
+    }
+
+    /// Get the environment of a job, where variables which were asked for with
+    /// `--env` replace those of the workflow.
+    pub(super) fn job_env(&self, env: &BTreeMap<String, RString>) -> BTreeMap<String, RString> {
+        let asked_for = |key: &str| {
+            if let Some(value) = self.env.get(key) {
+                return Some(RString::from(value));
+            }
+
+            let passed = self.env_passthrough.contains(key);
+            passed
+                .then(|| env::var(key).ok())
+                .flatten()
+                .map(RString::from)
+        };
+
+        env.iter()
+            .map(|(key, value)| {
+                let value = asked_for(key).unwrap_or_else(|| value.clone());
+                (key.clone(), value)
+            })
+            .collect()
     }
 
     /// Add an operating system.

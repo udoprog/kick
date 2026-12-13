@@ -202,6 +202,7 @@ fn build_job(
                 .map(|name| eval.eval(name))
                 .transpose()?
                 .map(Cow::into_owned),
+            env: tree.children(["env"]),
             steps,
             step_mappings,
         };
@@ -615,7 +616,8 @@ impl WorkflowManifest<'_, '_> {
         if let Some(auth) = self.cx.github_auth()
             && let Some(owned) = RString::redacted(auth.as_secret())
         {
-            tree.insert_prefix(["secrets"], vec![("GITHUB_TOKEN".to_owned(), owned)]);
+            tree.insert(["github", "token"], &owned);
+            tree.insert(["secrets", "GITHUB_TOKEN"], &owned);
         }
 
         let new_env = extract_env(Eval::new(&tree), &mapping)
@@ -674,6 +676,8 @@ impl Job {
 pub(crate) struct Steps {
     pub(crate) runs_on: RString,
     pub(crate) name: Option<RString>,
+    /// The environment which the workflow and the job give every step.
+    pub(crate) env: BTreeMap<String, RString>,
     pub(crate) steps: Vec<Rc<Step>>,
     pub(crate) step_mappings: Vec<StepMapping>,
 }
@@ -812,6 +816,25 @@ impl Tree {
         }
 
         current.value = Some(value.as_ref().to_owned());
+    }
+
+    /// Get every value directly under the given key.
+    fn children(&self, key: impl IntoIterator<Item: AsRef<str>>) -> BTreeMap<String, RString> {
+        let mut current = &self.root;
+
+        for key in key {
+            let Some(node) = current.children.get(key.as_ref()) else {
+                return BTreeMap::new();
+            };
+
+            current = node;
+        }
+
+        let children = current.children.iter();
+
+        children
+            .filter_map(|(key, node)| Some((key.clone(), node.value.clone()?)))
+            .collect()
     }
 
     /// Get a value from the tree.

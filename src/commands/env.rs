@@ -13,8 +13,8 @@ use super::{ActionConfig, ActionRunner, Run, SessionConfig};
 #[derive(Clone)]
 pub(super) struct Env {
     pub(super) env: Rc<BTreeMap<String, RString>>,
-    /// The part of `env` which is set by steps, and so is seen by the actions
-    /// they use.
+    /// The part of `env` which is set by the workflow, its jobs and steps, and
+    /// so is seen by the actions they use.
     pub(super) step_env: Rc<BTreeMap<String, RString>>,
     pub(super) tree: Rc<Tree>,
     file_env: Rc<BTreeMap<&'static str, Rc<Path>>>,
@@ -31,6 +31,7 @@ impl Env {
         batch: &SessionConfig<'_, '_>,
         runner: Option<&ActionRunner>,
         c: Option<&ActionConfig<'_>>,
+        step_env: &BTreeMap<String, RString>,
     ) -> Result<Self> {
         let cache_dir = batch.cx.paths.cache.context("Missing cache directory")?;
 
@@ -45,7 +46,6 @@ impl Env {
         let runner_os;
 
         let mut tree = Tree::new();
-        let step_env = c.map(|c| c.env().clone()).unwrap_or_default();
         let mut env = step_env.clone();
         let mut file_env = BTreeMap::new();
 
@@ -130,7 +130,7 @@ impl Env {
 
         Ok(Self {
             env,
-            step_env: Rc::new(step_env),
+            step_env: Rc::new(step_env.clone()),
             tree,
             file_env,
             env_file,

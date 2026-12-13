@@ -138,7 +138,7 @@ impl ActionRunners {
                 post_if,
                 node_version,
             } => {
-                let env = Env::new(batch, Some(action), Some(c))?;
+                let env = Env::new(batch, Some(action), Some(c), c.env())?;
 
                 if let Some(path) = pre_path {
                     pre = Some(Schedule::Group(ScheduleGroup::new(
@@ -201,6 +201,7 @@ impl ActionRunners {
                 Some(c.action_name()),
                 steps,
                 Some(action),
+                c.env(),
             )?,
         };
 
