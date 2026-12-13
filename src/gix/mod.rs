@@ -4,11 +4,12 @@ use std::num::NonZeroU32;
 use std::str;
 use std::sync::atomic::AtomicBool;
 
-use anyhow::{Context, Result};
 use bstr::{BStr, BString};
 use gix::protocol::handshake::Ref;
 use gix::remote::fetch::refmap::Source;
 use gix::{ObjectId, Repository};
+
+use crate::error::{Context, Message, Result};
 
 pub(crate) use self::progress::{Fetch, fetch};
 
@@ -23,13 +24,17 @@ pub(crate) fn sync(
 ) -> Result<Vec<(BString, ObjectId)>> {
     let mut remote = repo
         .find_fetch_remote(Some(BStr::new(url)))
-        .context("Failed to find or make fetch remote")?;
+        .context(Message::GixFindFetchRemote)?;
 
     if open {
         remote = remote.with_fetch_tags(gix::remote::fetch::Tags::None);
     }
 
-    remote = remote.with_refspecs(refspecs, gix::remote::Direction::Fetch)?;
+    remote = remote
+        .with_refspecs(refspecs, gix::remote::Direction::Fetch)
+        .with_context(|| Message::GixConfigureRefspecs {
+            url: url.to_owned(),
+        })?;
 
     let options = gix::remote::ref_map::Options::default();
 
@@ -39,12 +44,22 @@ pub(crate) fn sync(
 
     let should_interrupt = AtomicBool::new(false);
 
-    let connect = remote.connect(gix::remote::Direction::Fetch)?;
+    let connect = remote
+        .connect(gix::remote::Direction::Fetch)
+        .with_context(|| Message::GixConnect {
+            url: url.to_owned(),
+        })?;
 
     let outcome = connect
-        .prepare_fetch(&mut *progress, options)?
+        .prepare_fetch(&mut *progress, options)
+        .with_context(|| Message::GixPrepareFetch {
+            url: url.to_owned(),
+        })?
         .with_shallow(shallow)
-        .receive(&mut *progress, &should_interrupt)?;
+        .receive(&mut *progress, &should_interrupt)
+        .with_context(|| Message::GixFetch {
+            url: url.to_owned(),
+        })?;
 
     let mut output = Vec::new();
 
@@ -88,16 +103,27 @@ pub(crate) fn ls_refs(repo: &Repository, url: &str) -> Result<Vec<BString>> {
 
     let remote = repo
         .remote_at(BStr::new(url))
-        .context("Failed to make remote")?
+        .context(Message::GixMakeRemote)?
         .with_fetch_tags(gix::remote::fetch::Tags::None)
-        .with_refspecs(refspecs, gix::remote::Direction::Fetch)?;
+        .with_refspecs(refspecs, gix::remote::Direction::Fetch)
+        .with_context(|| Message::GixConfigureRefspecs {
+            url: url.to_owned(),
+        })?;
 
-    let connect = remote.connect(gix::remote::Direction::Fetch)?;
+    let connect = remote
+        .connect(gix::remote::Direction::Fetch)
+        .with_context(|| Message::GixConnect {
+            url: url.to_owned(),
+        })?;
 
-    let (ref_map, _) = connect.ref_map(
-        gix::progress::Discard,
-        gix::remote::ref_map::Options::default(),
-    )?;
+    let (ref_map, _) = connect
+        .ref_map(
+            gix::progress::Discard,
+            gix::remote::ref_map::Options::default(),
+        )
+        .with_context(|| Message::GixRefMap {
+            url: url.to_owned(),
+        })?;
 
     let mut output = Vec::new();
 

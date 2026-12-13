@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures_core::Stream;
@@ -17,6 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use url::Url;
 
 use crate::env::SecretString;
+use crate::error::{Context, Error, Message, Result};
 
 const UPLOADS_URL: &str = "https://uploads.github.com";
 const API_URL: &str = "https://api.github.com";
@@ -28,10 +28,29 @@ static OCTET_STREAM: header::HeaderValue =
 
 async fn ensure(res: Response) -> Result<Response> {
     if !res.status().is_success() {
-        return Err(anyhow!("{}: {}", res.status(), res.text().await?));
+        let status = res.status();
+        let body = res.text().await.context(Message::GithubReadResponse)?;
+        return Err(Error::from(Message::GithubApiError { status, body }));
     }
 
     Ok(res)
+}
+
+fn url_path(base: &Url, segments: &[&str]) -> Result<Url> {
+    let mut url = base.clone();
+    url.path_segments_mut()
+        .ok()
+        .context(Message::GithubUrlPath)?
+        .extend(segments);
+    Ok(url)
+}
+
+async fn read_text(res: Response) -> Result<String> {
+    res.text().await.context(Message::GithubReadResponse)
+}
+
+async fn decode_json<T: DeserializeOwned>(res: Response) -> Result<T> {
+    res.json().await.context(Message::GithubDecodeResponse)
 }
 
 pub(crate) enum Auth {
@@ -50,8 +69,12 @@ pub(crate) struct Client {
 
 impl Client {
     pub(crate) fn new(auth: Auth) -> Result<Self> {
-        let uploads_url = Url::parse(UPLOADS_URL)?;
-        let url = Url::parse(API_URL)?;
+        let uploads_url = Url::parse(UPLOADS_URL).with_context(|| Message::GithubInvalidUrl {
+            url: UPLOADS_URL.to_owned(),
+        })?;
+        let url = Url::parse(API_URL).with_context(|| Message::GithubInvalidUrl {
+            url: API_URL.to_owned(),
+        })?;
 
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -62,7 +85,8 @@ impl Client {
         let client = reqwest::Client::builder()
             .user_agent(&crate::USER_AGENT)
             .default_headers(headers)
-            .build()?;
+            .build()
+            .context(Message::GithubBuildClient)?;
 
         Ok(Self {
             uploads_url,
@@ -75,7 +99,9 @@ impl Client {
     /// A client which makes every request of the API to `url`.
     #[cfg(test)]
     pub(crate) fn with_url(url: &str) -> Result<Self> {
-        let url = Url::parse(url)?;
+        let url = Url::parse(url).with_context(|| Message::GithubInvalidUrl {
+            url: url.to_owned(),
+        })?;
 
         Ok(Self {
             uploads_url: url.clone(),
@@ -84,14 +110,17 @@ impl Client {
         })
     }
 
+    async fn send(&self, builder: reqwest::RequestBuilder) -> Result<Response> {
+        let req = builder.build().context(Message::GithubRequest)?;
+        self.client
+            .execute(req)
+            .await
+            .context(Message::GithubRequest)
+    }
+
     /// Get the latest release in a repo.
     pub(crate) async fn latest_release(&self, owner: &str, repo: &str) -> Result<Option<Release>> {
-        let mut url = self.url.clone();
-
-        url.path_segments_mut()
-            .ok()
-            .context("path")?
-            .extend(["repos", owner, repo, "releases", "latest"]);
+        let url = url_path(&self.url, &["repos", owner, repo, "releases", "latest"])?;
 
         let Some(release) = self.get(&url).await? else {
             return Ok(None);
@@ -107,31 +136,21 @@ impl Client {
         repo: &str,
         id: u64,
     ) -> Result<(StatusCode, String)> {
-        let mut url = self.url.clone();
+        let id = id.to_string();
+        let url = url_path(
+            &self.url,
+            &["repos", owner, repo, "actions", "workflows", &id, "enable"],
+        )?;
 
-        url.path_segments_mut()
-            .ok()
-            .context("path")?
-            .extend(["repos", owner, repo, "actions", "workflows"])
-            .extend([id.to_string()])
-            .push("enable");
-
-        let req = self.request(Method::PUT, url.clone())?.build()?;
-        let res = self.client.execute(req).await?;
-        Ok((res.status(), res.text().await?))
+        let res = self.send(self.request(Method::PUT, url)?).await?;
+        Ok((res.status(), read_text(res).await?))
     }
 
     /// Get a repository.
     ///
     /// Returns `None` if the repository doesn't exist.
     pub(crate) async fn repository(&self, owner: &str, repo: &str) -> Result<Option<Repository>> {
-        let mut url = self.url.clone();
-
-        url.path_segments_mut()
-            .ok()
-            .context("path")?
-            .extend(["repos", owner, repo]);
-
+        let url = url_path(&self.url, &["repos", owner, repo])?;
         self.get(&url).await
     }
 
@@ -151,22 +170,23 @@ impl Client {
             inputs: &'a BTreeMap<String, String>,
         }
 
-        let mut url = self.url.clone();
-
-        url.path_segments_mut()
-            .ok()
-            .context("path")?
-            .extend(["repos", owner, repo, "actions", "workflows", workflow])
-            .push("dispatches");
+        let url = url_path(
+            &self.url,
+            &[
+                "repos",
+                owner,
+                repo,
+                "actions",
+                "workflows",
+                workflow,
+                "dispatches",
+            ],
+        )?;
 
         let body = Request { r#ref, inputs };
-
-        let req = self
-            .request(Method::POST, url.clone())?
-            .json(&body)
-            .build()?;
-
-        let res = self.client.execute(req).await?;
+        let res = self
+            .send(self.request(Method::POST, url)?.json(&body))
+            .await?;
         ensure(res).await?;
         Ok(())
     }
@@ -178,18 +198,14 @@ impl Client {
         repo: &str,
         id: u64,
     ) -> Result<(StatusCode, String)> {
-        let mut url = self.url.clone();
+        let id = id.to_string();
+        let url = url_path(
+            &self.url,
+            &["repos", owner, repo, "actions", "workflows", &id, "disable"],
+        )?;
 
-        url.path_segments_mut()
-            .ok()
-            .context("path")?
-            .extend(["repos", owner, repo, "actions", "workflows"])
-            .extend([id.to_string()])
-            .push("disable");
-
-        let req = self.request(Method::PUT, url.clone())?.build()?;
-        let res = self.client.execute(req).await?;
-        Ok((res.status(), res.text().await?))
+        let res = self.send(self.request(Method::PUT, url)?).await?;
+        Ok((res.status(), read_text(res).await?))
     }
 
     /// List available workflows.
@@ -198,27 +214,16 @@ impl Client {
         owner: &str,
         repo: &str,
     ) -> Result<Option<Workflows>> {
-        let mut url = self.url.clone();
+        let url = url_path(&self.url, &["repos", owner, repo, "actions", "workflows"])?;
 
-        url.path_segments_mut().ok().context("path")?.extend([
-            "repos",
-            owner,
-            repo,
-            "actions",
-            "workflows",
-        ]);
-
-        let req = self.request(Method::GET, url.clone())?.build()?;
-
-        let res = self.client.execute(req).await?;
+        let res = self.send(self.request(Method::GET, url)?).await?;
 
         if res.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
 
         let res = ensure(res).await?;
-        let data = res.json().await?;
-        Ok(Some(data))
+        Ok(Some(decode_json(res).await?))
     }
 
     /// Get the runs for the given workflow, identified by its file name such
@@ -233,14 +238,18 @@ impl Client {
         exclude_pull_requests: bool,
         per_page: Option<usize>,
     ) -> Result<Option<PagedWorkflowRuns>> {
-        let mut url = self.url.clone();
-
-        url.path_segments_mut()
-            .ok()
-            .context("path")?
-            .extend(["repos", owner, repo, "actions", "workflows"])
-            .push(workflow)
-            .push("runs");
+        let mut url = url_path(
+            &self.url,
+            &[
+                "repos",
+                owner,
+                repo,
+                "actions",
+                "workflows",
+                workflow,
+                "runs",
+            ],
+        )?;
 
         {
             let mut query = url.query_pairs_mut();
@@ -269,34 +278,25 @@ impl Client {
         repo: &str,
         job_id: u64,
     ) -> Result<Option<String>> {
-        let mut url = self.url.clone();
+        let job_id = job_id.to_string();
+        let url = url_path(
+            &self.url,
+            &["repos", owner, repo, "actions", "jobs", &job_id, "logs"],
+        )?;
 
-        url.path_segments_mut()
-            .ok()
-            .context("path")?
-            .extend(["repos", owner, repo, "actions", "jobs"])
-            .push(&job_id.to_string())
-            .push("logs");
-
-        let req = self.request(Method::GET, url)?.build()?;
-        let res = self.client.execute(req).await?;
+        let res = self.send(self.request(Method::GET, url)?).await?;
 
         if matches!(res.status(), StatusCode::NOT_FOUND | StatusCode::GONE) {
             return Ok(None);
         }
 
         let res = ensure(res).await?;
-        Ok(Some(res.text().await?))
+        Ok(Some(read_text(res).await?))
     }
 
     /// Fetch all releases related to a repository.
     pub(crate) async fn releases(&self, owner: &str, repo: &str) -> Result<Option<Paged<Release>>> {
-        let mut url = self.url.clone();
-
-        url.path_segments_mut()
-            .ok()
-            .context("path")?
-            .extend(["repos", owner, repo, "releases"]);
+        let url = url_path(&self.url, &["repos", owner, repo, "releases"])?;
 
         let Some(initial) = self.get(&url).await? else {
             return Ok(None);
@@ -312,24 +312,16 @@ impl Client {
         repo: &str,
         r#ref: &str,
     ) -> Result<Option<Reference>> {
-        let mut url = self.url.clone();
+        let url = url_path(&self.url, &["repos", owner, repo, "git", "refs", r#ref])?;
 
-        url.path_segments_mut()
-            .ok()
-            .context("path")?
-            .extend(["repos", owner, repo, "git", "refs", r#ref]);
-
-        let req = self.request(Method::GET, url.clone())?.build()?;
-
-        let res = self.client.execute(req).await?;
+        let res = self.send(self.request(Method::GET, url)?).await?;
 
         if res.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
 
         let res = ensure(res).await?;
-        let reference = res.json().await?;
-        Ok(Some(reference))
+        Ok(Some(decode_json(res).await?))
     }
 
     /// Update a git reference.
@@ -347,25 +339,15 @@ impl Client {
             force: bool,
         }
 
-        let mut url = self.url.clone();
-
-        url.path_segments_mut()
-            .ok()
-            .context("path")?
-            .extend(["repos", owner, repo, "git", "refs", r#ref]);
-
+        let url = url_path(&self.url, &["repos", owner, repo, "git", "refs", r#ref])?;
         let body = Request { sha, force };
 
-        let req = self
-            .request(Method::PATCH, url.clone())?
-            .json(&body)
-            .build()?;
-
-        let res = self.client.execute(req).await?;
+        let res = self
+            .send(self.request(Method::PATCH, url)?.json(&body))
+            .await?;
 
         let res = ensure(res).await?;
-        let update = res.json().await?;
-        Ok(update)
+        decode_json(res).await
     }
 
     /// Create a git reference.
@@ -382,41 +364,24 @@ impl Client {
             r#ref: &'a str,
         }
 
-        let mut url = self.url.clone();
-
-        url.path_segments_mut()
-            .ok()
-            .context("path")?
-            .extend(["repos", owner, repo, "git", "refs"]);
-
+        let url = url_path(&self.url, &["repos", owner, repo, "git", "refs"])?;
         let body = Request { sha, r#ref };
 
-        let req = self
-            .request(Method::POST, url.clone())?
-            .json(&body)
-            .build()?;
-
-        let res = self.client.execute(req).await?;
+        let res = self
+            .send(self.request(Method::POST, url)?.json(&body))
+            .await?;
 
         let res = ensure(res).await?;
-        let update = res.json().await?;
-        Ok(update)
+        decode_json(res).await
     }
 
     #[allow(unused)]
     pub(crate) async fn delete_release(&self, owner: &str, repo: &str, id: u64) -> Result<()> {
-        let mut url = self.url.clone();
+        let id = id.to_string();
+        let url = url_path(&self.url, &["repos", owner, repo, "releases", &id])?;
 
-        url.path_segments_mut()
-            .ok()
-            .context("path")?
-            .extend(["repos", owner, repo, "releases"])
-            .extend([id.to_string()]);
-
-        let req = self.request(Method::DELETE, url)?.build()?;
-        let res = self.client.execute(req).await?;
-
-        let res = ensure(res).await?;
+        let res = self.send(self.request(Method::DELETE, url)?).await?;
+        let _ = ensure(res).await?;
         Ok(())
     }
 
@@ -444,12 +409,7 @@ impl Client {
             generate_release_notes: bool,
         }
 
-        let mut url = self.url.clone();
-
-        url.path_segments_mut()
-            .ok()
-            .context("path")?
-            .extend(["repos", owner, repo, "releases"]);
+        let url = url_path(&self.url, &["repos", owner, repo, "releases"])?;
 
         let request = Request {
             tag_name,
@@ -461,12 +421,12 @@ impl Client {
             generate_release_notes: false,
         };
 
-        let req = self.request(Method::POST, url)?.json(&request).build()?;
-        let res = self.client.execute(req).await?;
+        let res = self
+            .send(self.request(Method::POST, url)?.json(&request))
+            .await?;
 
         let res = ensure(res).await?;
-        let update = res.json().await?;
-        Ok(update)
+        decode_json(res).await
     }
 
     /// Create a GitHub release.
@@ -494,13 +454,8 @@ impl Client {
             generate_release_notes: bool,
         }
 
-        let mut url = self.url.clone();
-
-        url.path_segments_mut()
-            .ok()
-            .context("path")?
-            .extend(["repos", owner, repo, "releases"])
-            .extend([id.to_string()]);
+        let id = id.to_string();
+        let url = url_path(&self.url, &["repos", owner, repo, "releases", &id])?;
 
         let request = Request {
             tag_name,
@@ -512,12 +467,12 @@ impl Client {
             generate_release_notes: false,
         };
 
-        let req = self.request(Method::PATCH, url)?.json(&request).build()?;
-        let res = self.client.execute(req).await?;
+        let res = self
+            .send(self.request(Method::PATCH, url)?.json(&request))
+            .await?;
 
         let res = ensure(res).await?;
-        let update = res.json().await?;
-        Ok(update)
+        decode_json(res).await
     }
 
     /// Upload a release asset, reporting the number of bytes sent to `progress`.
@@ -535,14 +490,11 @@ impl Client {
     where
         I: 'static + AsyncRead + Send + Sync,
     {
-        let mut url = self.uploads_url.clone();
-
-        url.path_segments_mut()
-            .ok()
-            .context("path")?
-            .extend(["repos", owner, repo, "releases"])
-            .extend([release_id.to_string()])
-            .extend(["assets"]);
+        let release_id = release_id.to_string();
+        let mut url = url_path(
+            &self.uploads_url,
+            &["repos", owner, repo, "releases", &release_id, "assets"],
+        )?;
 
         url.query_pairs_mut().append_pair("name", name);
 
@@ -550,16 +502,19 @@ impl Client {
         let body = reqwest::Body::wrap_stream(stream_body(input, sent.clone()));
 
         let req = self
-            .request(Method::POST, url.clone())?
+            .request(Method::POST, url)?
             .header(header::CONTENT_TYPE, &OCTET_STREAM)
             .header(header::CONTENT_LENGTH, len)
             .body(body)
-            .build()?;
+            .build()
+            .context(Message::GithubRequest)?;
 
-        let res = report_while(&sent, progress, self.client.execute(req)).await?;
+        let res = report_while(&sent, progress, self.client.execute(req))
+            .await
+            .context(Message::GithubRequest)?;
 
         let res = ensure(res).await?;
-        Ok(res.json().await?)
+        decode_json(res).await
     }
 
     /// Delete a release asset.
@@ -569,17 +524,10 @@ impl Client {
         repo: &str,
         id: u64,
     ) -> Result<()> {
-        let mut url = self.url.clone();
+        let id = id.to_string();
+        let url = url_path(&self.url, &["repos", owner, repo, "releases", "assets", &id])?;
 
-        url.path_segments_mut()
-            .ok()
-            .context("path")?
-            .extend(["repos", owner, repo, "releases", "assets"])
-            .extend([id.to_string()]);
-
-        let req = self.request(Method::DELETE, url)?.build()?;
-        let res = self.client.execute(req).await?;
-
+        let res = self.send(self.request(Method::DELETE, url)?).await?;
         let _ = ensure(res).await?;
         Ok(())
     }
@@ -589,15 +537,14 @@ impl Client {
     where
         T: DeserializeOwned,
     {
-        let req = self.request(Method::GET, url.clone())?.build()?;
-        let res = self.client.execute(req).await?;
+        let res = self.send(self.request(Method::GET, url.clone())?).await?;
 
         if res.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
 
         let res = ensure(res).await?;
-        Ok(Some(res.json().await?))
+        Ok(Some(decode_json(res).await?))
     }
 
     /// Download a public url, such as a release asset, without credentials.
@@ -609,13 +556,26 @@ impl Client {
         url: &str,
         mut progress: impl FnMut(u64, Option<u64>),
     ) -> Result<Vec<u8>> {
-        let mut res = self.client.get(url).send().await?.error_for_status()?;
+        let mut res = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .with_context(|| Message::GithubDownload {
+                url: url.to_owned(),
+            })?
+            .error_for_status()
+            .with_context(|| Message::GithubDownload {
+                url: url.to_owned(),
+            })?;
         let total = res.content_length();
 
         let mut out = Vec::new();
         progress(0, total);
 
-        while let Some(chunk) = res.chunk().await? {
+        while let Some(chunk) = res.chunk().await.with_context(|| Message::GithubDownload {
+            url: url.to_owned(),
+        })? {
             out.extend_from_slice(&chunk);
             progress(out.len() as u64, total);
         }
@@ -636,12 +596,10 @@ impl Client {
         let page = paged.next_page();
         url.query_pairs_mut().append_pair("page", &page.to_string());
 
-        let req = self.request(Method::GET, url.clone())?.build()?;
-
-        let res = self.client.execute(req).await?;
+        let res = self.send(self.request(Method::GET, url)?).await?;
 
         let res = ensure(res).await?;
-        let page = T::to_items(res.json().await?);
+        let page = T::to_items(decode_json(res).await?);
 
         if page.is_empty() {
             return Ok(None);
@@ -653,7 +611,7 @@ impl Client {
     fn request(&self, method: Method, url: Url) -> Result<reqwest::RequestBuilder> {
         let mut builder = self
             .client
-            .request(method, url.clone())
+            .request(method, url)
             .header(header::ACCEPT, &ACCEPT);
 
         match &self.auth {
@@ -662,7 +620,8 @@ impl Client {
             }
             Auth::Basic(auth) => {
                 let mut value =
-                    header::HeaderValue::try_from(format!("Basic {}", auth.as_secret()))?;
+                    header::HeaderValue::try_from(format!("Basic {}", auth.as_secret()))
+                        .context(Message::GithubInvalidAuthHeader)?;
                 value.set_sensitive(true);
                 builder = builder.header(header::AUTHORIZATION, value);
             }
@@ -901,7 +860,7 @@ where
 
 /// Helper method to construct a stream out of a body, which adds what has been
 /// read from it to `sent`.
-fn stream_body<I>(input: I, sent: Arc<AtomicU64>) -> impl Stream<Item = Result<Bytes>>
+fn stream_body<I>(input: I, sent: Arc<AtomicU64>) -> impl Stream<Item = std::io::Result<Bytes>>
 where
     I: 'static + AsyncRead + Send + Sync,
 {

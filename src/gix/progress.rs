@@ -9,13 +9,13 @@ use std::sync::{Arc, OnceLock};
 use std::thread::{self, Thread};
 use std::time::Duration;
 
-use anyhow::Result;
 use gix::odb::pack::bundle::write::ProgressId as BundleProgressId;
 use gix::odb::pack::index::write::ProgressId as IndexProgressId;
 use gix::progress::prodash::progress::Step;
 use gix::progress::{AtomicStep, Id, MessageLevel, StepShared, UNKNOWN, Unit};
 use gix::{Count, NestedProgress, Progress};
 
+use crate::error::Result;
 use crate::tui;
 
 /// How often the counters of a fetch are shown anew.

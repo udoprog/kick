@@ -166,6 +166,9 @@ pub(crate) enum Source {
     Semver(semver::Error),
     Url(url::ParseError),
     Reqwest(reqwest::Error),
+    InvalidHeaderValue(reqwest::header::InvalidHeaderValue),
+    MusliStorage(musli::storage::Error),
+    Gix(gix::Error),
 }
 
 #[cfg(test)]

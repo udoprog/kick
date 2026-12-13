@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail};
+use crate::error::{Context, Error, Message, Result};
 use chrono::{DateTime, Local, NaiveDateTime};
 use relative_path::{RelativePath, RelativePathBuf};
 
@@ -62,13 +62,15 @@ pub(crate) fn is_expression_char(c: char) -> bool {
 /// Validate the name of a group, which is used as `@<name>` in set expressions.
 pub(crate) fn validate_group_name(name: &str) -> Result<()> {
     if name.is_empty() || !name.chars().all(is_expression_char) {
-        bail!(
-            "invalid group name `{name}`, expected a non-empty name containing a-z, A-Z, 0-9, or _"
-        );
+        return Err(Error::from(Message::InvalidGroupName {
+            name: name.to_owned(),
+        }));
     }
 
     if SpecialSet::from_name(name).is_some() {
-        bail!("group name `{name}` is reserved for the built-in set `@{name}`");
+        return Err(Error::from(Message::ReservedGroupName {
+            name: name.to_owned(),
+        }));
     }
 
     Ok(())
@@ -104,11 +106,13 @@ pub(crate) struct SetSummary {
 /// Validate a set name for safety and syntax.
 pub(crate) fn validate_name(name: &str) -> Result<()> {
     if name.is_empty() {
-        bail!("Set name cannot be empty");
+        return Err(Error::from(Message::EmptySetName));
     }
 
     if name.starts_with('@') {
-        bail!("Set name `{name}` cannot start with `@`");
+        return Err(Error::from(Message::SetNameStartsWithAt {
+            name: name.to_owned(),
+        }));
     }
 
     if name == "."
@@ -117,7 +121,9 @@ pub(crate) fn validate_name(name: &str) -> Result<()> {
         || name.contains('\\')
         || name.contains('\0')
     {
-        bail!("Invalid set name `{name}`");
+        return Err(Error::from(Message::InvalidSetName {
+            name: name.to_owned(),
+        }));
     }
 
     Ok(())
@@ -133,7 +139,9 @@ pub(crate) fn validate_persistent_name(name: &str) -> Result<()> {
     validate_name(name)?;
 
     if is_reserved_name(name) {
-        bail!("Set name `{name}` is reserved for temporary runs");
+        return Err(Error::from(Message::ReservedSetName {
+            name: name.to_owned(),
+        }));
     }
 
     Ok(())
@@ -200,11 +208,11 @@ impl RepoSets {
         let dir = match fs::read_dir(&self.persistent_dir) {
             Ok(dir) => dir,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e).context(self.persistent_dir.tilde().to_string()),
+            Err(e) => return Err(e).with_context(|| Message::Path(self.persistent_dir.clone())),
         };
 
         for e in dir {
-            let e = e.with_context(|| anyhow!("{}", self.persistent_dir.tilde()))?;
+            let e = e.with_context(|| Message::Path(self.persistent_dir.clone()))?;
             let path = e.path();
 
             if !e.file_type().is_ok_and(|ft| ft.is_file()) {
@@ -229,11 +237,11 @@ impl RepoSets {
         let dir = match fs::read_dir(&self.temporary_dir) {
             Ok(dir) => dir,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e).context(self.temporary_dir.tilde().to_string()),
+            Err(e) => return Err(e).with_context(|| Message::Path(self.temporary_dir.clone())),
         };
 
         for e in dir {
-            let e = e.with_context(|| anyhow!("{}", self.temporary_dir.tilde()))?;
+            let e = e.with_context(|| Message::Path(self.temporary_dir.clone()))?;
             let path = e.path();
 
             if !e.file_type().is_ok_and(|ft| ft.is_file()) {
@@ -340,7 +348,10 @@ impl RepoSets {
         let path = self.persistent_dir.join(name);
 
         if !force && (self.persistent.contains_key(name) || path.exists()) {
-            bail!("Persistent set `{name}` already exists (pass `--force` to overwrite)");
+            return Err(Error::from(Message::PersistentSetAlreadyExists {
+                name: name.to_owned(),
+                can_force: true,
+            }));
         }
 
         let mut seen = HashSet::new();
@@ -378,9 +389,10 @@ impl RepoSets {
                 return Ok((count, path));
             }
 
-            bail!(
-                "Persistent set `{name}` does not exist (pass `--create` or use `kick set create {name}`)"
-            );
+            return Err(Error::from(Message::PersistentSetNotFound {
+                name: name.to_owned(),
+                can_create: true,
+            }));
         };
 
         let existing = load_file(&path)?.unwrap_or_default();
@@ -409,7 +421,10 @@ impl RepoSets {
         validate_persistent_name(name)?;
 
         let Some(path) = self.persistent.get(name).cloned() else {
-            bail!("Persistent set `{name}` does not exist");
+            return Err(Error::from(Message::PersistentSetNotFound {
+                name: name.to_owned(),
+                can_create: false,
+            }));
         };
 
         let existing = load_file(&path)?.unwrap_or_default();
@@ -459,7 +474,9 @@ impl RepoSets {
             return Ok(SetKind::Temporary);
         }
 
-        bail!("Set `{name}` does not exist");
+        Err(Error::from(Message::SetNotFound {
+            name: name.to_owned(),
+        }))
     }
 
     /// Rename a persistent set.
@@ -469,22 +486,31 @@ impl RepoSets {
 
         let Some(old_path) = self.persistent.get(old).cloned() else {
             if self.temporary.contains_key(old) {
-                bail!(
-                    "Cannot rename temporary set `{old}`; use `kick set create {new} --set {old}` to save it as a persistent set"
-                );
+                return Err(Error::from(Message::CannotRenameTemporarySet {
+                    old: old.to_owned(),
+                    new: new.to_owned(),
+                }));
             }
 
-            bail!("Persistent set `{old}` does not exist");
+            return Err(Error::from(Message::PersistentSetNotFound {
+                name: old.to_owned(),
+                can_create: false,
+            }));
         };
 
         let new_path = self.persistent_dir.join(new);
 
         if self.persistent.contains_key(new) || new_path.exists() {
-            bail!("Persistent set `{new}` already exists");
+            return Err(Error::from(Message::PersistentSetAlreadyExists {
+                name: new.to_owned(),
+                can_force: false,
+            }));
         }
 
-        fs::rename(&old_path, &new_path)
-            .with_context(|| anyhow!("{} -> {}", old_path.tilde(), new_path.tilde()))?;
+        fs::rename(&old_path, &new_path).with_context(|| Message::MovingPath {
+            from: old_path.clone(),
+            to: new_path.clone(),
+        })?;
         self.persistent.remove(old);
         self.persistent.insert(new.to_owned(), new_path.clone());
         Ok(new_path)
@@ -497,7 +523,7 @@ impl RepoSets {
 
         if !self.persistent_dir.is_dir() {
             fs::create_dir_all(&self.persistent_dir)
-                .with_context(|| anyhow!("{}", self.persistent_dir.tilde()))?;
+                .with_context(|| Message::Path(self.persistent_dir.clone()))?;
         }
 
         Ok(self.persistent_dir.join(name))
@@ -513,7 +539,7 @@ impl RepoSets {
 
     /// Commit queued temporary set updates with timestamped snapshots and pruning.
     pub(crate) fn commit(&mut self) -> Result<()> {
-        fn write_set(set: &RepoSet, hint: &str, now: DateTime<Local>, mut f: File) -> Result<()> {
+        fn write_set(set: &RepoSet, hint: &str, now: DateTime<Local>, mut f: File) -> io::Result<()> {
             writeln!(f, "# {hint}")?;
             writeln!(f, "# date: {now}")?;
 
@@ -552,15 +578,15 @@ impl RepoSets {
             for path in paths {
                 if !self.temporary_dir.is_dir() {
                     fs::create_dir_all(&self.temporary_dir)
-                        .with_context(|| anyhow!("{}", self.temporary_dir.tilde()))?;
+                        .with_context(|| Message::Path(self.temporary_dir.clone()))?;
                 }
 
                 let f = match File::create(&path) {
                     Ok(file) => file,
-                    Err(e) => return Err(e).context(anyhow!("{}", path.tilde())),
+                    Err(e) => return Err(e).with_context(|| Message::Path(path.clone())),
                 };
 
-                write_set(&set, &hint, now, f).context(anyhow!("{}", path.tilde()))?;
+                write_set(&set, &hint, now, f).with_context(|| Message::Path(path.clone()))?;
             }
         }
 
@@ -593,7 +619,7 @@ fn temporary_read_path(id: &str, known: &Known) -> Result<PathBuf> {
         let latest = known
             .dates
             .last()
-            .with_context(|| anyhow!("{id}: missing latest set"))?;
+            .with_context(|| Message::MissingLatestSet { id: id.to_owned() })?;
 
         path.set_file_name(format!("{id}-{}", latest.format(DATE_FORMAT)));
     }
@@ -605,14 +631,14 @@ fn load_file(path: &Path) -> Result<Option<RepoSet>> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).context(path.tilde().to_string()),
+        Err(e) => return Err(e).with_context(|| Message::Path(path.to_owned())),
     };
 
     let mut set = RepoSet::default();
     let reader = BufReader::new(file);
 
     for (n, line) in reader.lines().enumerate() {
-        let line = line.with_context(|| path.tilde().to_string())?;
+        let line = line.with_context(|| Message::Path(path.to_owned()))?;
         set.raw.push(line.clone());
 
         let trimmed = line.trim();
@@ -631,16 +657,16 @@ fn load_file(path: &Path) -> Result<Option<RepoSet>> {
 
 fn write_lines(dir: &Path, path: &Path, lines: &[String]) -> Result<()> {
     if !dir.is_dir() {
-        fs::create_dir_all(dir).with_context(|| anyhow!("{}", dir.tilde()))?;
+        fs::create_dir_all(dir).with_context(|| Message::Path(dir.to_owned()))?;
     }
 
-    let mut f = File::create(path).with_context(|| anyhow!("{}", path.tilde()))?;
+    let mut f = File::create(path).with_context(|| Message::Path(path.to_owned()))?;
 
     for line in lines {
-        writeln!(f, "{line}").with_context(|| anyhow!("{}", path.tilde()))?;
+        writeln!(f, "{line}").with_context(|| Message::Path(path.to_owned()))?;
     }
 
-    f.flush().with_context(|| anyhow!("{}", path.tilde()))?;
+    f.flush().with_context(|| Message::Path(path.to_owned()))?;
     Ok(())
 }
 
@@ -648,7 +674,7 @@ fn remove_if_exists(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).context(path.tilde().to_string()),
+        Err(e) => Err(e).with_context(|| Message::Path(path.to_owned())),
     }
 }
 

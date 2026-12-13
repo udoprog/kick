@@ -233,7 +233,7 @@ impl<'a> Ctxt<'a> {
             _ => octokit::Auth::None,
         };
 
-        octokit::Client::new(auth)
+        Ok(octokit::Client::new(auth)?)
     }
 
     /// Convert a context into an outcome.

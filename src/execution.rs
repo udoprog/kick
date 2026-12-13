@@ -14,7 +14,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use anyhow::{Context, Result, anyhow, bail};
+use crate::error::{Context, Error, Message, Result};
 use chrono::{DateTime, Local, Utc};
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -313,20 +313,24 @@ impl ExecutionStore {
 
     /// Persist `execution` to disk.
     pub(crate) fn save(&self, execution: &Execution) -> Result<PathBuf> {
-        fs::create_dir_all(&self.dir).with_context(|| anyhow!("{}", self.dir.tilde()))?;
+        fs::create_dir_all(&self.dir).with_context(|| Message::Path(self.dir.clone()))?;
         let path = self.path(&execution.id);
 
         let mut buf = Vec::from(MAGIC);
-        ENCODING.to_writer(&mut buf, execution)?;
+        ENCODING
+            .to_writer(&mut buf, execution)
+            .with_context(|| Message::EncodingExecution {
+                id: execution.id.clone(),
+            })?;
 
-        let file = fs::File::create(&path).with_context(|| anyhow!("{}", path.tilde()))?;
+        let file = fs::File::create(&path).with_context(|| Message::Path(path.clone()))?;
         let mut encoder = GzEncoder::new(file, Compression::default());
         encoder
             .write_all(&buf)
-            .with_context(|| anyhow!("{}", path.tilde()))?;
+            .with_context(|| Message::Path(path.clone()))?;
         encoder
             .finish()
-            .with_context(|| anyhow!("{}", path.tilde()))?;
+            .with_context(|| Message::Path(path.clone()))?;
 
         Ok(path)
     }
@@ -349,15 +353,20 @@ impl ExecutionStore {
 
         match matches.as_slice() {
             [only] => load_file(&self.path(only)),
-            [] => bail!("Execution `{id}` not found"),
+            [] => Err(Error::from(Message::ExecutionNotFound {
+                id: id.to_owned(),
+            })),
             many => {
-                let list = many
+                let matches = many
                     .iter()
                     .take(5)
                     .map(|s| s.as_str())
                     .collect::<Vec<_>>()
                     .join(", ");
-                bail!("Execution prefix `{id}` is ambiguous; matches: {list}")
+                Err(Error::from(Message::ExecutionPrefixAmbiguous {
+                    id: id.to_owned(),
+                    matches,
+                }))
             }
         }
     }
@@ -376,9 +385,7 @@ impl ExecutionStore {
     pub(crate) fn load_or_latest(&self, id: Option<&str>) -> Result<Execution> {
         match id {
             Some(id) => self.load(id),
-            None => self
-                .load_latest()?
-                .context("No executions found (run a command like `kick run` first)"),
+            None => self.load_latest()?.context(Message::NoExecutionsFound),
         }
     }
 
@@ -387,13 +394,13 @@ impl ExecutionStore {
         let entries = match fs::read_dir(&self.dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e).context(self.dir.tilde().to_string()),
+            Err(e) => return Err(e).with_context(|| Message::Path(self.dir.clone())),
         };
 
         let mut ids = Vec::new();
 
         for entry in entries {
-            let entry = entry.with_context(|| anyhow!("{}", self.dir.tilde()))?;
+            let entry = entry.with_context(|| Message::Path(self.dir.clone()))?;
             let path = entry.path();
 
             if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
@@ -502,7 +509,7 @@ pub(crate) fn gc_old_changes(state_base: Option<&Path>, max_age: Duration) -> Re
     let entries = match fs::read_dir(&projects_dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(removed),
-        Err(e) => return Err(e).context(projects_dir.tilde().to_string()),
+        Err(e) => return Err(e).with_context(|| Message::Path(projects_dir.clone())),
     };
 
     for entry in entries {
@@ -558,27 +565,31 @@ fn validate_id(id: &str) -> Result<()> {
         || id.contains("..")
         || id.contains('\0')
     {
-        bail!("Invalid execution id `{id}`");
+        return Err(Error::from(Message::InvalidExecutionId {
+            id: id.to_owned(),
+        }));
     }
 
     Ok(())
 }
 
 fn load_file(path: &Path) -> Result<Execution> {
-    let file = fs::File::open(path).with_context(|| anyhow!("{}", path.tilde()))?;
+    let file = fs::File::open(path).with_context(|| Message::Path(path.to_owned()))?;
     let mut decoder = GzDecoder::new(file);
     let mut buf = Vec::new();
     decoder
         .read_to_end(&mut buf)
-        .with_context(|| anyhow!("{}", path.tilde()))?;
+        .with_context(|| Message::Path(path.to_owned()))?;
 
     let Some(rest) = buf.strip_prefix(MAGIC) else {
-        bail!("{}: Invalid execution file header", path.tilde());
+        return Err(Error::from(Message::InvalidExecutionHeader(
+            path.to_owned(),
+        )));
     };
 
     let execution = ENCODING
         .from_slice_traced(rest)
-        .with_context(|| anyhow!("{}", path.tilde()))?;
+        .with_context(|| Message::Path(path.to_owned()))?;
     Ok(execution)
 }
 

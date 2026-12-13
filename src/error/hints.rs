@@ -29,6 +29,49 @@ pub(super) fn collect_hints(error: &Error) -> Vec<String> {
                     ),
                 );
             }
+            Message::GithubApiError { status, .. } => match *status {
+                reqwest::StatusCode::UNAUTHORIZED => push_unique(
+                    &mut hints,
+                    String::from(
+                        "check your GitHub token (run `kick login` or set `GITHUB_TOKEN`)",
+                    ),
+                ),
+                reqwest::StatusCode::FORBIDDEN => push_unique(
+                    &mut hints,
+                    String::from(
+                        "your GitHub token may lack permissions or you may have hit the API rate limit",
+                    ),
+                ),
+                _ => {}
+            },
+            Message::NoExecutionsFound => {
+                push_unique(
+                    &mut hints,
+                    String::from("run a command like `kick run` first"),
+                );
+            }
+            Message::PersistentSetAlreadyExists {
+                can_force: true, ..
+            } => {
+                push_unique(&mut hints, String::from("pass `--force` to overwrite"));
+            }
+            Message::PersistentSetNotFound {
+                name,
+                can_create: true,
+            } => {
+                push_unique(
+                    &mut hints,
+                    format!("pass `--create` or run `kick set create {name}`"),
+                );
+            }
+            Message::CannotRenameTemporarySet { old, new } => {
+                push_unique(
+                    &mut hints,
+                    format!(
+                        "use `kick set create {new} --set {old}` to save it as a persistent set"
+                    ),
+                );
+            }
             _ => {}
         }
     }

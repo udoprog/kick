@@ -574,7 +574,10 @@ fn lookup_all(options: &Options<'_>, names: &[String]) -> Result<Vec<Result<Late
 
     Ok(results
         .into_iter()
-        .map(|r| r.unwrap_or_else(|| Err(anyhow!("Lookup did not run"))))
+        .map(|r| {
+            r.map(|r| r.map_err(anyhow::Error::from))
+                .unwrap_or_else(|| Err(anyhow!("Lookup did not run")))
+        })
         .collect())
 }
 

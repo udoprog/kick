@@ -97,4 +97,81 @@ pub(crate) enum Message {
         first: String,
         second: String,
     },
+
+    // --- Git (gix) ---
+    #[message("Failed to find or make fetch remote")]
+    GixFindFetchRemote,
+    #[message("Failed to make remote")]
+    GixMakeRemote,
+    #[message("Configuring refspecs for remote `{url}`")]
+    GixConfigureRefspecs { url: String },
+    #[message("Connecting to remote `{url}`")]
+    GixConnect { url: String },
+    #[message("Preparing fetch from `{url}`")]
+    GixPrepareFetch { url: String },
+    #[message("Fetching from `{url}`")]
+    GixFetch { url: String },
+    #[message("Listing remote refs at `{url}`")]
+    GixRefMap { url: String },
+
+    // --- GitHub API (octokit) ---
+    #[message("{status}: {body}")]
+    GithubApiError {
+        status: reqwest::StatusCode,
+        body: String,
+    },
+    #[message("Invalid GitHub API URL `{url}`")]
+    GithubInvalidUrl { url: String },
+    #[message("Building GitHub HTTP client")]
+    GithubBuildClient,
+    #[message("Invalid GitHub authorization header")]
+    GithubInvalidAuthHeader,
+    #[message("Cannot modify path segments of GitHub URL")]
+    GithubUrlPath,
+    #[message("Sending GitHub API request")]
+    GithubRequest,
+    #[message("Reading GitHub API response")]
+    GithubReadResponse,
+    #[message("Decoding GitHub API response")]
+    GithubDecodeResponse,
+    #[message("Downloading `{url}`")]
+    GithubDownload { url: String },
+
+    // --- Execution store ---
+    #[message("Encoding execution `{id}`")]
+    EncodingExecution { id: String },
+    #[message("Execution `{id}` not found")]
+    ExecutionNotFound { id: String },
+    #[message("Execution prefix `{id}` is ambiguous; matches: {matches}")]
+    ExecutionPrefixAmbiguous { id: String, matches: String },
+    #[message("No executions found")]
+    NoExecutionsFound,
+    #[message("Invalid execution id `{id}`")]
+    InvalidExecutionId { id: String },
+    #[message("{}: Invalid execution file header", .0.tilde())]
+    InvalidExecutionHeader(PathBuf),
+
+    // --- Repo sets ---
+    #[message("invalid group name `{name}`, expected a non-empty name containing a-z, A-Z, 0-9, or _")]
+    InvalidGroupName { name: String },
+    #[message("group name `{name}` is reserved for the built-in set `@{name}`")]
+    ReservedGroupName { name: String },
+    #[message("Set name cannot be empty")]
+    EmptySetName,
+    #[message("Set name `{name}` cannot start with `@`")]
+    SetNameStartsWithAt { name: String },
+    #[message("Invalid set name `{name}`")]
+    InvalidSetName { name: String },
+    #[message("Set name `{name}` is reserved for temporary runs")]
+    ReservedSetName { name: String },
+    #[message("Persistent set `{name}` already exists")]
+    PersistentSetAlreadyExists { name: String, can_force: bool },
+    #[message("Persistent set `{name}` does not exist")]
+    PersistentSetNotFound { name: String, can_create: bool },
+    #[message("Set `{name}` does not exist")]
+    SetNotFound { name: String },
+    #[message("Cannot rename temporary set `{old}`")]
+    CannotRenameTemporarySet { old: String, new: String },
+    #[message("{id}: missing latest set")]
+    MissingLatestSet { id: String },
 }
