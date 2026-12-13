@@ -174,6 +174,7 @@ pub(crate) enum Source {
     Reqwest(reqwest::Error),
     InvalidHeaderValue(reqwest::header::InvalidHeaderValue),
     MusliStorage(musli::storage::Error),
+    NondestructiveToml(nondestructive::toml::Error),
     Gix(gix::Error),
 }
 

@@ -9,9 +9,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use anyhow::{Result, anyhow};
 use musli::Decode;
 
+use crate::error::{Context, Error, Message as ErrorMessage, Result};
 use crate::process::{Command, OsArg};
 use crate::tui::{self, CommandLog, TaskHandle};
 
@@ -295,7 +295,11 @@ fn read_output(
             loop {
                 buf.clear();
 
-                if reader.read_until(b'\n', &mut buf)? == 0 {
+                if reader
+                    .read_until(b'\n', &mut buf)
+                    .context(ErrorMessage::CargoReadOutput)?
+                    == 0
+                {
                     break;
                 }
 
@@ -329,7 +333,11 @@ fn read_output(
             loop {
                 line.clear();
 
-                if reader.read_line(&mut line)? == 0 {
+                if reader
+                    .read_line(&mut line)
+                    .context(ErrorMessage::CargoReadOutput)?
+                    == 0
+                {
                     break;
                 }
 
@@ -399,7 +407,7 @@ fn read_output(
 
         let stderr_res = stderr_handle
             .join()
-            .unwrap_or_else(|_| Err(anyhow!("Cargo stderr reader thread panicked")));
+            .unwrap_or_else(|_| Err(Error::from(ErrorMessage::CargoStderrPanicked)));
 
         (stdout_res, stderr_res)
     });

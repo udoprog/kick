@@ -247,4 +247,101 @@ pub(crate) enum Message {
     GitParseScpUrl(String),
     #[message("Invalid git remote URL")]
     GitInvalidUrl,
+
+    // --- Cargo, workspace, model, packaging ---
+    #[message("{0}")]
+    RelativePath(String),
+    #[message("Listing {}", .0.tilde())]
+    ListingDir(PathBuf),
+    #[message("Missing `[package]`")]
+    CargoMissingPackage,
+    #[message("Missing `[package] name`")]
+    CargoMissingPackageName,
+    #[message("Missing `[package] {key}`")]
+    CargoMissingPackageKey { key: String },
+    #[message("Inserting `[package] {key}`")]
+    CargoInsertingPackageKey { key: String },
+    #[message("Reading cargo output")]
+    CargoReadOutput,
+    #[message("Cargo stderr reader thread panicked")]
+    CargoStderrPanicked,
+    #[message("{path}: missing file")]
+    WorkspaceMissingManifest { path: String },
+    #[message("Missing package in workspace")]
+    WorkspaceMissingPackage,
+    #[message("Cannot determine primary crate, candidates are: {candidates}")]
+    WorkspaceAmbiguousPrimary { candidates: String },
+    #[message("{path}: missing workspace")]
+    RepoMissingWorkspace { path: String },
+    #[message("Missing workspace")]
+    MissingWorkspace,
+    #[message("Loading repository from git: {}", .0.tilde())]
+    LoadingRepoFromGit(PathBuf),
+    #[message("Missing GITHUB_SERVER_URL")]
+    MissingGithubServerUrl,
+    #[message("GITHUB_SERVER_URL is not a legal string")]
+    InvalidGithubServerUrl,
+    #[message("Missing GITHUB_REPOSITORY")]
+    MissingGithubRepository,
+    #[message("GITHUB_REPOSITORY is not a legal string")]
+    InvalidGithubRepository,
+    #[message("Parsing URL")]
+    ParsingUrl,
+    #[message("Not a legal URL")]
+    IllegalUrl,
+
+    // --- Release & version parsing ---
+    #[message("Expected {expected}, but got '{actual}'")]
+    ReleaseExpected {
+        expected: &'static str,
+        actual: char,
+    },
+    #[message("Unexpected input '{input}'")]
+    ReleaseUnexpectedInput { input: String },
+    #[message("Expected major")]
+    ReleaseExpectedMajor,
+    #[message("Expected minor")]
+    ReleaseExpectedMinor,
+    #[message("Expected year")]
+    ReleaseExpectedYear,
+    #[message("Expected month")]
+    ReleaseExpectedMonth,
+    #[message("Expected day")]
+    ReleaseExpectedDay,
+    #[message("Year is out of range")]
+    ReleaseYearOutOfRange,
+    #[message("Identifier cannot be empty at '{input}'")]
+    ReleaseEmptyIdentifier { input: String },
+    #[message("Identifier cannot be empty at `{input}`")]
+    ReleaseEmptyVarIdentifier { input: String },
+    #[message("Numerical overflow at '{input}'")]
+    ReleaseNumericalOverflow { input: String },
+    #[message("Could not determine version")]
+    ReleaseMissingVersion,
+    #[message("Bad --define argument `{define}`")]
+    ReleaseBadDefine { define: String },
+    #[message("Could not determine release from version")]
+    ReleaseUnknownRelease,
+    #[message("Illegal appended component '{append}', must only contain ascii characters or digits")]
+    ReleaseIllegalAppend { append: String },
+    #[message("Version `{version}` is not a semantic version")]
+    ReleaseNotSemver { version: String },
+    #[message("Version `{version}` as `{rendered}`")]
+    ReleaseParseSemver { version: String, rendered: String },
+    #[message("Invalid date: {year}.{month}.{day}")]
+    ReleaseInvalidDate { year: i32, month: u32, day: u32 },
+    #[message("Year must be positive: {year}")]
+    ReleaseNonPositiveYear { year: i32 },
+    #[message("Year must be within {base}..{last}, but was {year}")]
+    ReleaseYearRange { base: u32, last: u32, year: u32 },
+    #[message("Could not determine debian version")]
+    ReleaseUnknownDebianVersion,
+    #[message("Pre-release number must be less than 999: {pre}")]
+    ReleasePrereleaseTooLarge { pre: u32 },
+    #[message("Major version must not be greater than 255: {value}")]
+    ReleaseMsiMajorOutOfRange { value: u32 },
+    #[message("Minor version must not be greater than 255: {value}")]
+    ReleaseMsiMinorOutOfRange { value: u32 },
+    #[message("Patch version must not be greater than 64: {value}")]
+    ReleaseMsiPatchOutOfRange { value: u32 },
 }

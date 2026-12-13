@@ -6,7 +6,6 @@ use std::process::{ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use anyhow::{Context, Result};
 use relative_path::{RelativePath, RelativePathBuf};
 
 use super::system::{Git, System};
@@ -14,6 +13,7 @@ use crate::cargo::{self, Package, RustVersion};
 use crate::changes::{self, Change, ChangeWrapper, Warning};
 use crate::config::{Config, Distribution, Os};
 use crate::env::{Env, SecretString};
+use crate::error::{Context, Message, Result};
 use crate::model::{RenderRustVersions, Repo, RepoParams, RepoRef, State};
 use crate::overlay::Overlay;
 use crate::process::Command;
@@ -156,7 +156,7 @@ impl Paths<'_> {
         match fs::read_to_string(&path) {
             Ok(input) => Ok(Some(input)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(anyhow::Error::from(e).context(format!("Reading {}", path.display()))),
+            Err(e) => Err(e).with_context(|| Message::ReadingFile(path)),
         }
     }
 }
@@ -233,7 +233,7 @@ impl<'a> Ctxt<'a> {
             _ => octokit::Auth::None,
         };
 
-        Ok(octokit::Client::new(auth)?)
+        octokit::Client::new(auth)
     }
 
     /// Convert a context into an outcome.
@@ -289,7 +289,7 @@ impl<'a> Ctxt<'a> {
 
     /// Require a working git command.
     pub(crate) fn require_git(&self) -> Result<&Git> {
-        self.system.git.first().context("no working git command")
+        self.system.git.first().context(Message::NoWorkingGit)
     }
 
     /// Push a change.
@@ -301,7 +301,7 @@ impl<'a> Ctxt<'a> {
     }
 
     /// Stage a change, adding the files it writes to the overlay.
-    pub(crate) fn change(&self, change: Change) -> Result<()> {
+    pub(crate) fn change(&self, change: Change) -> anyhow::Result<()> {
         self.stage(ChangeWrapper {
             change,
             written: false,
@@ -310,7 +310,7 @@ impl<'a> Ctxt<'a> {
 
     /// Stage a change, adding the files it writes to the overlay unless it
     /// has been written.
-    pub(crate) fn stage(&self, change: ChangeWrapper) -> Result<()> {
+    pub(crate) fn stage(&self, change: ChangeWrapper) -> anyhow::Result<()> {
         let writes = if change.written {
             Vec::new()
         } else {
@@ -341,14 +341,14 @@ impl<'a> Ctxt<'a> {
     pub(crate) fn read_path_to_string(&self, path: &Path) -> Result<Option<String>> {
         self.overlay
             .read_to_string(path)
-            .with_context(|| format!("Reading {}", path.display()))
+            .with_context(|| Message::ReadingFile(path.to_owned()))
     }
 
     /// Read a file through the overlay, `None` if it does not exist.
     pub(crate) fn read_path(&self, path: &Path) -> Result<Option<Vec<u8>>> {
         self.overlay
             .read(path)
-            .with_context(|| format!("Reading {}", path.display()))
+            .with_context(|| Message::ReadingFile(path.to_owned()))
     }
 
     /// Test if the given path is a file as seen through the overlay.

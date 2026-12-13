@@ -25,7 +25,7 @@ fn workspace(manifests: &[(&str, &str)]) -> Result<Crates> {
     let manifests = manifests
         .iter()
         .map(|(path, toml)| Manifest::parse_for_test(path, toml))
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<crate::error::Result<Vec<_>>>()?;
 
     Ok(Crates::from_manifests_for_test(manifests))
 }

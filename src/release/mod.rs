@@ -7,13 +7,13 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt;
 
-use anyhow::{Context, Result, bail, ensure};
 use chrono::{Datelike, Utc};
 use clap::Parser;
 use serde::Serialize;
 
 use crate::ctxt::Ctxt;
 use crate::env::Env;
+use crate::error::{Context, Error, Message, Result};
 use crate::model::Repo;
 
 /// The base year. Cannot perform releases prior to this year.
@@ -95,9 +95,7 @@ impl ReleaseOpts {
         };
 
         let Some(version) = self.try_project(cx, repo, today)? else {
-            bail!(
-                "Could not determine version, this can be done through --version, KICK_VERSION, or a project configuration like Cargo.toml"
-            );
+            return Err(Error::from(Message::ReleaseMissingVersion));
         };
 
         Ok(version)
@@ -157,12 +155,14 @@ impl ReleaseOpts {
         env: &'a Env,
         today: Date,
         version: &'a str,
-    ) -> Result<Version<'a>, anyhow::Error> {
+    ) -> Result<Version<'a>> {
         let mut vars = Vars::new(today);
 
         for define in &self.define {
             let Some((key, value)) = define.split_once('=') else {
-                bail!("Bad --define argument `{define}`");
+                return Err(Error::from(Message::ReleaseBadDefine {
+                    define: define.clone(),
+                }));
             };
 
             if value.chars().all(|c| matches!(c, ws!() | '-' | '.')) {
@@ -178,7 +178,7 @@ impl ReleaseOpts {
         prefixes.insert(String::from("v"));
 
         let Some(mut version) = self::parser::expr(version, &vars, &prefixes)? else {
-            bail!("Could not determine release from version");
+            return Err(Error::from(Message::ReleaseUnknownRelease));
         };
 
         if self.no_prefix {
@@ -198,11 +198,11 @@ impl ReleaseOpts {
                 continue;
             }
 
-            ensure!(
-                append.chars().all(|c| matches!(c, ident_cont!())),
-                "Illegal appended component '{}', must only contain ascii characters or digits",
-                append
-            );
+            if !append.chars().all(|c| matches!(c, ident_cont!())) {
+                return Err(Error::from(Message::ReleaseIllegalAppend {
+                    append: append.to_owned(),
+                }));
+            }
 
             version.push(append);
         }
@@ -222,20 +222,26 @@ pub(super) struct Date {
 impl Date {
     fn new(year: i32, month: u32, day: u32) -> Result<Self> {
         if chrono::NaiveDate::from_ymd_opt(year, month, day).is_none() {
-            bail!("Invalid date: {}.{}.{}", year, month, day);
+            return Err(Error::from(Message::ReleaseInvalidDate {
+                year,
+                month,
+                day,
+            }));
         }
 
         if year < 0 {
-            bail!("Year must be positive: {year}");
+            return Err(Error::from(Message::ReleaseNonPositiveYear { year }));
         }
 
         let year = year as u32;
 
-        ensure!(
-            (BASE_YEAR..LAST_YEAR).contains(&year),
-            "Year must be within {BASE_YEAR}..{LAST_YEAR}, but was {}",
-            year
-        );
+        if !(BASE_YEAR..LAST_YEAR).contains(&year) {
+            return Err(Error::from(Message::ReleaseYearRange {
+                base: BASE_YEAR,
+                last: LAST_YEAR,
+                year,
+            }));
+        }
 
         Ok(Self { year, month, day })
     }
@@ -344,7 +350,9 @@ impl<'a> Version<'a> {
     /// prefix and padding a missing patch component with zero.
     pub(crate) fn semver(&self) -> Result<semver::Version> {
         let VersionKind::SemanticVersion(version) = &self.kind else {
-            bail!("Version `{self}` is not a semantic version");
+            return Err(Error::from(Message::ReleaseNotSemver {
+                version: self.to_string(),
+            }));
         };
 
         let mut s = format!(
@@ -364,7 +372,10 @@ impl<'a> Version<'a> {
             s.push_str(additional);
         }
 
-        semver::Version::parse(&s).with_context(|| format!("Version `{self}` as `{s}`"))
+        semver::Version::parse(&s).with_context(|| Message::ReleaseParseSemver {
+            version: self.to_string(),
+            rendered: s,
+        })
     }
 
     /// Check if release is a pre-release.
@@ -414,7 +425,7 @@ impl<'a> Version<'a> {
             }
             VersionKind::Name(name) => {
                 let (Some(name), other) = find_pre([name].into_iter().chain(&self.names)) else {
-                    bail!("Could not determine debian version");
+                    return Err(Error::from(Message::ReleaseUnknownDebianVersion));
                 };
 
                 Ok(format!("0.0.0~{name}{}", dot_extend(&other)))
@@ -430,7 +441,9 @@ impl<'a> Version<'a> {
     pub(crate) fn msi_version(&self) -> Result<String> {
         /// Validate a pre-release.
         fn validate_pre(pre: u32) -> Result<u32> {
-            ensure!(pre < 999, "Pre-release number must be less than 999: {pre}");
+            if pre >= 999 {
+                return Err(Error::from(Message::ReleasePrereleaseTooLarge { pre }));
+            }
             Ok(pre)
         }
 
@@ -440,24 +453,25 @@ impl<'a> Version<'a> {
         ///
         /// The computed patch component must fit within 65535
         fn from_version(version: &SemanticVersion, pre: Option<u32>) -> Result<String> {
-            ensure!(
-                version.major <= 255,
-                "Major version must not be greater than 255: {}",
-                version.major
-            );
+            if version.major > 255 {
+                return Err(Error::from(Message::ReleaseMsiMajorOutOfRange {
+                    value: version.major,
+                }));
+            }
 
-            ensure!(
-                version.minor <= 255,
-                "Minor version must not be greater than 255: {}",
-                version.minor
-            );
+            if version.minor > 255 {
+                return Err(Error::from(Message::ReleaseMsiMinorOutOfRange {
+                    value: version.minor,
+                }));
+            }
 
             let patch = version.patch.unwrap_or_default();
 
-            ensure!(
-                patch <= 64,
-                "Patch version must not be greater than 64: {patch}"
-            );
+            if patch > 64 {
+                return Err(Error::from(Message::ReleaseMsiPatchOutOfRange {
+                    value: patch,
+                }));
+            }
 
             let pre = if let Some(pre) = pre {
                 validate_pre(pre)?

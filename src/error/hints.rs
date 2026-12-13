@@ -112,6 +112,26 @@ pub(super) fn collect_hints(error: &Error) -> Vec<String> {
                     ),
                 );
             }
+            Message::ReleaseMissingVersion => {
+                push_unique(
+                    &mut hints,
+                    String::from(
+                        "specify a version through `--version`, `KICK_VERSION`, or a project configuration like `Cargo.toml`",
+                    ),
+                );
+            }
+            Message::ReleaseBadDefine { .. } => {
+                push_unique(
+                    &mut hints,
+                    String::from("pass `--define KEY=VALUE` (run `kick help define` for details)"),
+                );
+            }
+            Message::WorkspaceAmbiguousPrimary { .. } => {
+                push_unique(
+                    &mut hints,
+                    String::from("set `primary_package` in `Kick.toml` to choose the primary crate"),
+                );
+            }
             _ => {}
         }
     }

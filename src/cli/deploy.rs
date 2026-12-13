@@ -2175,7 +2175,7 @@ fn default_binary(cx: &Ctxt<'_>, repo: &Repo) -> Result<String> {
         Err(error) => match workspace.manifests().next() {
             Some(manifest) if manifest.is_package() => manifest,
             _ => {
-                return Err(error.context(
+                return Err(anyhow::Error::from(error).context(
                     "Cannot determine the binary to install, set `binary` in the `[build]` section",
                 ));
             }

@@ -1,11 +1,11 @@
 use std::collections::{HashSet, VecDeque};
 use std::ops::Deref;
 
-use anyhow::{Context, Result, anyhow};
 use relative_path::{RelativePath, RelativePathBuf};
 
 use crate::cargo::{self, Manifest, WorkspaceTable};
 use crate::ctxt::Ctxt;
+use crate::error::{Context, Error, Message, Result};
 use crate::glob::Glob;
 use crate::model::RepoRef;
 
@@ -56,8 +56,10 @@ pub(crate) fn open(cx: &Ctxt<'_>, repo: &RepoRef) -> Result<Option<Crates>> {
                 let manifest_path = manifest_dir.join(CARGO_TOML);
 
                 let manifest = cargo::open(cx, &manifest_path)
-                    .with_context(|| anyhow!("{manifest_path}"))?
-                    .with_context(|| anyhow!("{manifest_path}: missing file"))?;
+                    .with_context(|| Message::RelativePath(manifest_path.to_string()))?
+                    .with_context(|| Message::WorkspaceMissingManifest {
+                        path: manifest_path.to_string(),
+                    })?;
 
                 queue.push_back(manifest);
             }
@@ -90,7 +92,9 @@ fn expand_members<'a>(
         let glob = Glob::new(&manifest_dir, path);
 
         for path in glob.matcher() {
-            let path = manifest.dir().join(path?);
+            let path = manifest
+                .dir()
+                .join(path.with_context(|| Message::ListingDir(manifest_dir.clone()))?);
 
             if !cx.to_path(&path).is_dir() {
                 continue;
@@ -159,7 +163,10 @@ impl Crates {
     pub(crate) fn primary_package(&self) -> Result<&Manifest> {
         // Single package, easy to determine primary package.
         if let &[index] = &self.packages[..] {
-            let manifest = self.manifests.get(index).context("missing package")?;
+            let manifest = self
+                .manifests
+                .get(index)
+                .context(Message::WorkspaceMissingPackage)?;
 
             return Ok(manifest);
         }
@@ -167,7 +174,10 @@ impl Crates {
         // Find a package which matches the name of the project.
         if let Some(name) = &self.primary_package {
             for &index in &self.packages {
-                let manifest = self.manifests.get(index).context("missing package")?;
+                let manifest = self
+                    .manifests
+                    .get(index)
+                    .context(Message::WorkspaceMissingPackage)?;
 
                 let Some(package) = manifest.as_package() else {
                     continue;
@@ -187,10 +197,9 @@ impl Crates {
             }
         }
 
-        Err(anyhow!(
-            "Cannot determine primary crate, candidates are: {candidates}",
-            candidates = names.join(", ")
-        ))
+        Err(Error::from(Message::WorkspaceAmbiguousPrimary {
+            candidates: names.join(", "),
+        }))
     }
 }
 

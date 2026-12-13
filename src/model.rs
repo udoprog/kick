@@ -6,7 +6,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use anyhow::{Context, Result, anyhow, bail};
 use musli::{Decode, Encode};
 use relative_path::{RelativePath, RelativePathBuf};
 use serde::{Deserialize, Serialize, Serializer};
@@ -14,6 +13,7 @@ use url::Url;
 
 use crate::cargo::RustVersion;
 use crate::ctxt::Ctxt;
+use crate::error::{Context, Error, Message, Result};
 use crate::system::Git;
 use crate::system::git::strip_git_suffix;
 use crate::tilde::Tilde;
@@ -193,7 +193,9 @@ impl RepoRef {
     /// Require that the workspace exists and can be opened.
     pub(crate) fn require_workspace(&self, cx: &Ctxt<'_>) -> Result<Crates> {
         let Some(workspace) = self.inner_workspace(cx)? else {
-            bail!("{}: missing workspace", self.path);
+            return Err(Error::from(Message::RepoMissingWorkspace {
+                path: self.path.to_string(),
+            }));
         };
 
         Ok(workspace)
@@ -405,7 +407,7 @@ impl Repo {
     #[tracing::instrument(skip_all, fields(sources = ?self.inner.sources, module = self.path().as_str()))]
     pub(crate) fn workspace(&self, cx: &Ctxt<'_>) -> Result<&'_ Crates> {
         let Some(workspace) = self.init_workspace(cx)? else {
-            bail!("missing workspace")
+            return Err(Error::from(Message::MissingWorkspace));
         };
 
         Ok(workspace)
@@ -447,11 +449,11 @@ pub(crate) fn load_from_git(
     let git_path = root.join(".git");
 
     if git_path.exists() {
-        let git = git.context("no working git command available")?;
+        let git = git.context(Message::NoWorkingGit)?;
         tracing::trace!("Using repository: {}", root.tilde());
         return Ok(Some(from_git(git, root).with_context(|| {
             let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
-            format!("Loading repository from git: {}", root.tilde())
+            Message::LoadingRepoFromGit(root)
         })?));
     }
 
@@ -482,22 +484,20 @@ where
 }
 
 fn url_from_github_action() -> Result<Url> {
-    let server_url = env::var_os("GITHUB_SERVER_URL").context("Missing GITHUB_SERVER_URL")?;
+    let server_url = env::var_os("GITHUB_SERVER_URL").context(Message::MissingGithubServerUrl)?;
     let server_url = server_url
         .to_str()
-        .context("GITHUB_SERVER_URL is not a legal string")?;
+        .context(Message::InvalidGithubServerUrl)?;
 
-    let repo = env::var_os("GITHUB_REPOSITORY").context("Missing GITHUB_REPOSITORY")?;
-    let repo = repo
-        .to_str()
-        .context("GITHUB_REPOSITORY is not a legal string")?;
+    let repo = env::var_os("GITHUB_REPOSITORY").context(Message::MissingGithubRepository)?;
+    let repo = repo.to_str().context(Message::InvalidGithubRepository)?;
 
-    let mut url = Url::parse(server_url).context("Parsing URL")?;
+    let mut url = Url::parse(server_url).context(Message::ParsingUrl)?;
 
     {
         let mut path = url
             .path_segments_mut()
-            .map_err(|_| anyhow!("Not a legal URL"))?;
+            .map_err(|_| Error::from(Message::IllegalUrl))?;
         path.extend(repo.split('/'));
     }
 

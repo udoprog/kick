@@ -1598,6 +1598,7 @@ fn preview_action(cx: &Ctxt<'_>, change: &Change, files: &[PathBuf]) -> Result<(
 
             let release = cx
                 .require_git()
+                .map_err(anyhow::Error::from)
                 .and_then(|git| ReleaseFiles::find(git, &path, files));
 
             match release {

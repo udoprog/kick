@@ -872,6 +872,7 @@ impl links::Sources for CtxtSources<'_, '_> {
             Some(root) => self.cx.read_path_to_string(&path.to_path(root)),
             None => self.cx.read_path_to_string(&self.cx.to_path(path)),
         }
+        .map_err(anyhow::Error::from)
     }
 
     fn dependencies(&self, dep: &links::Dep) -> Result<Vec<links::Dep>> {

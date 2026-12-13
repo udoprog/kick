@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::error::Result;
 
 use crate::cargo::DependencyItem;
 use crate::cargo::dependencies::Accessor;

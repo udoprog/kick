@@ -1,7 +1,7 @@
-use anyhow::{Context, Result, anyhow};
 use nondestructive::toml::{Array, Table, TableMut};
 
 use crate::cargo::RustVersion;
+use crate::error::{Context, Error, Message, Result};
 use crate::model::{PackageParams, RepoRef};
 
 macro_rules! insert_field {
@@ -135,7 +135,7 @@ impl<'a> Package<'a> {
     #[inline]
     pub(crate) fn name(&self) -> Result<&'a str> {
         self.string("name")
-            .ok_or_else(|| anyhow!("missing `[package] name`"))
+            .ok_or_else(|| Error::from(Message::CargoMissingPackageName))
     }
 
     /// The `edition` field, unless it is inherited from the workspace.
@@ -292,14 +292,16 @@ impl<'a> PackageMut<'a> {
             let entry = self
                 .doc
                 .take_entry(key)
-                .with_context(|| anyhow!("missing `[package] {key}`"))?;
+                .with_context(|| Message::CargoMissingPackageKey { key: key.clone() })?;
             entries.push((key, entry));
         }
 
         for (key, entry) in &entries {
             self.doc
                 .insert_entry(key, entry)
-                .with_context(|| anyhow!("inserting `[package] {key}`"))?;
+                .with_context(|| Message::CargoInsertingPackageKey {
+                    key: (*key).clone(),
+                })?;
         }
 
         Ok(())

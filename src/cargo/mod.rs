@@ -24,13 +24,12 @@ pub(crate) mod runner;
 use std::collections::HashSet;
 use std::{fs, io};
 
-use anyhow::{Context, Result, anyhow};
 use musli::{Decode, Encode};
 use nondestructive::toml::{Document, Table, TableMut, Value};
 use relative_path::{RelativePath, RelativePathBuf};
 
 use crate::ctxt::Ctxt;
-use crate::tilde::Tilde;
+use crate::error::{Context, Message, Result};
 use crate::workspace::Crates;
 
 /// The "workspace" field.
@@ -58,7 +57,7 @@ pub(crate) fn open(cx: &Ctxt<'_>, manifest_path: &RelativePath) -> Result<Option
 
     Ok(Some(Manifest {
         doc: nondestructive::toml::from_slice(&input)
-            .with_context(|| anyhow!("{manifest_path}"))?,
+            .with_context(|| Message::RelativePath(manifest_path.to_string()))?,
         path: manifest_path.into(),
     }))
 }
@@ -80,7 +79,7 @@ impl ManifestBinary {
                 let entries = match fs::read_dir(&dir) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                     Err(e) => {
-                        return Err(e).with_context(|| dir.tilde().to_string());
+                        return Err(e).with_context(|| Message::Path(dir.clone()));
                     }
                     Ok(entries) => Some(entries),
                 };
@@ -88,7 +87,7 @@ impl ManifestBinary {
                 let mut paths = Vec::new();
 
                 for entry in entries.into_iter().flatten() {
-                    let entry = entry.with_context(|| anyhow!("listing: {}", dir.tilde()))?;
+                    let entry = entry.with_context(|| Message::ListingDir(dir.clone()))?;
                     paths.push(entry.path());
                 }
 
@@ -332,7 +331,7 @@ impl Manifest {
 
     /// Access `[package]` section.
     pub(crate) fn ensure_package(&self) -> Result<Package<'_>> {
-        self.as_package().context("missing `[package]`")
+        self.as_package().context(Message::CargoMissingPackage)
     }
 
     /// Access `[lib]` section.
@@ -342,7 +341,7 @@ impl Manifest {
 
     /// Access `[package]` section mutably.
     pub(crate) fn ensure_package_mut(&mut self) -> Result<PackageMut<'_>> {
-        self.as_package_mut().context("missing `[package]`")
+        self.as_package_mut().context(Message::CargoMissingPackage)
     }
 
     /// Access dependencies.
@@ -473,7 +472,8 @@ impl Manifest {
     #[cfg(test)]
     pub(crate) fn parse_for_test(path: &str, input: &str) -> Result<Self> {
         Ok(Self {
-            doc: nondestructive::toml::from_slice(input)?,
+            doc: nondestructive::toml::from_slice(input)
+                .with_context(|| Message::RelativePath(path.to_owned()))?,
             path: RelativePath::new(path).into(),
         })
     }

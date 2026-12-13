@@ -4,9 +4,8 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::str;
 
-use anyhow::{Context, Result, bail};
-
 use super::{Date, SemanticVersion, Tag, Tail, Version, VersionKind};
+use crate::error::{Context, Error, Message, Result};
 
 const EOF: char = '\0';
 
@@ -54,7 +53,10 @@ macro_rules! expect {
         let b = $slf.peek();
 
         if !matches!(b, $pat) {
-            bail!("Expected {}, but got '{}'", stringify!($pat), b);
+            return Err(Error::from(Message::ReleaseExpected {
+                expected: stringify!($pat),
+                actual: b,
+            }));
         }
 
         $slf.next();
@@ -159,7 +161,9 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
         parser.ws();
 
         if parser.peek() != EOF {
-            bail!("Unexpected input '{}'", &parser.data[parser.index..]);
+            return Err(Error::from(Message::ReleaseUnexpectedInput {
+                input: parser.data[parser.index..].to_owned(),
+            }));
         }
 
         Ok(output)
@@ -242,8 +246,8 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
 
         Ok(Outcome::Some(SemanticVersion {
             original: Cow::Borrowed(&self.data[start..end]),
-            major: propagate!(major).context("Expected major")?,
-            minor: propagate!(minor).context("Expected minor")?,
+            major: propagate!(major).context(Message::ReleaseExpectedMajor)?,
+            minor: propagate!(minor).context(Message::ReleaseExpectedMinor)?,
             patch,
         }))
     }
@@ -255,12 +259,12 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
         expect!(self, '-');
         let day = self.number()?;
 
-        let year = propagate!(year).context("Expected year")?;
-        let month = propagate!(month).context("Expected month")?;
-        let day = propagate!(day).context("Expected day")?;
+        let year = propagate!(year).context(Message::ReleaseExpectedYear)?;
+        let month = propagate!(month).context(Message::ReleaseExpectedMonth)?;
+        let day = propagate!(day).context(Message::ReleaseExpectedDay)?;
 
         let Ok(year) = i32::try_from(year) else {
-            bail!("Year is out of range");
+            return Err(Error::from(Message::ReleaseYearOutOfRange));
         };
 
         Ok(Outcome::Some(Date::new(year, month, day)?))
@@ -389,7 +393,9 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
         }
 
         if start == self.index {
-            bail!("Identifier cannot be empty at '{}'", &self.data[start..]);
+            return Err(Error::from(Message::ReleaseEmptyIdentifier {
+                input: self.data[start..].to_owned(),
+            }));
         }
 
         let end = self.index;
@@ -440,7 +446,9 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
             self.next();
 
             let Some(update) = number.checked_mul(10) else {
-                bail!("Numerical overflow at '{}'", &self.data[start..self.index]);
+                return Err(Error::from(Message::ReleaseNumericalOverflow {
+                    input: self.data[start..self.index].to_owned(),
+                }));
             };
 
             number = update + (digit as u8 - b'0') as u32;
@@ -471,7 +479,9 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
         let start = self.index;
 
         let Some(name) = self.channel_ident() else {
-            bail!("Identifier cannot be empty at `{}`", &self.data[start..]);
+            return Err(Error::from(Message::ReleaseEmptyVarIdentifier {
+                input: self.data[start..].to_owned(),
+            }));
         };
 
         self.make_name(name)
@@ -615,7 +625,9 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
                     needs_or = true;
                 }
                 _ => {
-                    bail!("Unexpected input '{}'", &self.data[self.index..]);
+                    return Err(Error::from(Message::ReleaseUnexpectedInput {
+                        input: self.data[self.index..].to_owned(),
+                    }));
                 }
             }
         }
