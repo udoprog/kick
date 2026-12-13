@@ -521,12 +521,14 @@ fn setup<'run>(
             }
         };
 
+        // What steps ask for is used over everything which is already there,
+        // and the latest over what was asked for before it.
+        let written = scheduler.paths().iter().rev().map(PathBuf::from);
+
         let paths = env::join_paths(
-            paths
-                .iter()
-                .cloned()
-                .chain(current_path.into_iter().flatten())
-                .chain(scheduler.paths().iter().cloned().map(PathBuf::from)),
+            written
+                .chain(paths.iter().cloned())
+                .chain(current_path.into_iter().flatten()),
         )?;
 
         command.env("PATH", paths);

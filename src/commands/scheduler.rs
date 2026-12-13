@@ -38,7 +38,7 @@ pub(super) struct Scheduler {
     stack: Vec<StackEntry>,
     /// Environment variables which have been written to `$GITHUB_ENV`.
     env: BTreeMap<String, RString>,
-    /// Current paths configured.
+    /// Paths which have been written to `$GITHUB_PATH`, the latest one last.
     paths: Vec<OsString>,
 }
 

@@ -101,6 +101,9 @@ A few things to know about how jobs run:
   take `KEY=value`, and `KEY<<DELIMITER` for values of several lines. A step
   which writes anything else to them fails. The GitHub token is still shown as
   `***` where a later step uses what was written.
+* What a step writes to `$GITHUB_PATH` comes first in the `PATH` of the steps
+  after it, the latest one before the others, so a tool which an action installs
+  is used over one you already have.
 * These files, `$RUNNER_TEMP` and the scripts of the steps are in a directory
   which is only for that repo and that run, and is removed at the end also if a
   step fails. `--keep` leaves it, and `-VV` shows where it is.

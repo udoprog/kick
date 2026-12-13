@@ -50,6 +50,8 @@ struct Fake {
     /// The files and directories which were set up for each of the runs.
     made: Mutex<Vec<BTreeSet<PathBuf>>>,
     removed: Mutex<Vec<PathBuf>>,
+    /// The `PATH` of the commands which were run, if it was set.
+    paths: Mutex<Vec<Option<String>>>,
 }
 
 /// A file which a step can write to.
@@ -81,6 +83,11 @@ impl Fake {
     fn run(&self, command: &Command) -> MergedOutput {
         let program = command.command.to_string_lossy().into_owned();
         self.ran.lock().unwrap().push(program);
+
+        let path = command.env.iter().rev().find(|(key, _)| key == "PATH");
+        let path = path.map(|(_, value)| value.to_exposed_lossy().into_owned());
+        self.paths.lock().unwrap().push(path);
+
         let (code, output) = self.results.lock().unwrap().pop_front().unwrap();
 
         MergedOutput {
@@ -354,7 +361,9 @@ async fn run_repos(
         .collect::<Vec<_>>();
 
     let mut system = System::default();
-    system.bash.push(Generic::new("bash".into()));
+    let mut bash = Generic::new("bash".into());
+    bash.add_path("/msys".into());
+    system.bash.push(bash);
 
     let version = NodeVersion {
         major: 20,
@@ -1568,6 +1577,46 @@ fn single_action_can_be_dry_run() {
     assert_eq!(shown.matches(" · skipped: dry run\n").count(), 3, "{shown}");
     assert!(shown.ends_with("○   0.0s  run · skipped\n"), "{shown}");
     assert!(host.ran.lock().unwrap().is_empty());
+}
+
+#[test]
+fn paths_which_are_written_come_first() {
+    const SOURCE: &str = "
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - run: echo before
+    - run: write some
+    - uses: me/node@v1
+    - run: echo after
+";
+
+    let writes = [
+        ("write some", FileKind::Path, "/first\n/second\n"),
+        ("main.js", FileKind::Path, "/third\n"),
+    ];
+
+    let host = Fake::with_writes(&[(0, ""); 6], &writes);
+    run(0, &["."], &host, |_| {}, workflow(SOURCE));
+    assert_eq!(*host.errors.lock().unwrap(), [""; 0]);
+
+    let system = std::env::var("PATH").unwrap();
+    let bash = format!("/msys:{system}");
+    let paths = host.paths.lock().unwrap();
+
+    // The action runs a script before its main one, and one at the end.
+    let expected = [
+        bash.clone(),
+        bash.clone(),
+        format!("/second:/first:{system}"),
+        format!("/second:/first:{system}"),
+        format!("/third:/second:/first:{bash}"),
+        format!("/third:/second:/first:{system}"),
+    ];
+
+    let expected = expected.map(Some);
+    assert_eq!(paths[..], expected);
 }
 
 /// The cache of tools which steps outside of actions use.
