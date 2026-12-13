@@ -197,6 +197,7 @@ pub(crate) async fn capture_async<T>(verbose: u8, f: impl Future<Output = T>) ->
 }
 
 /// Like [`capture_live`], for a future.
+#[cfg(unix)]
 pub(crate) async fn capture_live_async<T>(
     columns: u16,
     verbose: u8,

@@ -727,8 +727,6 @@ pub(crate) fn find_wasm_artifact(messages: &[Message], manifest: &Path) -> Optio
 
 #[cfg(test)]
 mod tests {
-    use std::io;
-
     use super::*;
 
     #[test]
@@ -956,6 +954,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn diagnostics_follow_the_step_which_failed() {
+        use std::io;
         use std::os::unix::process::ExitStatusExt;
 
         let run = |code: i32, quiet| {

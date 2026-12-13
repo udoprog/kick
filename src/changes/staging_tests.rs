@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -221,8 +221,8 @@ impl Project {
             config,
             repos,
             rustc_version: None,
-            warnings: std::sync::Mutex::new(Vec::new()),
-            changes: std::sync::Mutex::new(Vec::new()),
+            warnings: Mutex::new(Vec::new()),
+            changes: Mutex::new(Vec::new()),
             sets,
             env: Box::leak(Box::new(Env::new())),
             overlay: Overlay::new(),
@@ -1643,6 +1643,7 @@ impl super::Cargo for FakeCargo {
     ) -> Result<crate::cli::publish::CargoPublish> {
         use std::os::unix::process::ExitStatusExt;
         use std::process::ExitStatus;
+        use std::sync::atomic::Ordering;
 
         let line = command.command_line(crate::shell::Shell::Bash);
         let (dir, line) = line.split_once(" && ").unwrap();
