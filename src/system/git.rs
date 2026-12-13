@@ -110,16 +110,7 @@ impl Git {
     /// Make a tag.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
     pub(crate) fn tag(&self, dir: impl AsRef<Path>, tag: impl fmt::Display) -> Result<()> {
-        let status = Command::new(&self.path)
-            .args(["tag"])
-            .arg(tag.to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .current_dir(dir)
-            .status()?;
-
-        ensure!(status.success(), status);
+        self.run_checked(dir.as_ref(), &["tag", &tag.to_string()])?;
         Ok(())
     }
 

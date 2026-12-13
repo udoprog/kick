@@ -26,6 +26,7 @@ use crate::process::Command;
 use crate::restore::restore_written;
 use crate::system::Git;
 use crate::tilde::Tilde;
+use crate::tui;
 use crate::version_groups::{self, ResolvedGroups};
 use crate::workspace::{CARGO_TOML, Crates};
 
@@ -100,12 +101,9 @@ pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts)
 
     with_repos
         .run_async(
-            "cargo publish",
+            "planning publish",
             format_args!("publish: {opts:?}"),
-            async |cx, repo| {
-                crate::tui::set_step("planning publish");
-                publish(cx, opts, repo, &index).await
-            },
+            async |cx, repo| publish(cx, opts, repo, &index).await,
             |()| Ok(()),
         )
         .await?;
@@ -145,7 +143,16 @@ async fn publish(cx: &Ctxt<'_>, opts: &Opts, repo: &Repo, index: &Index) -> Resu
 
     let planned = select(plan(workspace)?, &opts.crates, &skip, &groups);
 
-    for planned in unpublished(workspace, planned, index).await? {
+    tui::set_step("looking up published versions");
+    let planned = unpublished(workspace, planned, index).await?;
+
+    tui::set_result(match planned.len() {
+        0 => String::from("nothing to publish"),
+        1 => String::from("1 crate to publish"),
+        n => format!("{n} crates to publish"),
+    });
+
+    for planned in planned {
         let name = planned.name;
 
         let circular = !planned.circular_dev.is_empty();
@@ -294,6 +301,24 @@ fn dangerous(cx: &Ctxt<'_>, crates: &[(String, RelativePathBuf, bool)]) -> Dange
         phrase: format!("publish-{count}-repos"),
         threshold: 1,
         affected,
+    }
+}
+
+/// The crate `name` in `dir` along with its version, if it can be determined.
+pub(crate) fn crate_label(
+    cx: &Ctxt<'_>,
+    matcher: &RepoMatcher,
+    name: &str,
+    dir: &RelativePath,
+) -> String {
+    let version = matcher
+        .match_rel(cx, dir)
+        .and_then(|index| cx.repos().nth(index)?.try_workspace(cx).ok().flatten())
+        .and_then(|workspace| crate_version(workspace, dir));
+
+    match version {
+        Some(version) => format!("{name} {version}"),
+        None => name.to_owned(),
     }
 }
 
@@ -1114,6 +1139,10 @@ pub(crate) fn run_cargo_publish(command: &mut Command, name: &str) -> Result<Car
     let mut already_exists = false;
     let mut check_line = |line: &str| {
         already_exists |= is_already_exists(line, name);
+
+        if is_waiting_for_index(line) {
+            tui::set_step("waiting for the index");
+        }
     };
 
     let output = crate::cargo::runner::run_with(
@@ -1139,6 +1168,13 @@ fn is_already_exists(line: &str, name: &str) -> bool {
     };
 
     rest.contains(" already exists on ")
+}
+
+/// Test if a line of cargo output says that it waits for the uploaded crate to
+/// show up, like `note: waiting for foo v1.0.0 to be available at registry
+/// `crates-io``.
+fn is_waiting_for_index(line: &str) -> bool {
+    line.contains("waiting for ") && line.contains(" to be available at ")
 }
 
 #[cfg(test)]

@@ -1,0 +1,589 @@
+//! Applying the changes which do something other than writing files, which are
+//! release commits and publishes, with the progress of each repo.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use anyhow::{Context, Result, anyhow, bail};
+use relative_path::{RelativePath, RelativePathBuf};
+use semver::Version;
+
+use super::{
+    AllowDirty, Change, ChangeWrapper, NoVerify, ReleaseFiles, ReleasePackage, RepoMatcher,
+    log_error, release_message, release_tags,
+};
+use crate::cli::ReportedError;
+use crate::cli::publish::{self, CargoPublish, CircularDev, ManifestBackup};
+use crate::ctxt::Ctxt;
+use crate::overlay;
+use crate::process::Command;
+use crate::tui::{self, Progress, TaskGuard};
+
+/// What cargo is needed for to publish a crate.
+pub(super) trait Cargo {
+    /// Build the trug module `name` in `dir` as `wasm`, and make sure that it
+    /// is part of the package.
+    fn build_trug_module(&mut self, dir: &Path, name: &str, wasm: &RelativePathBuf) -> Result<()>;
+
+    /// Run a `cargo publish` command for the crate `name`.
+    fn publish(&mut self, command: &mut Command, name: &str) -> Result<CargoPublish>;
+}
+
+/// The real thing.
+pub(super) struct SystemCargo;
+
+impl Cargo for SystemCargo {
+    fn build_trug_module(&mut self, dir: &Path, name: &str, wasm: &RelativePathBuf) -> Result<()> {
+        publish::build_trug_module(dir, name, wasm)?;
+        publish::check_trug_packaged(dir, name, wasm)
+    }
+
+    fn publish(&mut self, command: &mut Command, name: &str) -> Result<CargoPublish> {
+        publish::run_cargo_publish(command, name)
+    }
+}
+
+/// How publishing a crate went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Outcome {
+    Published,
+    DryRun,
+    AlreadyPublished,
+    /// A crate it depends on was not published.
+    Blocked(String),
+    Interrupted,
+    Failed(String),
+}
+
+/// What became of every crate, in the order they were published.
+#[derive(Default)]
+pub(super) struct Summary {
+    /// The repo, the crate and how it went.
+    crates: Vec<(String, String, Outcome)>,
+}
+
+impl Summary {
+    pub(super) fn push(&mut self, repo: &str, name: String, outcome: Outcome) {
+        self.crates.push((repo.to_owned(), name, outcome));
+    }
+
+    /// In a few words, what became of the crates of `repo`.
+    fn describe(&self, repo: &str) -> Option<String> {
+        let mut counts = [
+            (0usize, "published"),
+            (0, "checked"),
+            (0, "already published"),
+            (0, "failed"),
+            (0, "not published"),
+        ];
+
+        for (_, _, outcome) in self.crates.iter().filter(|(r, _, _)| r == repo) {
+            let what = match outcome {
+                Outcome::Published => "published",
+                Outcome::DryRun => "checked",
+                Outcome::AlreadyPublished => "already published",
+                Outcome::Failed(..) => "failed",
+                Outcome::Blocked(..) | Outcome::Interrupted => "not published",
+            };
+
+            for (count, _) in counts.iter_mut().filter(|(_, name)| *name == what) {
+                *count = count.saturating_add(1);
+            }
+        }
+
+        let counts = counts
+            .iter()
+            .filter(|(count, _)| *count > 0)
+            .map(|(count, what)| format!("{count} {what}"))
+            .collect::<Vec<_>>();
+
+        (!counts.is_empty()).then(|| counts.join(", "))
+    }
+
+    /// Write what became of every crate, starting with those which did go out.
+    pub(super) fn write<W>(&self, o: &mut W) -> Result<()>
+    where
+        W: ?Sized + Write,
+    {
+        type Filter = fn(&Outcome) -> bool;
+
+        let groups: [(&str, Filter); 5] = [
+            ("Published", |o| matches!(o, Outcome::Published)),
+            ("Dry run succeeded for", |o| matches!(o, Outcome::DryRun)),
+            ("Skipped, already published", |o| {
+                matches!(o, Outcome::AlreadyPublished)
+            }),
+            ("Failed to publish", |o| matches!(o, Outcome::Failed(..))),
+            ("Did not publish", |o| {
+                matches!(o, Outcome::Blocked(..) | Outcome::Interrupted)
+            }),
+        ];
+
+        for (title, filter) in groups {
+            let crates = self
+                .crates
+                .iter()
+                .filter(|(_, _, outcome)| filter(outcome))
+                .collect::<Vec<_>>();
+
+            if crates.is_empty() {
+                continue;
+            }
+
+            let s = if crates.len() == 1 { "" } else { "s" };
+            writeln!(o, "{title} ({} crate{s}):", crates.len())?;
+
+            for (repo, name, outcome) in crates {
+                write!(o, "  ")?;
+
+                if !matches!(repo.as_str(), "" | ".") {
+                    write!(o, "{repo}: ")?;
+                }
+
+                write!(o, "{name}")?;
+
+                match outcome {
+                    Outcome::Blocked(dep) => write!(o, ", since `{dep}` was not published")?,
+                    Outcome::Interrupted => write!(o, ", since kick was interrupted")?,
+                    Outcome::Failed(reason) => write!(o, ", {reason}")?,
+                    Outcome::Published | Outcome::DryRun | Outcome::AlreadyPublished => {}
+                }
+
+                writeln!(o)?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// The actions left in a repo.
+struct RepoActions {
+    /// Started along with the first of them.
+    task: Option<TaskGuard>,
+    remaining: usize,
+    failed: bool,
+    /// How many crates are dealt with, and how many there are.
+    done: usize,
+    crates: usize,
+}
+
+impl RepoActions {
+    fn count(&self, done: usize) -> Option<(usize, usize)> {
+        (self.crates > 1).then_some((done, self.crates))
+    }
+}
+
+/// Run a part of publishing a crate, which goes on showing how many crates are
+/// done.
+fn part<T>(name: &str, count: Option<(usize, usize)>, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    tui::timed_step(name, || {
+        show_count(count);
+        f()
+    })
+}
+
+fn show_count(count: Option<(usize, usize)>) {
+    if let Some((done, total)) = count {
+        tui::set_sub_progress(done, total);
+    }
+}
+
+/// Applies actions for real, one after the other in the order they are given,
+/// with a task for each repo.
+pub(super) struct Actions<'a, 'cx, C> {
+    cx: &'a Ctxt<'cx>,
+    cargo: C,
+    /// The files written by changes, and the repo they are in.
+    files: Vec<(Option<usize>, PathBuf)>,
+    matcher: &'a RepoMatcher,
+    progress: Progress,
+    repos: BTreeMap<String, RepoActions>,
+    summary: Summary,
+}
+
+impl<'a, 'cx, C> Actions<'a, 'cx, C>
+where
+    C: Cargo,
+{
+    pub(super) fn new(
+        cx: &'a Ctxt<'cx>,
+        cargo: C,
+        matcher: &'a RepoMatcher,
+        changes: &[ChangeWrapper],
+        files: Vec<(Option<usize>, PathBuf)>,
+    ) -> Self {
+        let mut repos = BTreeMap::<String, RepoActions>::new();
+        let mut commits = false;
+        let mut dry_run = true;
+
+        for change in changes {
+            if change.written || !change.change.is_action() {
+                continue;
+            }
+
+            let repo = repos
+                .entry(matcher.label(cx, &change.change))
+                .or_insert(RepoActions {
+                    task: None,
+                    remaining: 0,
+                    failed: false,
+                    done: 0,
+                    crates: 0,
+                });
+
+            repo.remaining = repo.remaining.saturating_add(1);
+
+            match &change.change {
+                Change::Publish { dry_run: dry, .. } => {
+                    repo.crates = repo.crates.saturating_add(1);
+                    dry_run &= dry;
+                }
+                _ => commits = true,
+            }
+        }
+
+        let label = match (commits, dry_run) {
+            (true, _) => "release",
+            (false, true) => "publish --dry-run",
+            (false, false) => "publish",
+        };
+
+        let progress = Progress::new(label, repos.len());
+        progress.align(repos.keys().map(String::as_str));
+
+        Self {
+            cx,
+            cargo,
+            files,
+            matcher,
+            progress,
+            repos,
+            summary: Summary::default(),
+        }
+    }
+
+    /// Apply an action, unless `blocked` names a crate which it depends on that
+    /// was not published.
+    pub(super) fn apply(&mut self, change: &Change, blocked: Option<&str>) -> Result<()> {
+        let label = self.matcher.label(self.cx, change);
+
+        let Some(mut repo) = self.repos.remove(&label) else {
+            bail!("{change}: not one of the changes to apply");
+        };
+
+        let task = repo
+            .task
+            .take()
+            .unwrap_or_else(|| self.progress.start_task(&label));
+
+        let result = {
+            let _current = task.enter();
+
+            match change {
+                Change::ReleaseCommit {
+                    path,
+                    version,
+                    packages,
+                } => self.release(path, version, packages),
+                Change::Publish {
+                    name, manifest_dir, ..
+                } => {
+                    let count = repo.count(repo.done);
+                    repo.done = repo.done.saturating_add(1);
+                    let done = repo.count(repo.done);
+                    let name = publish::crate_label(self.cx, self.matcher, name, manifest_dir);
+                    self.publish(&label, &name, change, blocked, count, done)
+                }
+                _ => Err(anyhow!("{change}: not an action")),
+            }
+        };
+
+        repo.failed |= result.is_err();
+        repo.remaining = repo.remaining.saturating_sub(1);
+
+        if repo.remaining == 0 {
+            super::finish_task(task, !repo.failed, self.summary.describe(&label));
+        } else {
+            repo.task = Some(task);
+        }
+
+        self.repos.insert(label, repo);
+        result
+    }
+
+    /// Stop showing progress, returning what became of the crates.
+    pub(super) fn finish(self) -> Summary {
+        self.progress.finish();
+        self.summary
+    }
+
+    fn release(
+        &self,
+        path: &RelativePath,
+        version: &Version,
+        packages: &[ReleasePackage],
+    ) -> Result<()> {
+        let message = release_message(version, packages);
+        let dir = self.cx.display(path);
+        let path = self.cx.to_path(path);
+        let git = self.cx.require_git()?;
+        let repo = self.matcher.match_path(&overlay::key(&path));
+
+        tui::timed_step("committing", || {
+            tui::set_result(format!("`{message}`"));
+
+            let files = self
+                .files
+                .iter()
+                .filter(|(index, _)| *index == repo)
+                .map(|(_, path)| path.clone())
+                .collect::<Vec<_>>();
+
+            let release = ReleaseFiles::find(git, &path, &files)?;
+            release.warn_left_out(&dir);
+
+            if release.commit.is_empty() {
+                bail!("{dir}: not making commit `{message}` since kick wrote no changes to commit");
+            }
+
+            git.commit_only(&path, &message, &release.commit)?;
+
+            let count = release.commit.len();
+            tui::set_result(format!("`{message}`, {}", super::files(count)));
+            Ok(())
+        })?;
+
+        for tag in release_tags(version, packages) {
+            tui::timed_step("tagging", || {
+                tui::set_result(format!("`{tag}`"));
+                git.tag(&path, &tag)
+            })?;
+        }
+
+        Ok(())
+    }
+
+    fn publish(
+        &mut self,
+        repo: &str,
+        name: &str,
+        change: &Change,
+        blocked: Option<&str>,
+        count: Option<(usize, usize)>,
+        done: Option<(usize, usize)>,
+    ) -> Result<()> {
+        // What is left behind says how many are done including this one.
+        let tell = |what: Option<&str>| {
+            let mut parts = Vec::new();
+            parts.extend(done.map(|(done, total)| format!("{done}/{total}")));
+            parts.extend(what.map(str::to_owned));
+
+            if !parts.is_empty() {
+                tui::set_result(parts.join(" · "));
+            }
+        };
+
+        let mut outcome = None;
+
+        let result = tui::timed_step(&format!("publishing {name}"), || {
+            show_count(count);
+            tell(None);
+
+            let skipped = if self.cx.is_terminated() {
+                Some((
+                    Outcome::Interrupted,
+                    String::from("not published, since kick was interrupted"),
+                ))
+            } else {
+                blocked.map(|dep| {
+                    (
+                        Outcome::Blocked(dep.to_owned()),
+                        format!("not published, since `{dep}` was not"),
+                    )
+                })
+            };
+
+            if let Some((skipped, reason)) = skipped {
+                tui::command_failed(&reason, &[]);
+                outcome = Some(skipped);
+                return Err(anyhow::Error::new(ReportedError::new(format!(
+                    "{name}: {reason}"
+                ))));
+            }
+
+            let published = publish_crate(self.cx, &mut self.cargo, change, count)?;
+
+            tell(Some(match &published {
+                Outcome::DryRun => "dry run succeeded",
+                Outcome::AlreadyPublished => "already published, skipped",
+                _ => "published",
+            }));
+
+            outcome = Some(published);
+            Ok(())
+        });
+
+        let outcome = match (&result, outcome) {
+            (_, Some(outcome)) => outcome,
+            (Err(error), None) => Outcome::Failed(error.to_string()),
+            (Ok(()), None) => Outcome::Published,
+        };
+
+        self.summary.push(repo, name.to_owned(), outcome);
+        result
+    }
+}
+
+/// Publish a crate, as the current step.
+fn publish_crate(
+    cx: &Ctxt<'_>,
+    cargo: &mut impl Cargo,
+    change: &Change,
+    count: Option<(usize, usize)>,
+) -> Result<Outcome> {
+    let Change::Publish {
+        name,
+        dry_run,
+        manifest_dir,
+        args,
+        no_verify,
+        allow_dirty,
+        remove_dev,
+        circular_dev,
+        depends_on: _,
+        trug_wasm,
+    } = change
+    else {
+        bail!("{change}: not a publish");
+    };
+
+    let dir = cx.display(manifest_dir);
+    let path = cx.to_path(manifest_dir);
+
+    publish::check_leftover_backup(&path)?;
+
+    let mut allow_dirty = allow_dirty.clone();
+
+    if let Some(wasm) = trug_wasm {
+        part("building trug module", count, || {
+            if allow_dirty.is_none() {
+                publish::check_clean_except(cx.require_git()?, &path, name, wasm)?;
+            }
+
+            cargo.build_trug_module(&path, name, wasm)?;
+            tui::set_result(wasm.as_str());
+            Ok(())
+        })
+        .with_context(|| anyhow!("{dir}: not publishing `{name}`"))?;
+
+        if allow_dirty.is_none() {
+            tracing::info!("{dir}: With `--allow-dirty` since the trug module {wasm} is rebuilt.");
+            allow_dirty = Some(AllowDirty::TrugModule);
+        }
+    }
+
+    let mut command = publish_command(no_verify.as_ref(), allow_dirty.as_ref(), *dry_run, args);
+    command.stdin(Stdio::null()).current_dir(&path);
+
+    let backup = if *remove_dev || !circular_dev.is_empty() {
+        part("removing dev-dependencies", count, || {
+            remove_dev_dependencies(cx, manifest_dir, &path, *remove_dev, circular_dev)
+        })?
+    } else {
+        None
+    };
+
+    let result = cargo.publish(&mut command, name);
+
+    if let Some(mut backup) = backup {
+        part("restoring Cargo.toml", count, || backup.restore())
+            .with_context(|| anyhow!("{dir}: failed to restore Cargo.toml"))?;
+    }
+
+    let published = result?;
+
+    // A real publish stops with an error when the version is already published,
+    // which we treat as success so that a partially failed publish can be run
+    // again. A dry run only warns about it and still packages the crate.
+    if published.already_exists {
+        if !*dry_run {
+            return Ok(Outcome::AlreadyPublished);
+        }
+
+        tracing::warn!("{dir}: `{name}` is already published, a real publish would skip it");
+    }
+
+    if !published.status.success() {
+        return Err(anyhow::Error::new(ReportedError::new(
+            tui::describe_status(published.status),
+        )));
+    }
+
+    Ok(if *dry_run {
+        Outcome::DryRun
+    } else {
+        Outcome::Published
+    })
+}
+
+fn publish_command(
+    no_verify: Option<&NoVerify>,
+    allow_dirty: Option<&AllowDirty>,
+    dry_run: bool,
+    args: &[OsString],
+) -> Command {
+    let mut command = Command::new("cargo");
+    command.arg("publish");
+
+    if no_verify.is_some() {
+        command.arg("--no-verify");
+    }
+
+    if allow_dirty.is_some() {
+        command.arg("--allow-dirty");
+    }
+
+    if dry_run {
+        command.arg("--dry-run");
+    }
+
+    command.args(args);
+    command
+}
+
+/// Returns `None` if there was nothing to remove.
+fn remove_dev_dependencies(
+    cx: &Ctxt<'_>,
+    manifest_dir: &RelativePath,
+    path: &Path,
+    all: bool,
+    circular: &[CircularDev],
+) -> Result<Option<ManifestBackup>> {
+    let cargo_toml = manifest_dir.join("Cargo.toml");
+
+    let mut manifest = crate::cargo::open(cx, &cargo_toml)?
+        .with_context(|| anyhow!("Missing {}", cx.display(&cargo_toml)))?;
+
+    let removed = publish::strip_dev_dependencies(cx.paths, &mut manifest, all, circular);
+
+    if removed.is_empty() {
+        return Ok(None);
+    }
+
+    let backup = ManifestBackup::replace(path, &manifest)?;
+    tui::set_result(removed.join(", "));
+    Ok(Some(backup))
+}
+
+/// Log a failure, unless the step it happened in already tells.
+pub(super) fn log_action_error(error: &anyhow::Error) {
+    if error.downcast_ref::<ReportedError>().is_some() {
+        tracing::debug!("{error}");
+    } else {
+        log_error("Failed to apply change", error);
+    }
+}

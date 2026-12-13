@@ -17,8 +17,8 @@ use crate::cli::index::{Index, write_for_test};
 
 use super::{
     CircularDev, ManifestBackup, check_clean_except, check_leftover_backup, copy_wasm,
-    is_already_exists, is_packaged, plan, select, strip_dev_dependencies, trug_build_args,
-    trug_module_wasm, unpublished, wasm_artifact,
+    is_already_exists, is_packaged, is_waiting_for_index, plan, select, strip_dev_dependencies,
+    trug_build_args, trug_module_wasm, unpublished, wasm_artifact,
 };
 
 fn workspace(manifests: &[(&str, &str)]) -> Result<Crates> {
@@ -768,4 +768,14 @@ fn clean_except_trug_wasm() -> Result<()> {
     let error = check_clean_except(&g, &crate_dir, "module", &wasm).unwrap_err();
     assert!(error.to_string().contains("module/src/lib.rs"), "{error}");
     Ok(())
+}
+
+#[test]
+fn waits_for_index() {
+    assert!(is_waiting_for_index(
+        "note: waiting for foo v1.0.0 to be available at registry `crates-io`"
+    ));
+    assert!(!is_waiting_for_index(
+        "   Uploaded foo v1.0.0 to registry `crates-io`"
+    ));
 }

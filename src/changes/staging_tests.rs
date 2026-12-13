@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use clap::Parser;
@@ -502,9 +502,8 @@ fn upgrade_is_staged() {
     drop(cx);
 
     let ((), cx) = project.with_cx(|r| crate::cli::changes::entry(&r.cx, &changes_file));
-    let (output, failed) = apply(&cx, true, false);
+    let (_, failed) = apply(&cx, true, false);
     assert_eq!(failed, 0);
-    assert!(output.contains("Cargo.toml: Saved"), "{output}");
     assert_eq!(project.read("Cargo.toml"), upgraded);
 }
 
@@ -654,8 +653,7 @@ fn worktree_changes_are_saved_into_the_worktree() {
         .save(&staged.changes, &staged.expected)
         .unwrap();
 
-    let output = save_staged(&project, true, &changes_file).unwrap();
-    assert!(output.contains("Saved"), "{output}");
+    save_staged(&project, true, &changes_file).unwrap();
 
     let wt = |path: &str| fs::read_to_string(project.worktree().join(path)).unwrap();
     assert!(wt("Cargo.toml").contains("version = \"0.2.0\""));
@@ -1494,4 +1492,307 @@ fn release_commit_without_written_files_fails() {
     assert!(log.contains("kick wrote no changes to commit"), "{log}");
     assert_eq!(last_commit(&project).0, "initial");
     assert!(git_lines(&project, &["tag"]).is_empty());
+}
+
+/// Publishes to nowhere, recording what it was asked to do.
+#[cfg(unix)]
+#[derive(Default)]
+struct FakeCargo {
+    /// The crates which fail to publish, and those already published.
+    fail: Vec<&'static str>,
+    exists: Vec<&'static str>,
+    /// Interrupt kick while this crate is published.
+    interrupt: Option<(&'static str, Arc<AtomicBool>)>,
+    /// The command for each crate, and the manifest it was run with.
+    ran: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+#[cfg(unix)]
+impl super::Cargo for FakeCargo {
+    fn build_trug_module(
+        &mut self,
+        _: &Path,
+        name: &str,
+        wasm: &relative_path::RelativePathBuf,
+    ) -> Result<()> {
+        let mut ran = self.ran.lock().unwrap();
+        ran.push((format!("build {name} {wasm}"), String::new()));
+        Ok(())
+    }
+
+    fn publish(
+        &mut self,
+        command: &mut crate::process::Command,
+        name: &str,
+    ) -> Result<crate::cli::publish::CargoPublish> {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+
+        let line = command.command_line(crate::shell::Shell::Bash);
+        let (dir, line) = line.split_once(" && ").unwrap();
+        let dir = Path::new(dir.strip_prefix("(cd ").unwrap());
+
+        let mut ran = self.ran.lock().unwrap();
+        ran.push((
+            line.trim_end_matches(')').to_owned(),
+            fs::read_to_string(dir.join("Cargo.toml")).unwrap_or_default(),
+        ));
+
+        if let Some((interrupt, term)) = &self.interrupt
+            && *interrupt == name
+        {
+            term.store(true, Ordering::SeqCst);
+        }
+
+        let already_exists = self.exists.contains(&name);
+        let ok = !already_exists && !self.fail.contains(&name);
+
+        if !ok {
+            crate::tui::command_failed("exit code 101", b"error: no\n");
+        }
+
+        Ok(crate::cli::publish::CargoPublish {
+            status: ExitStatus::from_raw(if ok { 0 } else { 101 << 8 }),
+            already_exists,
+        })
+    }
+}
+
+#[cfg(unix)]
+fn publish_change(dir: &str, depends_on: &[&str]) -> super::Change {
+    super::Change::Publish {
+        name: dir.rsplit('/').next().unwrap().to_owned(),
+        manifest_dir: dir.into(),
+        dry_run: false,
+        no_verify: None,
+        allow_dirty: None,
+        remove_dev: false,
+        args: Vec::new(),
+        circular_dev: Vec::new(),
+        depends_on: depends_on.iter().map(|d| d.to_string()).collect(),
+        trug_wasm: None,
+    }
+}
+
+/// What is shown for `f`, with paths relative to the home directory and
+/// without times.
+fn shown<T>(project: &Project, f: impl FnOnce() -> T) -> (T, String) {
+    let (output, text) = crate::tui::capture(0, f);
+    let home = format!("{}/", project.home.display());
+
+    let text = text
+        .lines()
+        .map(|line| {
+            let mut columns = line.splitn(2, "s  ");
+
+            match (line.starts_with(['✓', '✗']), columns.next(), columns.next()) {
+                (true, Some(start), Some(rest)) => {
+                    let symbol = start.chars().next().unwrap();
+                    format!("{symbol} {rest}\n")
+                }
+                _ => format!("{}\n", line.trim_start()),
+            }
+        })
+        .collect::<String>();
+
+    (output, text.replace(&home, ""))
+}
+
+/// Publish with a fake cargo, returning what was shown and then written, and
+/// how many failed.
+#[cfg(unix)]
+fn apply_publish(project: &Project, cx: &Ctxt<'_>, cargo: FakeCargo) -> (String, String, usize) {
+    let ((output, failed), text) = shown(project, || {
+        let mut o = NoColor::new(Vec::new());
+        let failed = super::apply_changes_with(&mut o, cx, true, false, cargo).unwrap();
+        (String::from_utf8(o.into_inner()).unwrap(), failed)
+    });
+
+    let home = format!("{}/", project.home.display());
+    (text, output.replace(&home, ""), failed)
+}
+
+#[cfg(unix)]
+#[test]
+fn publish_tells_what_went_out() {
+    let project = Project::new();
+    project.add_workspace("ws", &["a", "b", "c", "d", "e"]);
+    project.add_workspace("other", &["f"]);
+
+    let ((), cx) = project.with_cx(|r| {
+        r.cx.change(publish_change("ws/a", &[]))?;
+        r.cx.change(publish_change("ws/b", &["a"]))?;
+        // Repos are published in the order they were staged, even interleaved.
+        r.cx.change(publish_change("other/f", &[]))?;
+        r.cx.change(publish_change("ws/c", &["b"]))?;
+        r.cx.change(publish_change("ws/d", &["c"]))?;
+        r.cx.change(publish_change("ws/e", &["a"]))
+    });
+
+    let cargo = FakeCargo {
+        fail: vec!["b"],
+        exists: vec!["a"],
+        ..FakeCargo::default()
+    };
+
+    let ran = cargo.ran.clone();
+    let (text, output, failed) = apply_publish(&project, &cx, cargo);
+
+    assert_eq!(failed, 3);
+    assert_eq!(ran.lock().unwrap().len(), 4);
+
+    assert_eq!(
+        text,
+        "✓ ws     publishing a 0.3.0 · 1/5 · already published, skipped\n\
+         ws     │ error: no\n\
+         ✗ ws     publishing b 0.3.0 · 2/5 · exit code 101\n\
+         ws     │ error: no\n\
+         ✓ other  publishing f 0.3.0 · published\n\
+         ✓ other  publish  1/2 · 1 published\n\
+         ✗ ws     publishing c 0.3.0 · 3/5 · not published, since `b` was not\n\
+         ✗ ws     publishing d 0.3.0 · 4/5 · not published, since `c` was not\n\
+         ✓ ws     publishing e 0.3.0 · 5/5 · published\n\
+         ✗ ws     publish  2/2 · 1 published, 1 already published, 1 failed, 2 not published\n"
+    );
+
+    assert_eq!(
+        output,
+        "Published (2 crates):\n\
+         \x20 other: f 0.3.0\n\
+         \x20 ws: e 0.3.0\n\
+         Skipped, already published (1 crate):\n\
+         \x20 ws: a 0.3.0\n\
+         Failed to publish (1 crate):\n\
+         \x20 ws: b 0.3.0, exit code 101\n\
+         Did not publish (2 crates):\n\
+         \x20 ws: c 0.3.0, since `b` was not published\n\
+         \x20 ws: d 0.3.0, since `c` was not published\n"
+    );
+
+    let written = cx.changes().iter().map(|c| c.written).collect::<Vec<_>>();
+    assert_eq!(written, [true, false, true, false, false, true]);
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupted_publish_stops_between_crates() {
+    let project = Project::new();
+    project.add_workspace("ws", &["a", "b", "c"]);
+
+    let ((), cx) = project.with_cx(|r| {
+        r.cx.change(publish_change("ws/a", &[]))?;
+        r.cx.change(publish_change("ws/b", &["a"]))?;
+        r.cx.change(publish_change("ws/c", &["b"]))
+    });
+
+    let cargo = FakeCargo {
+        interrupt: Some(("a", cx.term.clone())),
+        ..FakeCargo::default()
+    };
+
+    let ran = cargo.ran.clone();
+    let (text, output, failed) = apply_publish(&project, &cx, cargo);
+
+    assert_eq!(failed, 2);
+    assert_eq!(ran.lock().unwrap().len(), 1);
+
+    assert_eq!(
+        text,
+        "✓ ws  publishing a 0.3.0 · 1/3 · published\n\
+         ✗ ws  publishing b 0.3.0 · 2/3 · not published, since kick was interrupted\n\
+         ✗ ws  publishing c 0.3.0 · 3/3 · not published, since kick was interrupted\n\
+         ✗ ws  publish · 1 published, 2 not published\n"
+    );
+
+    assert_eq!(
+        output,
+        "Published (1 crate):\n\
+         \x20 ws: a 0.3.0\n\
+         Did not publish (2 crates):\n\
+         \x20 ws: b 0.3.0, since kick was interrupted\n\
+         \x20 ws: c 0.3.0, since kick was interrupted\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn publish_without_dev_dependencies_restores_manifest() {
+    let project = Project::new();
+    project.add_workspace("ws", &["a"]);
+
+    let path = project.home.join("ws/a/Cargo.toml");
+    let mut manifest = fs::read_to_string(&path).unwrap();
+    manifest.push_str("\n[dev-dependencies]\nb = \"0.3\"\n");
+    fs::write(&path, &manifest).unwrap();
+
+    let mut change = publish_change("ws/a", &[]);
+
+    if let super::Change::Publish {
+        remove_dev,
+        allow_dirty,
+        trug_wasm,
+        args,
+        ..
+    } = &mut change
+    {
+        *remove_dev = true;
+        *allow_dirty = Some(super::AllowDirty::DevDependency);
+        *trug_wasm = Some("trug/module.wasm".into());
+        args.push("--locked".into());
+    }
+
+    let ((), cx) = project.with_cx(|r| r.cx.change(change));
+
+    let cargo = FakeCargo {
+        fail: vec!["a"],
+        ..FakeCargo::default()
+    };
+
+    let ran = cargo.ran.clone();
+    let (text, _, failed) = apply_publish(&project, &cx, cargo);
+    assert_eq!(failed, 1);
+
+    let ran = ran.lock().unwrap();
+    assert_eq!(ran[0].0, "build a trug/module.wasm");
+    assert_eq!(ran[1].0, "cargo publish --allow-dirty --locked");
+    assert!(!ran[1].1.contains("dev-dependencies"), "{}", ran[1].1);
+    assert_eq!(fs::read_to_string(&path).unwrap(), manifest);
+    assert_eq!(
+        text,
+        "✓ ws  publishing a 0.3.0 › building trug module · trug/module.wasm\n\
+         ✓ ws  publishing a 0.3.0 › removing dev-dependencies · all dev-dependencies due to `--remove-dev`\n\
+         ✗ ws  publishing a 0.3.0 · exit code 101\n\
+         ws  │ error: no\n\
+         ✗ ws  publish · 1 failed\n"
+    );
+}
+
+#[test]
+fn saving_and_releasing_are_shown_per_repo() {
+    let project = Project::new();
+    init_git(&project);
+
+    let ((), cx) = project.with_cx(|r| crate::cli::version::entry(r, &version(RELEASE)));
+    let ((_, failed), text) = shown(&project, || apply(&cx, true, false));
+    assert_eq!(failed, 0);
+    assert_eq!(
+        text,
+        "✓ proj  saving files · 2 files saved\n\
+         ✓ proj  committing · `Release 0.2.0`, 2 files\n\
+         ✓ proj  tagging · `0.2.0`\n\
+         ✓ proj  release\n"
+    );
+}
+
+#[test]
+fn files_which_are_not_saved_are_shown() {
+    let project = Project::new();
+
+    let ((), cx) =
+        project.with_cx(|r| crate::cli::version::entry(r, &version(&["--minor", "--no-check"])));
+    fs::write(project.path("src/lib.rs"), "// edited\n").unwrap();
+
+    let ((_, failed), text) = shown(&project, || apply(&cx, true, true));
+    assert_eq!(failed, 1);
+    assert_eq!(text, "✗ proj  saving files · 1 of 2 files saved\n");
 }

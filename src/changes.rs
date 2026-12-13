@@ -1,11 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -21,7 +20,7 @@ use crate::cargo::Manifest;
 use crate::cargo::RustVersion;
 use crate::cli::check::cargo::CargoKey;
 use crate::cli::check::ci::ActionExpected;
-use crate::cli::publish::{self, CircularDev, ManifestBackup};
+use crate::cli::publish::CircularDev;
 use crate::commands::Colors;
 use crate::config::Replaced;
 use crate::ctxt::Ctxt;
@@ -29,9 +28,13 @@ use crate::edits::{self, Edits};
 use crate::file::{File, LineColumn};
 use crate::model::RepoRef;
 use crate::overlay::{self, Expected, PendingWrite};
-use crate::process::Command;
 use crate::system::Git;
 use crate::tilde::Tilde;
+use crate::tui::{self, Progress, TaskGuard};
+
+use self::actions::{Actions, Cargo, SystemCargo};
+
+mod actions;
 
 const ENCODING: Encoding = Encoding::new();
 
@@ -392,6 +395,41 @@ impl RepoMatcher {
     pub(crate) fn match_rel(&self, cx: &Ctxt<'_>, path: &RelativePath) -> Option<usize> {
         self.match_path(&overlay::key(&cx.to_path(path)))
     }
+
+    /// How the repo with the given index is named to the user.
+    fn repo_label(&self, cx: &Ctxt<'_>, index: usize) -> Option<String> {
+        let repo = cx.repos().nth(index)?;
+        Some(label(cx.display(repo.path())))
+    }
+
+    /// How the repo an action is made in is named to the user. If it is not in
+    /// one which is configured it is named by its own directory.
+    fn label(&self, cx: &Ctxt<'_>, change: &Change) -> String {
+        self.match_path(&change.repo_path(cx))
+            .and_then(|index| self.repo_label(cx, index))
+            .unwrap_or_else(|| match change {
+                Change::ReleaseCommit { path, .. }
+                | Change::Publish {
+                    manifest_dir: path, ..
+                } => label(cx.display(path)),
+                _ => label(""),
+            })
+    }
+}
+
+fn label(path: impl fmt::Display) -> String {
+    let path = path.to_string();
+
+    if path.is_empty() {
+        String::from(".")
+    } else {
+        path
+    }
+}
+
+fn files(count: usize) -> String {
+    let s = if count == 1 { "" } else { "s" };
+    format!("{count} file{s}")
 }
 
 /// Report all warnings collected in `cx`, grouped per repo and by feature so
@@ -858,15 +896,15 @@ where
 /// A failing action is logged and the remaining actions are still applied, so
 /// the ones which failed stay unwritten and are kept for `kick changes`.
 ///
-/// A crate is not published if a crate in the same workspace which it
-/// depends on failed to publish, since that could only fail too or pick up an
-/// older version from the registry. It counts as failed.
+/// If a crate in the same workspace which a crate depends on failed to publish,
+/// `apply` is given its name and has to fail, since publishing the crate could
+/// only fail too or pick up an older version from the registry.
 ///
 /// Returns the number of actions which failed to apply.
 pub(crate) fn apply_all(
     changes: &mut [ChangeWrapper],
     save: bool,
-    mut apply: impl FnMut(&Change) -> Result<()>,
+    mut apply: impl FnMut(&Change, Option<&str>) -> Result<()>,
 ) -> usize {
     let mut failed = 0;
     let mut failed_crates = Vec::<&str>::new();
@@ -876,20 +914,15 @@ pub(crate) fn apply_all(
             continue;
         }
 
-        if let Change::Publish {
-            name, depends_on, ..
-        } = &change.change
-            && let Some(dep) = depends_on
+        let blocked = match &change.change {
+            Change::Publish { depends_on, .. } => depends_on
                 .iter()
-                .find(|dep| failed_crates.contains(&dep.as_str()))
-        {
-            failed += 1;
-            failed_crates.push(name);
-            tracing::error!("Not publishing `{name}` since `{dep}` failed to publish");
-            continue;
-        }
+                .map(String::as_str)
+                .find(|dep| failed_crates.contains(dep)),
+            _ => None,
+        };
 
-        match apply(&change.change) {
+        match apply(&change.change, blocked) {
             Ok(()) => {
                 if save {
                     change.written = true;
@@ -902,7 +935,7 @@ pub(crate) fn apply_all(
                     failed_crates.push(name);
                 }
 
-                log_error("Failed to apply change", &error);
+                actions::log_action_error(&error);
             }
         }
     }
@@ -927,6 +960,19 @@ fn log_error(what: impl fmt::Display, error: &anyhow::Error) {
 ///
 /// Returns the number of changes which failed to apply.
 pub(crate) fn apply_changes<W>(o: &mut W, cx: &Ctxt<'_>, save: bool, partial: bool) -> Result<usize>
+where
+    W: ?Sized + WriteColor,
+{
+    apply_changes_with(o, cx, save, partial, SystemCargo)
+}
+
+fn apply_changes_with<W>(
+    o: &mut W,
+    cx: &Ctxt<'_>,
+    save: bool,
+    partial: bool,
+    cargo: impl Cargo,
+) -> Result<usize>
 where
     W: ?Sized + WriteColor,
 {
@@ -978,7 +1024,7 @@ where
 
         let mut change_lints: Vec<&str> = Vec::new();
         for change in &repo_changes {
-            apply(o, cx, change, &[], save)?;
+            apply(o, cx, change, save)?;
             change.collect_lints(&mut change_lints);
         }
 
@@ -1001,7 +1047,7 @@ where
     let mut files_saved = true;
 
     if save {
-        let commit = overlay::commit(&writes, partial);
+        let commit = save_files(cx, &matcher, &writes, partial);
 
         for conflict in &commit.conflicts {
             tracing::error!("{conflict}");
@@ -1026,20 +1072,8 @@ where
             );
         }
 
-        for repo_idx in &buckets {
-            for path in &commit.written {
-                if matcher.match_path(path) != *repo_idx {
-                    continue;
-                }
-
-                if let Some(w) = writes.iter().find(|w| w.path == *path)
-                    && !w.is_unchanged()
-                {
-                    writeln!(o, "{}: Saved", w.display.tilde())?;
-                }
-
-                cx.overlay.saved(path);
-            }
+        for path in &commit.written {
+            cx.overlay.saved(path);
         }
 
         let unsaved = cx
@@ -1080,22 +1114,107 @@ where
             .iter()
             .flat_map(|c| c.change.files(cx))
             .filter(|path| !save || !cx.overlay.is_pending(path))
+            .map(|path| (matcher.match_path(&path), path))
             .collect::<Vec<_>>();
 
-        failed += apply_all(&mut changes, save, |change| {
-            let repo = matcher.match_path(&change.repo_path(cx));
+        if save {
+            let mut actions = Actions::new(cx, cargo, &matcher, &changes, files);
 
-            let files = files
-                .iter()
-                .filter(|path| matcher.match_path(path) == repo)
-                .cloned()
-                .collect::<Vec<_>>();
+            failed += apply_all(&mut changes, save, |change, blocked| {
+                actions.apply(change, blocked)
+            });
 
-            apply(o, cx, change, &files, save)
-        });
+            // NB: What was applied still has to be recorded after this.
+            if let Err(error) = actions.finish().write(o) {
+                log_error("Failed to tell what was published", &error);
+            }
+        } else {
+            failed += apply_all(&mut changes, save, |change, _| {
+                let repo = matcher.match_path(&change.repo_path(cx));
+
+                let files = files
+                    .iter()
+                    .filter(|(index, _)| *index == repo)
+                    .map(|(_, path)| path.clone())
+                    .collect::<Vec<_>>();
+
+                preview_action(cx, change, &files)
+            });
+        }
     }
 
     Ok(failed)
+}
+
+/// Save files, showing how many were in each repo.
+///
+/// They are saved all at once, since none are if any of them can't be.
+fn save_files(
+    cx: &Ctxt<'_>,
+    matcher: &RepoMatcher,
+    writes: &[PendingWrite],
+    partial: bool,
+) -> overlay::Commit {
+    let mut repos = BTreeMap::<Option<usize>, Vec<&Path>>::new();
+
+    for write in writes.iter().filter(|w| !w.is_unchanged()) {
+        repos
+            .entry(matcher.match_path(&write.path))
+            .or_default()
+            .push(&write.path);
+    }
+
+    let progress = Progress::new("saving files", repos.len());
+
+    let tasks = repos
+        .into_iter()
+        .map(|(index, paths)| {
+            let repo = index.and_then(|index| matcher.repo_label(cx, index));
+            (progress.start_task(repo.unwrap_or_default()), paths)
+        })
+        .collect::<Vec<_>>();
+
+    let commit = overlay::commit(writes, partial);
+
+    for (task, paths) in tasks {
+        let saved = paths
+            .iter()
+            .filter(|path| commit.written.iter().any(|written| written == *path))
+            .count();
+
+        let complete = saved == paths.len();
+
+        let text = if complete {
+            format!("{} saved", files(saved))
+        } else {
+            format!("{saved} of {} saved", files(paths.len()))
+        };
+
+        finish_task(task, complete, Some(text));
+    }
+
+    progress.finish();
+    commit
+}
+
+/// End a task, saying what came out of it.
+fn finish_task(task: TaskGuard, ok: bool, text: Option<String>) {
+    if let Some(text) = text {
+        let _current = task.enter();
+
+        // NB: Set as a result, a task which failed would say so twice.
+        if ok {
+            tui::set_result(text);
+        } else {
+            tui::command_failed(text, &[]);
+        }
+    }
+
+    if ok {
+        task.finish_ok();
+    } else {
+        task.finish_err();
+    }
 }
 
 /// Compute the file writes the given change results in.
@@ -1334,10 +1453,7 @@ fn ensure_blank_line_before_top_level_key(text: &mut String, key: &str) -> bool 
 ///
 /// The files changes write are saved by [`apply_changes`], so for those this
 /// only reports what they are about.
-///
-/// The `files` are those written by the staged changes to the same repo, which
-/// is what a release commit is made of.
-fn apply<W>(o: &mut W, cx: &Ctxt<'_>, change: &Change, files: &[PathBuf], save: bool) -> Result<()>
+fn apply<W>(o: &mut W, cx: &Ctxt<'_>, change: &Change, save: bool) -> Result<()>
 where
     W: ?Sized + WriteColor,
 {
@@ -1437,237 +1553,116 @@ where
                 replaced.replacement()
             );
         }
+        // NB: Applied once files are saved.
+        Change::ReleaseCommit { .. } | Change::Publish { .. } => {}
+    }
+
+    Ok(())
+}
+
+/// Report what an action would do.
+///
+/// The `files` are those written by the staged changes to the same repo, which
+/// is what a release commit is made of.
+fn preview_action(cx: &Ctxt<'_>, change: &Change, files: &[PathBuf]) -> Result<()> {
+    match change {
         Change::ReleaseCommit {
             path,
             version,
             packages,
         } => {
             let message = release_message(version, packages);
-            let tags = release_tags(version, packages);
             let dir = cx.display(path);
             let path = cx.to_path(path);
 
-            if save {
-                let git = cx.require_git()?;
-                let release = ReleaseFiles::find(git, &path, files)?;
-                release.warn_left_out(&dir);
+            let release = cx
+                .require_git()
+                .and_then(|git| ReleaseFiles::find(git, &path, files));
 
-                if release.commit.is_empty() {
-                    bail!(
-                        "{dir}: not making commit `{message}` since kick wrote no changes to commit"
+            match release {
+                Ok(release) => release.warn_left_out(&dir),
+                Err(error) => {
+                    tracing::warn!(
+                        "{dir}: Could not tell what would be left out of the commit: {error:#}"
                     );
                 }
+            }
 
-                tracing::info!("Making commit `{message}`");
-                git.commit_only(&path, &message, &release.commit)?;
+            tracing::info!("Would make commit `{message}`");
 
-                for tag in tags {
-                    tracing::info!("Tagging `{tag}`");
-                    git.tag(&path, tag)?;
-                }
-            } else {
-                let release = cx
-                    .require_git()
-                    .and_then(|git| ReleaseFiles::find(git, &path, files));
-
-                match release {
-                    Ok(release) => release.warn_left_out(&dir),
-                    Err(error) => {
-                        tracing::warn!(
-                            "{dir}: Could not tell what would be left out of the commit: {error:#}"
-                        );
-                    }
-                }
-
-                tracing::info!("Would make commit `{message}`");
-
-                for tag in tags {
-                    tracing::info!("Would make tag `{tag}`");
-                }
+            for tag in release_tags(version, packages) {
+                tracing::info!("Would make tag `{tag}`");
             }
         }
         Change::Publish {
             name,
-            dry_run,
             manifest_dir,
-            args,
             no_verify,
             allow_dirty,
             remove_dev,
             circular_dev,
-            depends_on: _,
             trug_wasm,
+            ..
         } => {
             let dir = cx.display(manifest_dir);
 
-            if save {
-                if cx.term.load(std::sync::atomic::Ordering::SeqCst) {
-                    bail!("{dir}: not publishing `{name}` since kick was interrupted");
-                }
+            tracing::info!("{dir}: would publish: {name}");
 
-                tracing::info!("{dir}: publishing: {name}");
-
-                let mut command = Command::new("cargo");
-                command.args(["publish"]);
-
-                if no_verify.is_some() {
-                    command.arg("--no-verify");
-                }
-
-                let path = cx.to_path(manifest_dir);
-
-                publish::check_leftover_backup(&path)?;
-
-                let mut allow_dirty = allow_dirty.clone();
-
-                if let Some(wasm) = trug_wasm {
-                    if allow_dirty.is_none() {
-                        publish::check_clean_except(cx.require_git()?, &path, name, wasm)
-                            .with_context(|| anyhow!("{dir}: not publishing `{name}`"))?;
+            if let Some(no_verify) = no_verify {
+                match no_verify {
+                    NoVerify::Argument => {
+                        tracing::info!("{dir}: With `--no-verify` due to argument.");
                     }
+                    NoVerify::Circular => {
+                        tracing::info!("{dir}: With `--no-verify` due to circular dependency.");
+                    }
+                };
+            }
 
-                    tracing::info!("{dir}: building trug module: {wasm}");
-
-                    publish::build_trug_module(&path, name, wasm)
-                        .with_context(|| anyhow!("{dir}: not publishing `{name}`"))?;
-                    publish::check_trug_packaged(&path, name, wasm)
-                        .with_context(|| anyhow!("{dir}: not publishing `{name}`"))?;
-
-                    if allow_dirty.is_none() {
+            if let Some(allow_dirty) = allow_dirty {
+                match allow_dirty {
+                    AllowDirty::DevDependency => {
+                        tracing::info!("{dir}: With `--allow-dirty` due to `--remove-dev`.");
+                    }
+                    AllowDirty::CircularDevDependency => {
                         tracing::info!(
-                            "{dir}: With `--allow-dirty` since the trug module {wasm} is rebuilt."
+                            "{dir}: With `--allow-dirty` since circular dev-dependencies are removed."
                         );
-                        allow_dirty = Some(AllowDirty::TrugModule);
                     }
-                }
-
-                if allow_dirty.is_some() {
-                    command.arg("--allow-dirty");
-                }
-
-                if *dry_run {
-                    command.arg("--dry-run");
-                }
-
-                let mut backup = None;
-
-                if *remove_dev || !circular_dev.is_empty() {
-                    let cargo_toml = manifest_dir.join("Cargo.toml");
-
-                    let mut manifest = crate::cargo::open(cx, &cargo_toml)?
-                        .with_context(|| anyhow!("Missing {}", cx.display(&cargo_toml)))?;
-
-                    let removed = publish::strip_dev_dependencies(
-                        cx.paths,
-                        &mut manifest,
-                        *remove_dev,
-                        circular_dev,
-                    );
-
-                    for removed in &removed {
-                        tracing::info!("{dir}: Removing {removed}");
+                    AllowDirty::Argument => {
+                        tracing::info!("{dir}: With `--allow-dirty` due to argument.");
                     }
-
-                    if !removed.is_empty() {
-                        backup = Some(ManifestBackup::replace(&path, &manifest)?);
-                    }
-                }
-
-                command
-                    .args(&args[..])
-                    .stdin(Stdio::null())
-                    .current_dir(&path);
-
-                let result = publish::run_cargo_publish(&mut command, name);
-
-                if let Some(mut backup) = backup {
-                    backup
-                        .restore()
-                        .with_context(|| anyhow!("{dir}: failed to restore Cargo.toml"))?;
-                }
-
-                let outcome = result?;
-
-                // A real publish stops with an error when the version is
-                // already published, which we treat as success so that a
-                // partially failed publish can be run again. A dry run only
-                // warns about it and still packages the crate.
-                if outcome.already_exists {
-                    if !*dry_run {
-                        tracing::warn!("{dir}: `{name}` is already published, skipping");
-                        return Ok(());
-                    }
-
-                    tracing::warn!(
-                        "{dir}: `{name}` is already published, a real publish would skip it"
-                    );
-                }
-
-                if !outcome.status.success() {
-                    bail!("{dir}: failed to publish: {}", outcome.status);
-                }
-
-                tracing::info!("{}", outcome.status);
-            } else {
-                tracing::info!("{dir}: would publish: {name}");
-
-                if let Some(no_verify) = no_verify {
-                    match no_verify {
-                        NoVerify::Argument => {
-                            tracing::info!("{dir}: With `--no-verify` due to argument.");
-                        }
-                        NoVerify::Circular => {
-                            tracing::info!("{dir}: With `--no-verify` due to circular dependency.");
-                        }
-                    };
-                }
-
-                if let Some(allow_dirty) = allow_dirty {
-                    match allow_dirty {
-                        AllowDirty::DevDependency => {
-                            tracing::info!("{dir}: With `--allow-dirty` due to `--remove-dev`.");
-                        }
-                        AllowDirty::CircularDevDependency => {
-                            tracing::info!(
-                                "{dir}: With `--allow-dirty` since circular dev-dependencies are removed."
-                            );
-                        }
-                        AllowDirty::Argument => {
-                            tracing::info!("{dir}: With `--allow-dirty` due to argument.");
-                        }
-                        AllowDirty::TrugModule => {
-                            tracing::info!(
-                                "{dir}: With `--allow-dirty` since the trug module is rebuilt."
-                            );
-                        }
-                    }
-                }
-
-                if let Some(wasm) = trug_wasm {
-                    tracing::info!("{dir}: Would build trug module: {wasm}");
-
-                    if allow_dirty.is_none() {
+                    AllowDirty::TrugModule => {
                         tracing::info!(
-                            "{dir}: Would pass `--allow-dirty` since the trug module {wasm} is rebuilt, if nothing else is uncommitted."
+                            "{dir}: With `--allow-dirty` since the trug module is rebuilt."
                         );
                     }
                 }
+            }
 
-                if *remove_dev {
-                    tracing::info!(
-                        "{dir}: Would remove all dev-dependencies due to `--remove-dev`."
-                    );
-                }
+            if let Some(wasm) = trug_wasm {
+                tracing::info!("{dir}: Would build trug module: {wasm}");
 
-                for dev in circular_dev {
+                if allow_dirty.is_none() {
                     tracing::info!(
-                        "{dir}: Would remove {dev}, since `{}` is published later.",
-                        dev.package
+                        "{dir}: Would pass `--allow-dirty` since the trug module {wasm} is rebuilt, if nothing else is uncommitted."
                     );
                 }
             }
+
+            if *remove_dev {
+                tracing::info!("{dir}: Would remove all dev-dependencies due to `--remove-dev`.");
+            }
+
+            for dev in circular_dev {
+                tracing::info!(
+                    "{dir}: Would remove {dev}, since `{}` is published later.",
+                    dev.package
+                );
+            }
         }
-    };
+        _ => {}
+    }
 
     Ok(())
 }
@@ -2480,7 +2475,7 @@ mod tests {
 
         let mut seen = Vec::new();
 
-        let failed = apply_all(&mut changes, true, |change| {
+        let failed = apply_all(&mut changes, true, |change, _| {
             let path = path(change);
             seen.push(path.to_owned());
 
@@ -2529,11 +2524,17 @@ mod tests {
         ];
 
         let mut seen = Vec::new();
+        let mut skipped = Vec::new();
 
-        let failed = apply_all(&mut changes, true, |change| {
+        let failed = apply_all(&mut changes, true, |change, blocked| {
             let Change::Publish { name, .. } = change else {
                 unreachable!();
             };
+
+            if let Some(dep) = blocked {
+                skipped.push((name.clone(), dep.to_owned()));
+                bail!("{name}: skipped");
+            }
 
             seen.push(name.clone());
 
@@ -2547,6 +2548,10 @@ mod tests {
         // `lib` depends on `core` and `web` transitively, so neither is
         // attempted.
         assert_eq!(seen, ["core", "other", "unrelated"]);
+        assert_eq!(
+            skipped,
+            [("lib", "core"), ("web", "lib")].map(|(a, b)| (a.to_owned(), b.to_owned()))
+        );
         assert_eq!(failed, 3);
         let written = changes.iter().map(|c| c.written).collect::<Vec<_>>();
         assert_eq!(written, [false, true, false, false, true]);
@@ -2566,7 +2571,7 @@ mod tests {
 
         let mut seen = 0;
 
-        let failed = apply_all(&mut changes, true, |_| {
+        let failed = apply_all(&mut changes, true, |_, _| {
             seen += 1;
             Ok(())
         });
@@ -2579,7 +2584,7 @@ mod tests {
     #[test]
     fn apply_all_without_save_writes_nothing() {
         let mut changes = [change("a", false), change("b", false)];
-        let failed = apply_all(&mut changes, false, |_| Ok(()));
+        let failed = apply_all(&mut changes, false, |_, _| Ok(()));
         assert_eq!(failed, 0);
         assert!(changes.iter().all(|c| !c.written));
     }

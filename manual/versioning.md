@@ -60,9 +60,10 @@ kick version --minor --commit --save
 ```
 
 ```text
-./Cargo.toml: Saved
-INFO kick::changes: Making commit `Release 0.2.0`
-INFO kick::changes: Tagging `0.2.0`
+✓   0.0s  saving files · 1 file saved
+✓   0.0s  committing · `Release 0.2.0`, 1 file
+✓   0.0s  tagging · `0.2.0`
+✓   0.0s  release
 ```
 
 Nothing is pushed. Look the commit over and push it, and the tag, yourself.
@@ -93,9 +94,9 @@ kick version --patch hello hello-cli --commit --save
 ```
 
 ```text
-INFO kick::changes: Making commit `Release hello-0.1.1, hello-cli-0.3.2`
-INFO kick::changes: Tagging `hello-0.1.1`
-INFO kick::changes: Tagging `hello-cli-0.3.2`
+✓   0.0s  committing · `Release hello-0.1.1, hello-cli-0.3.2`, 2 files
+✓   0.0s  tagging · `hello-0.1.1`
+✓   0.0s  tagging · `hello-cli-0.3.2`
 ```
 
 The same per-crate naming is used whenever updated crates end up at different
@@ -113,8 +114,8 @@ kick version --patch hello-macros --commit --save
 ```
 
 ```text
-INFO kick::changes: Making commit `Release hello-0.1.1`
-INFO kick::changes: Tagging `hello-0.1.1`
+✓   0.0s  committing · `Release hello-0.1.1`, 2 files
+✓   0.0s  tagging · `hello-0.1.1`
 ```
 
 After changing the versions, kick checks the repo the way
@@ -246,6 +247,31 @@ publish those, `--skip <crate>` to leave one out, and pass anything else to
 
 Without `--dry-run` the publishes are [staged](fixing.md#staged-changes), and
 made with `kick changes --save`, or straight away with `--save`.
+
+While publishing, kick shows which crate it is at and what cargo is doing, and
+ends with what became of each crate. A crate which depends on one that failed is
+not published, the others still are:
+
+```text
+✓  21.4s  publishing hello-core 0.2.0 · 1/4 · published
+✗   3.2s  publishing hello-macros 0.2.0 · 2/4 · exit code 101
+          │ error: failed to verify package tarball
+✗   0.0s  publishing hello 0.2.0 · 3/4 · not published, since `hello-macros` was not
+✓  19.8s  publishing hello-cli 0.2.0 · 4/4 · published
+✗  44.4s  publish · 2 published, 1 failed, 1 not published
+Published (2 crates):
+  hello-core 0.2.0
+  hello-cli 0.2.0
+Failed to publish (1 crate):
+  hello-macros 0.2.0, exit code 101
+Did not publish (1 crate):
+  hello 0.2.0, since `hello-macros` was not published
+```
+
+Those which were not published stay staged, so fix the cause and run
+`kick changes --save` to publish the rest. Interrupting kick with Ctrl-C
+publishes no more crates after the current one. Pass `--verbose` to see every
+command kick runs along with everything it prints.
 
 A publish can't be undone, so kick refuses to make one which covers more than
 one repo unless you say so. It stops before saving or publishing anything, and
