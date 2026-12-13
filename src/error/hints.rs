@@ -201,6 +201,120 @@ pub(super) fn collect_hints(error: &Error) -> Vec<String> {
                     String::from("use `--fix` to try and fix the system"),
                 );
             }
+            Message::ReadmeLinksRewriteFailed {
+                rust_src_hint: Some(hint),
+                ..
+            } => {
+                push_unique(&mut hints, hint.clone());
+            }
+            Message::DeployNoProfilesDefined { section, profile } => {
+                push_unique(
+                    &mut hints,
+                    format!("add a `[{section}.profiles.{profile}]` section"),
+                );
+            }
+            Message::DeployDefaultProfileNoneDefined { section, default } => {
+                push_unique(
+                    &mut hints,
+                    format!("add a `[{section}.profiles.{default}]` section"),
+                );
+            }
+            Message::DeployAmbiguousProfile { section, .. } => {
+                push_unique(
+                    &mut hints,
+                    format!("pass `--to <profile>` or set `default_profile` in `[{section}]`"),
+                );
+            }
+            Message::DeployNoProfileSelected => {
+                push_unique(
+                    &mut hints,
+                    String::from("pass `--to <profile>` to select one"),
+                );
+            }
+            Message::DeployMissingSysusersUser { label } => {
+                push_unique(
+                    &mut hints,
+                    format!("set `user` in `{label}` or pass `--service-user`"),
+                );
+            }
+            Message::DeployMissingLocalHome { .. } => {
+                push_unique(&mut hints, String::from("set `HOME`"));
+            }
+            Message::DeployMissingRemoteHome { .. } => {
+                push_unique(
+                    &mut hints,
+                    String::from(
+                        "the remote home directory is determined by the access check, so either don't pass `--no-check` or use an absolute path",
+                    ),
+                );
+            }
+            Message::DeployMissingHostForProfile { profile } => {
+                push_unique(
+                    &mut hints,
+                    format!(
+                        "deploy with `kick deploy --to {profile} --host <host>` or set `host` in `[deploy.profiles.{profile}]`"
+                    ),
+                );
+            }
+            Message::DeployMissingHost => {
+                push_unique(
+                    &mut hints,
+                    String::from(
+                        "deploy with `kick deploy --host <host>` or set `host` in `[deploy]`",
+                    ),
+                );
+            }
+            Message::DeployCannotDetermineBinary => {
+                push_unique(
+                    &mut hints,
+                    String::from("set `binary` in the `[build]` section"),
+                );
+            }
+            Message::DeploySshAccessFailed { .. } => {
+                push_unique(
+                    &mut hints,
+                    String::from("pass `--no-check` to skip the ssh access check"),
+                );
+            }
+            Message::DeployMissingSystemctl { .. } => {
+                push_unique(
+                    &mut hints,
+                    String::from("pass `--no-systemd` to skip installing the systemd unit"),
+                );
+            }
+            Message::DeployMissingSysusersTool { .. } => {
+                push_unique(
+                    &mut hints,
+                    String::from(
+                        "set `sysusers = false` in the systemd section to skip creating users",
+                    ),
+                );
+            }
+            Message::DeploySudoNeedsPassword { .. } => {
+                push_unique(
+                    &mut hints,
+                    String::from(
+                        "give the user a NOPASSWD entry in sudoers, or set `sudo = false` in `[deploy]` if deploying as root",
+                    ),
+                );
+            }
+            Message::TrugCommandFailed {
+                never_started: true,
+                ..
+            } => {
+                push_unique(
+                    &mut hints,
+                    String::from("kick needs trug 0.4.0 or later, see `trug --version`"),
+                );
+            }
+            Message::MissingTrug => {
+                push_unique(
+                    &mut hints,
+                    String::from(
+                        "install it with `cargo install trug`, or see https://github.com/udoprog/trug#install",
+                    ),
+                );
+            }
             _ => {}
         }
     }

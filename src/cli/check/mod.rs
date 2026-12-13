@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Error, Message, Result};
 use clap::Parser;
 use semver::Version;
 
@@ -41,7 +41,10 @@ pub(crate) struct Opts {
 /// Check the selected repos, staging changes for what needs fixing.
 ///
 /// Returns the number of bad URLs found, which are left for the user to fix.
-pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<usize> {
+pub(crate) async fn entry<'repo>(
+    with_repos: &mut WithRepos<'repo>,
+    opts: &Opts,
+) -> anyhow::Result<usize> {
     let urls = std::sync::Mutex::new(Urls::default());
     let latest = latest_actions(&with_repos.cx);
 
@@ -51,7 +54,7 @@ pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts)
         urls.lock()
             .unwrap_or_else(|e| e.into_inner())
             .extend(local_urls);
-        result
+        Ok(result?)
     })?;
 
     let urls = urls.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -210,12 +213,12 @@ pub(crate) fn check_crates(
             )?;
         }
 
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, Error>(())
     })?;
 
     if cx.config.is_enabled(repo, crate::lints::CI) {
         tui::timed_step("checking CI workflows", || {
-            ci::build(cx, primary_manifest, repo, crates, latest).context("ci change")
+            ci::build(cx, primary_manifest, repo, crates, latest).context(Message::CiChange)
         })?;
     }
 
@@ -263,7 +266,7 @@ pub(crate) fn check_crates(
                 )?;
             }
 
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, Error>(())
         })?;
     }
 
@@ -345,12 +348,14 @@ async fn url_checks(paths: Paths<'_>, urls: Urls) -> Result<usize> {
                     Err(UrlError { url, status, tests }) => {
                         failed += 1;
                         let mut o = Vec::new();
-                        writeln!(o, "{count:>3}/{total} {url}: {status}")?;
+                        writeln!(o, "{count:>3}/{total} {url}: {status}")
+                            .context(Message::WritingOutput)?;
 
                         for test in tests {
                             let path = paths.display(&test.path);
                             let (line, column, string) = crate::changes::temporary_line_fix(&test.file, test.range.start, test.line_offset)?;
-                            writeln!(o, "  {path}:{line}:{column}: {string}")?;
+                            writeln!(o, "  {path}:{line}:{column}: {string}")
+                                .context(Message::WritingOutput)?;
                         }
 
                         tui::write_output(&o, &[]);

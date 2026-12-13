@@ -12,7 +12,7 @@ use std::process::{ExitStatus, Stdio};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, bail};
+use crate::error::{Context, Error, Message as ErrorMessage, Result};
 use musli::Decode;
 use termcolor::WriteColor;
 
@@ -53,7 +53,7 @@ pub(super) fn build(
     let repr = command.display().abbreviated().to_string();
 
     if dry_run {
-        writeln!(o, "{repr}")?;
+        writeln!(o, "{repr}").context(ErrorMessage::WritingOutput)?;
         return Ok(());
     }
 
@@ -78,21 +78,12 @@ pub(super) fn build(
 fn run(command: &mut Command, task: &TaskHandle, repr: &str) -> Result<()> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    let mut child = command
-        .spawn()
-        .map_err(|e| missing(anyhow::Error::from(e)))?;
+    let mut child = command.spawn().map_err(missing)?;
     let stdout = child.stdout()?;
     let stderr = child.stderr()?;
     let log = child.log().clone();
 
-    read_output(
-        stdout,
-        stderr,
-        || child.wait().map_err(anyhow::Error::from),
-        task,
-        &log,
-        repr,
-    )
+    read_output(stdout, stderr, || child.wait(), task, &log, repr)
 }
 
 /// Follow a build through its output, calling `wait` for its status once both
@@ -127,8 +118,8 @@ fn read_output(
     });
 
     let status = wait()?;
-    stdout?;
-    stderr?;
+    stdout.context(ErrorMessage::ReadingCommandOutput)?;
+    stderr.context(ErrorMessage::ReadingCommandOutput)?;
 
     // NB: Held back until stderr is drained, so that it ends up below the
     // diagnostics which explain it.
@@ -137,17 +128,16 @@ fn read_output(
     }
 
     if let Some(message) = reader.error {
-        bail!("trug build failed: {message}");
+        return Err(ErrorMessage::TrugError { message }.into());
     }
 
     if !status.success() {
-        if !reader.started {
-            bail!(
-                "Command failed with {status}: {repr} (kick needs trug 0.4.0 or later, see `trug --version`)"
-            );
+        return Err(ErrorMessage::TrugCommandFailed {
+            status: status.to_string(),
+            command: repr.to_owned(),
+            never_started: !reader.started,
         }
-
-        bail!("Command failed with {status}: {repr}");
+        .into());
     }
 
     if let Some(summary) = reader.summary {
@@ -158,7 +148,7 @@ fn read_output(
 }
 
 /// Explain how to get trug if that is why it could not be started.
-fn missing(error: anyhow::Error) -> anyhow::Error {
+fn missing(error: Error) -> Error {
     let not_found = error
         .root_cause()
         .downcast_ref::<io::Error>()
@@ -168,9 +158,7 @@ fn missing(error: anyhow::Error) -> anyhow::Error {
         return error;
     }
 
-    anyhow!(
-        "Missing `trug`, which `trug` in the `[build]` section builds with: install it with `cargo install trug`, or see https://github.com/udoprog/trug#install"
-    )
+    Error::from(ErrorMessage::MissingTrug)
 }
 
 fn each_line(read: impl io::Read, mut f: impl FnMut(&str)) -> io::Result<()> {
@@ -614,7 +602,11 @@ mod tests {
 
         use super::super::read_output;
 
-        fn read(stdout: impl Read, stderr: impl Read + Send, code: i32) -> Result<(), String> {
+        fn read(
+            stdout: impl Read,
+            stderr: impl Read + Send,
+            code: i32,
+        ) -> crate::error::Result<()> {
             let wait = || Ok(ExitStatus::from_raw(code << 8));
 
             let task = TaskHandle::current();
@@ -627,7 +619,6 @@ mod tests {
                 &CommandLog::default(),
                 "trug build",
             )
-            .map_err(|e| e.to_string())
         }
 
         #[test]
@@ -635,7 +626,9 @@ mod tests {
             let stdout = r#"{"reason":"build_failed","message":"no such thing"}"#;
 
             assert_eq!(
-                read(stdout.as_bytes(), &b"diagnostics\n"[..], 1).unwrap_err(),
+                read(stdout.as_bytes(), &b"diagnostics\n"[..], 1)
+                    .unwrap_err()
+                    .to_string(),
                 "trug build failed: no such thing"
             );
         }
@@ -643,11 +636,13 @@ mod tests {
         #[test]
         fn failure_without_messages_mentions_the_version() {
             let error = read(io::empty(), io::empty(), 2).unwrap_err();
-            assert!(error.contains("trug 0.4.0"), "{error}");
+            let hints = error.hints().join("\n");
+            assert!(hints.contains("trug 0.4.0"), "{error} (hints: {hints})");
 
             let stdout = r#"{"reason":"trug_version","format":1}"#;
             let error = read(stdout.as_bytes(), io::empty(), 2).unwrap_err();
-            assert!(!error.contains("trug 0.4.0"), "{error}");
+            let hints = error.hints().join("\n");
+            assert!(!hints.contains("trug 0.4.0"), "{error} (hints: {hints})");
         }
 
         /// More than a pipe holds is written to each of them in turn.
@@ -674,10 +669,13 @@ mod tests {
         #[test]
         fn missing_trug_says_what_to_install() {
             let mut command = Command::new("kick-test-no-such-trug");
-            let error = super::super::run(&mut command, &TaskHandle::current(), "trug build")
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("cargo install trug"), "{error}");
+            let error =
+                super::super::run(&mut command, &TaskHandle::current(), "trug build").unwrap_err();
+            let hints = error.hints().join("\n");
+            assert!(
+                hints.contains("cargo install trug"),
+                "{error} (hints: {hints})"
+            );
         }
     }
 }

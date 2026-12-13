@@ -1,6 +1,6 @@
 use std::fmt;
 
-use anyhow::Result;
+use crate::error::Result;
 use musli::{Decode, Encode};
 use semver::Version;
 use serde::{Deserialize, Serialize};

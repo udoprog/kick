@@ -1,6 +1,6 @@
 use std::io::Write;
 
-use anyhow::{Result, bail, ensure};
+use crate::error::{Context, Message, Result};
 use clap::Parser;
 
 use crate::cli::WithRepos;
@@ -46,14 +46,14 @@ pub(super) async fn entry(
     opts: &Opts,
     with_repos: &mut WithRepos<'_>,
     client: &octokit::Client,
-) -> Result<()> {
+) -> anyhow::Result<()> {
     confirm(with_repos.cx(), opts)?;
 
     with_repos
         .run_async(
             "gh workflows",
             format_args!("Github API (workflows): {opts:?}"),
-            async |cx, repo| run(cx, repo, opts, client).await,
+            async |cx, repo| Ok(run(cx, repo, opts, client).await?),
             |_| Ok(()),
         )
         .await?;
@@ -69,27 +69,28 @@ async fn run(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, client: &octokit::Client) 
     tui::set_step("fetching workflows");
 
     let Some(workflows) = client.workflows_list(r.owner, r.name).await? else {
-        bail!("No workflows found");
+        return Err(Message::GhNoWorkflowsFound.into());
     };
 
     if opts.list {
         let mut o = Vec::new();
-        writeln!(o, "{}:", cx.display(repo.path()))?;
+        writeln!(o, "{}:", cx.display(repo.path())).context(Message::WritingOutput)?;
 
         for w in &workflows.workflows {
-            serde_json::to_writer_pretty(&mut o, &w)?;
-            writeln!(o)?;
+            serde_json::to_writer_pretty(&mut o, &w).context(Message::WritingOutput)?;
+            writeln!(o).context(Message::WritingOutput)?;
         }
 
         tui::write_output(&o, &[]);
     }
 
     if opts.enable {
-        ensure!(
-            !workflows.workflows.is_empty(),
-            "{}: No workflows to enable",
-            cx.display(repo.path())
-        );
+        if workflows.workflows.is_empty() {
+            return Err(Message::GhNoWorkflowsToEnable {
+                path: cx.display(repo.path()).to_string(),
+            }
+            .into());
+        }
 
         for w in &workflows.workflows {
             tui::set_step(format!("enabling `{}`", w.name));
@@ -107,11 +108,12 @@ async fn run(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, client: &octokit::Client) 
     }
 
     if opts.disable {
-        ensure!(
-            !workflows.workflows.is_empty(),
-            "{}: No workflows to disable",
-            cx.display(repo.path())
-        );
+        if workflows.workflows.is_empty() {
+            return Err(Message::GhNoWorkflowsToDisable {
+                path: cx.display(repo.path()).to_string(),
+            }
+            .into());
+        }
 
         for w in &workflows.workflows {
             tui::set_step(format!("disabling `{}`", w.name));

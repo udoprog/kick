@@ -8,7 +8,7 @@ use std::process::{ExitStatus, Output, Stdio};
 use std::sync::Mutex;
 use std::sync::mpsc::Receiver;
 
-use anyhow::{Context, Result, anyhow, bail};
+use crate::error::{Context, Error, Message as ErrorMessage, Result};
 use clap::{Args, Parser};
 use relative_path::RelativePath;
 use termcolor::WriteColor;
@@ -229,20 +229,23 @@ fn details<'a>(
     title: &str,
     lines: impl IntoIterator<Item = &'a str>,
 ) -> Result<()> {
-    writeln!(o, "# {title}:")?;
+    writeln!(o, "# {title}:").context(ErrorMessage::WritingOutput)?;
 
     for line in lines {
         if line.is_empty() {
-            writeln!(o, "#")?;
+            writeln!(o, "#").context(ErrorMessage::WritingOutput)?;
         } else {
-            writeln!(o, "#   {line}")?;
+            writeln!(o, "#   {line}").context(ErrorMessage::WritingOutput)?;
         }
     }
 
     Ok(())
 }
 
-pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
+pub(crate) fn entry<'repo>(
+    with_repos: &mut WithRepos<'repo>,
+    opts: &Opts,
+) -> anyhow::Result<()> {
     // NB: Every repo is planned before any of them is deployed, since how many
     // there are decides whether to go ahead at all.
     let plans = plan_repos(with_repos.cx(), opts);
@@ -254,12 +257,12 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(repo.path())
-            .context("Missing deployment plan")??;
+            .context(ErrorMessage::MissingDeploymentPlan)??;
 
         let mut buf = tui::stdout_buffer();
         let result = deploy(&mut buf, cx, opts, repo, &planned);
         tui::write_output(buf.as_slice(), &[]);
-        result
+        Ok(result?)
     })?;
 
     if let Some(phrase) = would_need {
@@ -364,16 +367,20 @@ pub(crate) fn choose_profile<'a>(
 
     if let Some(to) = to {
         if config.profiles.is_empty() {
-            bail!(
-                "Cannot use profile `{to}` since no profiles are defined, add a `[{section}.profiles.{to}]` section"
-            );
+            return Err(ErrorMessage::DeployNoProfilesDefined {
+                section: section.to_owned(),
+                profile: to.to_owned(),
+            }
+            .into());
         }
 
         if !config.profiles.contains_key(to) {
-            bail!(
-                "No profile named `{to}` in `[{section}]`, the defined profiles are: {}",
-                profile_names(config)
-            );
+            return Err(ErrorMessage::DeployUnknownProfile {
+                section: section.to_owned(),
+                profile: to.to_owned(),
+                available: profile_names(config),
+            }
+            .into());
         }
 
         return Ok(Choice::Profile(to));
@@ -381,9 +388,11 @@ pub(crate) fn choose_profile<'a>(
 
     if config.profiles.is_empty() {
         if let Some(default) = &config.default_profile {
-            bail!(
-                "The `default_profile` in `[{section}]` is `{default}`, but no profiles are defined, add a `[{section}.profiles.{default}]` section"
-            );
+            return Err(ErrorMessage::DeployDefaultProfileNoneDefined {
+                section: section.to_owned(),
+                default: default.clone(),
+            }
+            .into());
         }
 
         return Ok(Choice::Base);
@@ -391,10 +400,12 @@ pub(crate) fn choose_profile<'a>(
 
     if let Some(default) = &config.default_profile {
         if !config.profiles.contains_key(default) {
-            bail!(
-                "The `default_profile` in `[{section}]` is `{default}`, which is not a defined profile, the defined profiles are: {}",
-                profile_names(config)
-            );
+            return Err(ErrorMessage::DeployDefaultProfileUnknown {
+                section: section.to_owned(),
+                default: default.clone(),
+                available: profile_names(config),
+            }
+            .into());
         }
 
         return Ok(Choice::Profile(default));
@@ -412,10 +423,11 @@ pub(crate) fn choose_profile<'a>(
         ));
     }
 
-    bail!(
-        "Multiple profiles are defined in `[{section}]` and none is selected, pass `--to <profile>` or set `default_profile` in `[{section}]`. The defined profiles are: {}",
-        profile_names(config)
-    )
+    Err(ErrorMessage::DeployAmbiguousProfile {
+        section: section.to_owned(),
+        available: profile_names(config),
+    }
+    .into())
 }
 
 /// Ask the user which of the given profiles to deploy.
@@ -423,20 +435,21 @@ fn ask_profile<'a>(label: &str, names: &[&'a str]) -> Result<&'a str> {
     let stdin = std::io::stdin();
     let mut stderr = std::io::stderr();
 
-    writeln!(stderr, "Multiple profiles are defined in {label}:")?;
+    writeln!(stderr, "Multiple profiles are defined in {label}:")
+        .context(ErrorMessage::WritingOutput)?;
 
     for (index, name) in names.iter().enumerate() {
-        writeln!(stderr, "  {}) {name}", index + 1)?;
+        writeln!(stderr, "  {}) {name}", index + 1).context(ErrorMessage::WritingOutput)?;
     }
 
     loop {
-        write!(stderr, "Profile to use [1-{}]: ", names.len())?;
-        stderr.flush()?;
+        write!(stderr, "Profile to use [1-{}]: ", names.len()).context(ErrorMessage::WritingOutput)?;
+        stderr.flush().context(ErrorMessage::WritingOutput)?;
 
         let mut line = String::new();
 
-        if stdin.read_line(&mut line)? == 0 {
-            bail!("No profile selected, pass `--to <profile>` to select one");
+        if stdin.read_line(&mut line).context(ErrorMessage::ReadingInput)? == 0 {
+            return Err(ErrorMessage::DeployNoProfileSelected.into());
         }
 
         let line = line.trim();
@@ -451,7 +464,7 @@ fn ask_profile<'a>(label: &str, names: &[&'a str]) -> Result<&'a str> {
             return Ok(name);
         }
 
-        writeln!(stderr, "No such profile `{line}`")?;
+        writeln!(stderr, "No such profile `{line}`").context(ErrorMessage::WritingOutput)?;
     }
 }
 
@@ -533,7 +546,9 @@ impl Planned {
         let config = match &selected {
             Some(name) => base
                 .with_profile(name)
-                .with_context(|| anyhow!("Missing profile `{name}`"))?,
+                .with_context(|| ErrorMessage::DeployMissingProfile {
+                    name: name.to_owned(),
+                })?,
             None => base.clone(),
         };
 
@@ -616,7 +631,7 @@ pub(crate) fn deploy(
     // The unit file is generated locally into a temporary directory so that it
     // can be uploaded under its expected name. Each host gets its own
     // directory, since the unit is rendered for the host it belongs to.
-    let temp = tempfile::TempDir::new().context("Creating temporary directory")?;
+    let temp = tempfile::TempDir::new().context(ErrorMessage::CreatingTempDir)?;
 
     let mut checksums = HashMap::new();
 
@@ -626,7 +641,7 @@ pub(crate) fn deploy(
             for (path, name) in &files.uploads {
                 let checksum = std::fs::File::open(path)
                     .and_then(Checksum::of)
-                    .with_context(|| anyhow!("Reading {}", path.tilde()))?;
+                    .with_context(|| ErrorMessage::ReadingFile(path.clone()))?;
 
                 checksums.insert(name.clone(), checksum);
             }
@@ -685,17 +700,18 @@ pub(crate) fn deploy(
                 let dir = temp.path().join(index.to_string());
 
                 std::fs::create_dir_all(&dir)
-                    .with_context(|| anyhow!("Creating {}", dir.tilde()))?;
+                    .with_context(|| ErrorMessage::CreatingDir(dir.clone()))?;
 
                 for unit in units.socket.iter().chain([&units.service]) {
                     let path = dir.join(&unit.file_name);
 
                     std::fs::write(&path, &unit.contents)
-                        .with_context(|| anyhow!("Writing {}", path.tilde()))?;
+                        .with_context(|| ErrorMessage::WritingFile(path.clone()))?;
 
                     checksums.insert(
                         unit.file_name.clone(),
-                        Checksum::of(unit.contents.as_bytes())?,
+                        Checksum::of(unit.contents.as_bytes())
+                            .with_context(|| ErrorMessage::ReadingFile(path.clone()))?,
                     );
                     uploads.push((path, unit.file_name.clone()));
                 }
@@ -705,11 +721,12 @@ pub(crate) fn deploy(
                     let path = dir.join(&conf.file_name);
 
                     std::fs::write(&path, &conf.contents)
-                        .with_context(|| anyhow!("Writing {}", path.tilde()))?;
+                        .with_context(|| ErrorMessage::WritingFile(path.clone()))?;
 
                     checksums.insert(
                         conf.file_name.clone(),
-                        Checksum::of(conf.contents.as_bytes())?,
+                        Checksum::of(conf.contents.as_bytes())
+                            .with_context(|| ErrorMessage::ReadingFile(path.clone()))?,
                     );
                     uploads.push((path, conf.file_name.clone()));
                     sysusers = Some(conf);
@@ -853,9 +870,7 @@ fn check_systemd(plan: &Plan, opts: &Opts) -> Result<()> {
 
     if let Some(sysusers) = plan.sysusers() {
         if plan.scope == SystemdScope::User {
-            bail!(
-                "Cannot use `sysusers` in `{label}` with a user unit (`scope = \"user\"`), since a user unit runs as the user it belongs to"
-            );
+            return Err(ErrorMessage::DeploySysusersWithUserScope { label }.into());
         }
 
         if sysusers.file.is_some() {
@@ -876,10 +891,10 @@ fn check_systemd(plan: &Plan, opts: &Opts) -> Result<()> {
         && !opts.args.is_empty()
         && systemd.directives.contains("service", "ExecStart")
     {
-        bail!(
-            "Cannot use `--args` since `ExecStart` is set in `{}`, which replaces the command the built-in template would start",
-            systemd::table(&label, "service")
-        );
+        return Err(ErrorMessage::DeployArgsWithExecStart {
+            table: systemd::table(&label, "service"),
+        }
+        .into());
     }
 
     Ok(())
@@ -1025,7 +1040,7 @@ fn built_binary(opts: &Opts, plan: &Plan, manifest_dir: &Path, binary: &str) -> 
                 path.tilde()
             );
         } else {
-            bail!("Missing binary to install: {}", path.tilde());
+            return Err(ErrorMessage::DeployMissingBinary(path).into());
         }
     }
 
@@ -1063,10 +1078,13 @@ fn collect_files(
         let mut matched = false;
 
         for source in glob.matcher() {
-            let relative = source?;
+            let relative = source.with_context(|| ErrorMessage::ListingDir(root.to_owned()))?;
 
             let Some(file_name) = relative.file_name() else {
-                bail!("Missing file name: {relative}");
+                return Err(ErrorMessage::DeployMissingFileName {
+                    path: relative.to_string(),
+                }
+                .into());
             };
 
             let path = cx.to_path(repo.path().join(&relative));
@@ -1079,7 +1097,9 @@ fn collect_files(
 
             let mode = match file.mode {
                 Some(mode) => mode,
-                None => packaging::infer(&path)?.mode,
+                None => packaging::infer(&path)
+                    .map_err(|_| Error::from(ErrorMessage::ReadingMetadata(path.clone())))?
+                    .mode,
             };
 
             installs.push((file_name.to_owned(), dest, mode));
@@ -1088,7 +1108,10 @@ fn collect_files(
         }
 
         if !matched {
-            bail!("No files matched: {}", file.source);
+            return Err(ErrorMessage::DeployNoFilesMatched {
+                pattern: file.source.to_string(),
+            }
+            .into());
         }
     }
 
@@ -1098,7 +1121,7 @@ fn collect_files(
     if plan.kind == DeployKind::Local {
         for (path, _) in &mut uploads {
             *path = std::path::absolute(&*path)
-                .with_context(|| anyhow!("Making {} absolute", path.tilde()))?;
+                .with_context(|| ErrorMessage::MakingPathAbsolute(path.clone()))?;
         }
     }
 
@@ -1117,11 +1140,12 @@ fn check_staged(
 
     for (path, name) in uploads {
         if let Some(existing) = staged.insert(name.clone(), path.clone()) {
-            bail!(
-                "Multiple files would be staged as `{name}`: {} and {}",
-                existing.tilde(),
-                path.tilde()
-            );
+            return Err(ErrorMessage::DeployDuplicateStagedName {
+                name: name.clone(),
+                first: existing,
+                second: path.clone(),
+            }
+            .into());
         }
     }
 
@@ -1131,10 +1155,11 @@ fn check_staged(
         let file_name = plan::unit_file(name, UnitKind::Service);
 
         if let Some(existing) = staged.get(&file_name) {
-            bail!(
-                "The systemd unit and {} would both be staged as `{file_name}`",
-                existing.tilde()
-            );
+            return Err(ErrorMessage::DeployUnitStageConflict {
+                path: existing.clone(),
+                file_name,
+            }
+            .into());
         }
     }
 
@@ -1142,19 +1167,21 @@ fn check_staged(
         let file_name = plan::unit_file(name, UnitKind::Socket);
 
         if let Some(existing) = staged.get(&file_name) {
-            bail!(
-                "The systemd socket unit and {} would both be staged as `{file_name}`",
-                existing.tilde()
-            );
+            return Err(ErrorMessage::DeploySocketStageConflict {
+                path: existing.clone(),
+                file_name,
+            }
+            .into());
         }
     }
 
     if let Some(file_name) = sysusers_file {
         if let Some(existing) = staged.get(file_name) {
-            bail!(
-                "The sysusers.d file and {} would both be staged as `{file_name}`",
-                existing.tilde()
-            );
+            return Err(ErrorMessage::DeploySysusersStageConflict {
+                path: existing.clone(),
+                file_name: file_name.to_owned(),
+            }
+            .into());
         }
 
         let units = [
@@ -1163,7 +1190,10 @@ fn check_staged(
         ];
 
         if units.iter().flatten().any(|unit| unit == file_name) {
-            bail!("The sysusers.d file and a systemd unit would both be staged as `{file_name}`");
+            return Err(ErrorMessage::DeploySysusersUnitConflict {
+                file_name: file_name.to_owned(),
+            }
+            .into());
         }
     }
 
@@ -1210,7 +1240,7 @@ pub(crate) fn render_units(
     socket_name: Option<&str>,
 ) -> Result<Units> {
     let Some(systemd) = &plan.systemd else {
-        bail!("No systemd unit is being installed");
+        return Err(ErrorMessage::DeployNoSystemdUnit.into());
     };
 
     let file_name = plan::unit_file(name, UnitKind::Service);
@@ -1271,7 +1301,10 @@ pub(crate) fn render_units(
                 UnitKind::Socket,
                 &socket.directives,
             )
-            .with_context(|| anyhow!("Rendering unit `{socket_file_name}` for `{}`", target.ssh))?;
+            .with_context(|| ErrorMessage::DeployRenderingUnit {
+                file_name: socket_file_name.clone(),
+                host: target.ssh.clone(),
+            })?;
 
         socket_unit = Some(Unit {
             name: socket_name.to_owned(),
@@ -1349,7 +1382,10 @@ pub(crate) fn render_units(
             UnitKind::Service,
             &directives,
         )
-        .with_context(|| anyhow!("Rendering unit `{file_name}` for `{}`", target.ssh))?;
+        .with_context(|| ErrorMessage::DeployRenderingUnit {
+            file_name: file_name.clone(),
+            host: target.ssh.clone(),
+        })?;
 
     Ok(Units {
         service: Unit {
@@ -1380,7 +1416,7 @@ pub(crate) struct SysusersConf {
 /// configured members to that group.
 pub(crate) fn render_sysusers(plan: &Plan, units: &Units, file_name: &str) -> Result<SysusersConf> {
     let (Some(systemd), Some(sysusers)) = (&plan.systemd, plan.sysusers()) else {
-        bail!("No sysusers.d file is being installed");
+        return Err(ErrorMessage::DeployNoSysusersFile.into());
     };
 
     let label = format!("[{}.systemd]", plan.section.as_str());
@@ -1431,9 +1467,7 @@ pub(crate) fn render_sysusers(plan: &Plan, units: &Units, file_name: &str) -> Re
     }
 
     let Some(user) = user else {
-        bail!(
-            "Missing the user to create with `sysusers` in `{label}`, set `user` in `{label}` or pass `--service-user`"
-        );
+        return Err(ErrorMessage::DeployMissingSysusersUser { label }.into());
     };
 
     let group = value("group", "service", "Group")
@@ -1448,7 +1482,11 @@ pub(crate) fn render_sysusers(plan: &Plan, units: &Units, file_name: &str) -> Re
 
     let field = |what: &str, value: &str| -> Result<String> {
         if value.is_empty() || value.contains(char::is_whitespace) || value.contains('"') {
-            bail!("The {what} `{value}` cannot be written into a sysusers.d file");
+            return Err(ErrorMessage::DeployInvalidSysusersField {
+                what: what.to_owned(),
+                value: value.to_owned(),
+            }
+            .into());
         }
 
         // NB: `%` starts a specifier in sysusers.d.
@@ -1461,32 +1499,32 @@ pub(crate) fn render_sysusers(plan: &Plan, units: &Units, file_name: &str) -> Re
         .replace('%', "%%");
 
     let mut contents = String::new();
-    writeln!(
+    let _ = writeln!(
         contents,
         "# Created by kick for {}",
         units.service.file_name
-    )?;
+    );
 
     let user_field = field("user", &user)?;
     let group_field = field("group", &group)?;
 
     if group == user {
-        writeln!(
+        let _ = writeln!(
             contents,
             "u {user_field} - \"{gecos}\" {}",
             field("home directory", &home)?
-        )?;
+        );
     } else {
-        writeln!(contents, "g {group_field} -")?;
-        writeln!(
+        let _ = writeln!(contents, "g {group_field} -");
+        let _ = writeln!(
             contents,
             "u {user_field} -:{group_field} \"{gecos}\" {}",
             field("home directory", &home)?
-        )?;
+        );
     }
 
     for member in &sysusers.members {
-        writeln!(contents, "m {} {group_field}", field("member", member)?)?;
+        let _ = writeln!(contents, "m {} {group_field}", field("member", member)?);
     }
 
     Ok(SysusersConf {
@@ -1626,8 +1664,12 @@ impl Session<'_> {
 
                 for (dest, why) in &steps.files {
                     match why {
-                        Some(why) => writeln!(out, "{dest}: {why}")?,
-                        None => writeln!(out, "{dest}: unchanged")?,
+                        Some(why) => {
+                            let _ = writeln!(out, "{dest}: {why}");
+                        }
+                        None => {
+                            let _ = writeln!(out, "{dest}: unchanged");
+                        }
                     }
                 }
 
@@ -1706,12 +1748,18 @@ impl Session<'_> {
             };
 
             tui::command_failed(&status, printed);
-            bail!("Failed to find out what is installed on `{host}`: {status}, see above");
+            return Err(ErrorMessage::DeployProbeStatus {
+                host: host.to_owned(),
+                status,
+            }
+            .into());
         }
 
         install
             .answer(&String::from_utf8_lossy(&output.stdout))
-            .with_context(|| anyhow!("Finding out what is installed on `{host}`"))
+            .with_context(|| ErrorMessage::DeployProbeHost {
+                host: host.to_owned(),
+            })
     }
 
     /// Print the command which would carry out the steps on a host.
@@ -1733,9 +1781,10 @@ impl Session<'_> {
         let repr = command.display().abbreviated_as(label);
 
         if uploads.is_empty() {
-            writeln!(o, "{repr}")?;
+            writeln!(o, "{repr}").context(ErrorMessage::WritingOutput)?;
         } else {
-            writeln!(o, "{repr} < <tar archive of the uploads>")?;
+            writeln!(o, "{repr} < <tar archive of the uploads>")
+                .context(ErrorMessage::WritingOutput)?;
         }
 
         Ok(())
@@ -1977,14 +2026,18 @@ fn print_commands(o: &mut dyn io::Write, kind: DeployKind, steps: &Steps) -> Res
 
 /// The error raised when a path starts with `~` but the home directory it
 /// refers to is not known.
-fn missing_home(target: &Target, value: &str) -> anyhow::Error {
+fn missing_home(target: &Target, value: &str) -> Error {
     if target.local {
-        anyhow!("Cannot expand `{value}` since the home directory is not known, set `HOME`")
+        ErrorMessage::DeployMissingLocalHome {
+            value: value.to_owned(),
+        }
+        .into()
     } else {
-        anyhow!(
-            "Cannot expand `{value}` since the home directory on `{}` is not known. It is determined by the access check, so either don't pass `--no-check` or use an absolute path",
-            target.ssh
-        )
+        ErrorMessage::DeployMissingRemoteHome {
+            value: value.to_owned(),
+            host: target.ssh.clone(),
+        }
+        .into()
     }
 }
 
@@ -2004,14 +2057,13 @@ fn ssh_targets(config: &Deploy, selected: Option<&str>, opts: &Opts) -> Result<V
     };
 
     if hosts.is_empty() {
-        match selected {
-            Some(name) => bail!(
-                "Missing host to deploy profile `{name}` to, deploy with `kick deploy --to {name} --host <host>` or set `host` in the `[deploy.profiles.{name}]` section"
-            ),
-            None => bail!(
-                "Missing host to deploy to, deploy with `kick deploy --host <host>` or set `host` in the `[deploy]` section"
-            ),
+        return Err(match selected {
+            Some(name) => ErrorMessage::DeployMissingHostForProfile {
+                profile: name.to_owned(),
+            },
+            None => ErrorMessage::DeployMissingHost,
         }
+        .into());
     }
 
     let login = opts.user.as_deref().or(config.user.as_deref());
@@ -2175,9 +2227,7 @@ fn default_binary(cx: &Ctxt<'_>, repo: &Repo) -> Result<String> {
         Err(error) => match workspace.manifests().next() {
             Some(manifest) if manifest.is_package() => manifest,
             _ => {
-                return Err(anyhow::Error::from(error).context(
-                    "Cannot determine the binary to install, set `binary` in the `[build]` section",
-                ));
+                return Err(error).context(ErrorMessage::DeployCannotDetermineBinary);
             }
         },
     };
@@ -2320,7 +2370,7 @@ impl Ssh {
             let dir = tempfile::Builder::new()
                 .prefix("kick-ssh-")
                 .tempdir()
-                .context("Creating directory for ssh control sockets")?;
+                .context(ErrorMessage::DeployCreatingControlDir)?;
             Some(dir)
         } else {
             None
@@ -2515,7 +2565,7 @@ fn run(o: &mut dyn WriteColor, opts: &Opts, command: &mut Command) -> Result<()>
 /// Run a command, printing it as `repr`.
 fn run_as(o: &mut dyn WriteColor, opts: &Opts, command: &mut Command, repr: &str) -> Result<()> {
     if opts.dry_run {
-        writeln!(o, "{repr}")?;
+        writeln!(o, "{repr}").context(ErrorMessage::WritingOutput)?;
         return Ok(());
     }
 
@@ -2528,7 +2578,11 @@ fn run_as(o: &mut dyn WriteColor, opts: &Opts, command: &mut Command, repr: &str
     };
 
     if !status.success() {
-        bail!("Command failed with {status}: {repr}");
+        return Err(ErrorMessage::CommandFailed {
+            status: status.to_string(),
+            command: repr.to_owned(),
+        }
+        .into());
     }
 
     Ok(())
@@ -2580,32 +2634,32 @@ fn check(
 
     let mut script = String::new();
 
-    writeln!(
+    let _ = writeln!(
         script,
         r#"printf 'user=%s
 ' "$(id -un 2>/dev/null || true)""#
-    )?;
-    writeln!(
+    );
+    let _ = writeln!(
         script,
         r#"printf 'home=%s
 ' "$HOME""#
-    )?;
+    );
     let asked = [commands, CHECKSUM_COMMANDS].concat();
-    writeln!(script, "for cmd in {}; do", asked.join(" "))?;
-    writeln!(
+    let _ = writeln!(script, "for cmd in {}; do", asked.join(" "));
+    let _ = writeln!(
         script,
         r#"if command -v "$cmd" >/dev/null 2>&1; then printf 'command=%s
 ' "$cmd"; fi"#
-    )?;
-    writeln!(script, "done")?;
+    );
+    let _ = writeln!(script, "done");
 
     if use_sudo {
-        writeln!(
+        let _ = writeln!(
             script,
             r#"if sudo -n true >/dev/null 2>&1; then printf 'sudo=yes
 '; else printf 'sudo=no
 '; fi"#
-        )?;
+        );
     }
 
     let mut command = ssh.master(opts, config, index, target);
@@ -2613,7 +2667,7 @@ fn check(
 
     if opts.dry_run {
         let repr = command.display().abbreviated_as("access check").to_string();
-        writeln!(o, "{repr}")?;
+        writeln!(o, "{repr}").context(ErrorMessage::WritingOutput)?;
     } else {
         tell_login(target);
     }
@@ -2626,9 +2680,11 @@ fn check(
     if !output.status.success() {
         let status = tui::describe_status(output.status);
         tui::command_failed(&status, &[]);
-        bail!(
-            "Failed to access `{host}` over ssh: {status}, see the error above (pass `--no-check` to skip this check)"
-        );
+        return Err(ErrorMessage::DeploySshAccessFailed {
+            host: host.to_owned(),
+            status,
+        }
+        .into());
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2672,37 +2728,39 @@ fn check(
             continue;
         }
 
-        match command {
-            "systemctl" => bail!(
-                "Missing `systemctl` on `{host}`, which is needed to install the systemd unit (pass `--no-systemd` to skip it)"
-            ),
-            "tar" => bail!(
-                "Missing `tar` on `{host}`, which is needed to receive the files being deployed"
-            ),
-            "systemd-sysusers" | "getent" => bail!(
-                "Missing `{command}` on `{host}`, which is needed to create the users of the sysusers.d file (set `sysusers = false` in the systemd section to skip it)"
-            ),
-            command => bail!(
-                "Missing `{command}` on `{host}`, which is needed to install the files being deployed"
-            ),
+        return Err(match command {
+            "systemctl" => ErrorMessage::DeployMissingSystemctl {
+                host: host.to_owned(),
+            },
+            "tar" => ErrorMessage::DeployMissingTar {
+                host: host.to_owned(),
+            },
+            "systemd-sysusers" | "getent" => ErrorMessage::DeployMissingSysusersTool {
+                host: host.to_owned(),
+                command: command.to_owned(),
+            },
+            command => ErrorMessage::DeployMissingRemoteTool {
+                host: host.to_owned(),
+                command: command.to_owned(),
+            },
         }
+        .into());
     }
 
     if !CHECKSUM_COMMANDS.iter().any(|&c| available.contains(c)) {
-        bail!(
-            "Missing `sha256sum` or `shasum` on `{host}`, one of which is needed to compare the files being deployed with what is installed"
-        );
+        return Err(ErrorMessage::DeployMissingChecksumTool {
+            host: host.to_owned(),
+        }
+        .into());
     }
 
     // NB: The script which installs the deployment is run non-interactively
     // over ssh, so there is nowhere for a sudo password prompt to go.
     if sudo == Some(false) {
-        bail!(
-            "Cannot use sudo on `{host}` without a password, and the deployment is run \
-             non-interactively over ssh so there is nowhere to prompt for one. Give the user a \
-             NOPASSWD entry in sudoers, or set `sudo = false` in the `[deploy]` section if you \
-             are deploying as root"
-        );
+        return Err(ErrorMessage::DeploySudoNeedsPassword {
+            host: host.to_owned(),
+        }
+        .into());
     }
 
     Ok(home)
@@ -2783,10 +2841,11 @@ mod tests {
         let deploy = profiles(&["local", "remote"]);
 
         let error = choose_profile(&deploy, Section::Deploy, None, false).unwrap_err();
-        let error = error.to_string();
-        assert!(error.contains("--to <profile>"), "{error}");
-        assert!(error.contains("default_profile"), "{error}");
-        assert!(error.contains("`local`, `remote`"), "{error}");
+        let hints = error.hints().join("\n");
+        let message = error.to_string();
+        assert!(hints.contains("--to <profile>"), "{hints}");
+        assert!(hints.contains("default_profile"), "{hints}");
+        assert!(message.contains("`local`, `remote`"), "{message}");
 
         assert_eq!(
             choose_profile(&deploy, Section::Deploy, None, true).unwrap(),
@@ -2876,21 +2935,22 @@ mod tests {
         let config = hostless_remote().with_profile("remote").unwrap();
 
         let error = ssh_targets(&config, Some("remote"), &Opts::default()).unwrap_err();
-        let error = error.to_string();
-        assert!(error.contains("profile `remote`"), "{error}");
+        let message = error.to_string();
+        let hints = error.hints().join("\n");
+        assert!(message.contains("profile `remote`"), "{message}");
         assert!(
-            error.contains("`kick deploy --to remote --host <host>`"),
-            "{error}"
+            hints.contains("`kick deploy --to remote --host <host>`"),
+            "{hints}"
         );
-        assert!(error.contains("`[deploy.profiles.remote]`"), "{error}");
+        assert!(hints.contains("`[deploy.profiles.remote]`"), "{hints}");
     }
 
     #[test]
     fn host_missing_without_profile() {
         let error = ssh_targets(&Deploy::default(), None, &Opts::default()).unwrap_err();
-        let error = error.to_string();
-        assert!(error.contains("`kick deploy --host <host>`"), "{error}");
-        assert!(error.contains("`[deploy]`"), "{error}");
+        let hints = error.hints().join("\n");
+        assert!(hints.contains("`kick deploy --host <host>`"), "{hints}");
+        assert!(hints.contains("`[deploy]`"), "{hints}");
     }
 
     #[test]
@@ -2946,7 +3006,7 @@ mod tests {
     fn render_sysusers(
         systemd: &str,
         opts: &Common,
-    ) -> anyhow::Result<(super::Units, super::SysusersConf)> {
+    ) -> crate::error::Result<(super::Units, super::SysusersConf)> {
         let table: toml::Table = toml::from_str(systemd).unwrap();
         let mut directives = crate::systemd::Directives::default();
         let mut variables = table.clone();
@@ -3134,8 +3194,6 @@ m bob web
     mod many {
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
-
-        use anyhow::Result;
         use clap::Parser;
 
         use crate::cli::{WithRepos, install};
@@ -3241,7 +3299,7 @@ systemd = { scope = "user", sysusers = {} }
             f(&mut WithRepos::new(cx, 1))
         }
 
-        fn deploy(repos: &[Repo], args: &[&str]) -> Result<()> {
+        fn deploy(repos: &[Repo], args: &[&str]) -> anyhow::Result<()> {
             with_repos(repos, CONFIG, false, |repos| entry(repos, &opts(args)))
         }
 
@@ -3433,7 +3491,7 @@ systemd = { scope = "user", sysusers = {} }
         use std::rc::Rc;
         use std::sync::mpsc::{self, Receiver};
 
-        use anyhow::Result;
+        use crate::error::Result;
         use termcolor::NoColor;
 
         use crate::config::{Build, CommandLine, ConfigCommand, Deploy, DeployKind, Section};
@@ -4074,7 +4132,7 @@ Permission denied
             let out = f.deploy(&client, &Opts::default(), true);
 
             assert_eq!(
-                format!("{:#}", out.result.unwrap_err()),
+                out.result.unwrap_err().display_chain().to_string(),
                 "Finding out what is installed on `moore`: No answer for /usr/local/bin/track"
             );
             assert!(client.state.borrow().sent.is_empty());

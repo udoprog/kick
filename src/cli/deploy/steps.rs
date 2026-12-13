@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, anyhow};
+use crate::error::{Context, Message, Result};
 use sha2::{Digest, Sha256};
 
 use crate::config::{ConfigCommand, Deploy, SystemdScope};
@@ -524,7 +524,9 @@ impl<'a> Install<'a> {
             let installed = state
                 .files
                 .get(index)
-                .with_context(|| anyhow!("Missing state of {}", item.dest))?;
+                .with_context(|| Message::DeployMissingItemState {
+                    dest: item.dest.clone(),
+                })?;
 
             let why = self.differs(&item, checksums.get(item.name), installed);
             items.push((item, why));
@@ -1009,6 +1011,12 @@ impl Steps {
     /// starts and ends behind the given marker.
     pub(super) fn script(&self, marker: &Marker) -> Result<String> {
         let mut script = String::from("set -eu\n");
+        self.write_script(&mut script, marker)
+            .expect("writing to String cannot fail");
+        Ok(script)
+    }
+
+    fn write_script(&self, script: &mut String, marker: &Marker) -> fmt::Result {
 
         // NB: The marker is split up so that it isn't found in anything which
         // prints the script, such as `ps`.
@@ -1052,7 +1060,7 @@ impl Steps {
             }
         }
 
-        Ok(script)
+        Ok(())
     }
 }
 

@@ -2,7 +2,7 @@ use core::fmt;
 use std::fs;
 use std::io;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::Result;
 use clap::Parser;
 use relative_path::RelativePath;
 use semver::{Op, Version, VersionReq};
@@ -15,7 +15,6 @@ use crate::cli::WithRepos;
 use crate::cli::index::{CRATES_IO, Index, Release};
 use crate::ctxt::Ctxt;
 use crate::model::Repo;
-use crate::tilde::Tilde;
 use crate::workspace::{self, Crates};
 
 #[derive(Debug, Parser)]
@@ -440,19 +439,23 @@ pub(crate) struct LockedPackage {
     dependents: Vec<String>,
 }
 
-pub(crate) fn read_lock(path: &std::path::Path) -> Result<Option<Vec<LockedPackage>>> {
+pub(crate) fn read_lock(
+    path: &std::path::Path,
+) -> crate::error::Result<Option<Vec<LockedPackage>>> {
+    use crate::error::{Context as _, Message};
+
     let input = match fs::read_to_string(path) {
         Ok(input) => input,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| anyhow!("Reading {}", path.tilde())),
+        Err(e) => return Err(e).with_context(|| Message::ReadingFile(path.to_owned())),
     };
 
-    let lock = parse_lock(&input).with_context(|| anyhow!("Parsing {}", path.tilde()))?;
+    let lock = parse_lock(&input).with_context(|| Message::ParsingFile(path.to_owned()))?;
     Ok(Some(lock))
 }
 
 /// Parse the registry packages of a `Cargo.lock`.
-fn parse_lock(input: &str) -> Result<Vec<LockedPackage>> {
+fn parse_lock(input: &str) -> std::result::Result<Vec<LockedPackage>, toml::de::Error> {
     #[derive(serde::Deserialize)]
     struct Lock {
         #[serde(default)]

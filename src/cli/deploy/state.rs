@@ -8,7 +8,7 @@ use std::fmt;
 use std::io::Read;
 use std::ops::ControlFlow;
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use crate::error::{Context, Message, Result};
 use sha2::{Digest, Sha256};
 
 use crate::shell::Shell;
@@ -215,18 +215,27 @@ kick_file() {
                 _ => false,
             };
 
-            ensure!(answered, "Unexpected answer: {line}");
+            if !answered {
+                return Err(Message::DeployUnexpectedAnswer {
+                    line: line.to_owned(),
+                }
+                .into());
+            }
         }
 
         let files = items
             .iter()
             .zip(files)
-            .map(|(item, file)| file.with_context(|| anyhow!("No answer for {}", item.dest)))
+            .map(|(item, file)| {
+                file.with_context(|| Message::DeployNoAnswerForItem {
+                    dest: item.dest.clone(),
+                })
+            })
             .collect::<Result<_>>()?;
 
         let active = match active {
             Some(active) => active,
-            None if self.starts_service() => bail!("No answer for whether the service is active"),
+            None if self.starts_service() => return Err(Message::DeployNoAnswerForService.into()),
             None => false,
         };
 
@@ -234,13 +243,15 @@ kick_file() {
             .users()
             .iter()
             .zip(users)
-            .map(|(name, user)| user.with_context(|| anyhow!("No answer for the user {name}")))
+            .map(|(name, user)| {
+                user.with_context(|| Message::DeployNoAnswerForUser { name: name.clone() })
+            })
             .collect::<Result<_>>()?;
 
         let unfinished = match unfinished {
             Some(unfinished) => unfinished,
             None if self.marker().is_some() => {
-                bail!("No answer for whether the last deployment finished")
+                return Err(Message::DeployNoAnswerForDeployment.into());
             }
             None => false,
         };

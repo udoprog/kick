@@ -7,7 +7,7 @@ use std::process::Stdio;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
-use anyhow::{Context, Result, anyhow, bail};
+use crate::error::{Context, Error, Message, Result};
 use pulldown_cmark::{Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
 use relative_path::RelativePath;
 use reqwest::Url;
@@ -21,7 +21,6 @@ use crate::ctxt::Ctxt;
 use crate::file::{File, Lines};
 use crate::model::{Repo, RepoParams};
 use crate::process::Command;
-use crate::tilde::Tilde;
 use crate::urls::Urls;
 use crate::workspace::Crates;
 
@@ -72,7 +71,10 @@ pub(crate) fn build(
             }
         }
 
-        bail!("{}: missing existing entrypoint", cx.display(manifest_dir))
+        return Err(Message::ReadmeMissingEntrypoint {
+            dir: cx.display(manifest_dir).to_string(),
+        }
+        .into());
     };
 
     let package = manifest.as_package();
@@ -122,7 +124,9 @@ pub(crate) fn build(
         primary,
     };
 
-    validate(cx, &mut readme).with_context(|| anyhow!("{readme_path}: readme change"))?;
+    validate(cx, &mut readme).with_context(|| Message::ReadmeChange {
+        path: readme_path.to_string(),
+    })?;
     Ok(())
 }
 
@@ -603,7 +607,7 @@ fn process_lib_rs(
 
     let source = cx
         .read_path_to_string(&path)?
-        .with_context(|| anyhow!("{}: missing file", path.tilde()))?;
+        .with_context(|| Message::MissingFile(path))?;
 
     let source = File::from_string(source);
     let mut lib_rs = File::new();
@@ -789,15 +793,14 @@ fn visit_url(
 
             return Ok(());
         }
-        Ok(url) => crate::error::Error::from(crate::error::Message::UnsupportedUrlScheme {
+        Ok(url) => Error::from(Message::UnsupportedUrlScheme {
             url: url.to_string(),
         }),
-        Err(e) => crate::error::Context::with_context(Err::<(), _>(e), || {
-            crate::error::Message::InvalidUrl {
+        Err(e) => Err::<(), _>(e)
+            .with_context(|| Message::InvalidUrl {
                 url: url.to_owned(),
-            }
-        })
-        .unwrap_err(),
+            })
+            .unwrap_err(),
     };
 
     readme.urls.insert_bad_url(
@@ -872,7 +875,6 @@ impl links::Sources for CtxtSources<'_, '_> {
             Some(root) => self.cx.read_path_to_string(&path.to_path(root)),
             None => self.cx.read_path_to_string(&self.cx.to_path(path)),
         }
-        .map_err(anyhow::Error::from)
     }
 
     fn dependencies(&self, dep: &links::Dep) -> Result<Vec<links::Dep>> {
@@ -932,7 +934,7 @@ fn rewrite_links(
 
     let skip = comment_lines.len().saturating_sub(comments.lines().count());
 
-    let mut message = String::from("cannot rewrite intra-doc links for the README:");
+    let mut details = String::new();
     let rust_src = errors.iter().any(|error| error.rust_src);
 
     for error in errors {
@@ -942,19 +944,20 @@ fn rewrite_links(
             .get(skip.saturating_add(position.line))
             .map_or(0, |index| index.saturating_add(1));
 
-        message.push_str(&format!(
+        details.push_str(&format!(
             "\n  {}:{line}: `{}`: {}",
             rm.entry, error.link, error.reason
         ));
     }
 
     // Said once rather than for each link it would have resolved.
-    if rust_src {
-        message.push_str("\n  hint: ");
-        message.push_str(&rust_src_hint(toolchain().sysroot.as_deref()));
-    }
+    let rust_src_hint = rust_src.then(|| rust_src_hint(toolchain().sysroot.as_deref()));
 
-    bail!(message)
+    Err(Message::ReadmeLinksRewriteFailed {
+        details,
+        rust_src_hint,
+    }
+    .into())
 }
 
 /// Generate a readme.
@@ -1949,10 +1952,10 @@ pub use core::prelude::v1::{Clone, Debug};
 
                 let path = path.to_path(root.unwrap_or(Path::new("")));
 
-                match std::fs::read_to_string(path) {
+                match std::fs::read_to_string(&path) {
                     Ok(source) => Ok(Some(source)),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                    Err(e) => Err(e.into()),
+                    Err(e) => Err(e).with_context(|| Message::ReadingFile(path)),
                 }
             }
 

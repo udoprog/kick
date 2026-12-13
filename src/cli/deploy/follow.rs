@@ -14,10 +14,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Error, Result, anyhow, bail};
+use crate::error::{Context, Error, Message as ErrorMessage, Result};
 
 use crate::process::Command;
-use crate::tilde::Tilde;
 use crate::tui::{self, CommandLog, CommandOutput};
 
 use super::events::{Decoder, Event, Marker};
@@ -95,7 +94,7 @@ pub(super) fn start(
     }
 
     thread::spawn(move || {
-        _ = sender.send(Message::Exited(child.wait().map_err(anyhow::Error::from)));
+        _ = sender.send(Message::Exited(child.wait()));
     });
 
     Ok(messages)
@@ -156,8 +155,7 @@ where
     let mut count = 0;
 
     for (path, name) in files {
-        let file =
-            std::fs::File::open(path).with_context(|| anyhow!("Opening {}", path.tilde()))?;
+        let file = std::fs::File::open(path).with_context(|| ErrorMessage::OpeningFile(path.clone()))?;
 
         let len = file_size(path)?;
 
@@ -177,16 +175,16 @@ where
 
         builder
             .append_data(&mut header, name, file)
-            .with_context(|| anyhow!("Sending {}", path.tilde()))?;
+            .with_context(|| ErrorMessage::SendingFile(path.clone()))?;
     }
 
-    Ok(builder.into_inner()?)
+    builder.into_inner().context(ErrorMessage::SendingFiles)
 }
 
 fn file_size(path: &Path) -> Result<u64> {
     let metadata = path
         .metadata()
-        .with_context(|| anyhow!("Reading metadata of {}", path.tilde()))?;
+        .with_context(|| ErrorMessage::ReadingMetadata(path.to_owned()))?;
 
     Ok(metadata.len())
 }
@@ -318,13 +316,17 @@ impl<'a> Script<'a> {
         self.wind_down();
 
         if let Some(error) = self.not_sent {
-            return Err(error.context("Sending files"));
+            return Err(error).context(ErrorMessage::SendingFiles);
         }
 
         if let Some(status) = self.status.filter(|status| !status.success()) {
             let status = tui::describe_status(status);
             tui::command_failed(&status, &self.complaints);
-            bail!("Failed on `{}` at the end: {status}", self.host);
+            return Err(ErrorMessage::DeployFailedAtEnd {
+                host: self.host.to_owned(),
+                status,
+            }
+            .into());
         }
 
         Ok(())
@@ -448,16 +450,18 @@ impl<'a> Script<'a> {
             tui::set_hint(hint);
         }
 
-        let error = anyhow!(
-            "Failed on `{}` while {}: {status}",
-            self.host,
-            Described(&step.action)
-        );
+        let message = ErrorMessage::DeployStepFailed {
+            host: self.host.to_owned(),
+            action: Described(&step.action).to_string(),
+            status,
+        };
 
         match self.not_sent.take() {
             // NB: The other end hanging up is only a consequence of the failure.
-            Some(not_sent) if !is_broken_pipe(&not_sent) => not_sent.context(error),
-            _ => error,
+            Some(not_sent) if !is_broken_pipe(&not_sent) => {
+                Err::<(), _>(not_sent).context(message).unwrap_err()
+            }
+            _ => Error::from(message),
         }
     }
 
@@ -579,7 +583,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use anyhow::Result;
+    use crate::error::Result;
 
     use crate::tui::{self, CommandLog};
 

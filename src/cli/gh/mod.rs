@@ -9,7 +9,7 @@ mod tests;
 
 use std::collections::BTreeMap;
 
-use anyhow::Result;
+use crate::error::Result;
 use clap::{Parser, Subcommand};
 
 use crate::cli::WithRepos;
@@ -46,7 +46,10 @@ enum Command {
     Release(self::release::Opts),
 }
 
-pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
+pub(crate) async fn entry<'repo>(
+    with_repos: &mut WithRepos<'repo>,
+    opts: &Opts,
+) -> anyhow::Result<()> {
     let client = with_repos.cx().octokit()?;
 
     match &opts.command {
@@ -103,7 +106,7 @@ fn confirm(
         affected,
     };
 
-    Ok(dangerous.check(allow)?)
+    dangerous.check(allow)
 }
 
 /// Every workflow of a repo, mapping its identifier to the file name the

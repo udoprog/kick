@@ -1,7 +1,7 @@
 use std::cell::OnceCell;
 use std::fmt;
 
-use anyhow::{Context, Result, bail};
+use crate::error::{Context, Message, Result};
 use chrono::{DateTime, Local, TimeZone};
 use clap::Parser;
 use termcolor::{Color, ColorSpec, StandardStream, WriteColor};
@@ -26,7 +26,7 @@ pub(super) async fn entry(
     opts: &Opts,
     with_repos: &mut WithRepos<'_>,
     client: &octokit::Client,
-) -> Result<()> {
+) -> anyhow::Result<()> {
     let today = OnceCell::new();
 
     let verbose = opts.verbose || opts.jobs;
@@ -35,10 +35,10 @@ pub(super) async fn entry(
         .run_async(
             "gh status",
             format_args!("Github API (status): {opts:?}"),
-            async |cx, repo| do_status(cx, repo, opts, client).await,
+            async |cx, repo| Ok(do_status(cx, repo, opts, client).await?),
             |outcome| {
                 let mut o = StandardStream::stdout(tui::color_choice());
-                outcome.display(&mut o, &today, verbose)
+                Ok(outcome.display(&mut o, &today, verbose)?)
             },
         )
         .await?;
@@ -56,7 +56,7 @@ async fn do_status(
         Some(git) => {
             let sha = git
                 .rev_parse(cx.to_path(repo.path()), "HEAD")
-                .context("Getting head commit")?;
+                .context(Message::GhGettingHeadCommit)?;
             Some(sha.trim().to_owned())
         }
         None => None,
@@ -70,7 +70,7 @@ async fn do_status(
 
             let run = status(&file, opts, repo_path, client)
                 .await
-                .with_context(|| format!("Workflow `{id}`"))?;
+                .with_context(|| Message::GhWorkflow { id: id.clone() })?;
 
             conclusions.push(Conclusion { id, run });
         }
@@ -200,8 +200,8 @@ impl Outcome {
     where
         W: ?Sized + WriteColor,
     {
-        if !write_outcome(o, self, today, verbose)? {
-            bail!("Status is not OK")
+        if !write_outcome(o, self, today, verbose).context(Message::WritingOutput)? {
+            return Err(Message::GhStatusNotOk.into());
         }
 
         Ok(())
@@ -221,7 +221,7 @@ fn write_outcome<W>(
     outcome: Outcome,
     today: &OnceCell<DateTime<Local>>,
     verbose: bool,
-) -> Result<bool>
+) -> std::io::Result<bool>
 where
     W: ?Sized + WriteColor,
 {

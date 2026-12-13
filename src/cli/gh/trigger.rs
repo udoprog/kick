@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use anyhow::{Context, Result, bail};
+use crate::error::{Context, Message, Result};
 use clap::Parser;
 
 use crate::cli::WithRepos;
@@ -49,13 +49,19 @@ fn confirm(cx: &Ctxt<'_>, opts: &Opts, workflow: &str) -> Result<()> {
 /// Parse a `<key>=<value>` input.
 fn parse_input(input: &str) -> Result<(String, String)> {
     let Some((key, value)) = input.split_once('=') else {
-        bail!("Inputs must be in the form `<key>=<value>`, but got `{input}`");
+        return Err(Message::GhBadWorkflowInput {
+            input: input.to_owned(),
+        }
+        .into());
     };
 
     let key = key.trim();
 
     if key.is_empty() {
-        bail!("Input key must not be empty in `{input}`");
+        return Err(Message::GhEmptyWorkflowInputKey {
+            input: input.to_owned(),
+        }
+        .into());
     }
 
     Ok((key.to_string(), value.to_string()))
@@ -76,7 +82,7 @@ pub(super) async fn entry(
     opts: &Opts,
     with_repos: &mut WithRepos<'_>,
     client: &octokit::Client,
-) -> Result<()> {
+) -> anyhow::Result<()> {
     let workflow = workflow_name(&opts.workflow);
     confirm(with_repos.cx(), opts, &workflow)?;
 
@@ -86,7 +92,7 @@ pub(super) async fn entry(
         .run_async(
             "gh trigger",
             format_args!("Github API (trigger): {opts:?}"),
-            async |cx, repo| run(cx, repo, opts, &workflow, &inputs, client).await,
+            async |cx, repo| Ok(run(cx, repo, opts, &workflow, &inputs, client).await?),
             |_| Ok(()),
         )
         .await?;
@@ -116,10 +122,17 @@ async fn run(
             let repository = client
                 .repository(r.owner, r.name)
                 .await
-                .with_context(|| format!("{path}: Getting the default branch"))?;
+                .with_context(|| Message::GhGettingDefaultBranch {
+                    path: path.to_string(),
+                })?;
 
             let Some(repository) = repository else {
-                bail!("{path}: Repository {}/{} not found", r.owner, r.name);
+                return Err(Message::GhRepoNotFound {
+                    path: path.to_string(),
+                    owner: r.owner.to_owned(),
+                    name: r.name.to_owned(),
+                }
+                .into());
             };
 
             repository.default_branch
@@ -131,7 +144,11 @@ async fn run(
     client
         .workflow_dispatch(r.owner, r.name, workflow, &git_ref, inputs)
         .await
-        .with_context(|| format!("{path}: Triggering workflow `{workflow}` on `{git_ref}`"))?;
+        .with_context(|| Message::GhTriggeringWorkflow {
+            path: path.to_string(),
+            workflow: workflow.to_owned(),
+            git_ref: git_ref.clone(),
+        })?;
 
     let mut line = format!("{path}: Triggered workflow `{workflow}` on `{git_ref}`");
 

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::env;
 
-use anyhow::{Context, Result, anyhow, bail};
+use crate::error::{Context, Error, Message, Result};
 use clap::Parser;
 use relative_path::RelativePathBuf;
 use tokio::fs::File;
@@ -12,7 +12,6 @@ use crate::glob::Glob;
 use crate::model::{Repo, RepoPath};
 use crate::octokit;
 use crate::release::ReleaseOpts;
-use crate::tilde::Tilde;
 use crate::tui;
 
 #[derive(Default, Debug, Clone, Parser)]
@@ -80,7 +79,7 @@ pub(super) async fn entry(
     opts: &Opts,
     with_repos: &mut WithRepos<'_>,
     client: &octokit::Client,
-) -> Result<()> {
+) -> anyhow::Result<()> {
     confirm(with_repos.cx(), opts)?;
 
     let sha_from_env = if opts.github_action {
@@ -114,7 +113,7 @@ pub(super) async fn entry(
         .run_async(
             "gh release",
             format_args!("Github API (release): {opts:?}"),
-            async |cx, repo| run(cx, repo, opts, client, env_sha).await,
+            async |cx, repo| Ok(run(cx, repo, opts, client, env_sha).await?),
             |_| Ok(()),
         )
         .await?;
@@ -137,7 +136,7 @@ async fn run(
     let prerelease = version.is_pre();
 
     let Some(path) = repo.repo() else {
-        bail!("Repo is not a github repo");
+        return Err(Message::GhNotGithubRepo.into());
     };
 
     let git_sha;
@@ -172,7 +171,7 @@ async fn run(
         };
 
         tui::set_result(result);
-        anyhow::Ok(())
+        Ok::<_, Error>(())
     })
     .await?;
 
@@ -189,7 +188,7 @@ async fn run(
             client
                 .delete_release(path.owner, path.name, release.id)
                 .await
-                .with_context(|| anyhow!("Deleting release '{name}'"))
+                .with_context(|| Message::GhDeletingRelease { name: name.clone() })
         })
         .await?;
     }
@@ -251,11 +250,13 @@ async fn run(
                 client
                     .delete_release_asset(path.owner, path.name, asset.id)
                     .await
-                    .with_context(|| anyhow!("Deleting asset {}", asset.name))?;
+                    .with_context(|| Message::GhDeletingAsset {
+                        name: asset.name.clone(),
+                    })?;
             }
 
             tui::set_result(assets(total));
-            anyhow::Ok(())
+            Ok::<_, Error>(())
         })
         .await?;
     }
@@ -268,7 +269,7 @@ async fn run(
         let glob = Glob::new(&root, &upload);
 
         for m in glob.matcher() {
-            let m = m?;
+            let m = m.with_context(|| Message::ListingDir(root.clone()))?;
 
             let Some(name) = m.file_name() else {
                 tracing::warn!("Could not determine file name: {m}");
@@ -279,11 +280,11 @@ async fn run(
 
             let meta = tokio::fs::metadata(&m)
                 .await
-                .with_context(|| m.tilde().to_string())?;
+                .with_context(|| Message::ReadingMetadata(m.clone()))?;
 
             let f = File::open(&m)
                 .await
-                .with_context(|| m.tilde().to_string())?;
+                .with_context(|| Message::OpeningFile(m.clone()))?;
 
             if let Some(&asset_id) = existing.get(name) {
                 tui::timed_step_async(
@@ -301,10 +302,10 @@ async fn run(
                         tui::set_byte_progress(sent, Some(len))
                     })
                     .await
-                    .with_context(|| anyhow!("Uploading asset {}", m.tilde()))?;
+                    .with_context(|| Message::GhUploadingAsset(m.clone()))?;
 
                 tui::set_result(tui::format_bytes(len));
-                anyhow::Ok(())
+                Ok::<_, Error>(())
             })
             .await?;
 
@@ -333,7 +334,9 @@ async fn tag(
     let existing = client
         .git_ref_get(path.owner, path.name, &r#ref)
         .await
-        .with_context(|| anyhow!("Getting tag '{}'", r#ref))?;
+        .with_context(|| Message::GhGettingTag {
+            git_ref: r#ref.clone(),
+        })?;
 
     let Some(existing) = existing else {
         let r#ref = format!("refs/tags/{name}");
@@ -341,7 +344,9 @@ async fn tag(
         client
             .git_ref_create(path.owner, path.name, &r#ref, sha)
             .await
-            .with_context(|| anyhow!("Creating tag '{}'", r#ref))?;
+            .with_context(|| Message::GhCreatingTag {
+                git_ref: r#ref.clone(),
+            })?;
 
         return Ok("created");
     };
@@ -353,7 +358,9 @@ async fn tag(
     client
         .git_ref_update(path.owner, path.name, &r#ref, sha, true)
         .await
-        .with_context(|| anyhow!("Updating tag '{}'", r#ref))?;
+        .with_context(|| Message::GhUpdatingTag {
+            git_ref: r#ref.clone(),
+        })?;
 
     Ok("moved")
 }
@@ -371,7 +378,7 @@ async fn find_release(
     while let Some(page) = client
         .next_page(&mut releases)
         .await
-        .context("Downloading releases")?
+        .context(Message::GhDownloadingReleases)?
     {
         if let Some(release) = page.into_iter().find(|r| r.tag_name == name) {
             return Ok(Some(release));

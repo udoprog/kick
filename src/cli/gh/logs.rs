@@ -1,6 +1,6 @@
 use std::io::Write;
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Message, Result};
 use clap::Parser;
 use termcolor::{ColorChoice, StandardStream};
 
@@ -65,15 +65,15 @@ pub(super) async fn entry(
     opts: &Opts,
     with_repos: &mut WithRepos<'_>,
     client: &octokit::Client,
-) -> Result<()> {
+) -> anyhow::Result<()> {
     with_repos
         .run_async(
             "gh logs",
             format_args!("Github API (logs): {opts:?}"),
-            async |cx, repo| do_logs(cx, repo, opts, client).await,
+            async |cx, repo| Ok(do_logs(cx, repo, opts, client).await?),
             |outcome| {
                 let mut o = StandardStream::stdout(ColorChoice::Never);
-                outcome.display(&mut o, opts.tail())
+                Ok(outcome.display(&mut o, opts.tail())?)
             },
         )
         .await?;
@@ -97,7 +97,7 @@ async fn do_logs(
 
             if let Some(workflow) = workflow_logs(&id, &file, opts, repo_path, client)
                 .await
-                .with_context(|| format!("Workflow `{id}`"))?
+                .with_context(|| Message::GhWorkflow { id: id.clone() })?
             {
                 workflows.push(workflow);
             }
@@ -170,7 +170,9 @@ async fn workflow_logs(
         let log = client
             .job_logs(path.owner, path.name, job.id)
             .await
-            .with_context(|| format!("Fetching log of job `{}`", job.name))?;
+            .with_context(|| Message::GhFetchingJobLog {
+                job: job.name.clone(),
+            })?;
 
         logs.push(JobLog { job, log });
     }
@@ -258,6 +260,10 @@ struct Outcome {
 
 impl Outcome {
     fn display(self, o: &mut StandardStream, n: Option<usize>) -> Result<()> {
+        self.write(o, n).context(Message::WritingOutput)
+    }
+
+    fn write(self, o: &mut StandardStream, n: Option<usize>) -> std::io::Result<()> {
         for WorkflowLogs { id, status, logs } in self.workflows {
             if logs.is_empty() {
                 writeln!(

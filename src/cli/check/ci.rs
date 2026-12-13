@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::mem::take;
 
-use anyhow::{Result, anyhow};
+use crate::error::{Context, Message, Result};
 use nondestructive::yaml::{self, Id};
 
 use crate::actions::latest::LatestVersions;
@@ -224,7 +224,9 @@ fn validate_workflow(
         .as_ref()
         .as_mapping()
         .and_then(|m| m.get("name")?.as_str())
-        .ok_or_else(|| anyhow!("{}: missing .name", w.path))?;
+        .with_context(|| Message::WorkflowMissingName {
+            path: w.path.to_string(),
+        })?;
 
     if let Some(expected) = &config.name
         && name != expected

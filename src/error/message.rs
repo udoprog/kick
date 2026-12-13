@@ -735,4 +735,207 @@ pub(crate) enum Message {
         phrase: String,
         optional: &'static str,
     },
+
+    // --- Check (ci, readme, cargo) ---
+    #[message("ci change")]
+    CiChange,
+    #[message("{path}: missing .name")]
+    WorkflowMissingName { path: String },
+    #[message("{dir}: missing existing entrypoint")]
+    ReadmeMissingEntrypoint { dir: String },
+    #[message("{path}: readme change")]
+    ReadmeChange { path: String },
+    #[message("{}: missing file", .0.tilde())]
+    MissingFile(PathBuf),
+    #[message("cannot rewrite intra-doc links for the README:{details}")]
+    ReadmeLinksRewriteFailed {
+        details: String,
+        rust_src_hint: Option<String>,
+    },
+
+    // --- Deploy & install ---
+    #[message("Missing deployment plan")]
+    MissingDeploymentPlan,
+    #[message("Cannot use profile `{profile}` since no profiles are defined")]
+    DeployNoProfilesDefined { section: String, profile: String },
+    #[message("No profile named `{profile}` in `[{section}]`, the defined profiles are: {available}")]
+    DeployUnknownProfile {
+        section: String,
+        profile: String,
+        available: String,
+    },
+    #[message("The `default_profile` in `[{section}]` is `{default}`, but no profiles are defined")]
+    DeployDefaultProfileNoneDefined { section: String, default: String },
+    #[message("The `default_profile` in `[{section}]` is `{default}`, which is not a defined profile, the defined profiles are: {available}")]
+    DeployDefaultProfileUnknown {
+        section: String,
+        default: String,
+        available: String,
+    },
+    #[message("Multiple profiles are defined in `[{section}]` and none is selected, the defined profiles are: {available}")]
+    DeployAmbiguousProfile { section: String, available: String },
+    #[message("No profile selected")]
+    DeployNoProfileSelected,
+    #[message("Missing profile `{name}`")]
+    DeployMissingProfile { name: String },
+    #[message("Creating temporary directory")]
+    CreatingTempDir,
+    #[message("Cannot use `sysusers` in `{label}` with a user unit (`scope = \"user\"`), since a user unit runs as the user it belongs to")]
+    DeploySysusersWithUserScope { label: String },
+    #[message("Cannot use `--args` since `ExecStart` is set in `{table}`, which replaces the command the built-in template would start")]
+    DeployArgsWithExecStart { table: String },
+    #[message("Missing binary to install: {}", .0.tilde())]
+    DeployMissingBinary(PathBuf),
+    #[message("Missing file name: {path}")]
+    DeployMissingFileName { path: String },
+    #[message("No files matched: {pattern}")]
+    DeployNoFilesMatched { pattern: String },
+    #[message("Making {} absolute", .0.tilde())]
+    MakingPathAbsolute(PathBuf),
+    #[message("Multiple files would be staged as `{name}`: {first} and {second}", first = .first.tilde(), second = .second.tilde())]
+    DeployDuplicateStagedName {
+        name: String,
+        first: PathBuf,
+        second: PathBuf,
+    },
+    #[message("The systemd unit and {path} would both be staged as `{file_name}`", path = .path.tilde())]
+    DeployUnitStageConflict { path: PathBuf, file_name: String },
+    #[message("The systemd socket unit and {path} would both be staged as `{file_name}`", path = .path.tilde())]
+    DeploySocketStageConflict { path: PathBuf, file_name: String },
+    #[message("The sysusers.d file and {path} would both be staged as `{file_name}`", path = .path.tilde())]
+    DeploySysusersStageConflict { path: PathBuf, file_name: String },
+    #[message("The sysusers.d file and a systemd unit would both be staged as `{file_name}`")]
+    DeploySysusersUnitConflict { file_name: String },
+    #[message("No systemd unit is being installed")]
+    DeployNoSystemdUnit,
+    #[message("Rendering unit `{file_name}` for `{host}`")]
+    DeployRenderingUnit { file_name: String, host: String },
+    #[message("No sysusers.d file is being installed")]
+    DeployNoSysusersFile,
+    #[message("Missing the user to create with `sysusers` in `{label}`")]
+    DeployMissingSysusersUser { label: String },
+    #[message("The {what} `{value}` cannot be written into a sysusers.d file")]
+    DeployInvalidSysusersField { what: String, value: String },
+    #[message("Failed to find out what is installed on `{host}`: {status}, see above")]
+    DeployProbeStatus { host: String, status: String },
+    #[message("Finding out what is installed on `{host}`")]
+    DeployProbeHost { host: String },
+    #[message("Cannot expand `{value}` since the home directory is not known")]
+    DeployMissingLocalHome { value: String },
+    #[message("Cannot expand `{value}` since the home directory on `{host}` is not known")]
+    DeployMissingRemoteHome { value: String, host: String },
+    #[message("Missing host to deploy profile `{profile}` to")]
+    DeployMissingHostForProfile { profile: String },
+    #[message("Missing host to deploy to")]
+    DeployMissingHost,
+    #[message("Cannot determine the binary to install")]
+    DeployCannotDetermineBinary,
+    #[message("Creating directory for ssh control sockets")]
+    DeployCreatingControlDir,
+    #[message("Command failed with {status}: {command}")]
+    CommandFailed { status: String, command: String },
+    #[message("Failed to access `{host}` over ssh: {status}, see the error above")]
+    DeploySshAccessFailed { host: String, status: String },
+    #[message("Missing `systemctl` on `{host}`, which is needed to install the systemd unit")]
+    DeployMissingSystemctl { host: String },
+    #[message("Missing `tar` on `{host}`, which is needed to receive the files being deployed")]
+    DeployMissingTar { host: String },
+    #[message("Missing `{command}` on `{host}`, which is needed to create the users of the sysusers.d file")]
+    DeployMissingSysusersTool { host: String, command: String },
+    #[message("Missing `{command}` on `{host}`, which is needed to install the files being deployed")]
+    DeployMissingRemoteTool { host: String, command: String },
+    #[message("Missing `sha256sum` or `shasum` on `{host}`, one of which is needed to compare the files being deployed with what is installed")]
+    DeployMissingChecksumTool { host: String },
+    #[message("Cannot use sudo on `{host}` without a password, and the deployment is run non-interactively over ssh so there is nowhere to prompt for one")]
+    DeploySudoNeedsPassword { host: String },
+    #[message("Missing state of {dest}")]
+    DeployMissingItemState { dest: String },
+    #[message("Unexpected answer: {line}")]
+    DeployUnexpectedAnswer { line: String },
+    #[message("No answer for {dest}")]
+    DeployNoAnswerForItem { dest: String },
+    #[message("No answer for whether the service is active")]
+    DeployNoAnswerForService,
+    #[message("No answer for the user {name}")]
+    DeployNoAnswerForUser { name: String },
+    #[message("No answer for whether the last deployment finished")]
+    DeployNoAnswerForDeployment,
+    #[message("Opening {}", .0.tilde())]
+    OpeningFile(PathBuf),
+    #[message("Sending {}", .0.tilde())]
+    SendingFile(PathBuf),
+    #[message("Sending files")]
+    SendingFiles,
+    #[message("Failed on `{host}` at the end: {status}")]
+    DeployFailedAtEnd { host: String, status: String },
+    #[message("Failed on `{host}` while {action}: {status}")]
+    DeployStepFailed {
+        host: String,
+        action: String,
+        status: String,
+    },
+    #[message("Reading prompt input")]
+    ReadingInput,
+    #[message("Reading command output")]
+    ReadingCommandOutput,
+    #[message("trug build failed: {message}")]
+    TrugError { message: String },
+    #[message("Command failed with {status}: {command}")]
+    TrugCommandFailed {
+        status: String,
+        command: String,
+        never_started: bool,
+    },
+    #[message("Missing `trug`, which `trug` in the `[build]` section builds with")]
+    MissingTrug,
+
+    // --- GitHub (`kick gh`) ---
+    #[message("No workflows found")]
+    GhNoWorkflowsFound,
+    #[message("{path}: No workflows to enable")]
+    GhNoWorkflowsToEnable { path: String },
+    #[message("{path}: No workflows to disable")]
+    GhNoWorkflowsToDisable { path: String },
+    #[message("Inputs must be in the form `<key>=<value>`, but got `{input}`")]
+    GhBadWorkflowInput { input: String },
+    #[message("Input key must not be empty in `{input}`")]
+    GhEmptyWorkflowInputKey { input: String },
+    #[message("{path}: Getting the default branch")]
+    GhGettingDefaultBranch { path: String },
+    #[message("{path}: Repository {owner}/{name} not found")]
+    GhRepoNotFound {
+        path: String,
+        owner: String,
+        name: String,
+    },
+    #[message("{path}: Triggering workflow `{workflow}` on `{git_ref}`")]
+    GhTriggeringWorkflow {
+        path: String,
+        workflow: String,
+        git_ref: String,
+    },
+    #[message("Repo is not a github repo")]
+    GhNotGithubRepo,
+    #[message("Deleting release '{name}'")]
+    GhDeletingRelease { name: String },
+    #[message("Deleting asset {name}")]
+    GhDeletingAsset { name: String },
+    #[message("Uploading asset {}", .0.tilde())]
+    GhUploadingAsset(PathBuf),
+    #[message("Getting tag '{git_ref}'")]
+    GhGettingTag { git_ref: String },
+    #[message("Creating tag '{git_ref}'")]
+    GhCreatingTag { git_ref: String },
+    #[message("Updating tag '{git_ref}'")]
+    GhUpdatingTag { git_ref: String },
+    #[message("Downloading releases")]
+    GhDownloadingReleases,
+    #[message("Getting head commit")]
+    GhGettingHeadCommit,
+    #[message("Workflow `{id}`")]
+    GhWorkflow { id: String },
+    #[message("Status is not OK")]
+    GhStatusNotOk,
+    #[message("Fetching log of job `{job}`")]
+    GhFetchingJobLog { job: String },
 }
