@@ -1,6 +1,7 @@
 //! Lines made up of styled text, and cleaning up what other programs print.
 
-use std::fmt::Write;
+use std::fmt::Write as _;
+use std::io::Write as _;
 use std::time::Duration;
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -32,6 +33,24 @@ impl Style {
             Style::Failure => "\x1b[1;31m",
         }
     }
+}
+
+/// What is done to what a command prints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Output {
+    /// Only what can't affect the terminal is kept, of which not too much.
+    Short,
+    /// Like `Short`, but however much there is.
+    Whole,
+    /// It is left as it is.
+    Raw,
+}
+
+/// How lines are written.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Format {
+    pub(super) colored: bool,
+    pub(super) output: Output,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -117,32 +136,47 @@ impl Line {
         self.spans = spans;
     }
 
-    pub(super) fn render(&self, colored: bool, out: &mut String) {
+    /// Write the line and end it.
+    pub(super) fn render(&self, format: Format, out: &mut Vec<u8>) {
         for (style, text) in &self.spans {
-            let code = if colored { style.code() } else { "" };
+            let code = if format.colored { style.code() } else { "" };
 
             if code.is_empty() || text.trim().is_empty() {
-                out.push_str(text);
+                out.extend_from_slice(text.as_bytes());
             } else {
                 _ = write!(out, "{code}{text}\x1b[0m");
             }
         }
 
-        if let Some(output) = &self.output {
-            let output = clean_output(output, colored);
-            out.push_str(&output);
+        let Some(output) = &self.output else {
+            trim_end(out);
+            out.push(b'\n');
+            return;
+        };
+
+        if format.output == Output::Raw {
+            out.extend_from_slice(output);
+        } else {
+            let max = (format.output == Output::Short).then_some(MAX_OUTPUT_CHARS);
+            let output = clean_output(output, format.colored, max);
+            out.extend_from_slice(output.as_bytes());
 
             if output.is_empty() {
-                out.truncate(out.trim_end_matches(' ').len());
+                trim_end(out);
             }
 
             if output.contains('\x1b') {
-                out.push_str("\x1b[0m");
+                out.extend_from_slice(b"\x1b[0m");
             }
-        } else {
-            out.truncate(out.trim_end_matches(' ').len());
         }
+
+        out.push(b'\n');
     }
+}
+
+fn trim_end(out: &mut Vec<u8>) {
+    let end = out.iter().rposition(|&b| b != b' ');
+    out.truncate(end.map_or(0, |end| end.saturating_add(1)));
 }
 
 fn take_width(chars: impl Iterator<Item = char>, max: usize) -> String {
@@ -173,7 +207,8 @@ pub(super) fn shorten_start(text: &str, max: usize) -> String {
 
 /// Clean up a line printed by a command, so that it can't affect anything but
 /// itself. Of its escape sequences only colors are kept, if `colored` is set.
-pub(super) fn clean_output(line: &[u8], colored: bool) -> String {
+/// It is cut off after `max` characters.
+pub(super) fn clean_output(line: &[u8], colored: bool, max: Option<usize>) -> String {
     let text = String::from_utf8_lossy(line);
     let text = text.trim_end_matches(['\r', '\n']);
     // NB: Progress bars overwrite their line, so only the last state is shown.
@@ -224,7 +259,7 @@ pub(super) fn clean_output(line: &[u8], colored: bool) -> String {
             continue;
         }
 
-        if count == MAX_OUTPUT_CHARS {
+        if max == Some(count) {
             _ = write!(out, "… ({} bytes)", line.len());
             break;
         }

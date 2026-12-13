@@ -66,6 +66,10 @@ pub(super) struct Node {
     failures: Vec<Failure>,
     /// Whether any of its steps left a line.
     told: bool,
+    /// Whether any of its steps ran.
+    ran: bool,
+    /// Whether any of its steps were skipped.
+    skipped: bool,
 }
 
 impl Node {
@@ -80,6 +84,8 @@ impl Node {
             result: None,
             failures: Vec::new(),
             told: false,
+            ran: false,
+            skipped: false,
         }
     }
 
@@ -88,6 +94,11 @@ impl Node {
             status,
             output: output.to_owned(),
         });
+    }
+
+    /// Whether it had steps, none of which ran.
+    fn only_skipped(&self) -> bool {
+        self.skipped && !self.ran && self.result.is_none() && self.failures.is_empty()
     }
 
     /// What is said about it once it is over.
@@ -187,6 +198,14 @@ impl Display {
         Some(node)
     }
 
+    /// Change a step and everything it is part of.
+    fn mark(&mut self, mut next: Option<u64>, f: impl Fn(&mut Node)) {
+        while let Some(node) = next.and_then(|id| self.get_mut(id)) {
+            f(node);
+            next = node.parent;
+        }
+    }
+
     /// The task something is part of, and the names of the steps leading to it.
     fn path(&self, id: u64) -> (Option<u64>, Vec<&str>) {
         let mut names = Vec::new();
@@ -243,8 +262,14 @@ impl Display {
         };
 
         let took = took.unwrap_or_else(|| now.saturating_duration_since(node.started));
+        let quick = took < QUICK_STEP;
 
-        if ok && took < QUICK_STEP && node.result.is_none() && node.failures.is_empty() {
+        // A step which only had others to skip didn't do anything either.
+        if !(ok && quick && node.only_skipped()) {
+            self.mark(node.parent, |node| node.ran = true);
+        }
+
+        if ok && quick && node.result.is_none() && node.failures.is_empty() {
             return Vec::new();
         }
 
@@ -261,6 +286,21 @@ impl Display {
         let mut lines = vec![line];
         self.push_failures(&mut lines, task, &node);
         lines
+    }
+
+    /// Leave a line for a step of `parent` which is not run.
+    pub(super) fn skip_step(&mut self, parent: u64, name: &str, reason: &str) -> Vec<Line> {
+        let (task, mut names) = self.path(parent);
+        names.push(name);
+        let path = names.join(" › ");
+        self.mark(Some(parent), |node| node.skipped = true);
+
+        let mut line = Line::default();
+        line.push(Style::Dim, "○").pad_to(INDENT);
+        self.push_repo(&mut line, task.and_then(|id| self.get(id)), MAX_REPO_WIDTH);
+        line.push(Style::Plain, path);
+        line.push(Style::Dim, format!(" · skipped: {reason}"));
+        vec![line]
     }
 
     /// End a task, returning the lines it leaves behind. One which went well
@@ -286,7 +326,20 @@ impl Display {
             return Vec::new();
         }
 
-        let mut line = finished(ok, now.saturating_duration_since(node.started));
+        let took = now.saturating_duration_since(node.started);
+
+        // Nothing which never ran is told as if it went well.
+        let skipped = ok && node.only_skipped();
+
+        let mut line = if skipped {
+            let mut line = Line::default();
+            line.push(Style::Dim, "○");
+            push_time(&mut line, took);
+            line
+        } else {
+            finished(ok, took)
+        };
+
         self.push_repo(&mut line, Some(&node), MAX_REPO_WIDTH);
         line.push(if ok { Style::Bold } else { Style::Failure }, &self.label);
 
@@ -294,7 +347,11 @@ impl Display {
             line.push(Style::Dim, format!("  {}/{}", self.completed, self.total));
         }
 
-        push_outcome(&mut line, node.outcome(ok), ok);
+        if skipped {
+            line.push(Style::Dim, " · skipped");
+        } else {
+            push_outcome(&mut line, node.outcome(ok), ok);
+        }
 
         let mut lines = vec![line];
         self.push_failures(&mut lines, Some(&node), &node);
@@ -303,7 +360,10 @@ impl Display {
 
     fn push_failures(&self, lines: &mut Vec<Line>, task: Option<&Node>, node: &Node) {
         for failure in &node.failures {
-            let output = failure.output.trim_ascii_end();
+            let output = failure
+                .output
+                .strip_suffix(b"\n")
+                .unwrap_or(&failure.output);
 
             if output.is_empty() {
                 continue;
@@ -490,6 +550,7 @@ pub(super) enum CommandEvent<'a> {
     Started(&'a str),
     Output(&'a [u8]),
     Ended(&'a str, bool, Duration),
+    NotStarted(&'a str),
 }
 
 /// Add what a command is up to, naming the host it runs on unless it is this
@@ -508,6 +569,11 @@ pub(super) fn push_command(line: &mut Line, host: Option<&str>, event: &CommandE
             line.push(Style::Dim, "└ ");
             line.push(if ok { Style::Dim } else { Style::Failure }, status);
             line.push(Style::Dim, format!(" in {}", format_duration(took)));
+        }
+        CommandEvent::NotStarted(error) => {
+            push_host(line, host);
+            line.push(Style::Dim, "└ ");
+            line.push(Style::Failure, format!("not started: {error}"));
         }
     }
 }

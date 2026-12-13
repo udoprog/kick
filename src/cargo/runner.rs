@@ -232,11 +232,13 @@ impl Printed {
 
     fn finish(self, status: ExitStatus) {
         let held = self.held.into_inner().unwrap_or_else(|e| e.into_inner());
+        // NB: Every diagnostic ends with an empty line, to separate them.
+        let held = held.trim_ascii_end();
 
         if status.success() {
-            tui::show_output(&held);
+            tui::show_output(held);
         } else if !self.quiet {
-            tui::command_failed(tui::describe_status(status), &held);
+            tui::command_failed(tui::describe_status(status), held);
         }
     }
 }

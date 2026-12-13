@@ -70,10 +70,13 @@ static SCREEN: LazyLock<Arc<Screen>> = LazyLock::new(|| {
         Settings {
             mode: Mode::Off,
             colored: false,
+            stdout_colored: false,
+            stdout_is_terminal: false,
             verbose: 0,
             size: None,
         },
         io::stderr(),
+        io::stdout(),
     )
 });
 
@@ -107,9 +110,23 @@ pub(crate) fn configure(no_tui: bool, verbose: u8) {
     SCREEN.configure(Settings {
         mode: select_mode(no_tui, env_disabled, dumb_term, is_tty),
         colored: is_stderr_colored(),
+        stdout_colored: io::stdout().is_terminal() && is_colored(),
+        stdout_is_terminal: io::stdout().is_terminal(),
         verbose,
         size: None,
     });
+}
+
+/// Write the lines which tasks, steps and commands leave behind to stdout rather
+/// than stderr, for a command whose output they are part of. Call this before
+/// making any [`Progress`].
+///
+/// What is running is still drawn on stderr, and logs still go there. However
+/// much a command prints is written, and if stdout is not a terminal each of its
+/// lines is left exactly as it is.
+#[allow(dead_code)]
+pub(crate) fn lines_to_stdout() {
+    screen().lines_to_stdout();
 }
 
 fn select_mode(no_tui: bool, env_disabled: bool, dumb_term: bool, is_tty: bool) -> Mode {
@@ -194,13 +211,6 @@ pub(crate) fn stdout_buffer() -> Buffer {
 /// Write to stdout and stderr without interleaving with what is drawn, ending
 /// both with a newline.
 pub(crate) fn write_output(stdout: &[u8], stderr: &[u8]) {
-    #[cfg(test)]
-    if self::tests::captured().is_some() {
-        write_stderr(&end_line(stdout));
-        write_stderr(&end_line(stderr));
-        return;
-    }
-
     if !stdout.is_empty() || !stderr.is_empty() {
         screen().write(&end_line(stdout), &end_line(stderr));
     }
@@ -420,6 +430,20 @@ pub(crate) async fn timed_step_async<T, E>(
     result
 }
 
+/// Leave a line which says that a step or part is not run and why, such as
+/// `incompatible with distro`.
+///
+/// A task which has only skipped steps is told as skipped too, unless it
+/// [`set_result`].
+#[allow(dead_code)]
+pub(crate) fn skip_step(name: &str, reason: impl fmt::Display) {
+    if let Some(node) = current() {
+        node.screen.finish(node.display, |display, _| {
+            display.skip_step(node.node, name, &reason.to_string())
+        });
+    }
+}
+
 fn update(f: impl FnOnce(&mut Node)) {
     if let Some(node) = current() {
         node.update(f);
@@ -473,7 +497,7 @@ pub(crate) fn command_failed(status: impl fmt::Display, output: &[u8]) {
 /// Show something a command printed, which is worth it even if the command went
 /// well, such as a warning.
 pub(crate) fn show_output(output: &[u8]) {
-    let output = output.trim_ascii_end();
+    let output = output.strip_suffix(b"\n").unwrap_or(output);
 
     if output.is_empty() {
         return;
@@ -592,7 +616,11 @@ impl CommandLog {
 
     /// Show that the command could not be started.
     pub(crate) fn not_started(&self, error: impl fmt::Display) {
-        self.end(&format!("not started: {error}"), false);
+        if let Some(inner) = &self.inner
+            && !inner.ended.swap(true, Ordering::Relaxed)
+        {
+            inner.show(&[CommandEvent::NotStarted(&error.to_string())]);
+        }
     }
 
     fn end(&self, status: &str, ok: bool) {

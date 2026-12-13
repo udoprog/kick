@@ -7,7 +7,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::display::{Count, Display};
-use super::line::{Line, clean_output, format_bytes, format_duration, shorten_start};
+use super::line::{
+    Format, Line, Output, clean_output, format_bytes, format_duration, shorten_start,
+};
 use super::screen::{Mode, Screen, Settings};
 use super::{
     CommandLog, Progress, TaskHandle, clear_sub_progress, command_failed, inherit, is_env_truthy,
@@ -83,11 +85,13 @@ fn screen_with(mode: Mode, verbose: u8, columns: u16, colored: bool) -> (Arc<Scr
     let settings = Settings {
         mode,
         colored,
+        stdout_colored: colored,
+        stdout_is_terminal: true,
         verbose,
         size: Some((columns, 24)),
     };
 
-    (Screen::new(settings, buf.clone()), buf)
+    (Screen::new(settings, buf.clone(), buf.clone()), buf)
 }
 
 thread_local! {
@@ -204,9 +208,14 @@ fn plain(lines: &[Line]) -> Vec<String> {
     lines
         .iter()
         .map(|line| {
-            let mut out = String::new();
-            line.render(false, &mut out);
-            out
+            let format = Format {
+                colored: false,
+                output: Output::Short,
+            };
+
+            let mut out = Vec::new();
+            line.render(format, &mut out);
+            String::from_utf8(out).unwrap().trim_end().to_owned()
         })
         .collect()
 }
@@ -655,7 +664,7 @@ fn colors_only_add_to_the_text() {
 
 #[test]
 fn output_can_not_affect_the_terminal() {
-    let clean = |text: &str| clean_output(text.as_bytes(), false);
+    let clean = |text: &str| clean_output(text.as_bytes(), false, Some(2000));
 
     assert_eq!(clean("\x1b[1;31merror\x1b[0m: no\r\n"), "error: no");
     assert_eq!(clean("\x1b[2J\x1b[5Agone\x07\0"), "gone");
@@ -665,7 +674,7 @@ fn output_can_not_affect_the_terminal() {
         "see this"
     );
     assert_eq!(
-        clean_output(b"\x1b[32mok\x1b[0m\x1b[K", true),
+        clean_output(b"\x1b[32mok\x1b[0m\x1b[K", true, None),
         "\x1b[32mok\x1b[0m"
     );
 
@@ -716,6 +725,189 @@ fn what_turns_live_progress_off() {
 
     assert!(is_env_truthy("1"));
     assert!(is_env_truthy("yes"));
+}
+
+#[test]
+fn lines_can_go_to_stdout() {
+    for mode in [Mode::Lines, Mode::Live] {
+        let (err, out) = (Buf::default(), Buf::default());
+
+        let settings = Settings {
+            mode,
+            colored: true,
+            stdout_colored: false,
+            stdout_is_terminal: false,
+            verbose: 1,
+            size: Some((80, 24)),
+        };
+
+        let screen = Screen::new(settings, err.clone(), out.clone());
+        screen.lines_to_stdout();
+
+        let progress = Progress::with_screen(&screen, "run", 1);
+        let task = progress.start_task("repos/a");
+
+        {
+            let _current = task.enter();
+            let log = CommandLog::start(1, None, || String::from("git log"));
+            log.output().write_all(b"commit\n").unwrap();
+            log.finish_code(0);
+            super::skip_step("clippy", "not on a tag");
+        }
+
+        task.finish_err();
+        drop(progress);
+
+        assert_eq!(
+            out.text(),
+            "          repos/a  $ git log\n\
+             \x20         repos/a  │ commit\n\
+             \x20         repos/a  └ exit code 0 in 0.0s\n\
+             ○         repos/a  clippy · skipped: not on a tag\n\
+             ✗   0.0s  repos/a  run · failed\n"
+        );
+
+        match mode {
+            Mode::Live => assert!(err.text().ends_with("\x1b[J"), "{:?}", err.text()),
+            _ => assert_eq!(err.text(), ""),
+        }
+    }
+}
+
+#[test]
+fn what_is_drawn_is_gone_before_lines_go_to_stdout() {
+    let (screen, both) = screen(Mode::Live, 0);
+    screen.lines_to_stdout();
+
+    let progress = Progress::with_screen(&screen, "run", 2);
+    let task = progress.start_task("repos/a");
+    let before = both.text().len();
+
+    {
+        let _current = task.enter();
+        super::skip_step("test", "draft");
+    }
+
+    let text = both.text();
+    let line = "○         repos/a  test · skipped: draft\n";
+    // Other than by a tick, nothing is written between these.
+    assert!(
+        text[before..].contains(&format!("\x1b[J{line}")),
+        "{text:?}"
+    );
+    assert!(text[before..].contains(&format!("{line}▸   0.0s  repos/a\n")));
+}
+
+#[test]
+fn skipped_is_not_done() {
+    let ((), text) = capture(0, || {
+        super::lines_to_stdout();
+        let progress = Progress::new("run", 3);
+        progress.align(["a", "b"]);
+
+        for (repo, run, result) in [("a", false, false), ("b", true, false), ("c", false, true)] {
+            let task = progress.start_task(repo);
+
+            {
+                let _current = task.enter();
+
+                _ = timed_step("ci", || {
+                    super::skip_step("clippy", "incompatible with distro");
+                    Ok::<_, ()>(())
+                });
+
+                super::skip_step("test", "draft");
+
+                if run {
+                    _ = timed_step("build", || Ok::<_, ()>(()));
+                }
+
+                if result {
+                    set_result("nothing to do");
+                }
+            }
+
+            task.finish_ok();
+        }
+    });
+
+    assert_eq!(
+        text,
+        "\
+○         a  ci › clippy · skipped: incompatible with distro
+○         a  test · skipped: draft
+○   0.0s  a  run  1/3 · skipped
+○         b  ci › clippy · skipped: incompatible with distro
+○         b  test · skipped: draft
+✓   0.0s  b  run  2/3
+○         c  ci › clippy · skipped: incompatible with distro
+○         c  test · skipped: draft
+✓   0.0s  c  run  3/3 · nothing to do
+"
+    );
+}
+
+#[test]
+fn output_is_left_whole_on_stdout() {
+    let long = "x".repeat(5000);
+    let printed = format!("\x1b[31m{long}\x1b[0m\r\n 50%\r100%\t\x07\n\n").into_bytes();
+    let printed = [&printed[..], b"\xff\xfe\n"].concat();
+
+    for (terminal, expected) in [
+        (
+            false,
+            [
+                format!("\u{1b}[31m{long}\u{1b}[0m\r").into_bytes(),
+                b" 50%\r100%\t\x07".to_vec(),
+                b"".to_vec(),
+                b"\xff\xfe".to_vec(),
+            ],
+        ),
+        (
+            true,
+            [
+                long.clone().into_bytes(),
+                b"100%\t".to_vec(),
+                b"".to_vec(),
+                "\u{fffd}\u{fffd}".as_bytes().to_vec(),
+            ],
+        ),
+    ] {
+        let (err, out) = (Buf::default(), Buf::default());
+
+        let settings = Settings {
+            mode: Mode::Lines,
+            colored: false,
+            stdout_colored: false,
+            stdout_is_terminal: terminal,
+            verbose: 1,
+            size: Some((80, 24)),
+        };
+
+        let screen = Screen::new(settings, err, out.clone());
+        screen.lines_to_stdout();
+        let progress = Progress::with_screen(&screen, "run", 1);
+        let task = progress.start_task("a");
+        let _current = task.enter();
+
+        show_output(&printed);
+
+        let mut all = Vec::new();
+
+        for line in expected {
+            all.extend_from_slice("          a  │".as_bytes());
+
+            // An empty line has no trailing space on a terminal.
+            if !terminal || !line.is_empty() {
+                all.push(b' ');
+            }
+
+            all.extend_from_slice(&line);
+            all.push(b'\n');
+        }
+
+        assert_eq!(*out.0.lock().unwrap(), all, "{terminal}");
+    }
 }
 
 #[test]
@@ -816,4 +1008,21 @@ fn command_on_another_host() {
          \x20         moore │ two\n\
          \x20         moore └ exit code 0 in 0.0s\n"
     );
+}
+
+#[test]
+fn command_which_can_not_be_started() {
+    let (result, text) = capture(1, || {
+        crate::process::Command::new("kick-test-no-such-program").output()
+    });
+
+    assert!(result.is_err());
+
+    let mut lines = text.lines();
+    assert_eq!(lines.next(), Some("$ kick-test-no-such-program"));
+    assert!(
+        lines.next().unwrap().starts_with("└ not started: "),
+        "{text}"
+    );
+    assert_eq!(lines.next(), None);
 }

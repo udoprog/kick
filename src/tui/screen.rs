@@ -1,13 +1,13 @@
 //! The terminal, or whatever stderr is, which everything is written to.
 
-use std::io::{self, Write};
+use std::io::Write;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use prodash::render::line;
 
 use super::display::{CommandEvent, Display, Node, push_command};
-use super::line::Line;
+use super::line::{Format, Line, Output};
 
 /// Most lines shown for what a display has running.
 const MAX_ACTIVE_LINES: usize = 8;
@@ -30,6 +30,9 @@ pub(super) enum Mode {
 pub(super) struct Settings {
     pub(super) mode: Mode,
     pub(super) colored: bool,
+    /// Whether what is written to stdout is colored.
+    pub(super) stdout_colored: bool,
+    pub(super) stdout_is_terminal: bool,
     pub(super) verbose: u8,
     /// The columns and rows of the terminal, which are detected if not set.
     pub(super) size: Option<(u16, u16)>,
@@ -42,6 +45,9 @@ pub(super) struct Screen {
 struct Inner {
     settings: Settings,
     out: Box<dyn Write + Send>,
+    stdout: Box<dyn Write + Send>,
+    /// Whether the lines which are left behind go to stdout.
+    lines_to_stdout: bool,
     displays: Vec<Display>,
     next_id: u64,
     /// How many lines are drawn for what is running.
@@ -54,11 +60,17 @@ struct Inner {
 }
 
 impl Screen {
-    pub(super) fn new(settings: Settings, out: impl Write + Send + 'static) -> Arc<Self> {
+    pub(super) fn new(
+        settings: Settings,
+        out: impl Write + Send + 'static,
+        stdout: impl Write + Send + 'static,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(Inner {
                 settings,
                 out: Box::new(out),
+                stdout: Box::new(stdout),
+                lines_to_stdout: false,
                 displays: Vec::new(),
                 next_id: 1,
                 drawn: 0,
@@ -75,6 +87,10 @@ impl Screen {
 
     pub(super) fn configure(&self, settings: Settings) {
         self.lock().settings = settings;
+    }
+
+    pub(super) fn lines_to_stdout(&self) {
+        self.lock().lines_to_stdout = true;
     }
 
     pub(super) fn mode(&self) -> Mode {
@@ -178,9 +194,8 @@ impl Screen {
         inner.erase();
 
         if !stdout.is_empty() {
-            let mut out = io::stdout().lock();
-            _ = out.write_all(stdout);
-            _ = out.flush();
+            _ = inner.stdout.write_all(stdout);
+            _ = inner.stdout.flush();
         }
 
         _ = inner.out.write_all(stderr);
@@ -207,19 +222,19 @@ impl Inner {
         self.displays.iter_mut().find(|d| d.id == id)
     }
 
-    fn push_erase(&mut self, out: &mut String) {
+    fn push_erase(&mut self, out: &mut Vec<u8>) {
         if self.drawn > 0 {
-            out.push_str(&format!("\x1b[{}A\r\x1b[J", self.drawn));
+            _ = write!(out, "\x1b[{}A\r\x1b[J", self.drawn);
             self.drawn = 0;
         }
     }
 
     fn erase(&mut self) {
-        let mut out = String::new();
+        let mut out = Vec::new();
         self.push_erase(&mut out);
 
         if !out.is_empty() {
-            _ = self.out.write_all(out.as_bytes());
+            _ = self.out.write_all(&out);
             _ = self.out.flush();
         }
     }
@@ -232,13 +247,42 @@ impl Inner {
             return;
         }
 
-        let colored = self.settings.colored;
-        let mut out = String::new();
-        self.push_erase(&mut out);
+        let format = Format {
+            colored: self.settings.colored,
+            output: Output::Short,
+        };
 
-        for line in lines {
-            line.render(colored, &mut out);
-            out.push('\n');
+        let mut out = Vec::new();
+
+        if self.lines_to_stdout && !lines.is_empty() {
+            // NB: This is the result of the command, so whatever reads it gets
+            // all there is, and a terminal all that it can take.
+            let format = Format {
+                colored: self.settings.stdout_colored,
+                output: if self.settings.stdout_is_terminal {
+                    Output::Whole
+                } else {
+                    Output::Raw
+                },
+            };
+
+            let mut stdout = Vec::new();
+
+            for line in lines {
+                line.render(format, &mut stdout);
+            }
+
+            // NB: Both can be the same terminal, so what is drawn has to be
+            // gone before anything is written above it.
+            self.erase();
+            _ = self.stdout.write_all(&stdout);
+            _ = self.stdout.flush();
+        } else {
+            self.push_erase(&mut out);
+
+            for line in lines {
+                line.render(format, &mut out);
+            }
         }
 
         if draw {
@@ -252,15 +296,14 @@ impl Inner {
 
             for display in &self.displays {
                 for line in display.render(now, self.tick, width, max) {
-                    line.render(colored, &mut out);
-                    out.push('\n');
+                    line.render(format, &mut out);
                     self.drawn = self.drawn.saturating_add(1);
                 }
             }
         }
 
         if !out.is_empty() {
-            _ = self.out.write_all(out.as_bytes());
+            _ = self.out.write_all(&out);
             _ = self.out.flush();
         }
     }
