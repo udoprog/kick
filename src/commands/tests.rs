@@ -212,6 +212,13 @@ fn actions() -> ActionRunners {
             }]),
         ),
         (
+            "me/nested-node@v1",
+            composite(vec![Step {
+                id: Some(RStr::new("nested").as_rc()),
+                ..uses("me/node@v1", None)
+            }]),
+        ),
+        (
             "me/old@v1",
             ActionKind::Node {
                 main: script("main.js"),
@@ -255,6 +262,7 @@ fn actions() -> ActionRunners {
                 ("a", "${{ steps.inner.outputs.a }}"),
                 ("b", "${{ inputs.who }} ${{ env.A }}"),
             ],
+            "me/nested-node@v1" => &[("a", "nested ${{ steps.nested.outputs.a }}")],
             "me/nested@v1" => &[("a", "nested ${{ steps.nested.outputs.a }}")],
             _ => &[],
         };
@@ -1126,6 +1134,34 @@ jobs:
     let writes = [("write it", FileKind::Output, "a=b\n")];
     let (scripts, _) = run_with_writes(SOURCE, &writes, |_| {});
     assert_eq!(scripts, ["write it", "echo b"]);
+}
+
+#[test]
+fn outputs_of_a_node_action_reach_later_steps() {
+    const SOURCE: &str = "
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: me/node@v1
+    - uses: me/node@v1
+      id: first
+    - uses: me/nested-node@v1
+      id: second
+    - run: echo '${{ steps.first.outputs.* }}'
+    - run: echo '${{ steps.second.outputs.* }}'
+    - run: echo '${{ steps.nested.outputs.a }}'
+";
+
+    // Only the main script can give the step outputs.
+    let writes = [
+        ("pre.js", FileKind::Output, "a=pre\nb=pre\n"),
+        ("main.js", FileKind::Output, "a=b\n"),
+        ("post.js", FileKind::Output, "a=post\n"),
+    ];
+
+    let (scripts, _) = run_with_writes(SOURCE, &writes, |_| {});
+    assert_eq!(scripts, ["echo 'b'", "echo 'nested b'", "echo ''"]);
 }
 
 #[test]

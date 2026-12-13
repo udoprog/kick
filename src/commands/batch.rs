@@ -681,15 +681,11 @@ fn incorporate(
         scheduler.paths_mut().push(OsString::from(line));
     }
 
-    if !new_outputs.is_empty() {
-        if let Some(id) = &run.id {
-            let id = id.to_exposed();
-            scheduler
-                .insert_new_outputs(id.as_ref(), &new_outputs)
-                .with_context(|| anyhow!("New outputs {new_outputs:?}"))?;
-        } else {
-            tracing::warn!("Outputs produced, but no id to store them");
-        }
+    // Without an id there is nothing which can refer to the outputs.
+    if let Some(id) = &run.id
+        && !new_outputs.is_empty()
+    {
+        scheduler.insert_new_outputs(id.to_exposed().as_ref(), &new_outputs)?;
     }
 
     purge_dirs(run.purge_dirs())

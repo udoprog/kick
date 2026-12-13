@@ -9,11 +9,10 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 
 use crate::action::ActionKind;
-use crate::rstr::rformat;
+use crate::rstr::{RString, rformat};
 
 use super::{
-    ActionConfig, Env, Schedule, ScheduleGroup, ScheduleNodeAction, ScheduleOutputs, SessionConfig,
-    build_steps,
+    ActionConfig, Env, Schedule, ScheduleNodeAction, ScheduleOutputs, SessionConfig, build_steps,
 };
 
 #[derive(Debug)]
@@ -57,8 +56,8 @@ impl ActionRunner {
         self.defaults.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
 
-    /// Get the expressions of the outputs, unless the action has none or is
-    /// skipped.
+    /// Get the expressions of the outputs of a composite action, unless it has
+    /// none or is skipped.
     pub(super) fn outputs(&self, c: &ActionConfig<'_>, env: &Env) -> Option<ScheduleOutputs> {
         if self.outputs.is_empty() || c.skipped().is_some() {
             return None;
@@ -148,47 +147,26 @@ impl ActionRunners {
             } => {
                 let env = Env::new(batch, Some(action), Some(c), c.env())?;
 
+                let script = |name: RString, path: &Rc<Path>, condition: &Option<String>| {
+                    let env = env.clone();
+                    let condition = condition.clone();
+                    let path = path.clone();
+                    ScheduleNodeAction::new(name, path, *node_version, c.skipped(), env, condition)
+                };
+
                 if let Some(path) = pre_path {
-                    pre = Some(Schedule::Group(ScheduleGroup::new(
-                        Some(rformat!("{} (pre)", c.action_name()).as_rc()),
-                        c.id().cloned(),
-                        Rc::from([Schedule::NodeAction(ScheduleNodeAction::new(
-                            path.clone(),
-                            *node_version,
-                            c.skipped(),
-                            env.clone(),
-                            pre_if.clone(),
-                        ))]),
-                    )));
+                    let name = rformat!("{} (pre)", c.action_name());
+                    pre = Some(Schedule::NodeAction(script(name, path, pre_if)));
                 }
 
                 if let Some(path) = post_path {
-                    post = Some(Schedule::Group(ScheduleGroup::new(
-                        Some(rformat!("{} (post)", c.action_name()).as_rc()),
-                        c.id().cloned(),
-                        Rc::from([Schedule::NodeAction(ScheduleNodeAction::new(
-                            path.clone(),
-                            *node_version,
-                            c.skipped(),
-                            env.clone(),
-                            post_if.clone(),
-                        ))]),
-                    )));
+                    let name = rformat!("{} (post)", c.action_name());
+                    post = Some(Schedule::NodeAction(script(name, path, post_if)));
                 }
 
-                let group = ScheduleGroup::new(
-                    Some(c.action_name().as_rc()),
-                    c.id().cloned(),
-                    Rc::from([Schedule::NodeAction(ScheduleNodeAction::new(
-                        main_path.clone(),
-                        *node_version,
-                        c.skipped(),
-                        env.clone(),
-                        None,
-                    ))]),
-                );
-
-                Schedule::Group(group.with_outputs(action.outputs(c, &env)))
+                // Only what the main script writes is an output of the step.
+                let main = script(c.action_name().to_owned(), main_path, &None);
+                Schedule::NodeAction(main.with_id(c.id().cloned()))
             }
             ActionKind::Composite { steps } => build_steps(
                 batch,

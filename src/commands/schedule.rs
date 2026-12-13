@@ -161,6 +161,9 @@ impl ScheduleBasicCommand {
 
 #[derive(Clone)]
 pub(crate) struct ScheduleNodeAction {
+    name: RString,
+    /// What later steps find the outputs under, if they can.
+    id: Option<Rc<RStr>>,
     path: Rc<Path>,
     node_version: u64,
     skipped: Option<String>,
@@ -170,6 +173,7 @@ pub(crate) struct ScheduleNodeAction {
 
 impl ScheduleNodeAction {
     pub(crate) fn new(
+        name: RString,
         path: Rc<Path>,
         node_version: u64,
         skipped: Option<&str>,
@@ -177,6 +181,8 @@ impl ScheduleNodeAction {
         condition: Option<String>,
     ) -> Self {
         Self {
+            name,
+            id: None,
             path,
             node_version,
             skipped: skipped.map(str::to_owned),
@@ -185,12 +191,19 @@ impl ScheduleNodeAction {
         }
     }
 
+    pub(super) fn with_id(mut self, id: Option<Rc<RStr>>) -> Self {
+        self.id = id;
+        self
+    }
+
     pub(super) fn build(self, written: &BTreeMap<String, String>) -> Result<Run> {
         let env = self.env.with_written(written);
         let eval = Eval::new(&env.tree);
         let skipped = skip_reason(self.skipped, self.condition.as_deref(), eval)?;
 
         let run = Run::node(self.node_version, self.path)
+            .with_id(self.id)
+            .with_name(Some(self.name))
             .with_skipped(skipped)
             .with_env(env.build_os_env());
 
