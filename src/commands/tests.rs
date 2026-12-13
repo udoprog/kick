@@ -1687,6 +1687,41 @@ fn paths_which_are_written_come_before_the_path_which_is_set() {
     }
 }
 
+#[test]
+fn what_is_written_stays_on_its_system() {
+    const SOURCE: &str = "
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - run: echo '${{ env.A }}'
+    - run: write it
+    - run: echo '${{ env.A }}'
+";
+
+    let writes = [
+        ("write it", FileKind::Env, "A=b\n"),
+        ("write it", FileKind::Path, "/new\n"),
+    ];
+
+    // The same job on two systems.
+    let configure = |c: &mut SessionConfig<'_, '_>| c.run_on = vec![(RunOn::Same, Os::Mac)];
+    let host = Fake::with_writes(&[(0, ""); 6], &writes);
+    run(0, &["."], &host, configure, workflow(SOURCE));
+    assert_eq!(*host.errors.lock().unwrap(), [""; 0]);
+
+    let ran = host.ran.lock().unwrap();
+    let scripts = ran.iter().filter(|ran| ran.contains(' '));
+    let of_job = ["echo ''", "write it", "echo 'b'"];
+    assert_eq!(scripts.collect::<Vec<_>>(), [of_job, of_job].concat());
+
+    let paths = host.paths.lock().unwrap();
+    let paths = paths.iter().map(|path| path.as_deref().unwrap());
+    let is_new = paths.map(|path| path.starts_with("/new:"));
+    let of_job = [false, false, true];
+    assert_eq!(is_new.collect::<Vec<_>>(), [of_job, of_job].concat());
+}
+
 /// The cache of tools which steps outside of actions use.
 const TOOLS: &str = "/nonexistent/cache/state/tools";
 

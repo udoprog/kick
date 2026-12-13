@@ -128,9 +128,10 @@ impl Batch {
         c: &SessionConfig<'_, '_>,
         session: &mut Session,
     ) -> Result<()> {
-        let mut scheduler = Scheduler::new();
-
         for (run_on, os) in self.runners(&c.run_on) {
+            // NB: Every system runs a job of its own, which doesn't see what
+            // the steps on another one wrote to files such as `$GITHUB_ENV`.
+            let mut scheduler = Scheduler::new();
             session.start_job()?;
 
             match run_on {
