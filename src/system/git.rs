@@ -1113,6 +1113,12 @@ impl Credentials {
         STANDARD_NO_PAD.encode_string(&self.combined, &mut string);
         SecretString::new(string)
     }
+
+    /// The password, unless it isn't text.
+    pub(crate) fn password(&self) -> Option<&str> {
+        let combined = str::from_utf8(&self.combined).ok()?;
+        Some(combined.split_once(':')?.1)
+    }
 }
 
 /// Parse a git url.

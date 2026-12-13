@@ -19,6 +19,30 @@ fn test_redact() {
 }
 
 #[test]
+fn secrets_are_redacted_wherever_they_occur() {
+    let mut secrets = Secrets::default();
+
+    for secret in ["", "hunter2", "hunter", "ter2go", "aa", "sn\u{f6}", "a\nb"] {
+        secrets.insert(secret);
+    }
+
+    for (value, expected) in [
+        ("", ""),
+        ("nothing", "nothing"),
+        ("hunter2", "***"),
+        ("a hunter2, hunter3\nand hunter2", "a ***, ***3\nand ***"),
+        ("\u{f6}hunter2\u{f6}", "\u{f6}***\u{f6}"),
+        ("hunter2go hunter2 go", "*** *** go"),
+        ("baaab", "b***b"),
+        ("sn\u{f6}", "sn\u{f6}"),
+    ] {
+        let redacted = secrets.redact(value);
+        assert_eq!(redacted.to_string(), expected);
+        assert_eq!(redacted.to_exposed(), value);
+    }
+}
+
+#[test]
 fn test_eq() {
     let mut a = RString::new();
     let mut b = RString::new();

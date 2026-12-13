@@ -54,6 +54,7 @@ struct Fake {
 enum FileKind {
     Env,
     Output,
+    Path,
 }
 
 impl Fake {
@@ -105,6 +106,7 @@ impl Host for Fake {
             let path = match kind {
                 FileKind::Env => run.env_file.as_deref(),
                 FileKind::Output => run.output_file.as_deref(),
+                FileKind::Path => run.path_file.as_deref(),
             };
 
             if source.as_deref() == Some(writer) {
@@ -1419,6 +1421,82 @@ jobs:
 
         assert_eq!(shown.contains("hunter2"), exposed, "{shown}");
         assert_eq!(recorded.contains("hunter2"), exposed, "{recorded}");
+    }
+}
+
+#[test]
+fn secrets_which_are_written_are_redacted() {
+    const SOURCE: &str = "
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - run: write it
+      id: first
+    - run: login ${{ steps.first.outputs.a }} ${{ env.A }}
+      name: As ${{ env.A }}
+      working-directory: ${{ env.A }}
+    - uses: me/node@v1
+      with: {who: '${{ steps.first.outputs.a }}'}
+";
+
+    let writes = [
+        ("write it", FileKind::Output, "a=the hunter2 of many\n"),
+        ("write it", FileKind::Env, "A<<EOF\nline\nhunter2!\nEOF\n"),
+        ("write it", FileKind::Path, "/hunter2/bin\n"),
+    ];
+
+    for verbose in 0..=2 {
+        for exposed in [false, true] {
+            let configure = |c: &mut SessionConfig<'_, '_>| c.exposed = exposed;
+            let host = Fake::with_writes(&[(0, ""); 5], &writes);
+            let batch = workflow(SOURCE);
+            let (shown, recorded) = run(verbose, &["nonexistent"], &host, configure, batch);
+
+            assert_eq!(*host.errors.lock().unwrap(), [""; 0], "{shown}");
+            assert_eq!(shown.contains("hunter2"), exposed, "{shown}");
+            assert_eq!(recorded.contains("hunter2"), exposed, "{recorded}");
+
+            if verbose == 2 && !exposed {
+                assert_eq!(shown.matches("/***/bin").count(), 4, "{shown}");
+                assert!(shown.contains("INPUT_WHO='the *** of many'"), "{shown}");
+            }
+
+            let ran = host.ran.lock().unwrap();
+            assert_eq!(ran[2], "login the hunter2 of many line\nhunter2!");
+        }
+    }
+}
+
+#[test]
+fn step_fails_if_what_it_writes_is_invalid() {
+    const SOURCE: &str = "
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - run: write it
+    - run: echo next
+";
+
+    for (kind, contents, expected) in [
+        (
+            FileKind::Env,
+            "hunter2\n",
+            "What was written to `$GITHUB_ENV`: Expected `KEY=value` or `KEY<<DELIMITER`, got `***`",
+        ),
+        (
+            FileKind::Output,
+            "a<<EOF\nb\n",
+            "What was written to `$GITHUB_OUTPUT`: Missing the delimiter `EOF`",
+        ),
+    ] {
+        let host = Fake::with_writes(&[(0, ""); 2], &[("write it", kind, contents)]);
+        let (shown, _) = run(0, &["nonexistent"], &host, |_| {}, workflow(SOURCE));
+
+        assert_eq!(*host.errors.lock().unwrap(), [expected]);
+        assert!(shown.contains("ci / test › write it · failed\n"), "{shown}");
+        assert_eq!(*host.ran.lock().unwrap(), ["write it", "bash"]);
     }
 }
 

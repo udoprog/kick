@@ -187,11 +187,11 @@ impl Env {
 
     /// Add what has been written to `$GITHUB_ENV`, which replaces what the
     /// workflow and the job set, but not what a step does.
-    pub(super) fn with_written(mut self, written: &BTreeMap<String, String>) -> Self {
+    pub(super) fn with_written(mut self, written: &BTreeMap<String, RString>) -> Self {
         let written = written
             .iter()
             .filter(|(key, _)| !self.step_env.from_steps.contains(*key))
-            .map(|(key, value)| (key.clone(), RString::from(value)))
+            .map(|(key, value)| (key.clone(), value.clone()))
             .collect::<BTreeMap<_, _>>();
 
         if written.is_empty() {

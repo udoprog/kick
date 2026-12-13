@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 use crate::config::{Distribution, Os};
 use crate::ctxt::Ctxt;
 use crate::model::Repo;
-use crate::rstr::{RStr, RString};
+use crate::rstr::{RStr, RString, Secrets};
 use crate::shell::Shell;
 use crate::workflows::WorkflowManifests;
 
@@ -38,6 +38,8 @@ pub(crate) struct SessionConfig<'a, 'cx> {
     pub(super) keep: bool,
     pub(super) github_server: Option<String>,
     pub(super) github_token: Option<Box<RStr>>,
+    /// What is redacted in what steps write.
+    pub(super) secrets: Secrets,
 }
 
 impl<'a, 'cx> SessionConfig<'a, 'cx> {
@@ -65,6 +67,7 @@ impl<'a, 'cx> SessionConfig<'a, 'cx> {
                 .github_auth()
                 .and_then(|t| RString::redacted(t.as_secret()))
                 .map(Box::<RStr>::from),
+            secrets: cx.secrets(),
         }
     }
 

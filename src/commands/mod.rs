@@ -54,5 +54,7 @@ use self::scheduler::Scheduler;
 mod workflows;
 pub(crate) use self::workflows::LoadedWorkflows;
 
+mod written;
+
 #[cfg(all(test, unix))]
 mod tests;

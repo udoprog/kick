@@ -96,6 +96,11 @@ A few things to know about how jobs run:
   actions. The closest one wins: a step over its job, and a job over the
   workflow. What a step writes to `$GITHUB_ENV` is for every step after it, and
   wins over the job but not over the `env:` of a step.
+* What a step or an action writes to `$GITHUB_OUTPUT` is available as
+  `steps.<id>.outputs.<name>` in the steps after it. This file and `$GITHUB_ENV`
+  take `KEY=value`, and `KEY<<DELIMITER` for values of several lines. A step
+  which writes anything else to them fails. The GitHub token is still shown as
+  `***` where a later step uses what was written.
 * Numbers and booleans in `env:` and `with:` become text the way they do on
   GitHub. Quote a version such as `"3.10"`, since `3.10` is the number `3.1`.
 * A step whose `if:` doesn't hold is skipped. For an action that covers

@@ -37,7 +37,7 @@ pub(super) struct Scheduler {
     /// Stack of tasks being executed.
     stack: Vec<StackEntry>,
     /// Environment variables which have been written to `$GITHUB_ENV`.
-    env: BTreeMap<String, String>,
+    env: BTreeMap<String, RString>,
     /// Current paths configured.
     paths: Vec<OsString>,
 }
@@ -104,7 +104,7 @@ impl Scheduler {
         self.stack.last().map(|e| &e.tree).unwrap_or_default()
     }
 
-    pub(super) fn env_mut(&mut self) -> &mut BTreeMap<String, String> {
+    pub(super) fn env_mut(&mut self) -> &mut BTreeMap<String, RString> {
         &mut self.env
     }
 
@@ -245,13 +245,13 @@ impl Scheduler {
     }
 
     /// Insert new outputs with an associated id.
-    pub(super) fn insert_new_outputs<'a>(
+    pub(super) fn insert_new_outputs(
         &mut self,
         id: &str,
-        values: impl IntoIterator<Item = &'a (String, String)>,
+        values: impl IntoIterator<Item = (String, RString)>,
     ) -> Result<()> {
         let tree = self.tree_mut().context("Missing scheduler tree")?;
-        tree.insert_prefix(["steps", id, "outputs"], values.into_iter().cloned());
+        tree.insert_prefix(["steps", id, "outputs"], values);
         Ok(())
     }
 }

@@ -6,6 +6,8 @@ use crate::rstr::RStr;
 use crate::shell::Shell;
 use crate::tui::{self, CommandLog};
 
+use super::SessionConfig;
+
 /// What was shown of the commands run for a repo, which is kept for `kick
 /// execution show`.
 #[derive(Default)]
@@ -143,9 +145,9 @@ pub(super) fn text(value: &RStr, exposed: bool) -> String {
 
 /// The command as a line for a shell. Its directory and environment are only
 /// part of it if `full` is set.
-pub(super) fn command_line(command: &Command, shell: Shell, exposed: bool, full: bool) -> String {
+pub(super) fn command_line(c: &SessionConfig<'_, '_>, command: &Command, full: bool) -> String {
     let expose = |arg: &OsArg| {
-        if exposed {
+        if c.exposed {
             OsArg::from(arg.to_exposed_lossy().into_owned())
         } else {
             arg.clone()
@@ -165,5 +167,12 @@ pub(super) fn command_line(command: &Command, shell: Shell, exposed: bool, full:
         *value = expose(value);
     }
 
-    shown.command_line(shell)
+    let line = shown.command_line(c.shell);
+
+    if c.exposed {
+        return line;
+    }
+
+    // What isn't kept as text which can be redacted, such as directories.
+    c.secrets.redact(&line).to_string()
 }

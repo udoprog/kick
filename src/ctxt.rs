@@ -18,6 +18,7 @@ use crate::model::{RenderRustVersions, Repo, RepoParams, RepoRef, State};
 use crate::overlay::Overlay;
 use crate::process::Command;
 use crate::repo_sets::RepoSets;
+use crate::rstr::Secrets;
 use crate::{global, octokit, system};
 
 /// Paths being used.
@@ -206,6 +207,22 @@ impl<'a> Ctxt<'a> {
         }
 
         None
+    }
+
+    /// Get every secret which is known, and not only the one which is used.
+    pub(crate) fn secrets(&self) -> Secrets {
+        let mut secrets = Secrets::default();
+
+        for token in &self.env.github_tokens {
+            secrets.insert(token.secret.as_secret());
+        }
+
+        if let Some(credentials) = self.git_credentials {
+            secrets.insert(credentials.get().as_secret());
+            secrets.insert(credentials.password().unwrap_or_default());
+        }
+
+        secrets
     }
 
     /// Grab an octokit client optionally configured with a token.

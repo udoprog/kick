@@ -1,6 +1,9 @@
 mod chunks;
 pub(crate) use self::chunks::Chunks;
 
+mod secrets;
+pub(crate) use self::secrets::Secrets;
+
 #[cfg(test)]
 mod tests;
 

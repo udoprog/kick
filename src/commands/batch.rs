@@ -4,11 +4,9 @@ use std::env;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::rc::Rc;
-use std::str;
 
 use anyhow::{Context, Result, anyhow, bail};
 use relative_path::{Component, RelativePath};
@@ -25,6 +23,7 @@ use crate::workflows::{Matrix, Step};
 use super::host::Host;
 use super::report::{self, Presented};
 use super::scheduler::Next;
+use super::written::{parse_key_values, parse_paths};
 use super::{
     ActionConfig, Env, Record, Run, RunKind, RunOn, Schedule, ScheduleBasicCommand, ScheduleGroup,
     ScheduleUse, Scheduler, Session, SessionConfig,
@@ -331,7 +330,7 @@ impl Prepared<'_> {
             Some((source, _)) => report::text(source, c.exposed),
             None => {
                 let command = self.inner.as_ref().unwrap_or(&self.command);
-                report::command_line(command, c.shell, c.exposed, false)
+                report::command_line(c, command, false)
             }
         }
     }
@@ -343,12 +342,7 @@ impl Prepared<'_> {
     /// this system, such as the shell running the script.
     fn present(&self, c: &SessionConfig<'_, '_>) -> Presented {
         if c.verbose >= 2 {
-            let mut presented = Presented::command(report::command_line(
-                &self.command,
-                c.shell,
-                c.exposed,
-                true,
-            ));
+            let mut presented = Presented::command(report::command_line(c, &self.command, true));
 
             presented.script = self
                 .source
@@ -364,7 +358,7 @@ impl Prepared<'_> {
             None => {
                 let command = self.inner.as_ref().unwrap_or(&self.command);
                 let full = c.verbose >= 1;
-                Presented::command(report::command_line(command, c.shell, c.exposed, full))
+                Presented::command(report::command_line(c, command, full))
             }
         };
 
@@ -407,7 +401,7 @@ fn skipped_summary(c: &SessionConfig<'_, '_>, run: &Run) -> String {
         }
     };
 
-    report::command_line(&command, c.shell, c.exposed, false)
+    report::command_line(c, &command, false)
 }
 
 /// Set up the command of a run.
@@ -643,35 +637,37 @@ fn incorporate(
     run: &Run,
     run_on: RunOn,
 ) -> Result<()> {
-    let mut new_env = Vec::new();
-    let mut new_paths = Vec::new();
-    let mut new_outputs = Vec::new();
+    let read = |file: &Option<Rc<Path>>| {
+        let contents = host.read(file.as_deref()?)?;
+        let contents = String::from_utf8_lossy(&contents).into_owned();
 
-    if let Some(env_file) = &run.env_file
-        && let Some(contents) = host.read(env_file)
-    {
-        new_env = parse_key_values(&contents)?;
-    }
+        // PowerShell might start the file with a byte order mark.
+        Some(match contents.strip_prefix('\u{feff}') {
+            Some(contents) => contents.to_owned(),
+            None => contents,
+        })
+    };
 
-    if let Some(path_file) = &run.path_file
-        && let Some(contents) = host.read(path_file)
-    {
-        new_paths = parse_lines(&contents)?;
+    let crlf = c.cx.os == Os::Windows && matches!(run_on, RunOn::Same);
 
-        if c.cx.os == Os::Windows && matches!(run_on, RunOn::Wsl(..)) {
-            for path in &mut new_paths {
-                *path = translate_path_to_windows(path)?;
-            }
+    let key_values = |file, name: &str| {
+        let contents = read(file).unwrap_or_default();
+
+        parse_key_values(&contents, crlf, &c.secrets)
+            .with_context(|| anyhow!("What was written to `{name}`"))
+    };
+
+    let new_env = key_values(&run.env_file, "$GITHUB_ENV")?;
+    let new_outputs = key_values(&run.output_file, "$GITHUB_OUTPUT")?;
+    let mut new_paths = parse_paths(&read(&run.path_file).unwrap_or_default());
+
+    if c.cx.os == Os::Windows && matches!(run_on, RunOn::Wsl(..)) {
+        for path in &mut new_paths {
+            *path = translate_path_to_windows(path)?;
         }
     }
 
-    if let Some(output_file) = &run.output_file
-        && let Some(contents) = host.read(output_file)
-    {
-        new_outputs = parse_key_values(&contents)?;
-    }
-
-    tracing::debug!(?new_env, ?new_paths, ?new_outputs);
+    tracing::debug!(?new_env, ?new_outputs, new_paths = new_paths.len());
 
     for (key, value) in new_env {
         scheduler.env_mut().insert(key, value);
@@ -685,7 +681,7 @@ fn incorporate(
     if let Some(id) = &run.id
         && !new_outputs.is_empty()
     {
-        scheduler.insert_new_outputs(id.to_exposed().as_ref(), &new_outputs)?;
+        scheduler.insert_new_outputs(id.to_exposed().as_ref(), new_outputs)?;
     }
 
     purge_dirs(run.purge_dirs())
@@ -730,60 +726,6 @@ where
     }
 
     Ok(())
-}
-
-fn parse_key_values(contents: &[u8]) -> Result<Vec<(String, String)>> {
-    process_lines(contents, |line| {
-        let (key, value) = line.split_once('=')?;
-
-        let key = key.trim();
-        let value = value.trim();
-
-        if key.is_empty() || value.is_empty() {
-            return None;
-        }
-
-        Some((key.to_owned(), value.to_owned()))
-    })
-}
-
-fn parse_lines(contents: &[u8]) -> Result<Vec<String>> {
-    process_lines(contents, |line| {
-        let line = line.trim();
-
-        if line.is_empty() {
-            return None;
-        }
-
-        Some(line.to_owned())
-    })
-}
-
-fn process_lines<F, O>(contents: &[u8], mut f: F) -> Result<Vec<O>>
-where
-    F: FnMut(&str) -> Option<O>,
-{
-    let mut out = Vec::new();
-    let mut reader = BufReader::new(contents);
-    let mut line = Vec::new();
-
-    loop {
-        line.clear();
-
-        if reader.read_until(b'\n', &mut line)? == 0 {
-            break;
-        }
-
-        let Ok(line) = str::from_utf8(&line) else {
-            continue;
-        };
-
-        if let Some(o) = f(line) {
-            out.push(o);
-        }
-    }
-
-    Ok(out)
 }
 
 #[derive(Debug)]
