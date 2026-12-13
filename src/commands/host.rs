@@ -65,11 +65,11 @@ impl Host for System {
     }
 
     fn status(&self, command: &mut Command) -> Result<ExitStatus> {
-        command.status()
+        Ok(command.status()?)
     }
 
     fn output(&self, command: &mut Command, tee: Option<CommandOutput>) -> Result<MergedOutput> {
-        command.merged_output_to(tee)
+        Ok(command.merged_output_to(tee)?)
     }
 
     fn read(&self, path: &Path) -> Option<Vec<u8>> {

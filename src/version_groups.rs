@@ -4,10 +4,10 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use anyhow::{Result, bail};
 use semver::Version;
 
 use crate::cargo::Package;
+use crate::error::{Context, Error, Message, Result};
 use crate::workspace::Crates;
 
 /// A configured group of crates which should be versioned together.
@@ -58,10 +58,11 @@ impl ResolvedGroups {
             for name in &group.crates {
                 if !known.contains(name.as_str()) {
                     let known = known.iter().copied().collect::<Vec<_>>().join(", ");
-                    bail!(
-                        "[[version_group]]: unknown crate `{name}` in group [{}], known crates are: {known}",
-                        group.crates.join(", ")
-                    );
+                    return Err(Error::from(Message::VersionGroupUnknownCrate {
+                        name: name.clone(),
+                        members: group.crates.join(", "),
+                        known,
+                    }));
                 }
 
                 members.insert(name.clone());
@@ -76,10 +77,10 @@ impl ResolvedGroups {
             let entry = match &group.name {
                 Some(name) => {
                     if known.contains(name.as_str()) && !members.contains(name) {
-                        bail!(
-                            "[[version_group]]: group [{}] is named `{name}`, which is a crate outside of the group",
-                            group.crates.join(", ")
-                        );
+                        return Err(Error::from(Message::VersionGroupNameOutsideGroup {
+                            name: name.clone(),
+                            members: group.crates.join(", "),
+                        }));
                     }
 
                     let existing = out
@@ -89,11 +90,11 @@ impl ResolvedGroups {
                         .find(|(_, e)| *e == name);
 
                     if let Some((existing, _)) = existing {
-                        bail!(
-                            "[[version_group]]: groups [{}] and [{}] are both named `{name}`",
-                            existing.join(", "),
-                            group.crates.join(", ")
-                        );
+                        return Err(Error::from(Message::VersionGroupDuplicateName {
+                            name: name.clone(),
+                            first: existing.join(", "),
+                            second: group.crates.join(", "),
+                        }));
                     }
 
                     name.clone()
@@ -108,11 +109,11 @@ impl ResolvedGroups {
 
             for name in &members {
                 if let Some(existing) = out.by_crate.get(name).and_then(|&i| out.groups.get(i)) {
-                    bail!(
-                        "[[version_group]]: crate `{name}` is in more than one group: [{}] and [{}]",
-                        existing.join(", "),
-                        members.iter().cloned().collect::<Vec<_>>().join(", ")
-                    );
+                    return Err(Error::from(Message::VersionGroupDuplicateCrate {
+                        name: name.clone(),
+                        first: existing.join(", "),
+                        second: members.iter().cloned().collect::<Vec<_>>().join(", "),
+                    }));
                 }
 
                 out.by_crate.insert(name.clone(), index);
@@ -176,7 +177,10 @@ impl PackageVersion {
 pub(crate) fn workspace_version(crates: &Crates) -> Result<Option<Version>> {
     for (_, workspace) in crates.workspaces() {
         if let Some(version) = workspace.package_version() {
-            return Ok(Some(Version::parse(version)?));
+            return Ok(Some(
+                Version::parse(version)
+                    .with_context(|| Message::InvalidSemver(version.to_owned()))?,
+            ));
         }
     }
 
@@ -189,7 +193,9 @@ pub(crate) fn package_version(
     workspace: Option<&Version>,
 ) -> Result<PackageVersion> {
     if let Some(version) = package.version() {
-        return Ok(PackageVersion::Explicit(Version::parse(version)?));
+        return Ok(PackageVersion::Explicit(
+            Version::parse(version).with_context(|| Message::InvalidSemver(version.to_owned()))?,
+        ));
     }
 
     let inherited = package

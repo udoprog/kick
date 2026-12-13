@@ -2730,6 +2730,7 @@ dependencies = [
  "anyhow",
  "async-stream",
  "base64",
+ "because",
  "bstr",
  "bytes",
  "chrono",

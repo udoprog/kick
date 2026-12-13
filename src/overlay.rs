@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::tilde::Tilde;
-use anyhow::{Context, Result, anyhow};
+use crate::error::{Context, Error, Message, Result};
 use musli::{Decode, Encode};
 use tempfile::NamedTempFile;
 
@@ -181,7 +181,8 @@ impl Overlay {
         let entry = match files.entry(key) {
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::btree_map::Entry::Vacant(e) => {
-                let original = read_original(path).with_context(|| path.tilde().to_string())?;
+                let original = read_original(path)
+                    .with_context(|| Message::ReadingFile(path.to_owned()))?;
 
                 e.insert(Entry {
                     display: path.to_owned(),
@@ -264,9 +265,9 @@ pub(crate) struct Commit {
     /// were staged.
     pub(crate) conflicts: Vec<Conflict>,
     /// Files which failed to be written.
-    pub(crate) errors: Vec<(PathBuf, anyhow::Error)>,
+    pub(crate) errors: Vec<(PathBuf, Error)>,
     /// Files which failed to be restored after another write failed.
-    pub(crate) rollback_errors: Vec<(PathBuf, anyhow::Error)>,
+    pub(crate) rollback_errors: Vec<(PathBuf, Error)>,
 }
 
 impl Commit {
@@ -326,7 +327,7 @@ fn commit_with(
             }
         };
 
-        match write(&w.path, &w.content).with_context(|| w.display.tilde().to_string()) {
+        match write(&w.path, &w.content).with_context(|| Message::Path(w.display.clone())) {
             Ok(()) => {
                 commit.written.push(w.path.clone());
                 done.push((w, created));
@@ -348,7 +349,8 @@ fn commit_with(
         for (w, created) in done.into_iter().rev() {
             let result = match &w.original {
                 Some(original) => write(&w.path, original),
-                None => fs::remove_file(&w.path).map_err(anyhow::Error::from),
+                None => fs::remove_file(&w.path)
+                    .with_context(|| Message::RemovingFile(w.path.clone())),
             };
 
             match result {
@@ -411,7 +413,7 @@ fn create_parents(path: &Path) -> Result<Vec<PathBuf>> {
     for (n, dir) in missing.iter().enumerate() {
         if let Err(error) = fs::create_dir(dir) {
             remove_dirs(&missing[..n]);
-            return Err(error).with_context(|| dir.tilde().to_string());
+            return Err(error).with_context(|| Message::Path(dir.to_owned()));
         }
     }
 
@@ -431,7 +433,7 @@ pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     let path = match fs::canonicalize(path) {
         Ok(path) => path,
         Err(e) if e.kind() == io::ErrorKind::NotFound => path.to_owned(),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(e).with_context(|| Message::CanonicalizingPath(path.to_owned())),
     };
 
     let parent = path
@@ -442,7 +444,7 @@ pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     let permissions = match fs::metadata(&path) {
         Ok(m) => Some(m.permissions()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(e).with_context(|| Message::ReadingMetadata(path.clone())),
     };
 
     let mut builder = tempfile::Builder::new();
@@ -455,15 +457,23 @@ pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
         builder.permissions(fs::Permissions::from_mode(0o666));
     }
 
-    let mut file: NamedTempFile = builder.tempfile_in(parent)?;
-    file.write_all(content)?;
-    file.as_file().sync_all()?;
+    let mut file: NamedTempFile = builder
+        .tempfile_in(parent)
+        .with_context(|| Message::CreatingTempFile(parent.to_owned()))?;
+    file.write_all(content)
+        .with_context(|| Message::WritingFile(path.clone()))?;
+    file.as_file()
+        .sync_all()
+        .with_context(|| Message::SyncingFile(path.clone()))?;
 
     if let Some(permissions) = permissions {
-        fs::set_permissions(file.path(), permissions)?;
+        fs::set_permissions(file.path(), permissions)
+            .with_context(|| Message::SettingPermissions(path.clone()))?;
     }
 
-    file.persist(&path).map_err(|e| anyhow!(e.error))?;
+    file.persist(&path)
+        .map_err(|e| e.error)
+        .with_context(|| Message::PersistingFile(path.clone()))?;
     Ok(())
 }
 

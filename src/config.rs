@@ -1727,11 +1727,11 @@ pub(crate) struct ConfigWordmark {
 
 impl ConfigWordmark {
     pub(crate) fn markdown(&self, params: &RepoParams<'_>) -> Result<String> {
-        self.markdown.render(params)
+        Ok(self.markdown.render(params)?)
     }
 
     pub(crate) fn html(&self, params: &RepoParams<'_>) -> Result<String> {
-        self.html.render(params)
+        Ok(self.html.render(params)?)
     }
 }
 

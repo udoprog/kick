@@ -1,0 +1,217 @@
+mod hints;
+mod message;
+
+use std::fmt;
+use std::io;
+use std::string::FromUtf8Error;
+
+pub(crate) use because::Context;
+
+pub(crate) use self::message::Message;
+
+/// Result type used across `kick`.
+pub(crate) type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Typed error returned across `kick`.
+#[derive(because::Error)]
+pub(crate) struct Error {
+    message: Message,
+    source: Option<Box<Source>>,
+}
+
+impl Error {
+    /// The outermost typed message of this error.
+    #[allow(dead_code)]
+    pub(crate) fn message(&self) -> &Message {
+        &self.message
+    }
+
+    /// The immediate typed source of this error, if any.
+    #[allow(dead_code)]
+    pub(crate) fn source_kind(&self) -> Option<&Source> {
+        self.source.as_deref()
+    }
+
+    /// Iterate over every typed [`Message`] in the nested [`Error`] chain,
+    /// starting with `self`.
+    pub(crate) fn messages(&self) -> impl Iterator<Item = &Message> {
+        let mut next = Some(self);
+
+        std::iter::from_fn(move || {
+            let current = next?;
+            next = match current.source.as_deref() {
+                Some(Source::Error(inner)) => Some(inner),
+                _ => None,
+            };
+            Some(&current.message)
+        })
+    }
+
+    /// The innermost non-[`Error`] [`Source`] in the chain, if any.
+    pub(crate) fn leaf_source(&self) -> Option<&Source> {
+        let mut current = self;
+
+        loop {
+            match current.source.as_deref() {
+                Some(Source::Error(inner)) => current = inner,
+                other => return other,
+            }
+        }
+    }
+
+    /// Iterate over every `std::error::Error` in the chain, starting with `self`.
+    pub(crate) fn chain(&self) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
+        let mut next: Option<&(dyn std::error::Error + 'static)> = Some(self);
+
+        std::iter::from_fn(move || {
+            let current = next?;
+            next = current.source();
+            Some(current)
+        })
+    }
+
+    /// Return the innermost error in the chain.
+    #[allow(dead_code)]
+    pub(crate) fn root_cause(&self) -> &(dyn std::error::Error + 'static) {
+        self.chain().last().unwrap_or(self)
+    }
+
+    /// Format the full error chain on one line (`outer: inner: innermost`).
+    pub(crate) fn display_chain(&self) -> DisplayChain<'_> {
+        DisplayChain(self)
+    }
+
+    /// Derive actionable hints from the typed messages and causes in this error.
+    pub(crate) fn hints(&self) -> Vec<String> {
+        hints::collect_hints(self)
+    }
+
+    /// Write a formatted error report with causes and hints.
+    #[allow(dead_code)]
+    pub(crate) fn write_report(&self, out: &mut impl io::Write, colored: bool) -> io::Result<()> {
+        if colored {
+            write!(out, "\x1b[1;31mError:\x1b[0m ")?;
+        } else {
+            write!(out, "Error: ")?;
+        }
+        writeln!(out, "{self}")?;
+
+        let causes: Vec<&(dyn std::error::Error + 'static)> = self.chain().skip(1).collect();
+
+        if !causes.is_empty() {
+            writeln!(out)?;
+
+            if colored {
+                writeln!(out, "\x1b[90mCaused by:\x1b[0m")?;
+            } else {
+                writeln!(out, "Caused by:")?;
+            }
+
+            if causes.len() == 1 {
+                writeln!(out, "    {}", causes[0])?;
+            } else {
+                for (index, cause) in causes.iter().enumerate() {
+                    writeln!(out, "    {index}: {cause}")?;
+                }
+            }
+        }
+
+        let hints = self.hints();
+
+        if !hints.is_empty() {
+            writeln!(out)?;
+
+            for hint in hints {
+                if colored {
+                    write!(out, "\x1b[1;34mHint:\x1b[0m ")?;
+                } else {
+                    write!(out, "Hint: ")?;
+                }
+                writeln!(out, "{hint}")?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Formats an [`Error`] and all its causes separated by `": "`.
+pub(crate) struct DisplayChain<'a>(&'a Error);
+
+impl fmt::Display for DisplayChain<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut iter = self.0.chain();
+
+        if let Some(first) = iter.next() {
+            write!(f, "{first}")?;
+        }
+
+        for cause in iter {
+            write!(f, ": {cause}")?;
+        }
+
+        Ok(())
+    }
+}
+
+/// Underlying causes wrapped by [`Error`].
+#[derive(Debug, because::Source)]
+pub(crate) enum Source {
+    Error(Error),
+    Io(io::Error),
+    FromUtf8(FromUtf8Error),
+    HandlebarsTemplate(handlebars::TemplateError),
+    HandlebarsRender(handlebars::RenderError),
+    Minijinja(minijinja::Error),
+    Semver(semver::Error),
+    Url(url::ParseError),
+    Reqwest(reqwest::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::{Context, Error, Message};
+
+    #[test]
+    fn formats_report_with_causes_and_blue_hints() {
+        let err: Error = Err::<(), _>(io::Error::new(
+            io::ErrorKind::NotFound,
+            "No such file or directory",
+        ))
+        .context(Message::Spawning {
+            program: String::from("cargo"),
+            command: String::from("cargo upgrade"),
+        })
+        .unwrap_err();
+
+        let mut plain = Vec::new();
+        err.write_report(&mut plain, false).unwrap();
+        assert_eq!(
+            String::from_utf8(plain).unwrap(),
+            "\
+Error: Spawning `cargo upgrade`
+
+Caused by:
+    No such file or directory
+
+Hint: make sure `cargo` is installed and available on your PATH
+"
+        );
+
+        let mut colored = Vec::new();
+        err.write_report(&mut colored, true).unwrap();
+        assert_eq!(
+            String::from_utf8(colored).unwrap(),
+            "\
+\x1b[1;31mError:\x1b[0m Spawning `cargo upgrade`
+
+\x1b[90mCaused by:\x1b[0m
+    No such file or directory
+
+\x1b[1;34mHint:\x1b[0m make sure `cargo` is installed and available on your PATH
+"
+        );
+    }
+}

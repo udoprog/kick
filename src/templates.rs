@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
-use anyhow::Result;
 use handlebars::{
-    Context, Handlebars, Helper, HelperResult, Output, RenderContext, Renderable, StringOutput,
+    Context as HandlebarsContext, Handlebars, Helper, HelperResult, Output, RenderContext,
+    Renderable, StringOutput,
 };
 use serde::Serialize;
+
+use crate::error::{Context, Message, Result};
 
 /// A compiled template.
 #[derive(Clone, Debug)]
@@ -19,12 +21,13 @@ impl Template {
     where
         T: Serialize,
     {
-        let ctx = Context::wraps(data)?;
+        let ctx = HandlebarsContext::wraps(data).context(Message::RenderingTemplate)?;
         let mut render_context = RenderContext::new(None);
         let mut out = StringOutput::new();
         self.template
-            .render(&self.handlebars, &ctx, &mut render_context, &mut out)?;
-        Ok(out.into_string()?)
+            .render(&self.handlebars, &ctx, &mut render_context, &mut out)
+            .context(Message::RenderingTemplate)?;
+        out.into_string().context(Message::DecodingTemplate)
     }
 }
 
@@ -47,7 +50,8 @@ impl Templating {
 
     /// Compile the template.
     pub(crate) fn compile(&self, source: &str) -> Result<Template> {
-        let template = handlebars::Template::compile(source)?;
+        let template =
+            handlebars::Template::compile(source).context(Message::CompilingTemplate)?;
 
         Ok(Template {
             handlebars: self.handlebars.clone(),
@@ -59,7 +63,7 @@ impl Templating {
 fn dash_escape(
     h: &Helper<'_>,
     _: &Handlebars<'_>,
-    _: &Context,
+    _: &HandlebarsContext,
     _: &mut RenderContext<'_, '_>,
     out: &mut dyn Output,
 ) -> HelperResult {
@@ -71,7 +75,7 @@ fn dash_escape(
 fn literal(
     h: &Helper<'_>,
     _: &Handlebars<'_>,
-    _: &Context,
+    _: &HandlebarsContext,
     _: &mut RenderContext<'_, '_>,
     out: &mut dyn Output,
 ) -> HelperResult {

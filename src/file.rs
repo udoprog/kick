@@ -1,6 +1,6 @@
 use std::fmt;
 
-use anyhow::Result;
+use crate::error::Result;
 use musli::{Decode, Encode};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]

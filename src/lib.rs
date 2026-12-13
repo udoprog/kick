@@ -116,6 +116,7 @@ mod config;
 mod ctxt;
 mod edits;
 mod env;
+mod error;
 mod execution;
 mod file;
 mod fs;

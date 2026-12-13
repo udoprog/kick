@@ -7,7 +7,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use crate::error::{Context, Error, Message, Result};
 
 #[must_use]
 pub(crate) enum FileIssue {
@@ -22,7 +22,7 @@ impl FileIssue {
 
         match self {
             Self::Mode => {
-                let m = fs::metadata(p)?;
+                let m = fs::metadata(p).with_context(|| Message::ReadingMetadata(p.to_owned()))?;
 
                 #[cfg(not(unix))]
                 {
@@ -33,11 +33,12 @@ impl FileIssue {
                 {
                     let mut perm = m.permissions();
                     perm.set_mode(0o500);
-                    fs::set_permissions(p, perm)?;
+                    fs::set_permissions(p, perm)
+                        .with_context(|| Message::SettingPermissions(p.to_owned()))?;
                 }
             }
             Self::Error(..) => {
-                bail!("Can't fix errors")
+                return Err(Error::from(Message::CantFixFileIssue));
             }
         }
 

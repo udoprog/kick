@@ -8,8 +8,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use anyhow::{Result, anyhow};
 use serde::Serialize;
+
+use crate::error::{Context, Message, Result};
 
 /// The template used when a deployment asks for a unit without providing one.
 pub(crate) const DEFAULT_TEMPLATE: &str = include_str!("default.service");
@@ -27,7 +28,8 @@ const NAME: &str = "unit";
 /// reported up front instead of in the middle of a deployment.
 pub(crate) fn validate(source: &str) -> Result<()> {
     let mut env = env();
-    env.add_template(NAME, source)?;
+    env.add_template(NAME, source)
+        .context(Message::ParsingSystemdTemplate)?;
     Ok(())
 }
 
@@ -37,13 +39,16 @@ where
     T: Serialize,
 {
     let mut env = env();
-    env.add_template(NAME, source)?;
+    env.add_template(NAME, source)
+        .context(Message::ParsingSystemdTemplate)?;
 
     let template = env
         .get_template(NAME)
-        .map_err(|error| anyhow!("Missing template: {error}"))?;
+        .context(Message::MissingSystemdTemplate)?;
 
-    Ok(template.render(minijinja::value::Serde(data))?)
+    template
+        .render(minijinja::value::Serde(data))
+        .context(Message::RenderingSystemdUnit)
 }
 
 /// Which kind of unit is being rendered.
@@ -427,11 +432,12 @@ pub(crate) fn configured(
 /// The top-level variables the given template refers to.
 fn referenced(source: &str) -> Result<HashSet<String>> {
     let mut env = env();
-    env.add_template(NAME, source)?;
+    env.add_template(NAME, source)
+        .context(Message::ParsingSystemdTemplate)?;
 
     let template = env
         .get_template(NAME)
-        .map_err(|error| anyhow!("Missing template: {error}"))?;
+        .context(Message::MissingSystemdTemplate)?;
 
     Ok(template.undeclared_variables(false))
 }

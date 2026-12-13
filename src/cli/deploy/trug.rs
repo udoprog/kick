@@ -78,12 +78,21 @@ pub(super) fn build(
 fn run(command: &mut Command, task: &TaskHandle, repr: &str) -> Result<()> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    let mut child = command.spawn().map_err(missing)?;
+    let mut child = command
+        .spawn()
+        .map_err(|e| missing(anyhow::Error::from(e)))?;
     let stdout = child.stdout()?;
     let stderr = child.stderr()?;
     let log = child.log().clone();
 
-    read_output(stdout, stderr, || child.wait(), task, &log, repr)
+    read_output(
+        stdout,
+        stderr,
+        || child.wait().map_err(anyhow::Error::from),
+        task,
+        &log,
+        repr,
+    )
 }
 
 /// Follow a build through its output, calling `wait` for its status once both

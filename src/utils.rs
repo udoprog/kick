@@ -1,8 +1,8 @@
 use std::fs;
 use std::path::Path;
 
+use crate::error::{Context, Message, Result};
 use crate::tilde::Tilde;
-use anyhow::{Context, Result, anyhow};
 
 /// Move a path from one location to another.
 pub(crate) fn move_paths(from: &Path, to: &Path) -> Result<()> {
@@ -16,12 +16,15 @@ pub(crate) fn move_paths(from: &Path, to: &Path) -> Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 tracing::debug!("File not found, nothing to remove: {}", to.tilde());
             }
-            Err(e) => return Err(e).context(anyhow!("{}", to.tilde())),
+            Err(e) => return Err(e).with_context(|| Message::Path(to.to_owned())),
         }
     }
 
     if let Err(e) = fs::rename(from, to) {
-        return Err(e).context(anyhow!("{} -> {}", from.tilde(), to.tilde()));
+        return Err(e).with_context(|| Message::MovingPath {
+            from: from.to_owned(),
+            to: to.to_owned(),
+        });
     }
 
     Ok(())

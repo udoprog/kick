@@ -1,7 +1,8 @@
 use std::fs;
+use std::io;
 use std::path::Path;
 
-use anyhow::bail;
+use crate::error::{Context, Message};
 
 use super::{Expected, Overlay, commit, commit_with, write_atomic};
 
@@ -225,7 +226,11 @@ fn commit_rolls_back_on_failure() {
 
     let fail = |path: &Path, content: &[u8]| {
         if path.ends_with("file.txt") {
-            bail!("Permission denied");
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Permission denied",
+            ))
+            .with_context(|| Message::WritingFile(path.to_owned()));
         }
 
         write_atomic(path, content)
@@ -260,7 +265,11 @@ fn rollback_removes_created_files() {
 
     let fail = |path: &Path, content: &[u8]| {
         if path.ends_with("b.txt") {
-            bail!("Permission denied");
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Permission denied",
+            ))
+            .with_context(|| Message::WritingFile(path.to_owned()));
         }
 
         write_atomic(path, content)

@@ -8,7 +8,7 @@ use std::process::{ChildStderr, ChildStdin, ChildStdout, ExitStatus, Output, Std
 use std::rc::Rc;
 use std::thread;
 
-use anyhow::{Context, Result, anyhow};
+use crate::error::{Context, Message, Result};
 
 use crate::rstr::{RStr, RString};
 use crate::shell::Shell;
@@ -319,7 +319,10 @@ impl Command {
             .command()
             .spawn()
             .inspect_err(|error| log.not_started(error))
-            .with_context(|| anyhow!("Spawning `{}`", self.display().abbreviated()))?;
+            .with_context(|| Message::Spawning {
+                program: self.command.to_string_lossy().into_owned(),
+                command: self.display().abbreviated().to_string(),
+            })?;
 
         Ok(Child {
             child,
@@ -344,7 +347,10 @@ impl Command {
 
         let status = result
             .inspect_err(|error| log.not_started(error))
-            .with_context(|| anyhow!("Executing `{}`", self.display().abbreviated()))?;
+            .with_context(|| Message::Executing {
+                program: self.command.to_string_lossy().into_owned(),
+                command: self.display().abbreviated().to_string(),
+            })?;
 
         log.finish(status);
         tracing::trace!(status = status.to_string());
@@ -371,7 +377,10 @@ impl Command {
 
         let output = result
             .inspect_err(|error| log.not_started(error))
-            .with_context(|| anyhow!("Executing `{}`", self.display().abbreviated()))?;
+            .with_context(|| Message::Executing {
+                program: self.command.to_string_lossy().into_owned(),
+                command: self.display().abbreviated().to_string(),
+            })?;
 
         log.finish(output.status);
         tracing::trace!(status = output.status.to_string());
@@ -383,8 +392,10 @@ impl Command {
     /// command is up to the caller.
     #[tracing::instrument(skip_all, fields(command = self.display().abbreviated().to_string(), current_dir = ?self.current_dir_repr()))]
     pub(crate) fn merged_output_to(&mut self, tee: Option<CommandOutput>) -> Result<MergedOutput> {
-        let output = run_merged(self.command(), tee)
-            .with_context(|| anyhow!("Executing `{}`", self.display().abbreviated()))?;
+        let output = run_merged(self.command(), tee).with_context(|| Message::Executing {
+            program: self.command.to_string_lossy().into_owned(),
+            command: self.display().abbreviated().to_string(),
+        })?;
 
         tracing::trace!(status = output.status.to_string());
         Ok(output)
@@ -399,7 +410,10 @@ impl Command {
 
         let output = run_merged(self.command(), tee)
             .inspect_err(|error| log.not_started(error))
-            .with_context(|| anyhow!("Executing `{}`", self.display().abbreviated()))?;
+            .with_context(|| Message::Executing {
+                program: self.command.to_string_lossy().into_owned(),
+                command: self.display().abbreviated().to_string(),
+            })?;
 
         log.finish(output.status);
         tracing::trace!(status = output.status.to_string());
@@ -614,19 +628,19 @@ impl Child {
     }
 
     pub(crate) fn stdin(&mut self) -> Result<ChildStdin> {
-        self.child.stdin.take().context("Missing stdin")
+        self.child.stdin.take().context(Message::MissingStdin)
     }
 
     pub(crate) fn stdout(&mut self) -> Result<ChildStdout> {
-        self.child.stdout.take().context("Missing stdout")
+        self.child.stdout.take().context(Message::MissingStdout)
     }
 
     pub(crate) fn stderr(&mut self) -> Result<ChildStderr> {
-        self.child.stderr.take().context("Missing stderr")
+        self.child.stderr.take().context(Message::MissingStderr)
     }
 
     pub(crate) fn wait(&mut self) -> Result<ExitStatus> {
-        let status = self.child.wait()?;
+        let status = self.child.wait().context(Message::WaitingForCommand)?;
         self.log.finish(status);
         tracing::trace!(?status);
         Ok(status)
@@ -634,9 +648,12 @@ impl Child {
 
     pub(crate) fn wait_with_output(self) -> Result<Output> {
         let output = if self.log.is_shown() && !self.secret_output {
-            output_of(self.child, self.log.output(), self.log.output())?
+            output_of(self.child, self.log.output(), self.log.output())
+                .context(Message::WaitingForCommand)?
         } else {
-            self.child.wait_with_output()?
+            self.child
+                .wait_with_output()
+                .context(Message::WaitingForCommand)?
         };
 
         self.log.finish(output.status);

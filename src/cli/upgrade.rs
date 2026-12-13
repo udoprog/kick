@@ -217,7 +217,7 @@ fn restore(path: &Path, original: Option<&[u8]>) -> Result<()> {
     }
 
     match original {
-        Some(original) => overlay::write_atomic(path, original),
+        Some(original) => overlay::write_atomic(path, original).map_err(anyhow::Error::from),
         None => match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),

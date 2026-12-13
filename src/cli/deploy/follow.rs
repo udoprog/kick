@@ -95,7 +95,7 @@ pub(super) fn start(
     }
 
     thread::spawn(move || {
-        _ = sender.send(Message::Exited(child.wait()));
+        _ = sender.send(Message::Exited(child.wait().map_err(anyhow::Error::from)));
     });
 
     Ok(messages)

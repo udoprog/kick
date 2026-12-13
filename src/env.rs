@@ -6,8 +6,7 @@ use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 use std::str::FromStr;
 
-use crate::tilde::Tilde;
-use anyhow::{Context, Result};
+use crate::error::{Context, Message, Result};
 
 #[derive(Debug, Clone)]
 pub(crate) enum GithubTokenSource {
@@ -127,14 +126,14 @@ impl FromStr for SecretString {
 /// Helper to optionally read a secret string without leaking it.
 pub(crate) fn read_secret_string(path: impl AsRef<Path>) -> Result<Option<SecretString>> {
     let path = path.as_ref();
-    read_secret_string_inner(path).with_context(|| path.tilde().to_string())
+    read_secret_string_inner(path).with_context(|| Message::Path(path.to_owned()))
 }
 
-fn read_secret_string_inner(path: &Path) -> Result<Option<SecretString>> {
+fn read_secret_string_inner(path: &Path) -> io::Result<Option<SecretString>> {
     let f = match fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(e),
     };
 
     let mut line = String::new();

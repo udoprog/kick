@@ -789,8 +789,15 @@ fn visit_url(
 
             return Ok(());
         }
-        Ok(url) => anyhow!("only 'http://' or 'https://' urls are supported, got `{url}`"),
-        Err(e) => e.into(),
+        Ok(url) => crate::error::Error::from(crate::error::Message::UnsupportedUrlScheme {
+            url: url.to_string(),
+        }),
+        Err(e) => crate::error::Context::with_context(Err::<(), _>(e), || {
+            crate::error::Message::InvalidUrl {
+                url: url.to_owned(),
+            }
+        })
+        .unwrap_err(),
     };
 
     readme.urls.insert_bad_url(

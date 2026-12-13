@@ -2,8 +2,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
-
+use crate::error::{Context, Error, Message, Result};
 use crate::tilde::Tilde;
 use crate::utils::move_paths;
 
@@ -58,7 +57,11 @@ impl Restore {
             };
 
             if let Err(error) = result {
-                tracing::error!("Failed to restore {}: {error:#}", e.to.tilde());
+                tracing::error!(
+                    "Failed to restore {}: {}",
+                    e.to.tilde(),
+                    error.display_chain()
+                );
                 first.get_or_insert(error);
             }
         }
@@ -86,15 +89,14 @@ impl Drop for Restore {
 pub(crate) fn restore_written(kept: &Path, path: &Path, written: &[u8]) -> Result<()> {
     match fs::read(path) {
         Ok(current) if current != written => {
-            bail!(
-                "{}: changed while kick had temporarily modified it, so it was kept as it is; its original content is in {}",
-                path.tilde(),
-                kept.tilde()
-            );
+            return Err(Error::from(Message::RestoreFileChanged {
+                path: path.to_owned(),
+                kept: kept.to_owned(),
+            }));
         }
         Ok(..) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).context(path.tilde().to_string()),
+        Err(e) => return Err(e).with_context(|| Message::Path(path.to_owned())),
     }
 
     move_paths(kept, path)
@@ -104,31 +106,28 @@ pub(crate) fn restore_written(kept: &Path, path: &Path, written: &[u8]) -> Resul
 mod tests {
     use std::fs;
 
-    use anyhow::Result;
-
     use super::{Restore, restore_written};
 
     #[test]
-    fn restores_unchanged() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+    fn restores_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Cargo.toml");
         let kept = dir.path().join("Cargo.toml.original");
-        fs::write(&kept, "original")?;
-        fs::write(&path, "written")?;
+        fs::write(&kept, "original").unwrap();
+        fs::write(&path, "written").unwrap();
 
-        restore_written(&kept, &path, b"written")?;
-        assert_eq!(fs::read_to_string(&path)?, "original");
+        restore_written(&kept, &path, b"written").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
         assert!(!kept.exists());
-        Ok(())
     }
 
     #[test]
-    fn keeps_changed() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+    fn keeps_changed() {
+        let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Cargo.toml");
         let kept = dir.path().join("Cargo.toml.original");
-        fs::write(&kept, "original")?;
-        fs::write(&path, "edited")?;
+        fs::write(&kept, "original").unwrap();
+        fs::write(&path, "edited").unwrap();
 
         let mut restore = Restore::default();
         restore.insert_written(&kept, &path, b"written".to_vec());
@@ -136,26 +135,24 @@ mod tests {
 
         assert!(error.contains(&path.display().to_string()), "{error}");
         assert!(error.contains(&kept.display().to_string()), "{error}");
-        assert_eq!(fs::read_to_string(&path)?, "edited");
-        assert_eq!(fs::read_to_string(&kept)?, "original");
-        Ok(())
+        assert_eq!(fs::read_to_string(&path).unwrap(), "edited");
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "original");
     }
 
     #[test]
-    fn restores_unverified_and_on_drop() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+    fn restores_unverified_and_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Cargo.lock");
         let kept = dir.path().join("Cargo.lock.original");
-        fs::write(&kept, "original")?;
-        fs::write(&path, "generated")?;
+        fs::write(&kept, "original").unwrap();
+        fs::write(&path, "generated").unwrap();
 
         {
             let mut restore = Restore::default();
             restore.insert(&kept, &path);
         }
 
-        assert_eq!(fs::read_to_string(&path)?, "original");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
         assert!(!kept.exists());
-        Ok(())
     }
 }

@@ -964,6 +964,14 @@ fn log_error(what: impl fmt::Display, error: &anyhow::Error) {
     }
 }
 
+fn log_typed_error(what: impl fmt::Display, error: &crate::error::Error) {
+    tracing::error!("{what}: {error}");
+
+    for cause in error.chain().skip(1) {
+        tracing::error!("Caused by: {cause}");
+    }
+}
+
 /// Report, save and apply every staged change which has not been written yet.
 ///
 /// Every pending file write is shown as a diff. When `save` is set, the files
@@ -1067,11 +1075,11 @@ where
         }
 
         for (path, error) in &commit.errors {
-            log_error(format_args!("{}: Failed to save", path.tilde()), error);
+            log_typed_error(format_args!("{}: Failed to save", path.tilde()), error);
         }
 
         for (path, error) in &commit.rollback_errors {
-            log_error(
+            log_typed_error(
                 format_args!("{}: Failed to restore after a failed save", path.tilde()),
                 error,
             );

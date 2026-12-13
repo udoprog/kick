@@ -2264,7 +2264,7 @@ struct ProcessClient;
 
 impl Client for ProcessClient {
     fn output(&self, command: &mut Command) -> Result<Output> {
-        command.output()
+        Ok(command.output()?)
     }
 
     fn start(
@@ -2276,7 +2276,7 @@ impl Client for ProcessClient {
     }
 
     fn status(&self, command: &mut Command) -> Result<ExitStatus> {
-        command.status()
+        Ok(command.status()?)
     }
 
     fn has_socket(&self, path: &Path) -> bool {

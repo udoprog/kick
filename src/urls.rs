@@ -2,12 +2,12 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow};
 use relative_path::{RelativePath, RelativePathBuf};
 use reqwest::{StatusCode, header};
 use tokio::sync::mpsc::Sender;
 use url::Url;
 
+use crate::error::{Context, Error, Message, Result};
 use crate::file::File;
 
 /// Fake user agent to hopefully have crates.io and others hate us less.
@@ -29,7 +29,7 @@ pub(crate) struct Test {
     pub(crate) range: Range<usize>,
     pub(crate) path: RelativePathBuf,
     pub(crate) line_offset: usize,
-    pub(crate) error: Option<Arc<anyhow::Error>>,
+    pub(crate) error: Option<Arc<Error>>,
 }
 
 /// Urls to test.
@@ -104,7 +104,7 @@ impl Urls {
     pub(crate) fn insert_bad_url(
         &mut self,
         url: String,
-        error: anyhow::Error,
+        error: Error,
         file: Arc<File>,
         range: Range<usize>,
         path: &RelativePath,
@@ -139,7 +139,7 @@ impl Urls {
         while let Some(result) = futures.next().await {
             tx.send(result?)
                 .await
-                .map_err(|_| anyhow!("failed to send"))?;
+                .map_err(|_| Error::from(Message::UrlCheckChannelClosed))?;
 
             if let Some((url, indexes)) = it.next() {
                 futures.push(self.make_task(&client, url, indexes));
@@ -159,9 +159,18 @@ impl Urls {
             .head(url.clone())
             .header(header::USER_AGENT, crate::USER_AGENT.clone())
             .header(header::ACCEPT, ACCEPT.clone())
-            .build()?;
+            .build()
+            .with_context(|| Message::BuildingUrlRequest {
+                url: url.to_string(),
+            })?;
 
-        let status = client.execute(req).await?.status();
+        let status = client
+            .execute(req)
+            .await
+            .with_context(|| Message::CheckingUrl {
+                url: url.to_string(),
+            })?
+            .status();
 
         if status.is_success() {
             return Ok(Ok((url.clone(), status)));
