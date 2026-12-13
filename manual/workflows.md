@@ -92,6 +92,9 @@ A few things to know about how jobs run:
   the checkout, and kick uses the Rust toolchain you have.
 * Other `uses:` steps are real actions. kick downloads them, caches them and
   runs them.
+* A step whose `if:` doesn't hold is skipped. For an action that covers
+  everything it does: each step of a composite action, and what a Node action
+  runs before and after itself.
 * `runs-on` decides where a job runs. A job for your own operating system runs
   directly; on Windows, a Linux job can run under WSL (Windows Subsystem for
   Linux). A job kick can't run on your machine is skipped with a warning, such

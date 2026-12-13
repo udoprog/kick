@@ -33,7 +33,7 @@ pub(crate) struct Session {
     /// Actions that need to be synchronized.
     pub(super) actions: Actions,
     /// Runners associated with actions.
-    runners: ActionRunners,
+    pub(super) runners: ActionRunners,
     /// Files that should be removed at the end of the session.
     remove_paths: Vec<Box<Path>>,
     /// Unique sequence number.

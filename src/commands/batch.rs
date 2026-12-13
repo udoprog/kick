@@ -87,6 +87,7 @@ impl Batch {
         let u = Schedule::Use(ScheduleUse::new(
             id.as_ref().as_rc(),
             Rc::new(Step::default()),
+            None,
             env,
         ));
 

@@ -24,8 +24,7 @@ use crate::process::Command;
 pub(crate) use self::dnf::Dnf;
 pub(crate) use self::generic::Generic;
 pub(crate) use self::git::Git;
-pub(crate) use self::node::Node;
-use self::node::NodeVersion;
+pub(crate) use self::node::{Node, NodeVersion};
 pub(crate) use self::wsl::Wsl;
 use crate::tilde::Tilde;
 

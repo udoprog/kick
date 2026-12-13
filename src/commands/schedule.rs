@@ -80,6 +80,8 @@ impl Schedule {
 }
 
 /// Add jobs from a workflows, matrix, and associated steps.
+///
+/// If the action `c` which the steps are part of is skipped, so is every step.
 pub(super) fn build_steps(
     batch: &SessionConfig<'_, '_>,
     c: Option<&ActionConfig<'_>>,
@@ -89,6 +91,7 @@ pub(super) fn build_steps(
     runner: Option<&ActionRunner>,
 ) -> Result<Schedule> {
     let env = Env::new(batch, runner, c)?;
+    let skipped = c.and_then(ActionConfig::skipped);
 
     let mut group = Vec::new();
 
@@ -105,6 +108,7 @@ pub(super) fn build_steps(
                 group.push(Schedule::Run(ScheduleRun::new(
                     Rc::from(run.as_str()),
                     step.clone(),
+                    skipped,
                     env.clone(),
                 )));
             }
@@ -113,6 +117,7 @@ pub(super) fn build_steps(
                 group.push(Schedule::Use(ScheduleUse::new(
                     uses.clone(),
                     step.clone(),
+                    skipped,
                     env.clone(),
                 )));
             }
@@ -176,22 +181,11 @@ impl ScheduleNodeAction {
     }
 
     pub(super) fn build(self) -> Result<Run> {
-        let skipped = 'skipped: {
-            let Some(condition) = self.condition else {
-                break 'skipped None;
-            };
-
-            let eval = Eval::new(&self.env.tree);
-
-            if !eval.test(&condition)? {
-                Some(condition_reason(&condition))
-            } else {
-                None
-            }
-        };
+        let eval = Eval::new(&self.env.tree);
+        let skipped = skip_reason(self.skipped, self.condition.as_deref(), eval)?;
 
         let run = Run::node(self.node_version, self.path)
-            .with_skipped(self.skipped.or(skipped))
+            .with_skipped(skipped)
             .with_env(self.env.build_os_env());
 
         Ok(self.env.decorate(run))
@@ -232,25 +226,25 @@ impl ScheduleStaticSetup {
 pub(crate) struct ScheduleRun {
     script: Rc<str>,
     step: Rc<Step>,
+    skipped: Option<String>,
     env: Env,
 }
 
 impl ScheduleRun {
-    pub(super) fn new(script: Rc<str>, step: Rc<Step>, env: Env) -> Self {
-        Self { script, step, env }
+    pub(super) fn new(script: Rc<str>, step: Rc<Step>, skipped: Option<&str>, env: Env) -> Self {
+        Self {
+            script,
+            step,
+            skipped: skipped.map(str::to_owned),
+            env,
+        }
     }
 
     pub(super) fn build(self, parent: &Tree) -> Result<Run> {
         let env = self.env.extend_with(parent, &self.step.env)?;
         let eval = Eval::new(&env.tree);
 
-        let mut skipped = None;
-
-        if let Some(condition) = &self.step.condition
-            && !eval.test(condition)?
-        {
-            skipped = Some(condition_reason(condition));
-        }
+        let skipped = skip_reason(self.skipped, self.step.condition.as_deref(), eval)?;
 
         let script = eval.eval(&self.script)?;
 
@@ -270,7 +264,7 @@ impl ScheduleRun {
             .with_id(self.step.id.clone())
             .with_name(name.as_deref())
             .with_env(env.build_os_env())
-            .with_skipped(skipped.clone())
+            .with_skipped(skipped)
             .with_working_directory(working_directory);
 
         Ok(env.decorate(run))
@@ -289,8 +283,24 @@ fn to_shell(shell: Option<&RStr>) -> Result<Shell> {
     }
 }
 
-fn condition_reason(condition: &str) -> String {
-    format!("if: {condition}")
+/// Why a step is skipped, if it is.
+///
+/// The condition doesn't matter if the step is already `skipped`, since it is
+/// then part of an action which is.
+fn skip_reason(
+    skipped: Option<String>,
+    condition: Option<&str>,
+    eval: &Eval,
+) -> Result<Option<String>> {
+    if skipped.is_some() {
+        return Ok(skipped);
+    }
+
+    let Some(condition) = condition else {
+        return Ok(None);
+    };
+
+    Ok((!eval.test(condition)?).then(|| format!("if: {condition}")))
 }
 
 /// Why a use should be skipped, if it should.
@@ -316,12 +326,18 @@ fn should_skip_use(uses: &str) -> Option<&'static str> {
 pub(crate) struct ScheduleUse {
     uses: Rc<RStr>,
     step: Rc<Step>,
+    skipped: Option<String>,
     env: Env,
 }
 
 impl ScheduleUse {
-    pub(super) fn new(uses: Rc<RStr>, step: Rc<Step>, env: Env) -> Self {
-        Self { uses, step, env }
+    pub(super) fn new(uses: Rc<RStr>, step: Rc<Step>, skipped: Option<&str>, env: Env) -> Self {
+        Self {
+            uses,
+            step,
+            skipped: skipped.map(str::to_owned),
+            env,
+        }
     }
 
     /// Get what this scheduled use is using.
@@ -345,13 +361,7 @@ impl ScheduleUse {
         let mut pre = Vec::new();
         let mut post = Vec::new();
 
-        let mut skipped = None;
-
-        if let Some(condition) = &self.step.condition
-            && eval.test(condition)?
-        {
-            skipped = Some(condition_reason(condition));
-        }
+        let skipped = skip_reason(self.skipped, self.step.condition.as_deref(), eval)?;
 
         let with = self
             .step

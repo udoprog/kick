@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use relative_path::RelativePath;
 
+use crate::action::ActionKind;
 use crate::cli::WithRepos;
 use crate::config::{self, Distribution, Os};
 use crate::ctxt::{Ctxt, Paths};
@@ -20,13 +21,15 @@ use crate::process::{Command, MergedOutput};
 use crate::repo_sets::RepoSets;
 use crate::rstr::{RStr, RString};
 use crate::shell::Shell;
-use crate::system::{Generic, System};
+use crate::system::{Generic, Node, NodeVersion, System};
 use crate::templates::Templating;
 use crate::tui::{self, CommandOutput};
 use crate::workflows::{Matrix, Step};
 
 use super::host::Host;
-use super::{Batch, Record, Run, RunOn, Session, SessionConfig, build_steps};
+use super::{
+    ActionRunner, ActionRunners, Batch, Record, Run, RunOn, Session, SessionConfig, build_steps,
+};
 
 /// Commands which end with the given exit codes after printing something, in
 /// the order they are run.
@@ -82,6 +85,56 @@ impl Host for Fake {
     }
 }
 
+/// The actions which are available without fetching them.
+fn actions() -> ActionRunners {
+    let script = |name: &str| Rc::from(Path::new("/nonexistent").join(name));
+
+    let node = |pre_if: Option<&str>, post_if: Option<&str>| ActionKind::Node {
+        main: script("main.js"),
+        pre: Some(script("pre.js")),
+        pre_if: pre_if.map(str::to_owned),
+        post: Some(script("post.js")),
+        post_if: post_if.map(str::to_owned),
+        node_version: 20,
+    };
+
+    let composite = |steps: Vec<Step>| ActionKind::Composite {
+        steps: steps.into_iter().map(Rc::new).collect(),
+    };
+
+    let actions = [
+        ("me/node@v1", node(None, None)),
+        ("dtolnay/rust-toolchain@stable", node(None, None)),
+        ("me/picky@v1", node(Some("false"), Some("failure()"))),
+        (
+            "me/composite@v1",
+            composite(vec![
+                step(None, "echo ${{ inputs.who }}"),
+                Step {
+                    condition: Some(String::from("inputs.who == 'you'")),
+                    ..step(None, "echo you")
+                },
+                uses("me/node@v1", None),
+            ]),
+        ),
+        (
+            "me/outer@v1",
+            composite(vec![uses("me/composite@v1", Some("true"))]),
+        ),
+    ];
+
+    let mut runners = ActionRunners::default();
+
+    for (name, kind) in actions {
+        let defaults = BTreeMap::from([(String::from("who"), String::from("nobody"))]);
+        let dir = Rc::<Path>::from(Path::new("/nonexistent"));
+        let runner = ActionRunner::new(kind, defaults, BTreeMap::new(), dir.clone(), dir);
+        runners.insert(name.to_owned(), runner);
+    }
+
+    runners
+}
+
 /// Run over the given repos as `kick run` does, returning what is shown and
 /// what is recorded.
 fn run(
@@ -115,6 +168,14 @@ fn run(
     let mut system = System::default();
     system.bash.push(Generic::new("bash".into()));
 
+    let version = NodeVersion {
+        major: 20,
+        minor: 0,
+        patch: 0,
+    };
+
+    system.node.push(Node::new("node".into(), version));
+
     let cx = Ctxt {
         term: Arc::new(AtomicBool::new(false)),
         system: &system,
@@ -145,6 +206,7 @@ fn run(
 
         let mut session = Session::new(&c);
         session.host = host.clone();
+        session.runners = actions();
 
         let mut record = Record::default();
         let result = batch(&c).commit(&mut record, &c, &mut session).await;
@@ -186,6 +248,14 @@ fn step(name: Option<&str>, script: &str) -> Step {
     Step {
         name: name.map(str::to_owned),
         run: Some(script.to_owned()),
+        ..Step::default()
+    }
+}
+
+fn uses(action: &str, condition: Option<&str>) -> Step {
+    Step {
+        uses: Some(RStr::new(action).as_rc()),
+        condition: condition.map(str::to_owned),
         ..Step::default()
     }
 }
@@ -421,4 +491,93 @@ fn secrets_are_redacted_unless_exposed() {
             }
         }
     }
+}
+
+/// Run a job which uses the given action under a condition.
+fn run_use(action: &str, condition: Option<&str>) -> (String, Vec<String>) {
+    let host = Fake::new(&[(0, ""); 8]);
+    let steps = || vec![uses(action, condition)];
+    let (shown, _) = run(0, &["."], &host, |_| {}, job(steps));
+    let ran = host.ran.lock().unwrap().clone();
+    (shown, ran)
+}
+
+#[test]
+fn node_action_runs_if_its_condition_holds() {
+    for condition in [None, Some("true"), Some("${{ runner.os == 'Linux' }}")] {
+        let (shown, ran) = run_use("me/node@v1", condition);
+
+        assert_eq!(
+            shown,
+            "✓   0.0s  ci / test › me/node@v1 (pre) · exit code 0\n\
+             ✓   0.0s  ci / test › me/node@v1 · exit code 0\n\
+             ✓   0.0s  ci / test › me/node@v1 (post) · exit code 0\n\
+             ✓   0.0s  ci / test · 3 steps run\n\
+             ✓   0.0s  run\n"
+        );
+
+        assert_eq!(ran, ["node", "node", "node"]);
+    }
+}
+
+#[test]
+fn node_action_is_skipped_unless_its_condition_holds() {
+    let (shown, ran) = run_use("me/node@v1", Some("runner.os == 'Windows'"));
+
+    assert_eq!(
+        shown,
+        "○         ci / test › me/node@v1 (pre) · skipped: if: runner.os == 'Windows'\n\
+         ○         ci / test › me/node@v1 · skipped: if: runner.os == 'Windows'\n\
+         ○         ci / test › me/node@v1 (post) · skipped: if: runner.os == 'Windows'\n\
+         ✓   0.0s  ci / test · nothing run, 3 skipped\n\
+         ✓   0.0s  run\n"
+    );
+
+    assert!(ran.is_empty(), "{ran:?}");
+}
+
+#[test]
+fn pre_and_post_have_conditions_of_their_own() {
+    let (shown, ran) = run_use("me/picky@v1", Some("true"));
+
+    assert_eq!(
+        shown,
+        "○         ci / test › me/picky@v1 (pre) · skipped: if: false\n\
+         ✓   0.0s  ci / test › me/picky@v1 · exit code 0\n\
+         ○         ci / test › me/picky@v1 (post) · skipped: if: failure()\n\
+         ✓   0.0s  ci / test · 1 step run, 2 skipped\n\
+         ✓   0.0s  run\n"
+    );
+
+    assert_eq!(ran, ["node"]);
+}
+
+#[test]
+fn composite_action_runs_if_its_condition_holds() {
+    for action in ["me/composite@v1", "me/outer@v1"] {
+        let (_, ran) = run_use(action, Some("true"));
+        assert_eq!(ran, ["echo nobody", "bash", "node", "node", "node"]);
+    }
+}
+
+#[test]
+fn every_step_of_a_skipped_composite_action_is_skipped() {
+    for action in ["me/composite@v1", "me/outer@v1"] {
+        let (shown, ran) = run_use(action, Some("failure()"));
+        let skipped = shown.matches(" · skipped: if: failure()\n").count();
+
+        assert_eq!(skipped, 5, "{shown}");
+        assert!(shown.contains("nothing run, 5 skipped"), "{shown}");
+        assert!(ran.is_empty(), "{ran:?}");
+    }
+}
+
+#[test]
+fn builtin_action_runs_if_its_condition_holds() {
+    let (_, ran) = run_use("dtolnay/rust-toolchain@stable", Some("true"));
+    assert_eq!(ran, ["rustup"]);
+
+    let (shown, ran) = run_use("dtolnay/rust-toolchain@stable", Some("false"));
+    assert!(shown.contains(" · skipped: if: false\n"), "{shown}");
+    assert!(ran.is_empty(), "{ran:?}");
 }
