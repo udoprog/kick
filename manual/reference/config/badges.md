@@ -32,7 +32,8 @@ that setting must define its badges with `[[badge]]`, and a file cannot define
 badges in both `[[badge]]` and `[[badges]]`.
 
 The `site` badge below is only included for crates with a `homepage` which is
-not just their `repository`.
+not just their `repository`, and the `manual` badge for crates with
+`documentation` which is not on docs.rs, since that has a badge of its own.
 
 <br>
 
@@ -65,6 +66,14 @@ alt = "site"
 if = "package.homepage and package.homepage != package.repository"
 src = "https://img.shields.io/badge/site-{{package.name | dash_escape}}-{{colors.site}}?style=for-the-badge"
 href = "{{package.homepage}}"
+height = "{{badge_height}}"
+
+[[badge]]
+id = "manual"
+alt = "manual"
+if = "package.documentation and package.documentation | domain != 'docs.rs'"
+src = "https://img.shields.io/badge/manual-{{package.name | dash_escape}}-{{colors.manual}}?style=for-the-badge&logo=mdbook&logoColor=white"
+href = "{{package.documentation}}"
 height = "{{badge_height}}"
 
 [[badge]]

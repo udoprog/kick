@@ -13,8 +13,9 @@ use std::sync::Arc;
 
 use minijinja::syntax::SyntaxConfig;
 use minijinja::value::Serde;
-use minijinja::{AutoEscape, Environment, UndefinedBehavior, Value};
+use minijinja::{AutoEscape, Environment, ErrorKind, UndefinedBehavior, Value};
 use serde::Serialize;
+use url::Url;
 
 use crate::error::{Context, Error, Message, Result};
 use crate::manifest::{ManifestVersion, Syntax, convert_template};
@@ -177,6 +178,7 @@ fn environment(undefined: UndefinedBehavior) -> Result<Environment<'static>> {
     );
 
     env.add_filter("dash_escape", dash_escape);
+    env.add_filter("domain", domain);
     Ok(env)
 }
 
@@ -187,6 +189,18 @@ fn dash_escape(value: &Value) -> String {
     }
 
     value.to_string().replace('-', "--")
+}
+
+/// The domain of a url, or `none` if the value is not a url which has one.
+fn domain(value: &Value) -> Result<Option<String>, minijinja::Error> {
+    // NB: Filters are given undefined values as they are, and a misspelled
+    // variable would otherwise make a condition like `!= "docs.rs"` hold.
+    if value.is_undefined() {
+        return Err(ErrorKind::UndefinedError.into());
+    }
+
+    let url = value.as_str().and_then(|url| Url::parse(url).ok());
+    Ok(url.and_then(|url| Some(url.domain()?.to_owned())))
 }
 
 /// Replace the `${{ .. }}` expressions of a workflow with template expressions
@@ -424,5 +438,23 @@ mod tests {
         assert!(test("package.missing").is_err());
         assert!(test("missing and package.name").is_err());
         assert!(templating.condition("package.homepage !=").is_err());
+    }
+
+    #[test]
+    fn domains() {
+        assert_eq!(render("{{package.homepage | domain}}"), "example.com");
+        assert_eq!(render("{{'https://Docs.rs:443/a' | domain}}"), "docs.rs");
+
+        for source in ["package.description", "package.name", "''", "height"] {
+            assert_eq!(render(&format!("[{{{{{source} | domain}}}}]")), "[]");
+        }
+
+        let templating = Templating::new().unwrap();
+        let test = |source: &str| templating.condition(source).unwrap().test(&data());
+
+        assert!(test("package.homepage | domain != 'docs.rs'").unwrap());
+        assert!(!test("package.homepage | domain == 'docs.rs'").unwrap());
+        assert!(test("package.homepage | domain in ['docs.rs', 'example.com']").unwrap());
+        assert!(test("package.missing | domain != 'docs.rs'").is_err());
     }
 }

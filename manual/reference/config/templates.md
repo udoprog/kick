@@ -16,8 +16,13 @@ Referring to a variable which hasn't been defined is an error. A [package
 variable](./variables.md#package-variables) which the `Cargo.toml` doesn't set is
 defined, but empty. Use `{{name | default("")}}` for one which might be missing.
 
-Besides the [filters in minijinja], `dash_escape` replaces every `-` with `--`,
-which is how shields.io badges escape a dash in a label:
+Besides the [filters in minijinja], the following are available:
+
+* `dash_escape` replaces every `-` with `--`, which is how shields.io badges
+  escape a dash in a label.
+* `domain` gives the domain of a URL, such as `docs.rs` for
+  `https://docs.rs/kick`. It is empty for anything which is not a URL with a
+  domain.
 
 ```toml
 src = "https://img.shields.io/badge/github-{{package.repo | dash_escape}}-8da0cb"
@@ -38,6 +43,13 @@ if = "package.homepage and package.homepage != package.repository"
 ```
 
 What is empty, `false` or `0` counts as false.
+
+Use the `domain` filter to test where a URL points, such as to leave out
+documentation which is hosted on docs.rs:
+
+```toml
+if = "package.documentation and package.documentation | domain != 'docs.rs'"
+```
 
 <br>
 
