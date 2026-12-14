@@ -6,7 +6,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 
 use crate::cargo::rust_version::NO_PUBLISH_VERSION_OMIT;
-use crate::cargo::{self, Manifest, RustVersion};
+use crate::cargo::{self, Manifest, PackageMut, RustVersion};
 use crate::changes::{CargoIssue, Change};
 use crate::ctxt::Ctxt;
 use crate::model::UpdateParams;
@@ -60,6 +60,32 @@ cargo_keys! {
     Categories => "categories" = 12,
     Publish => "publish" = 14,
     Resolver => "resolver" = 13,
+}
+
+/// Set the documentation link if there is none, or if it should be replaced.
+///
+/// A link inherited from the workspace is never touched.
+fn update_documentation(
+    package: &mut PackageMut<'_>,
+    update: &UpdateParams<'_>,
+) -> Result<Option<CargoIssue>> {
+    let Some(documentation) = update.documentation else {
+        return Ok(None);
+    };
+
+    let issue = match package.as_ref().table().get("documentation") {
+        None => CargoIssue::MissingPackageDocumentation,
+        Some(value) => match value.as_str() {
+            Some("") => CargoIssue::MissingPackageDocumentation,
+            Some(value) if update.replace_documentation && value != documentation => {
+                CargoIssue::WrongPackageDocumentation
+            }
+            _ => return Ok(None),
+        },
+    };
+
+    package.insert_documentation(documentation)?;
+    Ok(Some(issue))
 }
 
 /// Validate the main `Cargo.toml`.
@@ -129,12 +155,10 @@ pub(crate) fn work_cargo_toml(
             }
         }
 
-        check! {
-            documentation,
-            insert_documentation,
-            MissingPackageDocumentation,
-            WrongPackageDocumentation
-        };
+        if let Some(issue) = update_documentation(&mut package, update)? {
+            issues.push(issue);
+            changed = true;
+        }
 
         if package
             .as_ref()
@@ -305,7 +329,97 @@ pub(crate) fn work_cargo_toml(
 mod tests {
     use musli::storage::Encoding;
 
-    use super::CargoKey;
+    use super::{CargoKey, update_documentation};
+    use crate::cargo::Manifest;
+    use crate::changes::CargoIssue;
+    use crate::model::UpdateParams;
+
+    const DOCS_RS: &str = "https://docs.rs/foo";
+
+    /// The issue found in a package with the given line, and the line after.
+    fn documentation(
+        line: &str,
+        documentation: Option<&str>,
+        replace_documentation: bool,
+    ) -> (Option<String>, String) {
+        let input = format!("[package]\nname = \"foo\"\n{line}");
+        let mut manifest = Manifest::parse_for_test("Cargo.toml", &input).unwrap();
+
+        let update = UpdateParams {
+            license: None,
+            readme: None,
+            repository: None,
+            documentation,
+            replace_documentation,
+            authors: Vec::new(),
+        };
+
+        let mut package = manifest.ensure_package_mut().unwrap();
+        let issue = update_documentation(&mut package, &update).unwrap();
+        let output = manifest.to_toml_string();
+        let line = output.strip_prefix("[package]\nname = \"foo\"\n").unwrap();
+        (
+            issue.as_ref().map(CargoIssue::to_string),
+            line.trim_end().to_owned(),
+        )
+    }
+
+    #[test]
+    fn existing_documentation_is_kept() {
+        for line in [
+            "documentation = \"https://example.com/manual/\"",
+            "documentation = \"https://docs.rs/foo\"",
+            "documentation.workspace = true",
+            "documentation = { workspace = true }",
+        ] {
+            assert_eq!(
+                documentation(line, Some(DOCS_RS), false),
+                (None, line.to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn missing_documentation_is_set() {
+        let missing = Some("package.documentation: missing".to_owned());
+        let expected = format!("documentation = \"{DOCS_RS}\"");
+
+        for line in ["", "documentation = \"\""] {
+            for replace in [false, true] {
+                assert_eq!(
+                    documentation(line, Some(DOCS_RS), replace),
+                    (missing.clone(), expected.clone())
+                );
+            }
+
+            assert_eq!(documentation(line, None, false), (None, line.to_owned()));
+        }
+    }
+
+    #[test]
+    fn existing_documentation_can_be_replaced() {
+        assert_eq!(
+            documentation(
+                "documentation = \"https://example.com/manual/\"",
+                Some(DOCS_RS),
+                true
+            ),
+            (
+                Some("package.documentation: wrong".to_owned()),
+                format!("documentation = \"{DOCS_RS}\"")
+            )
+        );
+
+        for line in [
+            "documentation = \"https://docs.rs/foo\"",
+            "documentation.workspace = true",
+        ] {
+            assert_eq!(
+                documentation(line, Some(DOCS_RS), true),
+                (None, line.to_owned())
+            );
+        }
+    }
 
     /// Keys are part of staged changes, so their encoding must not change
     /// when keys are added or reordered.

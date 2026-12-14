@@ -118,7 +118,8 @@ project:
   instead of leaving a broken link in the README.
 * **Cargo.toml**: checks package metadata expected for a published crate,
   orders the `[package]` keys consistently, and fills in `repository` from the
-  `origin` remote.
+  `origin` remote. A missing `documentation` link is filled in once you
+  [configure one](reference/config/toplevel.md#documentation).
 * **`ci`**: checks GitHub workflows in `.github/workflows`. kick verifies that
   your declared minimum supported Rust version (`rust-version`) matches what CI
   builds with, and flags outdated or denied actions. See

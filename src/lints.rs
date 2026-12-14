@@ -28,6 +28,7 @@ pub(crate) struct Lint {
 
 pub(crate) const CI: &str = "ci";
 pub(crate) const CI_ACTION_VERSIONS: &str = "ci-action-versions";
+pub(crate) const CARGO_DOCUMENTATION: &str = "cargo-documentation";
 pub(crate) const README: &str = "readme";
 pub(crate) const CONFIG: &str = "config";
 pub(crate) const CI_FEATURE_EXISTS: &str = "ci-feature-exists";
@@ -63,6 +64,14 @@ const CI_ACTION_VERSIONS_VARS: &[LintVar] = &[LintVar {
     default: "[]",
     values: &[],
     description: "Actions (as `owner/repo` or `owner/repo/path`) excluded from latest action version checks (e.g. `[\"dtolnay/rust-toolchain\"]`).",
+}];
+
+const CARGO_DOCUMENTATION_VARS: &[LintVar] = &[LintVar {
+    name: "existing",
+    kind: LintVarKind::String,
+    default: "keep",
+    values: &["keep", "replace"],
+    description: "What to do with a link which is already set to something else: `keep` leaves it as it is; `replace` changes it to the configured `documentation`.",
 }];
 
 const CI_FEATURE_COMBOS_VARS: &[LintVar] = &[
@@ -240,6 +249,20 @@ Stages workflow edits to remove these manual flags (along with a trailing `--`
 when no other arguments remain) in favor of global `RUSTFLAGS` and
 `RUSTDOCFLAGS` environment variables.",
         vars: &[],
+    },
+    Lint {
+        id: CARGO_DOCUMENTATION,
+        default_enabled: true,
+        summary: "Set a missing `package.documentation` in Cargo.toml.",
+        docs: "\
+Sets `package.documentation` in the `Cargo.toml` of published crates to the
+`documentation` configured in `Kick.toml`, if the crate has none. Without a
+configured `documentation` this does nothing.
+
+A link which is already set is kept, unless `existing = \"replace\"` is set under
+`[lint.cargo-documentation]`. One inherited with `documentation.workspace = true`
+is always kept.",
+        vars: CARGO_DOCUMENTATION_VARS,
     },
     Lint {
         id: README,

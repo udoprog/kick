@@ -126,12 +126,6 @@ impl<'a> Package<'a> {
         self.string("homepage")
     }
 
-    /// Get the documentation field.
-    #[inline]
-    pub(crate) fn documentation(&self) -> Option<&'a str> {
-        self.string("documentation")
-    }
-
     /// Get the name of the package.
     #[inline]
     pub(crate) fn name(&self) -> Result<&'a str> {

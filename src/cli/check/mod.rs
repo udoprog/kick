@@ -221,10 +221,21 @@ pub(crate) fn check_crates(
     let primary_package = primary_manifest.ensure_package()?;
     let primary_params = cx.repo_params(crates, primary_package, repo)?;
 
-    let documentation = match &cx.config.documentation(repo) {
-        Some(documentation) => Some(documentation.render(&primary_params)?),
-        None => None,
+    let documentation = match cx.config.documentation(repo) {
+        Some(documentation)
+            if cx
+                .config
+                .is_enabled(repo, crate::lints::CARGO_DOCUMENTATION) =>
+        {
+            Some(documentation.render(&primary_params)?)
+        }
+        _ => None,
     };
+
+    let replace_documentation =
+        cx.config
+            .lint_str(repo, crate::lints::CARGO_DOCUMENTATION, "existing")
+            == Some("replace");
 
     let repo_url = repo.web_url().map(|url| url.to_string());
 
@@ -233,6 +244,7 @@ pub(crate) fn check_crates(
         readme: Some(readme::README_MD),
         repository: repo_url.as_deref(),
         documentation: documentation.as_deref(),
+        replace_documentation,
         authors: cx.config.authors(repo),
     };
 

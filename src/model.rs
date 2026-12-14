@@ -166,6 +166,8 @@ pub(crate) struct UpdateParams<'a> {
     pub(crate) readme: Option<&'a str>,
     pub(crate) repository: Option<&'a str>,
     pub(crate) documentation: Option<&'a str>,
+    /// Whether `documentation` replaces a different link which is already set.
+    pub(crate) replace_documentation: bool,
     pub(crate) authors: Vec<String>,
 }
 

@@ -209,7 +209,13 @@ authors = ["John-John Tedro <udoprog@tedro.se>"]
 
 ### `documentation`
 
-Defines the documentation link to use.
+Defines the documentation link to set in the `Cargo.toml` of published crates
+which don't have one. A crate which already has a `documentation` link keeps it.
+
+This is done by the `cargo-documentation` [lint](#lints-and-lintid). Disable it
+to leave `documentation` alone, or set `existing` to `"replace"` to change links
+which differ from the configured one. A link inherited with
+`documentation.workspace = true` is always kept.
 
 <br>
 
@@ -218,6 +224,15 @@ Defines the documentation link to use.
 ```toml
 [repo."repos/OxidizeBot"]
 documentation = "{{docs_rs}}/{{package.name}}"
+```
+
+Replace links which are already set:
+
+```toml
+documentation = "{{docs_rs}}/{{package.name}}"
+
+[lint.cargo-documentation]
+existing = "replace"
 ```
 
 <br>

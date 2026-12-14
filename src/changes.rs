@@ -1797,6 +1797,16 @@ cargo_issues! {
 }
 
 impl CargoIssue {
+    /// The lint which found the issue, if it belongs to one.
+    fn lint(&self) -> Option<&'static str> {
+        match self {
+            CargoIssue::MissingPackageDocumentation | CargoIssue::WrongPackageDocumentation => {
+                Some(crate::lints::CARGO_DOCUMENTATION)
+            }
+            _ => None,
+        }
+    }
+
     /// Whether kick fixes the issue in the staged `Cargo.toml`, as opposed to
     /// only reporting it.
     pub(crate) fn is_fixable(&self) -> bool {
@@ -2309,6 +2319,11 @@ impl Change {
             }
             Change::UpdateLib { .. } | Change::UpdateReadme { .. } => push(crate::lints::README),
             Change::UpdateManifest { .. } => push(crate::lints::CONFIG),
+            Change::CargoTomlIssues { issues, .. } => {
+                for lint in issues.iter().filter_map(CargoIssue::lint) {
+                    push(lint);
+                }
+            }
             _ => {}
         }
     }
