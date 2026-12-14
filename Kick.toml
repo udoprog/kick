@@ -1,3 +1,4 @@
+kick = "1.0"
 documentation = "https://udoprog.github.io/kick/#/manual/"
 badges = ["-crates.io", "-docs.rs"]
 
