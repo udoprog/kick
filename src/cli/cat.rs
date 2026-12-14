@@ -10,7 +10,8 @@ use clap::Parser;
 use crate::cli::WithRepos;
 use crate::cli::variables::variables;
 use crate::config::Config;
-use crate::error::{Context, Message, Result};
+use crate::error::Result;
+use crate::manifest::Table;
 use crate::model::RepoRef;
 use crate::tui;
 
@@ -24,7 +25,7 @@ pub(crate) fn entry(with_repos: &mut WithRepos<'_>, _: &Opts) -> Result<()> {
         tui::set_step("rendering config");
         let variables = variables(cx, repo)?;
         let document = document(cx.config, cx.paths.root, repo, variables);
-        let document = toml::to_string(&document).context(Message::SerializingToml)?;
+        let document = document.to_document()?;
 
         let mut out = String::new();
 
@@ -39,20 +40,15 @@ pub(crate) fn entry(with_repos: &mut WithRepos<'_>, _: &Opts) -> Result<()> {
     })
 }
 
-fn document(
-    config: &Config<'_>,
-    root: &Path,
-    repo: &RepoRef,
-    variables: toml::Table,
-) -> toml::Table {
-    let mut document = toml::Table::new();
+fn document(config: &Config<'_>, root: &Path, repo: &RepoRef, variables: Table) -> Table {
+    let mut document = Table::new();
 
     if let Some(name) = config.selection_name(root, repo.path()) {
-        document.insert("name".into(), toml::Value::String(name.into_owned()));
+        document.insert("name", name.into_owned());
     }
 
-    document.insert("config".into(), toml::Value::Table(config.effective(repo)));
-    document.insert("variables".into(), toml::Value::Table(variables));
+    document.insert("config", config.effective(repo));
+    document.insert("variables", variables);
     document
 }
 
@@ -62,6 +58,7 @@ mod tests {
 
     use crate::config;
     use crate::ctxt::Paths;
+    use crate::manifest::parse_table;
     use crate::model::{Repo, RepoSource};
     use crate::templates::Templating;
 
@@ -111,7 +108,7 @@ mod tests {
         let variables = loaded.config.variables(&repo);
         let document = super::document(&loaded.config, &root, &repo, variables);
 
-        let expected: toml::Table = toml::from_str(
+        let expected = parse_table(
             "license = \"Apache-2.0\"\nauthors = [\"one\", \"two\"]\n\
              url = \"https://example.com/a\"\nalias = \"short\"\n\
              [variables]\nbase = 1\nshared = \"repo\"\n",

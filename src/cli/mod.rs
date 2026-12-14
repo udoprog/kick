@@ -34,6 +34,7 @@ pub(crate) mod version;
 mod with_repos;
 pub(crate) use self::with_repos::WithRepos;
 
+use crate::manifest::Table;
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::fmt;
@@ -1544,7 +1545,7 @@ fn load_config<'a>(
     paths: Paths<'a>,
     global: Option<&'a global::Global>,
     templating: &templates::Templating,
-    defaults: &'a toml::Table,
+    defaults: &'a Table,
     inspecting: bool,
     verbose: bool,
     report: &mut self::inspect::Collected,
@@ -2327,7 +2328,7 @@ fn repo_names(
     root: &Path,
     global: &global::Global,
     templating: &templates::Templating,
-    defaults: &toml::Table,
+    defaults: &Table,
 ) -> Vec<String> {
     let paths = Paths {
         root,

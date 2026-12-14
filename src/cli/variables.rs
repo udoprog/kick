@@ -8,7 +8,8 @@ use clap::Parser;
 
 use crate::cli::WithRepos;
 use crate::ctxt::Ctxt;
-use crate::error::{Context, Message, Result};
+use crate::error::Result;
+use crate::manifest::Table;
 use crate::model::Repo;
 use crate::tui;
 
@@ -21,7 +22,7 @@ pub(crate) fn entry(with_repos: &mut WithRepos<'_>, _: &Opts) -> Result<()> {
     with_repos.run("variables", "variables", |cx, repo| {
         tui::set_step("rendering variables");
         let variables = variables(cx, repo)?;
-        let document = toml::to_string(&variables).context(Message::SerializingToml)?;
+        let document = variables.to_document()?;
 
         let mut out = String::new();
 
@@ -38,14 +39,14 @@ pub(crate) fn entry(with_repos: &mut WithRepos<'_>, _: &Opts) -> Result<()> {
 
 /// The variables templates are rendered with, which for a repo without a
 /// Cargo package are only those configured.
-pub(crate) fn variables(cx: &Ctxt<'_>, repo: &Repo) -> Result<toml::Table> {
+pub(crate) fn variables(cx: &Ctxt<'_>, repo: &Repo) -> Result<Table> {
     let Some(crates) = repo.try_workspace(cx)? else {
         return Ok(cx.config.variables(repo));
     };
 
     let package = crates.primary_package()?.ensure_package()?;
     let params = cx.repo_params(crates, package, repo)?;
-    toml::Table::try_from(&params).context(Message::SerializingToml)
+    Ok(params.to_table())
 }
 
 #[cfg(test)]

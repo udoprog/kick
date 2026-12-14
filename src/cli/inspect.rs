@@ -19,7 +19,7 @@ use crate::config::{
 };
 use crate::ctxt::Paths;
 use crate::global::{ConfigRepo, Global, REPOS_D, USER_D};
-use crate::manifest::ManifestVersion;
+use crate::manifest::{ManifestVersion, Table, Value};
 use crate::model::{Repo, RepoSource};
 use crate::systemd::{self, Directives, UnitKind};
 use crate::tilde::Tilde;
@@ -353,7 +353,7 @@ struct UnitReport {
 struct VariableReport {
     name: String,
     /// The value, or `None` when it is only known when deploying.
-    value: Option<toml::Value>,
+    value: Option<Value>,
     /// `global`, `configured` or `built-in`.
     origin: &'static str,
     /// Where a value which is only known when deploying comes from.
@@ -598,7 +598,7 @@ fn state_name(state: SourceState) -> &'static str {
     }
 }
 
-fn defaults_keys(defaults: &toml::Table) -> Vec<String> {
+fn defaults_keys(defaults: &Table) -> Vec<String> {
     defaults
         .keys()
         .map(|key| format!("variables.{key}"))
@@ -806,7 +806,7 @@ fn section(
     section: Section,
     configured: bool,
     base_build: &Build,
-    globals: &toml::Table,
+    globals: &Table,
     repo_dir: &Path,
     opts: &Opts,
 ) -> SectionReport {
@@ -848,7 +848,7 @@ fn section(
     let home = home.as_deref();
     let dirs = plan.dirs.expand(home).unwrap_or_else(|_| plan.dirs.clone());
 
-    let expand_variables = |variables: &toml::Table| {
+    let expand_variables = |variables: &Table| {
         let mut variables = variables.clone();
 
         if home.is_some() {
@@ -870,7 +870,7 @@ fn section(
             DeployKind::Ssh => match &config.host[..] {
                 [] => Provided::Note("from --host"),
                 [host] => Provided::Value(string(bare_host(host))),
-                hosts => Provided::Value(toml::Value::Array(
+                hosts => Provided::Value(Value::Array(
                     hosts.iter().map(|host| string(bare_host(host))).collect(),
                 )),
             },
@@ -1026,13 +1026,13 @@ fn section(
 #[derive(Clone)]
 enum Provided {
     /// The value is known up front.
-    Value(toml::Value),
+    Value(Value),
     /// The value is only known when deploying, and comes from what is noted.
     Note(&'static str),
 }
 
-fn string(value: &str) -> toml::Value {
-    toml::Value::String(value.to_owned())
+fn string(value: &str) -> Value {
+    Value::String(value.to_owned())
 }
 
 /// The host without any login user, which is what a unit template sees.
@@ -1049,9 +1049,9 @@ fn unit_report(
     kind: UnitKind,
     label: &str,
     template: Option<&UnitTemplate>,
-    globals: &toml::Table,
-    configured: &toml::Table,
-    expanded: &toml::Table,
+    globals: &Table,
+    configured: &Table,
+    expanded: &Table,
     directives: &Directives,
     provided: Vec<(&'static str, Provided)>,
 ) -> UnitReport {

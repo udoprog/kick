@@ -259,8 +259,6 @@ pub(crate) enum Source {
     MusliStorage(musli::storage::Error),
     NondestructiveToml(nondestructive::toml::Error),
     NondestructiveYaml(nondestructive::yaml::Error),
-    TomlDe(toml::de::Error),
-    TomlSer(toml::ser::Error),
     SerdeJson(serde_json::Error),
     Persist(tempfile::PersistError),
     PathPersist(tempfile::PathPersistError),

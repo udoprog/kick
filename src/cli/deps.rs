@@ -14,6 +14,7 @@ use crate::cli::WithRepos;
 use crate::cli::index::{CRATES_IO, Index, Release};
 use crate::ctxt::Ctxt;
 use crate::error::{Context, Error, Message, Result};
+use crate::manifest;
 use crate::model::Repo;
 use crate::workspace::{self, Crates};
 
@@ -461,36 +462,54 @@ pub(crate) fn read_lock(path: &std::path::Path) -> Result<Option<Vec<LockedPacka
 }
 
 /// Parse the registry packages of a `Cargo.lock`.
-fn parse_lock(input: &str) -> std::result::Result<Vec<LockedPackage>, toml::de::Error> {
-    #[derive(serde::Deserialize)]
-    struct Lock {
-        #[serde(default)]
-        package: Vec<Package>,
+fn parse_lock(input: &str) -> Result<Vec<LockedPackage>> {
+    struct Package<'a> {
+        name: &'a str,
+        version: &'a str,
+        source: Option<&'a str>,
+        dependencies: Vec<&'a str>,
     }
 
-    #[derive(serde::Deserialize)]
-    struct Package {
-        name: String,
-        version: String,
-        source: Option<String>,
-        #[serde(default)]
-        dependencies: Vec<String>,
+    let doc = manifest::parse(input)?;
+    let mut packages = Vec::new();
+
+    for package in doc
+        .as_ref()
+        .as_table()
+        .and_then(|lock| lock.get("package")?.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|package| package.as_table())
+    {
+        let get = |key| package.get(key).and_then(|v| v.as_str());
+
+        packages.push(Package {
+            name: get("name").context(Message::LockedPackageMissingKey { key: "name" })?,
+            version: get("version").context(Message::LockedPackageMissingKey { key: "version" })?,
+            source: get("source"),
+            dependencies: package
+                .get("dependencies")
+                .and_then(|d| d.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|d| d.as_str())
+                .collect(),
+        });
     }
 
-    let lock: Lock = toml::from_str(input)?;
-    let mut dependents = vec![Vec::new(); lock.package.len()];
+    let mut dependents = vec![Vec::new(); packages.len()];
 
     // Entries are `name`, `name version` or `name version (source)`, the
     // version only being present when the name alone is ambiguous.
-    for package in &lock.package {
+    for package in &packages {
         for dependency in &package.dependencies {
             let mut parts = dependency.split_whitespace();
             let name = parts.next().unwrap_or_default();
             let version = parts.next();
 
-            for (n, other) in lock.package.iter().enumerate() {
+            for (n, other) in packages.iter().enumerate() {
                 if other.name == name && version.is_none_or(|v| v == other.version) {
-                    dependents[n].push(package.name.clone());
+                    dependents[n].push(package.name.to_owned());
                 }
             }
         }
@@ -498,17 +517,16 @@ fn parse_lock(input: &str) -> std::result::Result<Vec<LockedPackage>, toml::de::
 
     let mut output = Vec::new();
 
-    for (package, mut dependents) in lock.package.into_iter().zip(dependents) {
+    for (package, mut dependents) in packages.into_iter().zip(dependents) {
         let registry = package
             .source
-            .as_deref()
             .is_some_and(|s| s.starts_with("registry+") || s.starts_with("sparse+"));
 
         if !registry {
             continue;
         }
 
-        let Ok(version) = Version::parse(&package.version) else {
+        let Ok(version) = Version::parse(package.version) else {
             tracing::warn!(
                 "Ignoring unparseable locked version `{}` of `{}`",
                 package.version,
@@ -521,7 +539,7 @@ fn parse_lock(input: &str) -> std::result::Result<Vec<LockedPackage>, toml::de::
         dependents.dedup();
 
         output.push(LockedPackage {
-            name: package.name,
+            name: package.name.to_owned(),
             version,
             dependents,
         });

@@ -585,7 +585,7 @@ impl Global {
 
     /// Read the machine-local `config.toml` (falling back to `repos.toml`),
     /// returning `None` if neither exists.
-    fn read_local_config(&self) -> Result<Option<(PathBuf, toml::Table)>> {
+    fn read_local_config(&self) -> Result<Option<(PathBuf, manifest::Table)>> {
         let path = self.local_config_path();
 
         let string = match fs::read_to_string(&path) {
@@ -632,7 +632,7 @@ impl Global {
 
         match table.get(DEFAULT) {
             None => Ok(None),
-            Some(toml::Value::String(name)) => Ok(Some(name.clone())),
+            Some(manifest::Value::String(name)) => Ok(Some(name.clone())),
             Some(_) => Err(Message::ConfigKeyMustBeString { path, key: DEFAULT }.into()),
         }
     }
@@ -646,7 +646,7 @@ impl Global {
 
         match table.get(ROOT) {
             None => Ok(None),
-            Some(toml::Value::String(root)) => Ok(Some(root.clone())),
+            Some(manifest::Value::String(root)) => Ok(Some(root.clone())),
             Some(_) => Err(Message::ConfigKeyMustBeString { path, key: ROOT }.into()),
         }
     }
@@ -1167,31 +1167,34 @@ pub(crate) fn user_d_files(dir: &Path) -> Vec<PathBuf> {
 pub(crate) fn declared_repos(path: &Path) -> Vec<String> {
     repo_sections(path)
         .into_iter()
-        .filter(|(_, v)| v.get("url").is_some_and(|u| u.is_str()))
+        .filter(|(_, v)| {
+            let url = v.as_table().and_then(|v| v.get("url"));
+            url.is_some_and(|url| url.as_str().is_some())
+        })
         .map(|(k, _)| k)
         .collect()
 }
 
 /// The `[repo."<key>"]` sections in the configuration file at `path`, empty if
 /// it can't be read.
-fn repo_sections(path: &Path) -> toml::Table {
+fn repo_sections(path: &Path) -> manifest::Table {
     match read_table(path).remove("repo") {
-        Some(toml::Value::Table(repos)) => repos,
-        _ => toml::Table::new(),
+        Some(manifest::Value::Table(repos)) => repos,
+        _ => manifest::Table::new(),
     }
 }
 
 /// The [`DISCOVER`] entries in the configuration file at `path`, empty if it
 /// can't be read.
 fn discover_entries(path: &Path) -> Vec<String> {
-    let Some(toml::Value::Array(entries)) = read_table(path).remove(DISCOVER) else {
+    let Some(manifest::Value::Array(entries)) = read_table(path).remove(DISCOVER) else {
         return Vec::new();
     };
 
     entries
         .into_iter()
         .filter_map(|entry| match entry {
-            toml::Value::String(entry) => Some(entry),
+            manifest::Value::String(entry) => Some(entry),
             _ => None,
         })
         .collect()
@@ -1199,7 +1202,7 @@ fn discover_entries(path: &Path) -> Vec<String> {
 
 /// The contents of the configuration file at `path`, empty if it can't be read
 /// or parsed.
-fn read_table(path: &Path) -> toml::Table {
+fn read_table(path: &Path) -> manifest::Table {
     fs::read_to_string(path)
         .ok()
         .and_then(|string| manifest::parse_table(&string).ok())
@@ -2257,7 +2260,7 @@ mod tests {
         projects.save().unwrap();
 
         let written = fs::read_to_string(&config).unwrap();
-        let table = toml::from_str::<toml::Table>(&written).unwrap();
+        let table = crate::manifest::parse_table(&written).unwrap();
         let a = &table["repo"]["~/a"];
         assert_eq!(a["url"].as_str(), Some("https://example.com/a"));
         assert_eq!(a["repo"].as_integer(), Some(1));

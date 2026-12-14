@@ -47,15 +47,15 @@ const DEFAULT_LICENSE: &str = "MIT/Apache-2.0";
 struct ErrorMarker;
 
 /// Set up variable defaults.
-pub(crate) fn defaults() -> toml::Table {
-    let mut defaults = toml::Table::new();
+pub(crate) fn defaults() -> Table {
+    let mut defaults = Table::new();
     defaults.insert(
         String::from("ci_name"),
-        toml::Value::String(String::from(DEFAULT_CI_NAME)),
+        Value::String(String::from(DEFAULT_CI_NAME)),
     );
     defaults.insert(
         String::from("weekly_name"),
-        toml::Value::String(String::from(DEFAULT_WEEKLY_NAME)),
+        Value::String(String::from(DEFAULT_WEEKLY_NAME)),
     );
     defaults
 }
@@ -568,7 +568,7 @@ pub(crate) struct Systemd {
     /// These are every key in the section which isn't one of the options
     /// above, which scopes them to the unit rather than putting them in the
     /// global `[variables]` section where nothing else has any use for them.
-    pub(crate) variables: toml::Table,
+    pub(crate) variables: Table,
 }
 
 impl Default for Systemd {
@@ -583,7 +583,7 @@ impl Default for Systemd {
             socket: None,
             sysusers: None,
             directives: systemd::Directives::default(),
-            variables: toml::Table::new(),
+            variables: Table::new(),
         }
     }
 }
@@ -613,7 +613,7 @@ impl Systemd {
         }
 
         self.directives.merge_with(other.directives);
-        merge_map(&mut self.variables, other.variables);
+        self.variables.merge_with(other.variables);
     }
 }
 
@@ -672,7 +672,7 @@ pub(crate) struct SystemdSocket {
     /// `[Install]` sections of the socket unit.
     pub(crate) directives: systemd::Directives,
     /// The variables the socket template is rendered with.
-    pub(crate) variables: toml::Table,
+    pub(crate) variables: Table,
 }
 
 impl SystemdSocket {
@@ -681,7 +681,7 @@ impl SystemdSocket {
         self.template = other.template.take().or(self.template.take());
         self.name = other.name.or(self.name.take());
         self.directives.merge_with(other.directives);
-        merge_map(&mut self.variables, other.variables);
+        self.variables.merge_with(other.variables);
     }
 }
 
@@ -1054,7 +1054,7 @@ pub(crate) struct RepoConfig {
     /// Selection of kick check lints (`+id` / `-id`).
     pub(crate) lints: IdSet,
     /// Per-lint configuration variables (`[lint.<id>]`).
-    pub(crate) lint: BTreeMap<String, toml::Table>,
+    pub(crate) lint: BTreeMap<String, Table>,
     /// Badges used in both the lib file and readmes, applied before
     /// `lib_badges` and `readme_badges`.
     pub(crate) select_badges: IdSet,
@@ -1063,7 +1063,7 @@ pub(crate) struct RepoConfig {
     /// Badges used in readmes.
     pub(crate) readme_badges: IdSet,
     /// Variables that can be used verbatim in templates.
-    pub(crate) variables: toml::Table,
+    pub(crate) variables: Table,
     /// Files to look for in replacements.
     pub(crate) version: Vec<Replacement>,
     /// Groups of crates which share a version.
@@ -1081,7 +1081,7 @@ pub(crate) struct RepoConfig {
     /// Install configuration.
     pub(crate) install: Deploy,
     /// The settings as written, without `[repo."<path>"]` sections.
-    pub(crate) table: toml::Table,
+    pub(crate) table: Table,
 }
 
 impl RepoConfig {
@@ -1114,7 +1114,7 @@ impl RepoConfig {
         self.lints.merge_with(other.lints);
 
         for (id, vars) in other.lint {
-            merge_map(self.lint.entry(id).or_default(), vars);
+            self.lint.entry(id).or_default().merge_with(vars);
         }
         // NB: A later layer's `badges` overrides what earlier layers said
         // about the same badge in `lib_badges` and `readme_badges`, just as it
@@ -1136,8 +1136,8 @@ impl RepoConfig {
         self.deploy.merge_with(other.deploy);
         self.install.merge_with(other.install);
 
-        merge_map(&mut self.variables, other.variables);
-        merge_map(&mut self.table, other.table);
+        self.variables.merge_with(other.variables);
+        self.table.merge_with(other.table);
     }
 
     /// Test if this repo wants the specified readme badge.
@@ -1323,7 +1323,7 @@ impl FromIterator<Id> for IdSet {
 pub(crate) struct Config<'a> {
     pub(crate) base: RepoConfig,
     pub(crate) repos: BTreeMap<RelativePathBuf, RepoConfig>,
-    pub(crate) defaults: &'a toml::Table,
+    pub(crate) defaults: &'a Table,
     pub(crate) lint_overrides: IdSet,
     /// The outdated configuration files of the project, which does not include
     /// the global configuration.
@@ -1420,20 +1420,17 @@ impl Config<'_> {
     }
 
     /// Get the current license template.
-    pub(crate) fn variables(&self, repo: &RepoRef) -> toml::Table {
+    pub(crate) fn variables(&self, repo: &RepoRef) -> Table {
         let mut variables = self.defaults.clone();
 
         for repo in self.repos(repo) {
             let mut current = repo.variables.clone();
 
             if let Some(branch) = &repo.branch {
-                current.insert(
-                    String::from("branch"),
-                    toml::Value::String(branch.to_owned()),
-                );
+                current.insert(String::from("branch"), Value::String(branch.to_owned()));
             }
 
-            merge_map(&mut variables, current);
+            variables.merge_with(current);
         }
 
         variables
@@ -1441,11 +1438,11 @@ impl Config<'_> {
 
     /// The settings which apply to the given repo, with every layer of
     /// configuration merged as written.
-    pub(crate) fn effective(&self, repo: &RepoRef) -> toml::Table {
-        let mut table = toml::Table::new();
+    pub(crate) fn effective(&self, repo: &RepoRef) -> Table {
+        let mut table = Table::new();
 
         for repo in self.repos(repo) {
-            merge_map(&mut table, repo.table.clone());
+            table.merge_with(repo.table.clone());
         }
 
         table
@@ -1705,7 +1702,7 @@ impl Config<'_> {
     }
 
     /// Get a variable configured under `[lint.<id>]` for the given repo.
-    pub(crate) fn lint_var(&self, repo: &RepoRef, id: &str, key: &str) -> Option<&toml::Value> {
+    pub(crate) fn lint_var(&self, repo: &RepoRef, id: &str, key: &str) -> Option<&Value> {
         self.repos(repo)
             .rev()
             .find_map(|r| r.lint.get(id)?.get(key))
@@ -2228,9 +2225,9 @@ impl<'a> Cx<'a> {
     /// Visit the given key, extracting it from the specified table.
     fn require_in_key<O>(
         &self,
-        table: &mut Table<'_>,
+        table: &mut Table,
         key: &str,
-        f: impl FnOnce(&Self, Value<'_>) -> Result<O, ErrorMarker>,
+        f: impl FnOnce(&Self, Value) -> Result<O, ErrorMarker>,
     ) -> Result<O, ErrorMarker> {
         let Some(value) = table.remove(key) else {
             return Err(self.capture(format_args!("missing required key `{key}`")));
@@ -2248,9 +2245,9 @@ impl<'a> Cx<'a> {
     /// the problems are recorded as warnings.
     fn in_key<O>(
         &self,
-        table: &mut Table<'_>,
+        table: &mut Table,
         key: &str,
-        f: impl FnOnce(&Self, Value<'_>) -> Result<O, ErrorMarker>,
+        f: impl FnOnce(&Self, Value) -> Result<O, ErrorMarker>,
     ) -> Result<Option<O>, ErrorMarker> {
         let Some(value) = table.remove(key) else {
             return Ok(None);
@@ -2262,7 +2259,7 @@ impl<'a> Cx<'a> {
         Ok(out.ok())
     }
 
-    fn parse<O>(&self, value: Value<'_>) -> Result<O, ErrorMarker>
+    fn parse<O>(&self, value: Value) -> Result<O, ErrorMarker>
     where
         O: FromStr<Err: fmt::Display>,
     {
@@ -2271,12 +2268,12 @@ impl<'a> Cx<'a> {
     }
 
     /// Read the template stored at the given path.
-    fn read_template(&self, value: Value<'_>) -> Result<String, ErrorMarker> {
+    fn read_template(&self, value: Value) -> Result<String, ErrorMarker> {
         Ok(self.read_template_at(value)?.1)
     }
 
     /// Read a template, returning the path it was read from with it.
-    fn read_template_at(&self, value: Value<'_>) -> Result<(PathBuf, String), ErrorMarker> {
+    fn read_template_at(&self, value: Value) -> Result<(PathBuf, String), ErrorMarker> {
         // NB: Template paths may be absolute, start with `~/`, or be relative
         // to the directory of the configuration file (the directory holding
         // the global `Kick.toml` for the global configuration).
@@ -2302,13 +2299,13 @@ impl<'a> Cx<'a> {
     }
 
     /// Compile a template from a path.
-    fn compile_path(&self, value: Value<'_>) -> Result<Template, ErrorMarker> {
+    fn compile_path(&self, value: Value) -> Result<Template, ErrorMarker> {
         let template = self.read_template(value)?;
         self.compile_str(template)
     }
 
     /// Compile the template of a workflow from a path.
-    fn compile_workflow(&self, value: Value<'_>) -> Result<Template, ErrorMarker> {
+    fn compile_workflow(&self, value: Value) -> Result<Template, ErrorMarker> {
         let template = self.read_template(value)?;
 
         self.templating
@@ -2317,7 +2314,7 @@ impl<'a> Cx<'a> {
     }
 
     /// Compile a template.
-    fn compile(&self, value: Value<'_>) -> Result<Template, ErrorMarker> {
+    fn compile(&self, value: Value) -> Result<Template, ErrorMarker> {
         let source = self.string(value)?;
         self.compile_str(source)
     }
@@ -2330,7 +2327,7 @@ impl<'a> Cx<'a> {
     }
 
     /// Compile a condition.
-    fn condition(&self, value: Value<'_>) -> Result<Condition, ErrorMarker> {
+    fn condition(&self, value: Value) -> Result<Condition, ErrorMarker> {
         let source = self.string(value)?;
 
         if self.version.get() < ManifestVersion::MINIJINJA {
@@ -2346,7 +2343,7 @@ impl<'a> Cx<'a> {
             .map_err(|error| self.capture(error.display_chain()))
     }
 
-    fn string(&self, value: Value<'_>) -> Result<String, ErrorMarker> {
+    fn string(&self, value: Value) -> Result<String, ErrorMarker> {
         match value {
             Value::String(string) => Ok(string.to_owned()),
             other => Err(self.capture(format_args!("expected string, got {}", other.type_str()))),
@@ -2355,7 +2352,7 @@ impl<'a> Cx<'a> {
 
     /// A path-valued setting which must be relative, after `~` and
     /// environment variables are interpolated in it.
-    fn relative_path(&self, value: Value<'_>) -> Result<RelativePathBuf, ErrorMarker> {
+    fn relative_path(&self, value: Value) -> Result<RelativePathBuf, ErrorMarker> {
         let value = self.string(value)?;
         let path = self.interpolate_path(&value)?;
 
@@ -2370,14 +2367,14 @@ impl<'a> Cx<'a> {
             .map_err(|error| self.capture(format_args!("{}: {error}", path.tilde())))
     }
 
-    fn boolean(&self, value: Value<'_>) -> Result<bool, ErrorMarker> {
+    fn boolean(&self, value: Value) -> Result<bool, ErrorMarker> {
         match value {
             Value::Boolean(value) => Ok(value),
             other => Err(self.capture(format_args!("expected boolean, got {}", other.type_str()))),
         }
     }
 
-    fn port(&self, value: Value<'_>) -> Result<u16, ErrorMarker> {
+    fn port(&self, value: Value) -> Result<u16, ErrorMarker> {
         match value {
             Value::Integer(value) => match u16::try_from(value) {
                 Ok(value) => Ok(value),
@@ -2392,8 +2389,8 @@ impl<'a> Cx<'a> {
     /// Process the elements of a standalone array.
     fn array<O>(
         &self,
-        value: Value<'_>,
-        mut f: impl FnMut(&Self, Value<'_>) -> Result<O, ErrorMarker>,
+        value: Value,
+        mut f: impl FnMut(&Self, Value) -> Result<O, ErrorMarker>,
     ) -> Result<Vec<O>, ErrorMarker> {
         let Value::Array(array) = value else {
             return Err(self.capture(format_args!("expected array, got {}", value.type_str())));
@@ -2420,7 +2417,7 @@ impl<'a> Cx<'a> {
         Ok(out)
     }
 
-    fn table<'v>(&self, value: Value<'v>) -> Result<Table<'v>, ErrorMarker> {
+    fn table(&self, value: Value) -> Result<Table, ErrorMarker> {
         match value {
             Value::Table(table) => Ok(table),
             other => Err(self.capture(format_args!("expected table, got {}", other.type_str()))),
@@ -2433,10 +2430,10 @@ impl<'a> Cx<'a> {
     /// skipped, after they are recorded as warnings, and the rest are kept.
     fn in_array<O, B>(
         &self,
-        table: &mut Table<'_>,
+        table: &mut Table,
         key: &str,
         map: Option<(&str, &str)>,
-        mut f: impl FnMut(&Self, Value<'_>) -> Result<O, ErrorMarker>,
+        mut f: impl FnMut(&Self, Value) -> Result<O, ErrorMarker>,
     ) -> Result<B, ErrorMarker>
     where
         B: FromIterator<O>,
@@ -2485,9 +2482,9 @@ impl<'a> Cx<'a> {
     /// after they are recorded as warnings, and the rest are kept.
     fn in_table<K, V, O>(
         &self,
-        table: &mut Table<'_>,
+        table: &mut Table,
         key: &str,
-        mut f: impl FnMut(&Self, String, Value<'_>) -> Result<(K, V), ErrorMarker>,
+        mut f: impl FnMut(&Self, String, Value) -> Result<(K, V), ErrorMarker>,
     ) -> Result<O, ErrorMarker>
     where
         K: Eq + Hash,
@@ -2497,8 +2494,8 @@ impl<'a> Cx<'a> {
             let table = cx.table(value)?;
 
             Ok(O::from_iter(table.into_iter().flat_map(|(key, item)| {
-                cx.keys.field(key);
-                let out = f(cx, key.to_owned(), item).ok();
+                cx.keys.field(&key);
+                let out = f(cx, key, item).ok();
                 cx.keys.pop();
                 out
             })))
@@ -2510,14 +2507,9 @@ impl<'a> Cx<'a> {
         }
     }
 
-    fn as_table<F, O>(
-        &self,
-        table: &mut Table<'_>,
-        key: &str,
-        f: F,
-    ) -> Result<Option<O>, ErrorMarker>
+    fn as_table<F, O>(&self, table: &mut Table, key: &str, f: F) -> Result<Option<O>, ErrorMarker>
     where
-        F: FnOnce(&Self, Table<'_>) -> Result<O, ErrorMarker>,
+        F: FnOnce(&Self, Table) -> Result<O, ErrorMarker>,
     {
         self.in_key(table, key, move |cx, value| {
             let table = cx.table(value)?;
@@ -2527,9 +2519,9 @@ impl<'a> Cx<'a> {
 
     fn require_key<O>(
         &self,
-        table: &mut Table<'_>,
+        table: &mut Table,
         key: &str,
-        f: impl FnOnce(&Self, Value<'_>) -> Result<O, ErrorMarker>,
+        f: impl FnOnce(&Self, Value) -> Result<O, ErrorMarker>,
     ) -> Result<O, ErrorMarker> {
         let Some(value) = table.remove(key) else {
             return Err(self.capture(format_args!("missing required key `{key}`")));
@@ -2541,7 +2533,7 @@ impl<'a> Cx<'a> {
         out
     }
 
-    fn workflow_table(&self, table: &mut Table<'_>) -> Result<PartialWorkflowConfig, ErrorMarker> {
+    fn workflow_table(&self, table: &mut Table) -> Result<PartialWorkflowConfig, ErrorMarker> {
         let name = self.in_key(table, "name", Self::string);
         let template = self.in_key(table, "template", Self::compile_workflow);
         let features = self.in_array(table, "features", None, Self::parse);
@@ -2557,8 +2549,8 @@ impl<'a> Cx<'a> {
         })
     }
 
-    fn repo_table(&self, table: &mut Table<'_>) -> Result<RepoConfig, ErrorMarker> {
-        let mut raw = table.to_toml();
+    fn repo_table(&self, table: &mut Table) -> Result<RepoConfig, ErrorMarker> {
+        let mut raw = table.clone();
         raw.remove("repo");
 
         let name = self.in_key(table, "name", Self::string);
@@ -2640,7 +2632,7 @@ impl<'a> Cx<'a> {
         let lib_badges = self.in_array(table, "lib_badges", None, Self::parse);
         let readme_badges = self.in_array(table, "readme_badges", None, Self::parse);
 
-        let variables = self.as_table(table, "variables", |_, table| Ok(table.to_toml()));
+        let variables = self.as_table(table, "variables", |_, table| Ok(table));
 
         let version = self.in_array(table, "version", None, |cx, value| {
             cx.with_table(value, |cx, table| {
@@ -2730,7 +2722,7 @@ impl<'a> Cx<'a> {
     }
 
     /// Parse a single `+id` / `-id` entry in `lints = [...]`.
-    fn lint_id(&self, value: Value<'_>) -> Result<Id, ErrorMarker> {
+    fn lint_id(&self, value: Value) -> Result<Id, ErrorMarker> {
         let id: Id = self.parse(value)?;
         let name = match &id {
             Id::Enabled(name) | Id::Disabled(name) => name.as_str(),
@@ -2746,14 +2738,14 @@ impl<'a> Cx<'a> {
     }
 
     /// Parse `[lint.<id>]` variable tables.
-    fn lint_tables(&self, value: Value<'_>) -> Result<BTreeMap<String, toml::Table>, ErrorMarker> {
+    fn lint_tables(&self, value: Value) -> Result<BTreeMap<String, Table>, ErrorMarker> {
         let mut out = BTreeMap::new();
 
         self.with_table(value, |cx, table| {
             // NB: A lint or variable with problems is skipped, after the
             // problems are recorded as warnings.
             for (id, value) in mem::take(table) {
-                let Some(lint) = crate::lints::get(id) else {
+                let Some(lint) = crate::lints::get(&id) else {
                     tracing::warn!(
                         "{}: unknown lint `{id}`, run `kick lint ls` to list available lints",
                         cx.config_file().tilde(),
@@ -2769,10 +2761,10 @@ impl<'a> Cx<'a> {
                     continue;
                 };
 
-                let mut vars = vars.to_toml();
+                let mut vars = vars;
                 let mut invalid = Vec::new();
 
-                for (key, val) in &vars {
+                for (key, val) in vars.iter() {
                     let Some(var) = lint.var(key) else {
                         tracing::warn!(
                             "{}: unknown variable `{key}` for lint `{id}`, run `kick lint show {id}`",
@@ -2794,25 +2786,25 @@ impl<'a> Cx<'a> {
                                 cx.capture(format_args!(
                                     "invalid value `{s}` for `lint.{id}.{key}`, expected one of: {allowed}"
                                 ));
-                                invalid.push(key.clone());
+                                invalid.push(key.to_owned());
                             }
                             None => {
                                 cx.capture(format_args!(
                                     "expected string for `lint.{id}.{key}`, got {}",
                                     val.type_str()
                                 ));
-                                invalid.push(key.clone());
+                                invalid.push(key.to_owned());
                             }
                         },
                         crate::lints::LintVarKind::StringList => match val.as_array() {
                             Some(arr) => {
                                 for item in arr {
-                                    if !item.is_str() {
+                                    if item.as_str().is_none() {
                                         cx.capture(format_args!(
                                             "expected array of strings for `lint.{id}.{key}`, got element of type {}",
                                             item.type_str()
                                         ));
-                                        invalid.push(key.clone());
+                                        invalid.push(key.to_owned());
                                     }
                                 }
                             }
@@ -2821,7 +2813,7 @@ impl<'a> Cx<'a> {
                                     "expected array of strings for `lint.{id}.{key}`, got {}",
                                     val.type_str()
                                 ));
-                                invalid.push(key.clone());
+                                invalid.push(key.to_owned());
                             }
                         },
                     }
@@ -2841,7 +2833,7 @@ impl<'a> Cx<'a> {
     /// Parse the `badges` key, which is either an array of badge definitions
     /// (the older spelling of `[[badge]]`) or a selection of `+id` / `-id`
     /// strings.
-    fn badges(&self, value: Value<'_>, has_badge: bool) -> Result<Badges, ErrorMarker> {
+    fn badges(&self, value: Value, has_badge: bool) -> Result<Badges, ErrorMarker> {
         let Value::Array(array) = &value else {
             return Err(self.capture(format_args!("expected array, got {}", value.type_str())));
         };
@@ -2870,7 +2862,7 @@ impl<'a> Cx<'a> {
     }
 
     /// Parse a single badge definition.
-    fn badge(&self, value: Value<'_>) -> Result<ConfigBadge, ErrorMarker> {
+    fn badge(&self, value: Value) -> Result<ConfigBadge, ErrorMarker> {
         self.with_table(value, |cx, table| {
             let id = cx.in_key(table, "id", Self::string);
             let alt = cx.in_key(table, "alt", Self::string);
@@ -2917,9 +2909,9 @@ impl<'a> Cx<'a> {
 
     /// Visit a table, warning about the keys which are left in it once `f`
     /// has extracted the ones it supports. Those keys are ignored.
-    fn with_table<F, O>(&self, value: Value<'_>, f: F) -> Result<O, ErrorMarker>
+    fn with_table<F, O>(&self, value: Value, f: F) -> Result<O, ErrorMarker>
     where
-        F: FnOnce(&Self, &mut Table<'_>) -> Result<O, ErrorMarker>,
+        F: FnOnce(&Self, &mut Table) -> Result<O, ErrorMarker>,
     {
         let mut config = self.table(value)?;
         let out = f(self, &mut config);
@@ -2939,22 +2931,22 @@ impl<'a> Cx<'a> {
         out
     }
 
-    fn repo(&self, value: Value<'_>) -> Result<RepoConfig, ErrorMarker> {
+    fn repo(&self, value: Value) -> Result<RepoConfig, ErrorMarker> {
         self.with_table(value, Self::repo_table)
     }
 
-    fn workflow(&self, value: Value<'_>) -> Result<PartialWorkflowConfig, ErrorMarker> {
+    fn workflow(&self, value: Value) -> Result<PartialWorkflowConfig, ErrorMarker> {
         self.with_table(value, Self::workflow_table)
     }
 
-    fn upgrade(&self, value: Value<'_>) -> Result<Upgrade, ErrorMarker> {
+    fn upgrade(&self, value: Value) -> Result<Upgrade, ErrorMarker> {
         self.with_table(value, |cx, table| {
             let exclude = cx.in_array(table, "exclude", None, Self::string);
             Ok(Upgrade { exclude: exclude? })
         })
     }
 
-    fn binaries(&self, value: Value<'_>) -> Result<Binaries, ErrorMarker> {
+    fn binaries(&self, value: Value) -> Result<Binaries, ErrorMarker> {
         match value {
             Value::Boolean(enabled) => Ok(Binaries {
                 enabled: Some(enabled),
@@ -2974,7 +2966,7 @@ impl<'a> Cx<'a> {
         }
     }
 
-    fn package_file(&self, value: Value<'_>) -> Result<PackageFile, ErrorMarker> {
+    fn package_file(&self, value: Value) -> Result<PackageFile, ErrorMarker> {
         self.with_table(value, |cx, table| {
             let source = cx.require_key(table, "source", Self::relative_path);
             let dest = cx.require_key(table, "dest", Self::relative_path);
@@ -2988,7 +2980,7 @@ impl<'a> Cx<'a> {
         })
     }
 
-    fn rpm_require(&self, value: Value<'_>) -> Result<RpmRequire, ErrorMarker> {
+    fn rpm_require(&self, value: Value) -> Result<RpmRequire, ErrorMarker> {
         self.with_table(value, |cx, table| {
             let package = cx.require_key(table, "package", Self::string);
             let version = cx.in_key(table, "version", Self::parse);
@@ -3000,7 +2992,7 @@ impl<'a> Cx<'a> {
         })
     }
 
-    fn deb_dependency(&self, value: Value<'_>) -> Result<DebDependency, ErrorMarker> {
+    fn deb_dependency(&self, value: Value) -> Result<DebDependency, ErrorMarker> {
         self.with_table(value, |cx, table| {
             let package = cx.require_key(table, "package", Self::string);
             let version = cx.in_key(table, "version", Self::parse);
@@ -3012,7 +3004,7 @@ impl<'a> Cx<'a> {
         })
     }
 
-    fn rpm(&self, value: Value<'_>) -> Result<RpmPackage, ErrorMarker> {
+    fn rpm(&self, value: Value) -> Result<RpmPackage, ErrorMarker> {
         self.with_table(value, |cx, table| {
             let requires = cx.in_array(
                 table,
@@ -3027,7 +3019,7 @@ impl<'a> Cx<'a> {
         })
     }
 
-    fn deb(&self, value: Value<'_>) -> Result<DebPackage, ErrorMarker> {
+    fn deb(&self, value: Value) -> Result<DebPackage, ErrorMarker> {
         self.with_table(value, |cx, table| {
             let depends = cx.in_array(
                 table,
@@ -3040,7 +3032,7 @@ impl<'a> Cx<'a> {
         })
     }
 
-    fn package(&self, value: Value<'_>) -> Result<Package, ErrorMarker> {
+    fn package(&self, value: Value) -> Result<Package, ErrorMarker> {
         self.with_table(value, |cx, table| {
             let binaries = cx.in_key(table, "binaries", Self::binaries);
             let files = cx.in_array(table, "files", None, Self::package_file);
@@ -3060,7 +3052,7 @@ impl<'a> Cx<'a> {
 
     /// The hosts being deployed to, which is either a single host or a list of
     /// them.
-    fn deploy_hosts(&self, value: Value<'_>) -> Result<Vec<String>, ErrorMarker> {
+    fn deploy_hosts(&self, value: Value) -> Result<Vec<String>, ErrorMarker> {
         match value {
             Value::Array(..) => self.array(value, Self::string),
             value => Ok(vec![self.string(value)?]),
@@ -3068,7 +3060,7 @@ impl<'a> Cx<'a> {
     }
 
     /// A command which `kick` runs itself, which cannot use sudo.
-    fn local_command(&self, value: Value<'_>) -> Result<ConfigCommand, ErrorMarker> {
+    fn local_command(&self, value: Value) -> Result<ConfigCommand, ErrorMarker> {
         let command = self.config_command(value)?;
 
         if command.sudo {
@@ -3082,7 +3074,7 @@ impl<'a> Cx<'a> {
 
     /// A command, either a command line, a list of arguments, or a table of
     /// either one and whether it is run under sudo.
-    fn config_command(&self, value: Value<'_>) -> Result<ConfigCommand, ErrorMarker> {
+    fn config_command(&self, value: Value) -> Result<ConfigCommand, ErrorMarker> {
         let (line, sudo) = match value {
             value @ Value::Table(..) => self.with_table(value, |cx, table| {
                 let line = cx.require_key(table, "command", Self::command_line);
@@ -3095,7 +3087,7 @@ impl<'a> Cx<'a> {
         Ok(ConfigCommand { line, sudo })
     }
 
-    fn command_line(&self, value: Value<'_>) -> Result<CommandLine, ErrorMarker> {
+    fn command_line(&self, value: Value) -> Result<CommandLine, ErrorMarker> {
         let line = match value {
             value @ Value::String(..) => CommandLine::Line(self.string(value)?),
             value => CommandLine::Args(self.array(value, Self::string)?),
@@ -3113,7 +3105,7 @@ impl<'a> Cx<'a> {
         Ok(line)
     }
 
-    fn build(&self, value: Value<'_>) -> Result<Build, ErrorMarker> {
+    fn build(&self, value: Value) -> Result<Build, ErrorMarker> {
         self.with_table(value, |cx, table| {
             let binary = cx.in_key(table, "binary", Self::string);
             let package = cx.in_key(table, "package", Self::string);
@@ -3137,7 +3129,7 @@ impl<'a> Cx<'a> {
 
     /// Whether to build with trug, either as a boolean or a table of options
     /// which turns it on.
-    fn trug(&self, value: Value<'_>) -> Result<Trug, ErrorMarker> {
+    fn trug(&self, value: Value) -> Result<Trug, ErrorMarker> {
         if let Value::Boolean(enabled) = value {
             return Ok(Trug {
                 enabled: Some(enabled),
@@ -3157,7 +3149,7 @@ impl<'a> Cx<'a> {
         })
     }
 
-    fn deploy_file(&self, value: Value<'_>) -> Result<DeployFile, ErrorMarker> {
+    fn deploy_file(&self, value: Value) -> Result<DeployFile, ErrorMarker> {
         self.with_table(value, |cx, table| {
             let source = cx.require_key(table, "source", Self::relative_path);
             let dest = cx.require_key(table, "dest", Self::string);
@@ -3172,7 +3164,7 @@ impl<'a> Cx<'a> {
     }
 
     /// Read and validate a unit template stored at the given path.
-    fn unit_template(&self, value: Value<'_>) -> Result<UnitTemplate, ErrorMarker> {
+    fn unit_template(&self, value: Value) -> Result<UnitTemplate, ErrorMarker> {
         let (path, source) = self.read_template_at(value)?;
 
         if let Err(error) = systemd::validate(&source) {
@@ -3185,7 +3177,7 @@ impl<'a> Cx<'a> {
         })
     }
 
-    fn systemd(&self, value: Value<'_>) -> Result<Systemd, ErrorMarker> {
+    fn systemd(&self, value: Value) -> Result<Systemd, ErrorMarker> {
         match value {
             // NB: The boolean form asks for the built-in unit template.
             Value::Boolean(enabled) => Ok(Systemd {
@@ -3222,14 +3214,14 @@ impl<'a> Cx<'a> {
                     socket: socket?,
                     sysusers: sysusers?,
                     directives: directives?,
-                    variables: table.to_toml(),
+                    variables: table,
                     ..Systemd::default()
                 })
             }
         }
     }
 
-    fn systemd_socket(&self, value: Value<'_>) -> Result<SystemdSocket, ErrorMarker> {
+    fn systemd_socket(&self, value: Value) -> Result<SystemdSocket, ErrorMarker> {
         match value {
             // NB: The boolean form asks for the built-in socket template.
             Value::Boolean(enabled) => Ok(SystemdSocket {
@@ -3254,7 +3246,7 @@ impl<'a> Cx<'a> {
                     template: template?,
                     name: name?,
                     directives: directives?,
-                    variables: table.to_toml(),
+                    variables: table,
                     ..SystemdSocket::default()
                 })
             }
@@ -3262,7 +3254,7 @@ impl<'a> Cx<'a> {
     }
 
     /// Read a sysusers.d file which is installed as it is.
-    fn sysusers_file(&self, value: Value<'_>) -> Result<SysusersFile, ErrorMarker> {
+    fn sysusers_file(&self, value: Value) -> Result<SysusersFile, ErrorMarker> {
         let (path, contents) = self.read_template_at(value)?;
 
         Ok(SysusersFile {
@@ -3271,7 +3263,7 @@ impl<'a> Cx<'a> {
         })
     }
 
-    fn sysusers(&self, value: Value<'_>) -> Result<Sysusers, ErrorMarker> {
+    fn sysusers(&self, value: Value) -> Result<Sysusers, ErrorMarker> {
         match value {
             Value::Boolean(enabled) => Ok(Sysusers {
                 enabled: Some(enabled),
@@ -3305,7 +3297,7 @@ impl<'a> Cx<'a> {
     /// `[deploy.systemd.service]`, from its section.
     fn directives(
         &self,
-        table: &mut Table<'_>,
+        table: &mut Table,
         kind: systemd::UnitKind,
     ) -> Result<systemd::Directives, ErrorMarker> {
         let mut directives = systemd::Directives::default();
@@ -3313,16 +3305,16 @@ impl<'a> Cx<'a> {
         for section in kind.sections() {
             let parsed = self.in_key(table, section, |cx, value| {
                 let table = cx.table(value)?;
-                let mut out = toml::Table::new();
+                let mut out = Table::new();
 
                 // NB: A directive with problems is skipped, after they are
                 // recorded as warnings.
                 for (key, value) in table {
-                    cx.keys.field(key);
+                    cx.keys.field(&key);
 
-                    match systemd::directive(key, value.to_toml()) {
+                    match systemd::directive(&key, value) {
                         Ok(values) => {
-                            out.insert(key.to_owned(), values);
+                            out.insert(key, values);
                         }
                         Err(e) => {
                             cx.capture(e);
@@ -3345,7 +3337,7 @@ impl<'a> Cx<'a> {
 
     /// Report and remove variables which would clash with one kick provides
     /// to the template of the given kind of unit.
-    fn reserved_variables(&self, table: &mut Table<'_>, kind: systemd::UnitKind) {
+    fn reserved_variables(&self, table: &mut Table, kind: systemd::UnitKind) {
         let reserved = table
             .keys()
             .filter_map(|key| Some((key.to_owned(), systemd::reserved(kind, key)?)))
@@ -3360,7 +3352,7 @@ impl<'a> Cx<'a> {
     }
 
     /// The `[install]` or `[deploy]` section.
-    fn target(&self, value: Value<'_>, section: Section) -> Result<Deploy, ErrorMarker> {
+    fn target(&self, value: Value, section: Section) -> Result<Deploy, ErrorMarker> {
         self.with_table(value, |cx, table| {
             let default_profile = cx.in_key(table, "default_profile", Self::string);
             let profiles = cx.in_table(table, "profiles", |cx, name, value| {
@@ -3379,7 +3371,7 @@ impl<'a> Cx<'a> {
     ///
     /// The options which only apply over ssh are only read for `[deploy]`, so
     /// that they are reported as unsupported in `[install]`.
-    fn target_table(&self, table: &mut Table<'_>, section: Section) -> Result<Deploy, ErrorMarker> {
+    fn target_table(&self, table: &mut Table, section: Section) -> Result<Deploy, ErrorMarker> {
         let cx = self;
 
         // NB: Options which have moved are reported with where they went,
@@ -3439,7 +3431,7 @@ impl<'a> Cx<'a> {
         })
     }
 
-    fn deny_action(&self, value: Value<'_>) -> Result<DenyAction, ErrorMarker> {
+    fn deny_action(&self, value: Value) -> Result<DenyAction, ErrorMarker> {
         self.with_table(value, |cx, table| {
             let name = cx.require_in_key(table, "name", Self::string);
             let reason = cx.in_key(table, "reason", Self::string);
@@ -3451,7 +3443,7 @@ impl<'a> Cx<'a> {
         })
     }
 
-    fn latest_action(&self, value: Value<'_>) -> Result<LatestAction, ErrorMarker> {
+    fn latest_action(&self, value: Value) -> Result<LatestAction, ErrorMarker> {
         self.with_table(value, |cx, table| {
             let name = cx.require_in_key(table, "name", Self::string);
             let version = cx.require_in_key(table, "version", Self::string);
@@ -3464,7 +3456,7 @@ impl<'a> Cx<'a> {
         })
     }
 
-    fn actions(&self, value: Value<'_>) -> Result<Actions, ErrorMarker> {
+    fn actions(&self, value: Value) -> Result<Actions, ErrorMarker> {
         self.with_table(value, |cx, table| {
             let deny = cx.in_array(table, "deny", Some(("name", "reason")), Self::deny_action);
 
@@ -3491,7 +3483,7 @@ impl<'a> Cx<'a> {
 pub(crate) fn load<'a>(
     paths: Paths<'a>,
     templating: &Templating,
-    defaults: &'a toml::Table,
+    defaults: &'a Table,
 ) -> Result<Config<'a>> {
     load_with(paths, templating, defaults, None)
 }
@@ -3502,7 +3494,7 @@ pub(crate) fn load<'a>(
 pub(crate) fn load_with<'a>(
     paths: Paths<'a>,
     templating: &Templating,
-    defaults: &'a toml::Table,
+    defaults: &'a Table,
     global: Option<&'a Global>,
 ) -> Result<Config<'a>> {
     finish_load(load_all_with(paths, templating, defaults, global))
@@ -3576,7 +3568,7 @@ fn outdated_warning(sources: &[ConfigSource]) -> Option<String> {
 pub(crate) fn validate_global_repo(
     global: &Global,
     version: ManifestVersion,
-    table: Table<'_>,
+    table: Table,
 ) -> Result<Vec<String>> {
     let templating = Templating::new()?;
 
@@ -3621,7 +3613,7 @@ pub(crate) fn validate_global_repo(
 pub(crate) fn load_all<'a>(
     paths: Paths<'a>,
     templating: &Templating,
-    defaults: &'a toml::Table,
+    defaults: &'a Table,
 ) -> Loaded<'a> {
     load_all_with(paths, templating, defaults, None)
 }
@@ -3640,7 +3632,7 @@ pub(crate) fn load_all<'a>(
 pub(crate) fn load_all_with<'a>(
     paths: Paths<'a>,
     templating: &Templating,
-    defaults: &'a toml::Table,
+    defaults: &'a Table,
     global: Option<&'a Global>,
 ) -> Loaded<'a> {
     let mut cx = Cx::new(paths, RelativePath::new(""), templating);
@@ -3746,7 +3738,7 @@ pub(crate) fn load_all_with<'a>(
 
 /// The top-level keys of a configuration file other than `repo`, and the
 /// keys of each `[repo."<path>"]` section in it.
-fn top_level_keys(table: &Table<'_>) -> (Vec<String>, Vec<SourceRepo>) {
+fn top_level_keys(table: &Table) -> (Vec<String>, Vec<SourceRepo>) {
     let mut keys = Vec::new();
     let mut repos = Vec::new();
 
@@ -3782,7 +3774,7 @@ fn top_level_keys(table: &Table<'_>) -> (Vec<String>, Vec<SourceRepo>) {
 #[allow(clippy::type_complexity)]
 fn load_base(
     cx: &mut Cx<'_>,
-    table: Table<'_>,
+    table: Table,
 ) -> Result<(RepoConfig, BTreeMap<RelativePathBuf, (String, RepoConfig)>), ErrorMarker> {
     cx.with_table(Value::Table(table), |cx, table| {
         // The priority of a configuration repo under `repos.d/` is read when
@@ -4098,27 +4090,6 @@ where
     }
 }
 
-fn merge_map(target: &mut toml::Table, source: toml::Table) {
-    for (key, value) in source {
-        match target.entry(key) {
-            toml::map::Entry::Vacant(e) => {
-                e.insert(value);
-            }
-            toml::map::Entry::Occupied(e) => match (e.into_mut(), value) {
-                (toml::Value::Table(target), toml::Value::Table(source)) => {
-                    merge_map(target, source);
-                }
-                (toml::Value::Array(target), toml::Value::Array(source)) => {
-                    target.extend(source);
-                }
-                (target, source) => {
-                    *target = source;
-                }
-            },
-        }
-    }
-}
-
 /// Access `rpm.requies` through [`Config::get_all`].
 pub(crate) fn rpm_requires(config: &RepoConfig) -> &[RpmRequire] {
     &config.package.rpm.requires
@@ -4141,7 +4112,7 @@ mod tests {
     };
     use crate::ctxt::Paths;
     use crate::global::Global;
-    use crate::manifest::{self, ManifestVersion, Value};
+    use crate::manifest::{self, ManifestVersion, Table, Value};
     use crate::shell::Shell;
     use crate::systemd;
     use crate::templates::Templating;
@@ -5121,17 +5092,16 @@ host = \"moore\"",
         let mut cx = Cx::new(paths, RelativePath::new(""), &templating);
         cx.home = Some(dir.path().to_owned());
 
-        let mut table = toml::Table::new();
+        let mut table = Table::new();
 
         for key in keys {
             let key = key.replace("{root}", &dir.path().display().to_string());
-            table.insert(key, toml::Value::Table(toml::Table::new()));
+            table.insert(key, Value::Table(Table::new()));
         }
 
-        let mut config = toml::Table::new();
-        config.insert("repo".to_owned(), toml::Value::Table(table));
-        let doc = manifest::parse(&config.to_string()).unwrap();
-        let _ = load_base(&mut cx, manifest::root(&doc));
+        let mut config = Table::new();
+        config.insert("repo".to_owned(), Value::Table(table));
+        let _ = load_base(&mut cx, config);
         cx.warnings.borrow().iter().map(|e| e.to_string()).collect()
     }
 
@@ -5193,7 +5163,7 @@ host = \"moore\"",
     /// it as a config along with any errors raised.
     fn load_badges_config(
         config: &str,
-        defaults: &toml::Table,
+        defaults: &Table,
         f: impl FnOnce(&super::Config<'_>),
     ) -> Vec<String> {
         let dir = tempfile::tempdir().unwrap();
@@ -5252,7 +5222,7 @@ enabled = false
 
     #[test]
     fn badges_selection_applies_before_lib_and_readme_badges() {
-        let defaults = toml::Table::new();
+        let defaults = Table::new();
 
         let config = format!(
             "badges = [\"-a\", \"+c\"]\nlib_badges = [\"+a\"]\nreadme_badges = [\"-c\"]\n{BADGE_DEFINITIONS}"
@@ -5268,7 +5238,7 @@ enabled = false
 
     #[test]
     fn badges_selection_layers_with_repo() {
-        let defaults = toml::Table::new();
+        let defaults = Table::new();
 
         // The repo's `badges` overrides the base's `lib_badges` and
         // `readme_badges`, and its own `lib_badges` overrides its `badges`.
@@ -5380,7 +5350,7 @@ enabled = false
 
     #[test]
     fn badges_tables_are_still_definitions() {
-        let defaults = toml::Table::new();
+        let defaults = Table::new();
 
         let config = "lib_badges = [\"+c\"]\n[[badges]]\nid = \"a\"\n[[badges]]\nid = \"c\"\nenabled = false\n";
 
@@ -5394,7 +5364,7 @@ enabled = false
 
     #[test]
     fn badge_and_badges_tables_together_is_an_error() {
-        let defaults = toml::Table::new();
+        let defaults = Table::new();
 
         let config = "[[badge]]\nid = \"a\"\n[[badges]]\nid = \"b\"\n";
         let errors = load_badges_config(config, &defaults, |_| {});
@@ -5407,7 +5377,7 @@ enabled = false
 
     #[test]
     fn badges_mixing_tables_and_ids_is_an_error() {
-        let defaults = toml::Table::new();
+        let defaults = Table::new();
 
         let config = "badges = [\"+a\", { id = \"b\" }]\n";
         let errors = load_badges_config(config, &defaults, |_| {});
@@ -5425,7 +5395,7 @@ enabled = false
 
     #[test]
     fn groups_layer_with_repo() {
-        let defaults = toml::Table::new();
+        let defaults = Table::new();
 
         let errors = load_badges_config(
             r#"
@@ -5459,7 +5429,7 @@ auto_groups = true
 
     #[test]
     fn groups_validation() {
-        let defaults = toml::Table::new();
+        let defaults = Table::new();
         let load = |config: &str| load_badges_config(config, &defaults, |_| {});
 
         assert!(load("groups = [\"rust\", \"A_1\"]").is_empty());
@@ -5493,7 +5463,7 @@ auto_groups = true
 
     #[test]
     fn lints_selection_and_variables_layer_with_repo() {
-        let defaults = toml::Table::new();
+        let defaults = Table::new();
         let config = "\
 lints = [\"-ci-non-lib-all-features\"]
 
@@ -5533,7 +5503,7 @@ level = \"standard\"
 
     #[test]
     fn lint_overrides_apply_on_top_of_config() {
-        let defaults = toml::Table::new();
+        let defaults = Table::new();
         let mut config = super::Config {
             base: super::RepoConfig::default(),
             repos: std::collections::BTreeMap::new(),
@@ -5566,7 +5536,7 @@ level = \"standard\"
 
     #[test]
     fn lints_validation_rejects_unknown_ids_and_vars() {
-        let defaults = toml::Table::new();
+        let defaults = Table::new();
 
         let errors = load_badges_config("lints = [\"-bogus\"]\n", &defaults, |_| {});
         assert_eq!(errors.len(), 1, "{errors:?}");

@@ -19,6 +19,7 @@ use crate::cli::with_repos::repo_label;
 use crate::config::{Build, ConfigCommand, Deploy, DeployKind, Section, SystemdScope};
 use crate::ctxt::Ctxt;
 use crate::glob::Glob;
+use crate::manifest::{Table, Value};
 use crate::model::Repo;
 use crate::packaging::{self, Mode};
 use crate::process::Command;
@@ -1232,7 +1233,7 @@ pub(crate) struct Units {
 pub(crate) fn render_units(
     plan: &Plan,
     opts: &Common,
-    globals: &toml::Table,
+    globals: &Table,
     target: &Target,
     home: Option<&str>,
     dirs: &Dirs,
@@ -1252,7 +1253,7 @@ pub(crate) fn render_units(
     // but each with its own name.
     let provide =
         |variables: &mut systemd::Variables, kind: UnitKind, name: &str, peer: Option<&str>| {
-            let string = |value: &str| toml::Value::String(value.to_owned());
+            let string = |value: &str| Value::String(value.to_owned());
 
             let builtins = Builtins {
                 name: string(name),
@@ -1271,7 +1272,7 @@ pub(crate) fn render_units(
             }
         };
 
-    let expand_variables = |variables: &mut toml::Table| -> Result<()> {
+    let expand_variables = |variables: &mut Table| -> Result<()> {
         plan.expand_variables(variables, home)
             .map_err(|value| missing_home(target, &value))
     };
@@ -1337,11 +1338,7 @@ pub(crate) fn render_units(
     // say. The options are the most specific thing there is, so they override
     // both the variables and the directives.
     if let Some(user) = &opts.service_user {
-        variables.insert(
-            "user",
-            toml::Value::String(user.clone()),
-            systemd::Origin::Option,
-        );
+        variables.insert("user", Value::String(user.clone()), systemd::Origin::Option);
         directives.remove("service", "User");
     }
 
@@ -1360,7 +1357,7 @@ pub(crate) fn render_units(
     if let Some(group) = group {
         variables.insert(
             "group",
-            toml::Value::String(group.clone()),
+            Value::String(group.clone()),
             systemd::Origin::Option,
         );
         directives.remove("service", "Group");
@@ -1370,11 +1367,11 @@ pub(crate) fn render_units(
         .args
         .iter()
         .flat_map(|args| args.split_whitespace())
-        .map(|arg| toml::Value::String(arg.to_owned()))
+        .map(|arg| Value::String(arg.to_owned()))
         .collect::<Vec<_>>();
 
     if !args.is_empty() {
-        variables.insert("args", toml::Value::Array(args), systemd::Origin::Option);
+        variables.insert("args", Value::Array(args), systemd::Origin::Option);
     }
 
     let contents = variables
@@ -1426,7 +1423,7 @@ pub(crate) fn render_sysusers(plan: &Plan, units: &Units, file_name: &str) -> Re
     // NB: Mirrors how the unit is rendered: an option beats a directive, which
     // beats a variable.
     let value = |variable: &str, section: &str, directive: &str| -> Option<String> {
-        let from_variable = || variables.get(variable).and_then(toml::Value::as_str);
+        let from_variable = || variables.get(variable).and_then(Value::as_str);
 
         if variables.origin(variable) == Some(systemd::Origin::Option) {
             return from_variable().map(str::to_owned);
@@ -1437,7 +1434,7 @@ pub(crate) fn render_sysusers(plan: &Plan, units: &Units, file_name: &str) -> Re
             .section(section)
             .and_then(|table| table.get(directive))
             .and_then(|value| match value {
-                toml::Value::Array(values) => values.last().and_then(toml::Value::as_str),
+                Value::Array(values) => values.last().and_then(Value::as_str),
                 value => value.as_str(),
             });
 
@@ -2770,6 +2767,7 @@ fn check(
 #[cfg(test)]
 mod tests {
     use crate::config::{Build, Deploy, DeployKind, Section, Systemd, SystemdScope};
+    use crate::manifest::{Table, Value, parse_table};
 
     use super::{Choice, Common, Opts, Target, choose_profile, expand_home, ssh_targets};
 
@@ -3008,12 +3006,12 @@ mod tests {
         systemd: &str,
         opts: &Common,
     ) -> crate::error::Result<(super::Units, super::SysusersConf)> {
-        let table: toml::Table = toml::from_str(systemd).unwrap();
+        let table = parse_table(systemd).unwrap();
         let mut directives = crate::systemd::Directives::default();
         let mut variables = table.clone();
 
         for section in ["unit", "service"] {
-            if let Some(toml::Value::Table(t)) = variables.remove(section) {
+            if let Some(Value::Table(t)) = variables.remove(section) {
                 let t = t
                     .into_iter()
                     .map(|(k, v)| {
@@ -3026,7 +3024,7 @@ mod tests {
         }
 
         let sysusers = match variables.remove("sysusers") {
-            Some(toml::Value::Table(t)) => crate::config::Sysusers {
+            Some(Value::Table(t)) => crate::config::Sysusers {
                 home: t.get("home").and_then(|v| v.as_str()).map(str::to_owned),
                 members: t
                     .get("members")
@@ -3065,7 +3063,7 @@ mod tests {
         let units = super::render_units(
             &plan,
             opts,
-            &toml::Table::new(),
+            &Table::new(),
             &target,
             None,
             &plan.dirs,
@@ -3492,6 +3490,8 @@ systemd = { scope = "user", sysusers = {} }
         use std::rc::Rc;
         use std::sync::mpsc::{self, Receiver};
 
+        use crate::manifest::Table;
+
         use crate::error::Result;
         use termcolor::NoColor;
 
@@ -3772,7 +3772,7 @@ systemd = { scope = "user", sysusers = {} }
                 let units = render_units(
                     &self.plan,
                     &Common::default(),
-                    &toml::Table::new(),
+                    &Table::new(),
                     target,
                     None,
                     &self.plan.dirs,

@@ -7,6 +7,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Context, Message, Result};
+use crate::manifest;
+use nondestructive::toml::Any;
 use relative_path::RelativePathBuf;
 use semver::{Version, VersionReq};
 
@@ -113,15 +115,19 @@ pub(super) fn dependencies(root: &Path) -> Result<Vec<Requirement>> {
         Err(e) => return Err(e).with_context(|| Message::ReadingFile(path)),
     };
 
-    let manifest: toml::Table =
-        toml::from_str(&input).with_context(|| Message::ParsingFile(path))?;
+    let doc = manifest::parse(&input).with_context(|| Message::ParsingFile(path))?;
+    let manifest = doc.as_ref().as_table();
 
     let mut tables = Vec::new();
-    tables.extend(manifest.get("dependencies").and_then(|d| d.as_table()));
+    tables.extend(manifest.and_then(|m| m.get("dependencies")?.as_table()));
 
-    if let Some(targets) = manifest.get("target").and_then(|t| t.as_table()) {
-        for target in targets.values() {
-            tables.extend(target.get("dependencies").and_then(|d| d.as_table()));
+    if let Some(targets) = manifest.and_then(|m| m.get("target")?.as_table()) {
+        for (_, target) in targets {
+            tables.extend(
+                target
+                    .as_table()
+                    .and_then(|t| t.get("dependencies")?.as_table()),
+            );
         }
     }
 
@@ -129,9 +135,9 @@ pub(super) fn dependencies(root: &Path) -> Result<Vec<Requirement>> {
 
     for table in tables {
         for (key, value) in table {
-            let (package, version) = match value {
-                toml::Value::String(version) => (key.as_str(), Some(version.as_str())),
-                toml::Value::Table(table) => {
+            let (package, version) = match value.as_any() {
+                Any::String(version) => (key, Some(version)),
+                Any::Table(table) => {
                     if table.contains_key("path") || table.contains_key("git") {
                         continue;
                     }
@@ -143,12 +149,12 @@ pub(super) fn dependencies(root: &Path) -> Result<Vec<Requirement>> {
                 _ => continue,
             };
 
-            if requirements.iter().any(|r| r.key == *key) {
+            if requirements.iter().any(|r| r.key == key) {
                 continue;
             }
 
             requirements.push(Requirement {
-                key: key.clone(),
+                key: key.to_owned(),
                 package: package.to_owned(),
                 version: version.map(str::to_owned),
             });
@@ -168,11 +174,11 @@ fn library(root: &Path, name: &str) -> Result<Option<Source>> {
         Err(e) => return Err(e).with_context(|| Message::ReadingFile(path)),
     };
 
-    let manifest: toml::Table =
-        toml::from_str(&input).with_context(|| Message::ParsingFile(path))?;
+    let doc = manifest::parse(&input).with_context(|| Message::ParsingFile(path))?;
+    let manifest = doc.as_ref().as_table();
 
-    let lib = manifest.get("lib").and_then(|lib| lib.as_table());
-    let get = |key: &str| lib.and_then(|lib| lib.get(key)).and_then(|v| v.as_str());
+    let lib = manifest.and_then(|m| m.get("lib")?.as_table());
+    let get = |key| lib.and_then(|lib| lib.get(key)?.as_str());
 
     let crate_name = get("name").unwrap_or(name).replace('-', "_");
     let entry = RelativePathBuf::from(get("path").unwrap_or("src/lib.rs"));

@@ -14,6 +14,7 @@ use url::Url;
 use crate::cargo::RustVersion;
 use crate::ctxt::Ctxt;
 use crate::error::{Context, Error, Message, Result};
+use crate::manifest::{Table, Value};
 use crate::system::Git;
 use crate::system::git::strip_git_suffix;
 use crate::tilde::Tilde;
@@ -70,10 +71,89 @@ pub(crate) struct RepoParams<'a> {
     /// Some pseudo-random variables.
     pub(crate) random: Random,
     #[serde(flatten)]
-    pub(crate) variables: toml::Table,
+    pub(crate) variables: Table,
 }
 
 impl RepoParams<'_> {
+    /// The parameters as a table, without the ones which are not set.
+    pub(crate) fn to_table(&self) -> Table {
+        let PackageParams {
+            name,
+            repo,
+            version,
+            edition,
+            rust_version,
+            description,
+            license,
+            readme,
+            repository,
+            homepage,
+            documentation,
+            authors,
+            keywords,
+            categories,
+        } = &self.package_params;
+
+        let mut package = Table::new();
+        package.insert("name", *name);
+
+        for (key, value) in [
+            ("repo", repo.map(|repo| repo.to_string())),
+            ("version", version.map(str::to_owned)),
+            ("edition", edition.map(str::to_owned)),
+            ("rust_version", rust_version.map(|v| v.to_string())),
+            ("description", description.map(str::to_owned)),
+            ("license", license.map(str::to_owned)),
+            ("readme", readme.map(str::to_owned)),
+            ("repository", repository.map(str::to_owned)),
+            ("homepage", homepage.map(str::to_owned)),
+            ("documentation", documentation.map(str::to_owned)),
+        ] {
+            if let Some(value) = value {
+                package.insert(key, value);
+            }
+        }
+
+        package.insert("authors", authors.clone());
+        package.insert("keywords", keywords.clone());
+        package.insert("categories", categories.clone());
+
+        let RenderRustVersions {
+            rustc,
+            edition_2018,
+            edition_2021,
+        } = self.rust_versions;
+
+        let mut rust_versions = Table::new();
+
+        if let Some(rustc) = rustc {
+            rust_versions.insert("rustc", rustc.to_string());
+        }
+
+        rust_versions.insert("edition_2018", edition_2018.to_string());
+        rust_versions.insert("edition_2021", edition_2021.to_string());
+
+        let Random { minute, hour, day } = self.random;
+
+        let random = Table::from([
+            ("minute", Value::from(i64::from(minute))),
+            ("hour", Value::from(i64::from(hour))),
+            ("day", Value::from(i64::from(day))),
+        ]);
+
+        let mut table = Table::from([
+            ("package", Value::from(package)),
+            ("rust_versions", Value::from(rust_versions)),
+            ("random", Value::from(random)),
+        ]);
+
+        for (key, value) in self.variables.iter() {
+            table.insert(key, value.clone());
+        }
+
+        table
+    }
+
     /// Get the current crate name.
     pub(crate) fn name(&self) -> &str {
         self.package_params.name

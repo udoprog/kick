@@ -8,14 +8,16 @@
 use std::fmt;
 use std::str::FromStr;
 
-use nondestructive::toml::{Any, Datetime, Document};
+use nondestructive::toml::Document;
 
 use crate::error::{Context, Error, Message, Result};
 
 pub(crate) use self::handlebars::{Syntax, convert as convert_template};
+pub(crate) use self::value::{Table, Value};
 
 pub(crate) mod fix;
 mod handlebars;
+mod value;
 
 /// The root key which holds the version of a file.
 pub(crate) const VERSION_KEY: &str = "kick";
@@ -117,7 +119,7 @@ impl FromStr for ManifestVersion {
     }
 }
 
-/// Parse a configuration file.
+/// Parse a TOML file, where an error shows the line it is on.
 pub(crate) fn parse(source: &str) -> Result<Document> {
     nondestructive::toml::from_slice(source).map_err(|error| {
         let at = error.span().start.min(source.len());
@@ -136,174 +138,29 @@ pub(crate) fn parse(source: &str) -> Result<Document> {
     })
 }
 
-/// Parse a configuration file into a table of owned values.
-pub(crate) fn parse_table(source: &str) -> Result<toml::Table> {
-    Ok(settings(&parse(source)?).to_toml())
+/// Parse a TOML file into a table, which is independent of the document.
+pub(crate) fn parse_table(source: &str) -> Result<Table> {
+    Ok(settings(&parse(source)?))
 }
 
 /// All the keys in the root of a document.
-pub(crate) fn settings(doc: &Document) -> Table<'_> {
+pub(crate) fn settings(doc: &Document) -> Table {
     match Value::new(doc.as_ref()) {
         Value::Table(table) => table,
-        _ => Table::default(),
+        _ => Table::new(),
     }
 }
 
 /// The settings in the root of a configuration file, without its version.
-pub(crate) fn root(doc: &Document) -> Table<'_> {
+pub(crate) fn root(doc: &Document) -> Table {
     let mut table = settings(doc);
     table.remove(VERSION_KEY);
     table
 }
 
-/// A value in a document.
-#[derive(Debug, Clone)]
-pub(crate) enum Value<'a> {
-    String(&'a str),
-    Integer(i64),
-    Float(f64),
-    Boolean(bool),
-    Datetime(Datetime),
-    Array(Vec<Value<'a>>),
-    Table(Table<'a>),
-}
-
-impl<'a> Value<'a> {
-    fn new(value: nondestructive::toml::Value<'a>) -> Self {
-        match value.as_any() {
-            Any::String(value) => Value::String(value),
-            Any::Integer(value) => Value::Integer(value),
-            Any::Float(value) => Value::Float(value),
-            Any::Bool(value) => Value::Boolean(value),
-            Any::Datetime(value) => Value::Datetime(value),
-            Any::Array(array) => Value::Array(array.into_iter().map(Value::new).collect()),
-            Any::Table(table) => Value::Table(Table {
-                entries: table
-                    .into_iter()
-                    .map(|(key, value)| (key, Value::new(value)))
-                    .collect(),
-            }),
-            // NB: Every type which TOML has is covered above.
-            other => unreachable!("unsupported value: {other:?}"),
-        }
-    }
-
-    /// The name of the type of the value.
-    pub(crate) fn type_str(&self) -> &'static str {
-        match self {
-            Value::String(..) => "string",
-            Value::Integer(..) => "integer",
-            Value::Float(..) => "float",
-            Value::Boolean(..) => "boolean",
-            Value::Datetime(..) => "datetime",
-            Value::Array(..) => "array",
-            Value::Table(..) => "table",
-        }
-    }
-
-    /// Test if the value is a table.
-    pub(crate) fn is_table(&self) -> bool {
-        matches!(self, Value::Table(..))
-    }
-
-    /// Get the value as a table.
-    pub(crate) fn as_table(&self) -> Option<&Table<'a>> {
-        match self {
-            Value::Table(table) => Some(table),
-            _ => None,
-        }
-    }
-
-    /// Convert into an owned value which is independent of the document, for
-    /// settings which are passed on as they are, such as variables.
-    pub(crate) fn to_toml(&self) -> toml::Value {
-        match self {
-            Value::String(value) => toml::Value::String((*value).to_owned()),
-            Value::Integer(value) => toml::Value::Integer(*value),
-            Value::Float(value) => toml::Value::Float(*value),
-            Value::Boolean(value) => toml::Value::Boolean(*value),
-            Value::Datetime(value) => {
-                let value = value.to_string();
-
-                match value.parse() {
-                    Ok(value) => toml::Value::Datetime(value),
-                    Err(..) => toml::Value::String(value),
-                }
-            }
-            Value::Array(array) => toml::Value::Array(array.iter().map(Value::to_toml).collect()),
-            Value::Table(table) => toml::Value::Table(table.to_toml()),
-        }
-    }
-}
-
-/// A table in a document, which settings are removed from as they are read so
-/// that the ones which are left over can be reported.
-#[derive(Default, Clone)]
-pub(crate) struct Table<'a> {
-    entries: Vec<(&'a str, Value<'a>)>,
-}
-
-impl<'a> Table<'a> {
-    /// Remove the value with the given key.
-    pub(crate) fn remove(&mut self, key: &str) -> Option<Value<'a>> {
-        let index = self.entries.iter().position(|(k, _)| *k == key)?;
-        Some(self.entries.remove(index).1)
-    }
-
-    /// Test if the table contains the given key.
-    pub(crate) fn contains_key(&self, key: &str) -> bool {
-        self.keys().any(|k| k == key)
-    }
-
-    /// Test if the table is empty.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Iterate over the keys of the table.
-    pub(crate) fn keys(&self) -> impl Iterator<Item = &'a str> {
-        self.entries.iter().map(|(key, _)| *key)
-    }
-
-    /// Iterate over the entries of the table.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (&'a str, &Value<'a>)> {
-        self.entries.iter().map(|(key, value)| (*key, value))
-    }
-
-    /// Convert into an owned table, see [`Value::to_toml`].
-    pub(crate) fn to_toml(&self) -> toml::Table {
-        self.iter()
-            .map(|(key, value)| (key.to_owned(), value.to_toml()))
-            .collect()
-    }
-}
-
-impl<'a, const N: usize> From<[(&'a str, Value<'a>); N]> for Table<'a> {
-    fn from(entries: [(&'a str, Value<'a>); N]) -> Self {
-        Self {
-            entries: entries.into(),
-        }
-    }
-}
-
-impl<'a> IntoIterator for Table<'a> {
-    type Item = (&'a str, Value<'a>);
-    type IntoIter = std::vec::IntoIter<Self::Item>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.entries.into_iter()
-    }
-}
-
-impl fmt::Debug for Table<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_map().entries(self.iter()).finish()
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{ManifestVersion, parse, parse_table, root};
+    use super::{ManifestVersion, parse, root};
 
     #[test]
     fn versions() {
@@ -338,35 +195,6 @@ mod tests {
     fn root_does_not_include_the_version() {
         let doc = parse("kick = \"1.0\"\nlicense = \"MIT\"\n").unwrap();
         assert_eq!(root(&doc).keys().collect::<Vec<_>>(), ["license"]);
-    }
-
-    #[test]
-    fn values_are_the_same_as_toml() {
-        let source = r#"
-            kick = "1.0"
-            string = "a\tb"
-            literal = 'c:\d'
-            integer = 0x10
-            float = 1.5
-            boolean = true
-            date = 2026-12-14T01:02:03Z
-            array = [1, "two", { three = 3 }]
-            dotted.key."with space" = 1
-
-            [[badge]]
-            id = "a"
-
-            [[badge]]
-            id = "b"
-
-            [repo."~/repo/kick".variables]
-            branch = "main"
-        "#;
-
-        assert_eq!(
-            parse_table(source).unwrap(),
-            toml::from_str::<toml::Table>(source).unwrap()
-        );
     }
 
     #[test]

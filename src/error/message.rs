@@ -283,6 +283,8 @@ pub(crate) enum Message {
     RelativePath(String),
     #[message("Listing {}", .0.tilde())]
     ListingDir(PathBuf),
+    #[message("Missing `{key}` in a `[[package]]`")]
+    LockedPackageMissingKey { key: &'static str },
     #[message("Missing `[package]`")]
     CargoMissingPackage,
     #[message("Missing `[package] name`")]

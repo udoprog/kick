@@ -8,6 +8,7 @@
 use crate::config::{
     Build, Deploy, DeployKind, Section, Systemd, SystemdScope, SystemdSocket, Sysusers,
 };
+use crate::manifest::{Table, Value};
 use crate::systemd::UnitKind;
 
 use super::Common;
@@ -271,7 +272,7 @@ impl Plan {
     /// known.
     pub(crate) fn expand_variables(
         &self,
-        variables: &mut toml::Table,
+        variables: &mut Table,
         home: Option<&str>,
     ) -> Result<(), String> {
         if self.scope == SystemdScope::User {
@@ -464,19 +465,19 @@ pub(crate) fn expand_or_keep(value: &str, home: Option<&str>) -> Result<String, 
 }
 
 /// Expand the home directory in every string in the given value.
-fn expand_value(value: &mut toml::Value, home: Option<&str>) -> Result<(), String> {
+fn expand_value(value: &mut Value, home: Option<&str>) -> Result<(), String> {
     match value {
-        toml::Value::String(string) => match expand_home(string, home) {
+        Value::String(string) => match expand_home(string, home) {
             Ok(Some(expanded)) => *string = expanded,
             Ok(None) => {}
             Err(()) => return Err(string.clone()),
         },
-        toml::Value::Array(values) => {
+        Value::Array(values) => {
             for value in values {
                 expand_value(value, home)?;
             }
         }
-        toml::Value::Table(table) => {
+        Value::Table(table) => {
             for (_, value) in table.iter_mut() {
                 expand_value(value, home)?;
             }

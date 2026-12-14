@@ -11,6 +11,7 @@ use std::fmt;
 use serde::Serialize;
 
 use crate::error::{Context, Message, Result};
+use crate::manifest::{Table, Value};
 
 /// The template used when a deployment asks for a unit without providing one.
 pub(crate) const DEFAULT_TEMPLATE: &str = include_str!("default.service");
@@ -126,18 +127,18 @@ impl UnitKind {
 /// line per value.
 #[derive(Default, Debug, Clone)]
 pub(crate) struct Directives {
-    sections: toml::Table,
+    sections: Table,
 }
 
 impl Directives {
     /// Add the directives of a section, replacing any directive which is
     /// already defined.
-    pub(crate) fn insert(&mut self, section: &str, directives: toml::Table) {
-        let toml::Value::Table(existing) = self
-            .sections
-            .entry(section)
-            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
-        else {
+    pub(crate) fn insert(&mut self, section: &str, directives: Table) {
+        if !self.sections.contains_key(section) {
+            self.sections.insert(section, Table::new());
+        }
+
+        let Some(Value::Table(existing)) = self.sections.get_mut(section) else {
             unreachable!("sections only contain tables");
         };
 
@@ -152,15 +153,15 @@ impl Directives {
 
     pub(crate) fn merge_with(&mut self, other: Self) {
         for (section, value) in other.sections {
-            if let toml::Value::Table(table) = value {
+            if let Value::Table(table) = value {
                 self.insert(&section, table);
             }
         }
     }
 
     /// The directives configured for the given section.
-    pub(crate) fn section(&self, section: &str) -> Option<&toml::Table> {
-        self.sections.get(section).and_then(toml::Value::as_table)
+    pub(crate) fn section(&self, section: &str) -> Option<&Table> {
+        self.sections.get(section).and_then(Value::as_table)
     }
 
     /// Test if the given directive is set in the given section.
@@ -171,7 +172,7 @@ impl Directives {
 
     /// Remove a directive.
     pub(crate) fn remove(&mut self, section: &str, directive: &str) {
-        if let Some(toml::Value::Table(table)) = self.sections.get_mut(section) {
+        if let Some(Value::Table(table)) = self.sections.get_mut(section) {
             table.remove(directive);
         }
     }
@@ -180,7 +181,7 @@ impl Directives {
     pub(crate) fn is_empty(&self) -> bool {
         self.sections
             .values()
-            .all(|value| value.as_table().is_none_or(toml::Table::is_empty))
+            .all(|value| value.as_table().is_none_or(Table::is_empty))
     }
 
     /// Iterate over every directive as `(section, directive, values)`, in the
@@ -194,8 +195,8 @@ impl Directives {
             let mut directives = self
                 .section(section)
                 .into_iter()
-                .flatten()
-                .map(move |(key, value)| (*section, key.as_str(), values(value)))
+                .flat_map(Table::iter)
+                .map(move |(key, value)| (*section, key, values(value)))
                 .collect::<Vec<_>>();
 
             // NB: Templates see the directives as a map, which minijinja
@@ -208,28 +209,28 @@ impl Directives {
     /// The directives as they are handed to a template, with every section of
     /// the given kind of unit present so that a template can refer to it
     /// without checking whether it is defined.
-    pub(crate) fn to_value(&self, kind: UnitKind) -> toml::Value {
-        let mut out = toml::Table::new();
+    pub(crate) fn to_value(&self, kind: UnitKind) -> Value {
+        let mut out = Table::new();
 
         for section in kind.sections() {
             let table = self.section(section).cloned().unwrap_or_default();
-            out.insert((*section).to_owned(), toml::Value::Table(table));
+            out.insert((*section).to_owned(), Value::Table(table));
         }
 
-        toml::Value::Table(out)
+        Value::Table(out)
     }
 }
 
-fn values(value: &toml::Value) -> Vec<&str> {
+fn values(value: &Value) -> Vec<&str> {
     match value {
-        toml::Value::Array(values) => values.iter().filter_map(toml::Value::as_str).collect(),
+        Value::Array(values) => values.iter().filter_map(Value::as_str).collect(),
         value => value.as_str().into_iter().collect(),
     }
 }
 
 /// Validate a pass-through directive and convert its value into the lines it
 /// is written as.
-pub(crate) fn directive(key: &str, value: toml::Value) -> Result<toml::Value, String> {
+pub(crate) fn directive(key: &str, value: Value) -> Result<Value, String> {
     let valid = key.starts_with(|c: char| c.is_ascii_uppercase())
         && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
 
@@ -239,12 +240,12 @@ pub(crate) fn directive(key: &str, value: toml::Value) -> Result<toml::Value, St
         ));
     }
 
-    fn scalar(value: toml::Value) -> Result<String, String> {
+    fn scalar(value: Value) -> Result<String, String> {
         let value = match value {
-            toml::Value::String(value) => value,
-            toml::Value::Integer(value) => value.to_string(),
-            toml::Value::Float(value) => value.to_string(),
-            toml::Value::Boolean(value) => String::from(if value { "yes" } else { "no" }),
+            Value::String(value) => value,
+            Value::Integer(value) => value.to_string(),
+            Value::Float(value) => value.to_string(),
+            Value::Boolean(value) => String::from(if value { "yes" } else { "no" }),
             other => {
                 return Err(format!(
                     "expected a string, number, boolean, or a list of them, got {}",
@@ -261,15 +262,15 @@ pub(crate) fn directive(key: &str, value: toml::Value) -> Result<toml::Value, St
     }
 
     let values = match value {
-        toml::Value::Array(values) => values
+        Value::Array(values) => values
             .into_iter()
             .map(scalar)
             .collect::<Result<Vec<_>, _>>()?,
         value => vec![scalar(value)?],
     };
 
-    Ok(toml::Value::Array(
-        values.into_iter().map(toml::Value::String).collect(),
+    Ok(Value::Array(
+        values.into_iter().map(Value::String).collect(),
     ))
 }
 
@@ -346,20 +347,20 @@ impl fmt::Display for Origin {
 /// them came from.
 #[derive(Default, Debug, Clone)]
 pub(crate) struct Variables {
-    values: toml::Table,
+    values: Table,
     origins: HashMap<String, Origin>,
 }
 
 impl Variables {
     /// Add every variable in the given table, replacing what is already there.
-    pub(crate) fn extend(&mut self, table: &toml::Table, origin: Origin) {
-        for (key, value) in table {
+    pub(crate) fn extend(&mut self, table: &Table, origin: Origin) {
+        for (key, value) in table.iter() {
             self.insert(key, value.clone(), origin);
         }
     }
 
     /// Insert a variable, replacing what is already there.
-    pub(crate) fn insert(&mut self, key: &str, value: toml::Value, origin: Origin) {
+    pub(crate) fn insert(&mut self, key: &str, value: Value, origin: Origin) {
         self.values.insert(key.to_owned(), value);
         self.origins.insert(key.to_owned(), origin);
     }
@@ -368,7 +369,7 @@ impl Variables {
     /// [overridable] variable which has been configured.
     ///
     /// [overridable]: OVERRIDABLE
-    pub(crate) fn provide(&mut self, key: &str, value: toml::Value) {
+    pub(crate) fn provide(&mut self, key: &str, value: Value) {
         if OVERRIDABLE.contains(&key) && self.origin(key) == Some(Origin::Configured) {
             return;
         }
@@ -377,7 +378,7 @@ impl Variables {
     }
 
     /// Get the value of a variable.
-    pub(crate) fn get(&self, key: &str) -> Option<&toml::Value> {
+    pub(crate) fn get(&self, key: &str) -> Option<&Value> {
         self.values.get(key)
     }
 
@@ -387,10 +388,10 @@ impl Variables {
     }
 
     /// Iterate over every variable as `(name, value, origin)`.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &toml::Value, Origin)> + '_ {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &Value, Origin)> + '_ {
         self.values.iter().map(|(key, value)| {
             let origin = self.origins.get(key).copied().unwrap_or(Origin::BuiltIn);
-            (key.as_str(), value, origin)
+            (key, value, origin)
         })
     }
 
@@ -414,11 +415,7 @@ impl Variables {
 /// Global variables are only visible to a custom template, since the built-in
 /// templates have no use for them and names like `description` or `user` tend
 /// to mean something else in the global `[variables]` section.
-pub(crate) fn configured(
-    template: Option<&str>,
-    globals: &toml::Table,
-    configured: &toml::Table,
-) -> Variables {
+pub(crate) fn configured(template: Option<&str>, globals: &Table, configured: &Table) -> Variables {
     let mut variables = Variables::default();
 
     if template.is_some() {
@@ -452,7 +449,7 @@ pub(crate) fn lint(
     kind: UnitKind,
     label: &str,
     template: Option<&str>,
-    configured: &toml::Table,
+    configured: &Table,
     directives: &Directives,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
@@ -494,7 +491,7 @@ pub(crate) fn lint(
     match template {
         None => {
             for (variable, section, directive) in kind.conveniences() {
-                if configured.contains_key(*variable) && directives.contains(section, directive) {
+                if configured.contains_key(variable) && directives.contains(section, directive) {
                     warnings.push(format!(
                         "`{variable}` in `{label}` is ignored since `{directive}` is set in `{}`",
                         table(label, section)
@@ -557,13 +554,15 @@ fn env() -> minijinja::Environment<'static> {
 mod tests {
     use std::collections::BTreeMap;
 
+    use crate::manifest::{Table, Value, parse_table};
+
     use super::{
         DEFAULT_SOCKET_TEMPLATE, DEFAULT_TEMPLATE, Directives, Origin, UnitKind, Variables,
         configured, directive, lint, render, reserved, validate,
     };
 
-    fn table(source: &str) -> toml::Table {
-        toml::from_str(source).unwrap()
+    fn table(source: &str) -> Table {
+        parse_table(source).unwrap()
     }
 
     /// Parse directive tables the way the configuration does.
@@ -571,11 +570,11 @@ mod tests {
         let mut directives = Directives::default();
 
         for (section, value) in table(source) {
-            let toml::Value::Table(value) = value else {
+            let Value::Table(value) = value else {
                 panic!("expected table");
             };
 
-            let mut out = toml::Table::new();
+            let mut out = Table::new();
 
             for (key, value) in value {
                 out.insert(key.clone(), directive(&key, value).unwrap());
@@ -590,9 +589,9 @@ mod tests {
     fn service(configured: &str, directives: &Directives) -> String {
         let mut variables = Variables::default();
         variables.extend(&table(configured), Origin::Configured);
-        variables.provide("name", toml::Value::from("track"));
-        variables.provide("exec", toml::Value::from("/usr/local/bin/track"));
-        variables.provide("scope", toml::Value::from("system"));
+        variables.provide("name", Value::from("track"));
+        variables.provide("exec", Value::from("/usr/local/bin/track"));
+        variables.provide("scope", Value::from("system"));
         variables
             .render(DEFAULT_TEMPLATE, UnitKind::Service, directives)
             .unwrap()
@@ -912,8 +911,8 @@ WantedBy = "sockets.target"
 
         let mut variables = Variables::default();
         variables.extend(&table(r#"socket_mode = "0600""#), Origin::Configured);
-        variables.provide("name", toml::Value::from("kanban"));
-        variables.provide("service", toml::Value::from("kanban.service"));
+        variables.provide("name", Value::from("kanban"));
+        variables.provide("service", Value::from("kanban.service"));
 
         let unit = variables
             .render(DEFAULT_SOCKET_TEMPLATE, UnitKind::Socket, &directives)
@@ -1008,32 +1007,32 @@ WantedBy=multi-user.target
     #[test]
     fn directive_values() {
         assert_eq!(
-            directive("LimitNOFILE", toml::Value::from(1024)).unwrap(),
-            toml::Value::from(vec!["1024"])
+            directive("LimitNOFILE", Value::from(1024)).unwrap(),
+            Value::from(vec!["1024"])
         );
         assert_eq!(
-            directive("X-Custom", toml::Value::from(true)).unwrap(),
-            toml::Value::from(vec!["yes"])
+            directive("X-Custom", Value::from(true)).unwrap(),
+            Value::from(vec!["yes"])
         );
         assert_eq!(
-            directive("ExecStartPre", toml::Value::from(vec!["a", "b"])).unwrap(),
-            toml::Value::from(vec!["a", "b"])
+            directive("ExecStartPre", Value::from(vec!["a", "b"])).unwrap(),
+            Value::from(vec!["a", "b"])
         );
 
         // Not spelled the way systemd spells it.
-        assert!(directive("limit_nofile", toml::Value::from(1)).is_err());
-        assert!(directive("Limit NOFILE", toml::Value::from(1)).is_err());
-        assert!(directive("", toml::Value::from(1)).is_err());
+        assert!(directive("limit_nofile", Value::from(1)).is_err());
+        assert!(directive("Limit NOFILE", Value::from(1)).is_err());
+        assert!(directive("", Value::from(1)).is_err());
         // Something which cannot be written as a line.
-        assert!(directive("Environment", toml::Value::Table(table("A = 1"))).is_err());
+        assert!(directive("Environment", Value::Table(table("A = 1"))).is_err());
         assert!(
             directive(
                 "ExecStartPre",
-                toml::Value::Array(vec![toml::Value::from(vec!["nested"])])
+                Value::Array(vec![Value::from(vec!["nested"])])
             )
             .is_err()
         );
-        assert!(directive("ExecStart", toml::Value::from("a\nExecStart=b")).is_err());
+        assert!(directive("ExecStart", Value::from("a\nExecStart=b")).is_err());
     }
 
     /// Profiles replace a directive rather than adding to it.
@@ -1073,12 +1072,12 @@ ExecStartPre = "c"
             &table(r#"exec = "/usr/bin/wrapper /usr/local/bin/track""#),
             Origin::Configured,
         );
-        variables.provide("exec", toml::Value::from("/usr/local/bin/track"));
+        variables.provide("exec", Value::from("/usr/local/bin/track"));
         assert_eq!(variables.origin("exec"), Some(Origin::Configured));
 
         let mut variables = Variables::default();
         variables.extend(&table(r#"exec = "global""#), Origin::Global);
-        variables.provide("exec", toml::Value::from("/usr/local/bin/track"));
+        variables.provide("exec", Value::from("/usr/local/bin/track"));
         assert_eq!(variables.origin("exec"), Some(Origin::BuiltIn));
 
         for key in ["binary", "bin_dir", "unit_dir", "host", "directives"] {
