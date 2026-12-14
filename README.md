@@ -1,8 +1,8 @@
 # kick
 
 [<img alt="github" src="https://img.shields.io/badge/github-udoprog/kick-8da0cb?style=for-the-badge&logo=github" height="20">](https://github.com/udoprog/kick)
-[<img alt="site" src="https://img.shields.io/badge/site-kick-e78ac3?style=for-the-badge" height="20">](https://udoprog.github.io/kick/)
 [<img alt="build status" src="https://img.shields.io/github/actions/workflow/status/udoprog/kick/ci.yml?branch=main&style=for-the-badge" height="20">](https://github.com/udoprog/kick/actions?query=branch%3Amain)
+[<img alt="site" src="https://img.shields.io/badge/site-kick-e78ac3?style=for-the-badge" height="20">](https://udoprog.github.io/kick/)
 [<img alt="manual" src="https://img.shields.io/badge/manual-kick-b7410e?style=for-the-badge&logo=mdbook&logoColor=white" height="20">](https://udoprog.github.io/kick/#/manual/)
 
 Give your projects a good 🦶!

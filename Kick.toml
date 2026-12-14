@@ -2,12 +2,5 @@ kick = "1.0"
 documentation = "https://udoprog.github.io/kick/#/manual/"
 badges = ["-crates.io", "-docs.rs"]
 
-[[badge]]
-id = "manual"
-alt = "manual"
-src = "https://img.shields.io/badge/manual-kick-b7410e?style=for-the-badge&logo=mdbook&logoColor=white"
-href = "https://udoprog.github.io/kick/#/manual/"
-height = "{{badge_height}}"
-
 [package]
 binaries = true
