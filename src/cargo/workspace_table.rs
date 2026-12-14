@@ -1,4 +1,4 @@
-use nondestructive::toml::Table;
+use nondestructive::toml::{Table, Value};
 use relative_path::RelativePath;
 
 use crate::cargo::{DEPENDENCIES, DependenciesTable};
@@ -25,18 +25,18 @@ impl<'a> WorkspaceTable<'a> {
     }
 
     /// A key of the `[workspace.package]` table.
-    fn package(&self, key: &str) -> Option<&'a str> {
-        self.doc.get("package")?.as_table()?.get(key)?.as_str()
+    pub(super) fn package(&self, key: &str) -> Option<Value<'a>> {
+        self.doc.get("package")?.as_table()?.get(key)
     }
 
     /// The `[workspace.package] version` field.
     pub(crate) fn package_version(&self) -> Option<&'a str> {
-        self.package("version")
+        self.package("version")?.as_str()
     }
 
     /// The `[workspace.package] edition` field.
     pub(crate) fn package_edition(&self) -> Option<&'a str> {
-        self.package("edition")
+        self.package("edition")?.as_str()
     }
 
     /// Workspace dependencies.

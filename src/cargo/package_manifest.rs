@@ -1,8 +1,9 @@
-use nondestructive::toml::{Array, Table, TableMut};
+use nondestructive::toml::{Array, Table, TableMut, Value};
 
 use crate::cargo::RustVersion;
 use crate::error::{Context, Error, Message, Result};
 use crate::model::{PackageParams, RepoRef};
+use crate::workspace::Crates;
 
 macro_rules! insert_field {
     ($insert:ident, $field:literal) => {
@@ -168,17 +169,55 @@ impl<'a> Package<'a> {
         self.bool("autobin").unwrap_or(true)
     }
 
+    /// Get a field, or the value in `[workspace.package]` if it is inherited
+    /// as with `version.workspace = true`.
+    fn resolve(&self, crates: &'a Crates, field: &str) -> Option<Value<'a>> {
+        let value = self.table().get(field)?;
+
+        let inherited = value
+            .as_table()
+            .and_then(|table| table.get("workspace")?.as_bool())
+            .unwrap_or(false);
+
+        if inherited {
+            return crates.workspaces().find_map(|(_, w)| w.package(field));
+        }
+
+        Some(value)
+    }
+
     /// Construct crate parameters.
-    #[inline]
-    pub(crate) fn package_params<'p>(&self, repo: &'p RepoRef) -> Result<PackageParams<'p>>
-    where
-        'a: 'p,
-    {
+    pub(crate) fn package_params(
+        &self,
+        crates: &'a Crates,
+        repo: &'a RepoRef,
+    ) -> Result<PackageParams<'a>> {
+        let string = |field| self.resolve(crates, field)?.as_str();
+
+        let strings = |field| {
+            self.resolve(crates, field)
+                .and_then(|value| value.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|value| value.as_str())
+                .collect::<Vec<_>>()
+        };
+
         Ok(PackageParams {
             name: self.name()?,
             repo: repo.repo(),
-            description: self.description(),
-            rust_version: self.rust_version(),
+            version: string("version"),
+            edition: string("edition"),
+            rust_version: string("rust-version").and_then(RustVersion::parse),
+            description: string("description"),
+            license: string("license"),
+            readme: string("readme"),
+            repository: string("repository"),
+            homepage: string("homepage"),
+            documentation: string("documentation"),
+            authors: strings("authors"),
+            keywords: strings("keywords"),
+            categories: strings("categories"),
         })
     }
 }

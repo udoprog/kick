@@ -17,6 +17,7 @@ use serde::Serialize;
 use crate::cargo::{self, DEPENDENCIES, Manifest};
 use crate::changes::{Change, Warning};
 use crate::cli::deps::{self, LockedPackage};
+use crate::config::ConfigBadge;
 use crate::ctxt::Ctxt;
 use crate::file::{File, Lines};
 use crate::model::{Repo, RepoParams};
@@ -377,6 +378,27 @@ struct MarkdownChecks {
     missing_preceeding_br: Vec<(Arc<File>, Range<usize>)>,
 }
 
+/// Render badges, leaving out the ones whose condition does not hold.
+fn render_badges<'a>(
+    badges: impl Iterator<Item = &'a ConfigBadge>,
+    params: &RepoParams<'_>,
+) -> Result<Vec<BadgeParams>> {
+    let mut out = Vec::new();
+
+    for badge in badges {
+        if !badge.applies(params)? {
+            continue;
+        }
+
+        out.push(BadgeParams {
+            markdown: badge.markdown(params)?,
+            html: badge.html(params)?,
+        });
+    }
+
+    Ok(out)
+}
+
 /// Validate the current model.
 fn validate(cx: &Ctxt<'_>, rm: &mut Readme<'_, '_>) -> Result<()> {
     if !cx.is_file(&cx.to_path(rm.readme_path)) {
@@ -389,14 +411,7 @@ fn validate(cx: &Ctxt<'_>, rm: &mut Readme<'_, '_>) -> Result<()> {
         return Ok(());
     }
 
-    let mut lib_badges = Vec::new();
-
-    for badge in cx.config.lib_badges(rm.repo.path()) {
-        lib_badges.push(BadgeParams {
-            markdown: badge.markdown(rm.params)?,
-            html: badge.html(rm.params)?,
-        });
-    }
+    let lib_badges = render_badges(cx.config.lib_badges(rm.repo.path()), rm.params)?;
 
     let wordmark = match cx.config.wordmark(rm.repo) {
         Some(wordmark) if rm.primary => Some(WordmarkParams {
@@ -435,14 +450,7 @@ fn validate(cx: &Ctxt<'_>, rm: &mut Readme<'_, '_>) -> Result<()> {
         });
     }
 
-    let mut readme_badges = Vec::new();
-
-    for badge in cx.config.readme_badges(rm.repo.path()) {
-        readme_badges.push(BadgeParams {
-            markdown: badge.markdown(rm.params)?,
-            html: badge.html(rm.params)?,
-        });
-    }
+    let readme_badges = render_badges(cx.config.readme_badges(rm.repo.path()), rm.params)?;
 
     let comments = rewrite_links(cx, rm, &file, &comments)?;
 
@@ -590,6 +598,8 @@ struct TemplateParams<'a> {
 #[derive(Serialize)]
 struct ReadmeParams<'a> {
     body: Option<&'a str>,
+    /// Never set, but templates can refer to it like the ones for `lib`.
+    header_marker: Option<&'a str>,
     wordmark: Option<&'a WordmarkParams>,
     badges: &'a [BadgeParams],
     #[serde(flatten)]
@@ -999,6 +1009,7 @@ fn readme_from_lib_rs(
     let mut readme = if let Some(readme) = cx.config.readme(rm.repo) {
         let output = readme.render(&ReadmeParams {
             body: body.as_non_empty_str(),
+            header_marker: None,
             wordmark,
             badges,
             params: rm.params,

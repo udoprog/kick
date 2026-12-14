@@ -1,32 +1,93 @@
-kick renders user-written templates in three places, and they don't all use the
-same syntax. This page says which one applies where.
+Templates are rendered with [minijinja], so they follow jinja2 syntax with its
+filters, tests, conditionals and loops:
 
-| Where | Engine | Syntax | Undefined variables |
-|-|-|-|-|
-| Values in `Kick.toml`: [badges], [`lib` and `readme`][lib-readme], [`documentation`][documentation], workflow `template` files, with [variables] | [handlebars] | `{{name}}`, `{{helper arg}}` | Render as empty |
-| [systemd unit templates][unit-templates] in `[deploy]` | [minijinja] (jinja2) | `{{ name }}`, `{% if %}`, `{{ x \| filter }}` | Error |
-| The archive name given to [`kick compress --name`](#archive-names) (`kick zip`, `kick gzip`) | [minijinja] with single-brace variables | `{name}`, `{% if %}`, `{name \| filter}` | Error |
+* [badges], the [`wordmark`][wordmark] and [`documentation`][documentation] in
+  `Kick.toml`, and the files used as a [`lib` or `readme`][lib-readme] template.
+  These are expanded with the project's [variables].
+* [Workflow templates](#workflows), where GitHub's own expressions are kept.
+* [systemd unit templates][unit-templates] in `[deploy]`.
+* The archive name given to [`kick compress --name`](#archive-names), where
+  variables use single braces.
+
+Output is never escaped, and a line with only a block on it, such as
+`{% if body %}`, leaves nothing behind.
+
+Referring to a variable which hasn't been defined is an error. A [package
+variable](./variables.md#package-variables) which the `Cargo.toml` doesn't set is
+defined, but empty. Use `{{name | default("")}}` for one which might be missing.
+
+Besides the [filters in minijinja], `dash_escape` replaces every `-` with `--`,
+which is how shields.io badges escape a dash in a label:
+
+```toml
+src = "https://img.shields.io/badge/github-{{package.repo | dash_escape}}-8da0cb"
+```
+
+In a `Kick.toml` without a [version](../config.md#version), templates use
+[handlebars](#converting-from-handlebars) instead.
 
 <br>
 
-## Handlebars
+## Conditions
 
-Values in `Kick.toml` that are expanded with the project's [variables] use
-[handlebars]. kick registers two helpers on top of the standard ones, called
-with helper syntax as in `{{dash_escape package.repo}}`:
+The `if` of a [badge][badges] is an expression like the one in `{% if .. %}`,
+without any delimiters:
 
-* `dash_escape` replaces every `-` with `--`, which is how shields.io badges
-  escape a dash in a badge label.
-* `literal` outputs its argument unescaped, like `{{{value}}}`. It is used to
-  insert pre-rendered html or markdown such as `{{literal body}}`.
+```toml
+if = "package.homepage and package.homepage != package.repository"
+```
+
+What is empty, `false` or `0` counts as false.
 
 <br>
 
-## Jinja
+## Workflows
 
-[systemd unit templates][unit-templates] use [minijinja], so they follow jinja2
-syntax with its filters, tests, conditionals and loops. Output is never escaped,
-and referring to a variable which hasn't been defined is an error.
+Both templates and GitHub workflows use `{{ .. }}`. In the `template` of a
+[workflow](./workflows.md), `${{ .. }}` is kept as it is, and anything else is
+expanded:
+
+```yaml
+name: {{ci_name}}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+```
+
+<br>
+
+## Converting from handlebars
+
+Before `Kick.toml` had a [version](../config.md#version), every template but
+those of systemd units and archive names used [handlebars]. These are converted
+when they are loaded, and `kick config fix` writes what they are converted to:
+
+| Handlebars | Version 1.0 |
+|-|-|
+| `{{{value}}}`, `{{literal value}}` | `{{value}}` |
+| `{{dash_escape value}}` | `{{value \| dash_escape}}` |
+| `{{#if a}}`, `{{else if b}}`, `{{else}}`, `{{/if}}` | `{% if a %}`, `{% elif b %}`, `{% else %}`, `{% endif %}` |
+| `{{#unless a}}` | `{% if not a %}` |
+| `{{#if (eq a b)}}` | `{% if a == b %}` |
+| `{{#each badges}}`, `{{this.html}}`, `{{/each}}` | `{% for badge in badges %}`, `{{badge.html}}`, `{% endfor %}` |
+| `{{@index}}`, `{{@first}}`, `{{@last}}` | `{{loop.index0}}`, `{{loop.first}}`, `{{loop.last}}` |
+| `{{value~}}` | `{{value -}}` |
+| `{{{{raw}}}}..{{{{/raw}}}}` | `{% raw %}..{% endraw %}` |
+
+Some things are different from what handlebars did:
+
+* Values are no longer escaped as html, so `{{package.description}}` is used
+  exactly as it is written.
+* `${{ .. }}` in a workflow template doesn't have to be raw. Handlebars replaced
+  it with a lone `$`.
+* Once a file has been updated, a variable which isn't defined is an error
+  rather than empty.
+
+* Looping over a map gives its keys rather than its values, use
+  `{% for key, value in map | items %}` for both.
+
+Partials, `@key`, custom helpers, and variables whose names contain a `-` can't
+be converted, and have to be changed by hand.
 
 <br>
 
@@ -62,6 +123,8 @@ kick gzip --name "{project}{% if os == 'linux' %}-gnu{% endif %}-{arch}"
 [documentation]: ./toplevel.md#documentation
 [handlebars]: https://handlebarsjs.com/guide/
 [lib-readme]: ./toplevel.md#lib-and-readme
+[filters in minijinja]: https://docs.rs/minijinja/latest/minijinja/filters/index.html
 [minijinja]: https://docs.rs/minijinja
 [unit-templates]: ./deploy.md#templates
 [variables]: ./variables.md
+[wordmark]: ./toplevel.md#wordmark

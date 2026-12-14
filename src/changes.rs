@@ -26,6 +26,7 @@ use crate::ctxt::Ctxt;
 use crate::edits::{self, Edits};
 use crate::error::{Context, Error, Message, Result};
 use crate::file::{File, LineColumn};
+use crate::manifest::fix::UpdatedFile;
 use crate::model::RepoRef;
 use crate::overlay::{self, Expected, PendingWrite};
 use crate::system::Git;
@@ -1286,7 +1287,7 @@ pub(crate) fn stage(cx: &Ctxt<'_>, change: &Change) -> Result<Vec<(PathBuf, Vec<
             let path = cx.to_path(path);
             let workspace = repo.require_workspace(cx)?;
             let primary_package = workspace.primary_package()?.ensure_package()?;
-            let params = cx.repo_params(primary_package, repo)?;
+            let params = cx.repo_params(&workspace, primary_package, repo)?;
 
             let Some(string) = cx.config.workflow(repo, id, params)? else {
                 tracing::warn!(
@@ -1368,6 +1369,11 @@ pub(crate) fn stage(cx: &Ctxt<'_>, change: &Change) -> Result<Vec<(PathBuf, Vec<
         }
         Change::UpdateLock { path, content, .. } => {
             writes.push((cx.to_path(path), content.as_bytes().to_vec()));
+        }
+        Change::UpdateManifest { files, .. } => {
+            for file in files {
+                writes.push((file.path.clone(), file.content.as_bytes().to_vec()));
+            }
         }
         Change::ReleaseCommit { .. } | Change::Publish { .. } => {}
     }
@@ -1554,7 +1560,7 @@ where
                 }
             }
         }
-        Change::UpdateLib { .. } | Change::UpdateReadme { .. } => {}
+        Change::UpdateLib { .. } | Change::UpdateReadme { .. } | Change::UpdateManifest { .. } => {}
         Change::CargoTomlIssues { path, issues, .. } => {
             let path = cx.to_path(path);
 
@@ -2087,6 +2093,14 @@ pub(crate) enum Change {
         /// The updated content of the `Cargo.lock`.
         content: String,
     },
+    /// Update a configuration file to the latest version, along with the
+    /// templates it refers to.
+    UpdateManifest {
+        /// The path of the configuration file.
+        path: RelativePathBuf,
+        /// The files changed by the update.
+        files: Vec<UpdatedFile>,
+    },
 }
 
 /// A package named by a release commit.
@@ -2236,7 +2250,8 @@ impl Change {
             | Change::CargoTomlIssues { path, .. }
             | Change::ReleaseCommit { path, .. }
             | Change::Upgrade { path, .. }
-            | Change::UpdateLock { path, .. } => overlay::key(&cx.to_path(path)),
+            | Change::UpdateLock { path, .. }
+            | Change::UpdateManifest { path, .. } => overlay::key(&cx.to_path(path)),
             Change::SetRustVersion { repo, .. } | Change::RemoveRustVersion { repo, .. } => {
                 overlay::key(&cx.to_path(repo.path()))
             }
@@ -2263,6 +2278,9 @@ impl Change {
             Change::SavePackage { manifest } => file(manifest.path()),
             Change::Replace { replaced } => vec![overlay::key(replaced.path())],
             Change::Upgrade { files, .. } => files.iter().flat_map(|f| file(&f.path)).collect(),
+            Change::UpdateManifest { files, .. } => {
+                files.iter().map(|f| overlay::key(&f.path)).collect()
+            }
             // NB: Which manifests these write can't be told once they are
             // written. They are never staged along with a release commit, which
             // is all this is used for.
@@ -2290,6 +2308,7 @@ impl Change {
                 }
             }
             Change::UpdateLib { .. } | Change::UpdateReadme { .. } => push(crate::lints::README),
+            Change::UpdateManifest { .. } => push(crate::lints::CONFIG),
             _ => {}
         }
     }
@@ -2345,8 +2364,20 @@ impl fmt::Display for Change {
             Change::UpdateLock { path, packages, .. } => {
                 write!(f, "{path}: Update versions of {}", packages.join(", "))
             }
+            Change::UpdateManifest { path, .. } => {
+                write!(f, "Update configuration `{path}`")
+            }
         }
     }
+}
+
+/// Write the diff of updating the file at `path` from `source`.
+pub(crate) fn write_update<W>(o: &mut W, path: &Path, source: &str, content: &str) -> io::Result<()>
+where
+    W: ?Sized + WriteColor,
+{
+    writeln!(o, "{}:", path.tilde())?;
+    diff(o, source, content, &Colors::new())
 }
 
 /// Write the diff of a pending file write.

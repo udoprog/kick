@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use relative_path::RelativePathBuf;
 
 use crate::KICK_TOML;
+use crate::manifest::ManifestVersion;
 use crate::tilde::Tilde;
 
 /// Typed error messages used across `kick`.
@@ -55,8 +56,26 @@ pub(crate) enum Message {
     CompilingTemplate,
     #[message("Rendering template")]
     RenderingTemplate,
-    #[message("Decoding rendered template")]
-    DecodingTemplate,
+    #[message("Converting template from handlebars, line {line}: {reason}")]
+    ConvertingTemplate { line: usize, reason: String },
+    #[message("{from} and {to} have different versions, run `kick config fix` to update them first", from = .from.tilde(), to = .to.tilde())]
+    ConfigTransferVersions { from: PathBuf, to: PathBuf },
+    #[message("Updating {}", .0.tilde())]
+    UpdatingManifest(PathBuf),
+    #[message("Updating template {}", .0.tilde())]
+    UpdatingTemplate(PathBuf),
+    #[message("Updating `{key}`")]
+    UpdatingSetting { key: String },
+    #[message("{count} configuration {what} not be updated", what = if *.count == 1 { "file could" } else { "files could" })]
+    ManifestUpdateFailed { count: usize },
+    #[message("Setting up template syntax")]
+    TemplateSyntax,
+    #[message("Compiling condition")]
+    CompilingCondition,
+    #[message("Evaluating condition `{condition}`")]
+    EvaluatingCondition { condition: String },
+    #[message("Condition `{condition}` refers to something which is not defined")]
+    UndefinedCondition { condition: String },
     #[message("Missing template")]
     MissingSystemdTemplate,
     #[message("Parsing systemd template")]
@@ -401,6 +420,25 @@ pub(crate) enum Message {
     ParsingFile(PathBuf),
     #[message("Creating {}", .0.tilde())]
     CreatingDir(PathBuf),
+    #[message("TOML parse error at line {line}, column {column}\n{:pad$} |\n{line} | {text}\n{:pad$} | {:>column$}\n{detail}", "", "", "^", pad = .line.to_string().len())]
+    ParsingManifest {
+        line: usize,
+        column: usize,
+        text: String,
+        detail: String,
+    },
+    #[message("expected the version as a string such as `kick = \"{latest}\"`, got `{value}`")]
+    ManifestVersionNotString {
+        value: String,
+        latest: ManifestVersion,
+    },
+    #[message("expected the version as `<major>.<minor>`, got `{version}`")]
+    ManifestInvalidVersion { version: String },
+    #[message("unsupported version `{version}`, this version of kick supports {latest}")]
+    ManifestUnsupportedVersion {
+        version: ManifestVersion,
+        latest: ManifestVersion,
+    },
     #[message("{path}: `{key}` must be a string", path = .path.tilde())]
     ConfigKeyMustBeString { path: PathBuf, key: &'static str },
     #[message("{path}: `{key}` must be in `<major>.<minor>` format, got `{version}`", path = .path.tilde())]

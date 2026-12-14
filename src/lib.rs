@@ -127,6 +127,7 @@ mod global;
 mod interpolate;
 mod keys;
 mod lints;
+mod manifest;
 mod model;
 mod octokit;
 mod overlay;

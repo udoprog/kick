@@ -45,6 +45,7 @@ use nondestructive::toml::{Document, Entry, Table, TableMut};
 use relative_path::RelativePathBuf;
 
 use crate::interpolate;
+use crate::manifest::{self, ManifestVersion};
 use crate::tilde::Tilde;
 use crate::worktree;
 
@@ -593,22 +594,23 @@ impl Global {
             Err(e) => return Err(e).with_context(|| Message::ReadingFile(path)),
         };
 
-        let table = toml::from_str::<toml::Table>(&string)
-            .with_context(|| Message::ParsingFile(path.clone()))?;
+        let table =
+            manifest::parse_table(&string).with_context(|| Message::ParsingFile(path.clone()))?;
 
         if let Some(version) = table.get(VERSION) {
             let Some(version) = version.as_str() else {
                 return Err(Message::ConfigKeyMustBeString { path, key: VERSION }.into());
             };
 
-            let (major, _) =
-                parse_config_version(version).with_context(|| Message::ConfigInvalidVersion {
+            let parsed = version.parse::<ManifestVersion>().with_context(|| {
+                Message::ConfigInvalidVersion {
                     path: path.clone(),
                     key: VERSION,
                     version: version.to_owned(),
-                })?;
+                }
+            })?;
 
-            if major != 1 {
+            if parsed.major() != 1 {
                 return Err(Message::ConfigUnsupportedVersion {
                     path,
                     key: VERSION,
@@ -769,21 +771,6 @@ fn set_string(table: &mut nondestructive::toml::TableMut<'_>, key: &str, value: 
     }
 }
 
-/// Parse a `<major>.<minor>` configuration version string.
-fn parse_config_version(value: &str) -> Result<(u32, u32)> {
-    let Some((major, minor)) = value.split_once('.') else {
-        return Err(Message::MissingVersionDot.into());
-    };
-
-    if minor.contains('.') {
-        return Err(Message::ExpectedMajorMinor.into());
-    }
-
-    let major = major.parse::<u32>().context(Message::InvalidMajorVersion)?;
-    let minor = minor.parse::<u32>().context(Message::InvalidMinorVersion)?;
-    Ok((major, minor))
-}
-
 /// Read and resolve the `root` setting from `dir/config.toml` (falling back to
 /// `dir/repos.toml`), returning `None` if missing or invalid.
 fn read_sync_root(dir: &Path, home: &Path) -> Option<PathBuf> {
@@ -793,7 +780,7 @@ fn read_sync_root(dir: &Path, home: &Path) -> Option<PathBuf> {
     };
 
     let string = fs::read_to_string(path).ok()?;
-    let table = toml::from_str::<toml::Table>(&string).ok()?;
+    let table = manifest::parse_table(&string).ok()?;
     let root = table.get(ROOT)?.as_str()?;
     resolve_config(home, home, root, interpolate::env).ok()
 }
@@ -928,7 +915,7 @@ fn read_priority(path: &Path) -> i64 {
         return 0;
     };
 
-    let Ok(table) = toml::from_str::<toml::Table>(&string) else {
+    let Ok(table) = manifest::parse_table(&string) else {
         return 0;
     };
 
@@ -1215,7 +1202,7 @@ fn discover_entries(path: &Path) -> Vec<String> {
 fn read_table(path: &Path) -> toml::Table {
     fs::read_to_string(path)
         .ok()
-        .and_then(|string| toml::from_str(&string).ok())
+        .and_then(|string| manifest::parse_table(&string).ok())
         .unwrap_or_default()
 }
 
@@ -1318,6 +1305,12 @@ impl Projects {
             Err(e) => return Err(e).with_context(|| Message::ReadingFile(path.to_owned())),
         };
 
+        // A new file uses the latest version.
+        let string = match string.trim().is_empty() {
+            true => manifest::fix::with_version(&string),
+            false => string,
+        };
+
         let doc = nondestructive::toml::from_slice(&string)
             .with_context(|| Message::ParsingFile(path.to_owned()))?;
 
@@ -1363,6 +1356,11 @@ impl Projects {
         &self.path
     }
 
+    /// The version of the configuration file.
+    pub(crate) fn version(&self) -> Result<ManifestVersion> {
+        ManifestVersion::of(&self.doc).with_context(|| Message::Path(self.path.clone()))
+    }
+
     /// Find a registered project by its key or its resolved path.
     pub(crate) fn find(&self, key: Option<&str>, path: &Path) -> Option<Project> {
         let path = normalize(path);
@@ -1370,6 +1368,16 @@ impl Projects {
         self.list().into_iter().find(|p| {
             key.is_some_and(|k| k == p.key) || p.path.as_ref().is_ok_and(|p| same_path(p, &path))
         })
+    }
+
+    /// Test if the settings of the project registered under `key` are read
+    /// differently depending on the version of the file.
+    pub(crate) fn depends_on_version(&self, key: &str) -> bool {
+        self.doc
+            .as_ref()
+            .as_table()
+            .and_then(|root| root.get("repo")?.as_table()?.get(key)?.as_table())
+            .is_some_and(|table| manifest::fix::depends_on_version(&table))
     }
 
     /// Register the directory at `path` with the given `url`, returning the

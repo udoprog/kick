@@ -1,18 +1,29 @@
+//! The templates in `Kick.toml` and the files it refers to, such as badges,
+//! workflows and readmes.
+//!
+//! These are [minijinja] templates. The ones of a configuration file without a
+//! version are written with handlebars syntax, and are converted when they are
+//! compiled.
+//!
+//! [minijinja]: https://docs.rs/minijinja
+
+use std::borrow::Cow;
+use std::fmt::Write;
 use std::sync::Arc;
 
-use handlebars::{
-    Context as HandlebarsContext, Handlebars, Helper, HelperResult, Output, RenderContext,
-    Renderable, StringOutput,
-};
+use minijinja::syntax::SyntaxConfig;
+use minijinja::value::Serde;
+use minijinja::{AutoEscape, Environment, UndefinedBehavior, Value};
 use serde::Serialize;
 
-use crate::error::{Context, Message, Result};
+use crate::error::{Context, Error, Message, Result};
+use crate::manifest::{ManifestVersion, Syntax, convert_template};
 
-/// A compiled template.
+/// A template which is known to compile.
 #[derive(Clone, Debug)]
 pub(crate) struct Template {
-    handlebars: Arc<Handlebars<'static>>,
-    template: handlebars::Template,
+    env: Arc<Environment<'static>>,
+    source: Arc<str>,
 }
 
 impl Template {
@@ -21,64 +32,397 @@ impl Template {
     where
         T: Serialize,
     {
-        let ctx = HandlebarsContext::wraps(data).context(Message::RenderingTemplate)?;
-        let mut render_context = RenderContext::new(None);
-        let mut out = StringOutput::new();
-        self.template
-            .render(&self.handlebars, &ctx, &mut render_context, &mut out)
-            .context(Message::RenderingTemplate)?;
-        out.into_string().context(Message::DecodingTemplate)
+        self.env
+            .template_from_str(&self.source)
+            .context(Message::CompilingTemplate)?
+            .render(Serde(data))
+            .context(Message::RenderingTemplate)
+    }
+}
+
+/// An expression which is known to compile, used to test if something applies.
+#[derive(Clone, Debug)]
+pub(crate) struct Condition {
+    env: Arc<Environment<'static>>,
+    source: Arc<str>,
+}
+
+impl Condition {
+    /// Test if the condition holds.
+    pub(crate) fn test<T>(&self, data: &T) -> Result<bool>
+    where
+        T: Serialize,
+    {
+        let evaluating = || Message::EvaluatingCondition {
+            condition: self.source.to_string(),
+        };
+
+        let value = self
+            .env
+            .compile_expression(&self.source)
+            .with_context(evaluating)?
+            .eval(Serde(data))
+            .with_context(evaluating)?;
+
+        // NB: The engine only rejects undefined values once they are used.
+        if value.is_undefined() {
+            return Err(Error::new(Message::UndefinedCondition {
+                condition: self.source.to_string(),
+            }));
+        }
+
+        Ok(value.is_true())
     }
 }
 
 /// Templating system.
 pub(crate) struct Templating {
-    handlebars: Arc<Handlebars<'static>>,
+    env: Arc<Environment<'static>>,
+    /// The environment for converted templates, where what is not defined
+    /// is empty like it was with handlebars.
+    lenient: Arc<Environment<'static>>,
 }
 
 impl Templating {
     /// Set up a new templating engine.
     pub(crate) fn new() -> Result<Templating> {
-        let mut handlebars = Handlebars::new();
-        handlebars.register_helper("dash_escape", Box::new(dash_escape));
-        handlebars.register_helper("literal", Box::new(literal));
-
         Ok(Templating {
-            handlebars: Arc::new(handlebars),
+            env: Arc::new(environment(UndefinedBehavior::Strict)?),
+            lenient: Arc::new(environment(UndefinedBehavior::Chainable)?),
         })
     }
 
-    /// Compile the template.
-    pub(crate) fn compile(&self, source: &str) -> Result<Template> {
-        let template = handlebars::Template::compile(source).context(Message::CompilingTemplate)?;
+    /// Compile a template of a configuration file with the given version.
+    pub(crate) fn compile(&self, version: ManifestVersion, source: &str) -> Result<Template> {
+        self.compile_syntax(version, source, Syntax::Text)
+    }
+
+    /// Compile the template of a GitHub workflow, where the `${{ .. }}`
+    /// expressions of the workflow are kept as they are.
+    pub(crate) fn compile_workflow(
+        &self,
+        version: ManifestVersion,
+        source: &str,
+    ) -> Result<Template> {
+        self.compile_syntax(version, source, Syntax::Workflow)
+    }
+
+    fn compile_syntax(
+        &self,
+        version: ManifestVersion,
+        source: &str,
+        syntax: Syntax,
+    ) -> Result<Template> {
+        let mut source = Cow::Borrowed(source);
+        let mut env = &self.env;
+
+        if version < ManifestVersion::MINIJINJA {
+            source = Cow::Owned(convert_template(&source, syntax)?);
+            env = &self.lenient;
+        }
+
+        if syntax == Syntax::Workflow {
+            source = Cow::Owned(quote_expressions(&source));
+        }
+
+        env.template_from_str(&source)
+            .context(Message::CompilingTemplate)?;
 
         Ok(Template {
-            handlebars: self.handlebars.clone(),
-            template,
+            env: env.clone(),
+            source: source.into(),
+        })
+    }
+
+    /// Compile a condition.
+    pub(crate) fn condition(&self, source: &str) -> Result<Condition> {
+        self.env
+            .compile_expression(source)
+            .context(Message::CompilingCondition)?;
+
+        Ok(Condition {
+            env: self.env.clone(),
+            source: source.into(),
         })
     }
 }
 
-fn dash_escape(
-    h: &Helper<'_>,
-    _: &Handlebars<'_>,
-    _: &HandlebarsContext,
-    _: &mut RenderContext<'_, '_>,
-    out: &mut dyn Output,
-) -> HelperResult {
-    let param = h.param(0).and_then(|v| v.value().as_str()).unwrap_or("");
-    out.write(param.replace('-', "--").as_ref())?;
-    Ok(())
+/// The environment templates are rendered in.
+fn environment(undefined: UndefinedBehavior) -> Result<Environment<'static>> {
+    let mut env = Environment::new();
+
+    // NB: Templates produce markdown, yaml and urls in addition to html, so
+    // values are used exactly as given.
+    env.set_auto_escape_callback(|_| AutoEscape::None);
+    env.set_undefined_behavior(undefined);
+
+    // NB: What is optional, such as the description of a package, is `none`
+    // if it is missing rather than undefined.
+    env.set_formatter(|out, state, value| {
+        if value.is_none() {
+            return Ok(());
+        }
+
+        minijinja::escape_formatter(out, state, value)
+    });
+
+    // NB: Lines with only a block on them leave nothing behind.
+    env.set_syntax(
+        SyntaxConfig::builder()
+            .trim_blocks(true)
+            .lstrip_blocks(true)
+            .keep_trailing_newline(true)
+            .build()
+            .context(Message::TemplateSyntax)?,
+    );
+
+    env.add_filter("dash_escape", dash_escape);
+    Ok(env)
 }
 
-fn literal(
-    h: &Helper<'_>,
-    _: &Handlebars<'_>,
-    _: &HandlebarsContext,
-    _: &mut RenderContext<'_, '_>,
-    out: &mut dyn Output,
-) -> HelperResult {
-    let param = h.param(0).and_then(|v| v.value().as_str()).unwrap_or("");
-    out.write(param)?;
-    Ok(())
+/// Escape dashes for use in the label of a shields.io badge.
+fn dash_escape(value: &Value) -> String {
+    if value.is_none() || value.is_undefined() {
+        return String::new();
+    }
+
+    value.to_string().replace('-', "--")
+}
+
+/// Replace the `${{ .. }}` expressions of a workflow with template expressions
+/// which evaluate to them.
+fn quote_expressions(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+
+    while let Some(at) = rest.find('{') {
+        let is_expression = rest[..at].ends_with('$') && rest[at..].starts_with("{{");
+
+        if is_expression && let Some(len) = rest[at..].find("}}") {
+            let start = at - 1;
+            let end = at + len + 2;
+            out.push_str(&rest[..start]);
+            _ = write!(out, "{{{{ {} }}}}", quoted(&rest[start..end]));
+            rest = &rest[end..];
+            continue;
+        }
+
+        // NB: What is already part of the template is left alone.
+        let len = tag_len(&rest[at..]).unwrap_or(1);
+        out.push_str(&rest[..at + len]);
+        rest = &rest[at + len..];
+    }
+
+    out.push_str(rest);
+    out
+}
+
+/// Write a string as a literal in a template expression.
+pub(crate) fn quoted(string: &str) -> String {
+    let mut out = String::with_capacity(string.len() + 2);
+    out.push('"');
+
+    for c in string.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+
+    out.push('"');
+    out
+}
+
+/// The length of the template tag which `source` starts with, if any. For a
+/// raw block this includes its contents.
+fn tag_len(source: &str) -> Option<usize> {
+    if source.starts_with("{#") {
+        return Some(source.find("#}")? + 2);
+    }
+
+    let end = match source.get(..2)? {
+        "{{" => "}}",
+        "{%" => "%}",
+        _ => return None,
+    };
+
+    let mut quote = None;
+    let mut chars = source.char_indices().skip(2);
+
+    let len = loop {
+        let (at, c) = chars.next()?;
+
+        match quote {
+            Some(_) if c == '\\' => {
+                chars.next();
+            }
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None if matches!(c, '"' | '\'') => quote = Some(c),
+            None if source[at..].starts_with(end) => break at + 2,
+            None => {}
+        }
+    };
+
+    let name = |tag: &str| {
+        tag.trim_start_matches(['{', '%', '-', '+', ' ', '\t'])
+            .trim_end_matches(['}', '%', '-', '+', ' ', '\t'])
+            .to_owned()
+    };
+
+    if end != "%}" || name(&source[..len]) != "raw" {
+        return Some(len);
+    }
+
+    let mut at = len;
+
+    loop {
+        at += source[at..].find("{%")?;
+        let tag = at + source[at..].find("%}")? + 2;
+
+        if name(&source[at..tag]) == "endraw" {
+            return Some(tag);
+        }
+
+        at += 2;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::{ManifestVersion, Templating, quote_expressions};
+
+    fn data() -> Value {
+        json!({
+            "package": {
+                "name": "my-crate",
+                "homepage": "https://example.com/?a=b&c",
+                "repository": "https://github.com/owner/name",
+                "description": null,
+            },
+            "badges": [{"html": "<a>"}, {"html": "<b>"}],
+            "height": 20,
+        })
+    }
+
+    #[track_caller]
+    fn render(source: &str) -> String {
+        let templating = Templating::new().unwrap();
+        let template = templating.compile(ManifestVersion::LATEST, source).unwrap();
+        template.render(&data()).unwrap()
+    }
+
+    #[test]
+    fn version_decides_the_syntax() {
+        let templating = Templating::new().unwrap();
+
+        for (version, source) in [
+            (ManifestVersion::UNVERSIONED, "{{dash_escape package.name}}"),
+            (ManifestVersion::LATEST, "{{package.name | dash_escape}}"),
+        ] {
+            let template = templating.compile(version, source).unwrap();
+            assert_eq!(template.render(&data()).unwrap(), "my--crate");
+        }
+
+        let source = "{{#if height}}a{{/if}}";
+        assert!(
+            templating
+                .compile(ManifestVersion::UNVERSIONED, source)
+                .is_ok()
+        );
+        assert!(templating.compile(ManifestVersion::LATEST, source).is_err());
+    }
+
+    #[test]
+    fn values() {
+        assert_eq!(render("{{package.name}} {{ height }}"), "my-crate 20");
+        assert_eq!(render("{{package.homepage}}"), "https://example.com/?a=b&c");
+        assert_eq!(
+            render("[{{package.description}}{{package.description | dash_escape}}]"),
+            "[]"
+        );
+    }
+
+    #[test]
+    fn blocks_leave_no_lines_behind() {
+        assert_eq!(
+            render("<br>\n{% for b in badges %}\n{{b.html}}\n{% endfor %}\n<br>\n"),
+            "<br>\n<a>\n<b>\n<br>\n"
+        );
+        assert_eq!(
+            render("a\n  {% if package.description %}\nb\n  {% endif %}\nc\n"),
+            "a\nc\n"
+        );
+    }
+
+    #[test]
+    fn undefined_variables_are_errors() {
+        let templating = Templating::new().unwrap();
+
+        let source = "[{{missing}}{{missing.name}}{{dash_escape missing}}]";
+        let template = templating
+            .compile(ManifestVersion::UNVERSIONED, source)
+            .unwrap();
+        assert_eq!(template.render(&data()).unwrap(), "[]");
+
+        for source in ["{{missing}}", "{{package.missing}}"] {
+            let template = templating.compile(ManifestVersion::LATEST, source).unwrap();
+            assert!(template.render(&data()).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn workflows_keep_expressions() {
+        let templating = Templating::new().unwrap();
+
+        let source = concat!(
+            "name: {{package.name}}\n",
+            "group: ${{ github.workflow }}-${{ github.ref }}\n",
+            "if: ${{ matrix.a == '\"' }}\n",
+            "{% if height %}\n",
+            "raw: {% raw %}${{ a }}{% endraw +%}\n",
+            "{% endif %}\n",
+            "literal: {{ \"${{ b }}\" }}{# ${{ c }} #}.\n",
+            "price: $5 {x}\n",
+        );
+
+        let template = templating
+            .compile_workflow(ManifestVersion::LATEST, source)
+            .unwrap();
+
+        assert_eq!(
+            template.render(&data()).unwrap(),
+            concat!(
+                "name: my-crate\n",
+                "group: ${{ github.workflow }}-${{ github.ref }}\n",
+                "if: ${{ matrix.a == '\"' }}\n",
+                "raw: ${{ a }}\n",
+                "literal: ${{ b }}.\n",
+                "price: $5 {x}\n",
+            )
+        );
+
+        assert_eq!(quote_expressions("a ${{ b"), "a ${{ b");
+    }
+
+    #[test]
+    fn conditions() {
+        let templating = Templating::new().unwrap();
+        let test = |source: &str| templating.condition(source).unwrap().test(&data());
+
+        assert!(test("package.homepage and package.homepage != package.repository").unwrap());
+        assert!(!test("package.homepage == package.repository").unwrap());
+        assert!(!test("package.description").unwrap());
+        assert!(test("package.missing").is_err());
+        assert!(test("missing and package.name").is_err());
+        assert!(templating.condition("package.homepage !=").is_err());
+    }
 }

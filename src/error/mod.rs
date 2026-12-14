@@ -251,8 +251,6 @@ pub(crate) enum Source {
     FromUtf8(FromUtf8Error),
     DecodeUtf16(DecodeUtf16Error),
     ParseInt(ParseIntError),
-    HandlebarsTemplate(handlebars::TemplateError),
-    HandlebarsRender(handlebars::RenderError),
     Minijinja(minijinja::Error),
     Semver(semver::Error),
     Url(url::ParseError),

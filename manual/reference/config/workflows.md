@@ -3,8 +3,8 @@
 Configures a workflow in `.github/workflows/<id>.yml`, used by the
 [`ci` module](./toplevel.md#ci-module) of `kick check`:
 
-* `template` a [handlebars template](./templates.md#handlebars) the workflow is
-  written from when the file is missing.
+* `template` a [template](./templates.md#workflows) the workflow is written from
+  when the file is missing.
 * `name` the `name` the workflow is expected to have, which is reported if it
   differs.
 * `branch` the branch the workflow runs on when pushed to, as

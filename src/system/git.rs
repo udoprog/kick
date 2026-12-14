@@ -562,28 +562,39 @@ impl Git {
         }
     }
 
-    /// Stage `path` and commit only it with `message`, leaving anything else
+    /// Stage `paths` and commit only them with `message`, leaving anything else
     /// which is staged alone.
     ///
-    /// Returns `false` without committing if `path` has no changes to commit.
+    /// Returns `false` without committing if they have no changes to commit.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn commit_path(
+    pub(crate) fn commit_paths(
         &self,
         dir: impl AsRef<Path>,
-        path: &Path,
+        paths: &[&Path],
         message: &str,
     ) -> Result<bool> {
         let dir = dir.as_ref();
-        let path = path.to_str().context(Message::PathInvalidUtf8)?;
 
-        self.run_checked(dir, &["add", "--", path])?;
+        let paths = paths
+            .iter()
+            .map(|path| path.to_str().context(Message::PathInvalidUtf8))
+            .collect::<Result<Vec<_>>>()?;
 
-        // NB: Without a `HEAD` there is something to commit, since the path
-        // was just added.
+        let with_paths = |args: &[&'static str]| {
+            let mut args = args.to_vec();
+            args.push("--");
+            args.extend(&paths);
+            args
+        };
+
+        self.run_checked(dir, &with_paths(&["add"]))?;
+
+        // NB: Without a `HEAD` there is something to commit, since the paths
+        // were just added.
         let head = self.query(dir, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
 
         if head.status.success() {
-            let args = ["diff", "--cached", "--quiet", "HEAD", "--", path];
+            let args = with_paths(&["diff", "--cached", "--quiet", "HEAD"]);
             let output = self.query(dir, &args)?;
 
             match output.status.code() {
@@ -593,10 +604,9 @@ impl Git {
             }
         }
 
-        self.run_checked(
-            dir,
-            &["commit", "--quiet", "-m", message, "--only", "--", path],
-        )?;
+        let mut args = vec!["commit", "--quiet", "-m", message, "--only", "--"];
+        args.extend(&paths);
+        self.run_checked(dir, &args)?;
         Ok(true)
     }
 

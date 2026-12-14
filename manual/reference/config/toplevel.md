@@ -154,7 +154,7 @@ crate. It is added to the documentation header of its entrypoint, its
 * `height` the height of the image.
 * `href` a link to wrap the image in.
 
-These are [handlebars templates](./templates.md#handlebars), expanded with the
+These are [templates](./templates.md), expanded with the
 [`variables`](./variables.md) section.
 
 When a wordmark is set, any standalone `<img ...>` line in the documentation
@@ -239,7 +239,7 @@ lib = "data/rune.lib.md"
 readme = "data/rune.readme.md"
 ```
 
-These are [handlebars templates](./templates.md#handlebars). The following
+These are [templates](./templates.md). The following
 variables are available for expansion, beyond what's defined in the
 [`variables`](./variables.md) section:
 
@@ -258,15 +258,7 @@ variables are available for expansion, beyond what's defined in the
   edition.
 * `rust_versions.edition_2021` the rust version that corresponds to the 2021
   edition.
-* `package.name` the name of the package.
-* `package.repo.owner` the owner of the repository, as in `<owner>/<name>`
-  (optional).
-* `package.repo.name` the name of the repository, as in `<owner>/<name>`
-  (optional).
-* `package.description` the repo-specific description from its primary
-  `Cargo.toml` manifest (optional).
-* `package.rust_version` the rust-version read from its primary `Cargo.toml`
-  manifest (optional).
+* The [package variables](./variables.md#package-variables) of the crate.
 
 The following is an example `lib` template stored in `data/rune.lib.md`. Note
 that the optional `header_marker` is used here in case a trailing comment is in
@@ -275,14 +267,14 @@ use.
 ```md
 <img alt="rune logo" src="https://raw.githubusercontent.com/rune-rs/rune/main/assets/icon.png" />
 <br>
-{{#each badges}}
-{{literal this.html}}
-{{/each}}
+{% for badge in badges %}
+{{badge.html}}
+{% endfor %}
 <br>
-{{#if package.rust_version}}
+{% if package.rust_version %}
 Minimum support: Rust <b>{{package.rust_version}}+</b>.
 <br>
-{{/if}}
+{% endif %}
 <br>
 <a href="https://rune-rs.github.io"><b>Visit the site 🌐</b></a>
 &mdash;
@@ -291,13 +283,13 @@ Minimum support: Rust <b>{{package.rust_version}}+</b>.
 <br>
 
 {{package.description}}
-{{#if body}}
+{% if body %}
 
 <br>
 
-{{literal header_marker~}}
-{{literal body}}
-{{/if}}
+{{header_marker -}}
+{{body}}
+{% endif %}
 ```
 
 The following is an example `readme` template stored in `data/rune.readme.md`:
@@ -311,19 +303,19 @@ The following is an example `readme` template stored in `data/rune.readme.md`:
 
 # {{package.name}}
 
-{{#each badges}}
-{{literal this.html}}
-{{/each}}
+{% for badge in badges %}
+{{badge.html}}
+{% endfor %}
 <br>
 <br>
 
 {{package.description}}
-{{#if body}}
+{% if body %}
 
 <br>
 
-{{literal body}}
-{{/if}}
+{{body}}
+{% endif %}
 ```
 
 <br>

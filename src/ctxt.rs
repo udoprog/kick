@@ -19,6 +19,7 @@ use crate::overlay::Overlay;
 use crate::process::Command;
 use crate::repo_sets::RepoSets;
 use crate::rstr::Secrets;
+use crate::workspace::Crates;
 use crate::{global, octokit, system};
 
 /// Paths being used.
@@ -260,11 +261,12 @@ impl<'a> Ctxt<'a> {
     /// Get repo parameters for the given package.
     pub(crate) fn repo_params<'m>(
         &'m self,
+        crates: &'m Crates,
         package: Package<'m>,
         repo: &'m RepoRef,
     ) -> Result<RepoParams<'m>> {
         let variables = self.config.variables(repo);
-        let package_params = package.package_params(repo)?;
+        let package_params = package.package_params(crates, repo)?;
         let random = repo.random();
 
         Ok(RepoParams {

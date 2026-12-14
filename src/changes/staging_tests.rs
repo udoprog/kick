@@ -8,6 +8,7 @@ use clap::Parser;
 use relative_path::RelativePath;
 use termcolor::NoColor;
 
+use crate::changes::Change;
 use crate::cli::WithRepos;
 use crate::config::{self, Distribution, Os};
 use crate::ctxt::{Ctxt, Paths};
@@ -514,6 +515,8 @@ fn upgrade_is_staged() {
 #[test]
 fn check_alone_leaves_readme() {
     let project = Project::new();
+    let kick = crate::manifest::fix::with_version(&project.read("Kick.toml"));
+    fs::write(project.path("Kick.toml"), kick).unwrap();
 
     let (_, cx) = project.with_cx(|r| block_on(crate::cli::check::entry(r, &Default::default())));
 
@@ -526,6 +529,43 @@ fn check_alone_leaves_readme() {
         .collect::<Vec<_>>();
 
     assert_eq!(paths, [project.path("Cargo.toml")]);
+}
+
+/// An outdated configuration file is updated along with its templates.
+#[test]
+fn check_updates_configuration() {
+    let project = Project::new();
+    let kick = "readme = \"README.tmpl\"\n";
+    let template = "{{literal body}}\n";
+
+    fs::write(project.path("README.tmpl"), template).unwrap();
+
+    let updated = || {
+        let (_, cx) =
+            project.with_cx(|r| block_on(crate::cli::check::entry(r, &Default::default())));
+
+        let changes = cx.changes();
+
+        changes
+            .iter()
+            .filter(|c| matches!(c.change, Change::UpdateManifest { .. }))
+            .count()
+    };
+
+    let disabled = format!("disabled = [\"config\"]\n{kick}");
+    fs::write(project.path("Kick.toml"), disabled).unwrap();
+    assert_eq!(updated(), 0);
+
+    fs::write(project.path("Kick.toml"), kick).unwrap();
+    assert_eq!(updated(), 1);
+
+    let (_, cx) = project.with_cx(|r| block_on(crate::cli::check::entry(r, &Default::default())));
+    let (_, failed) = apply(&cx, true, false);
+    assert_eq!(failed, 0);
+
+    assert_eq!(project.read("Kick.toml"), format!("kick = \"1.0\"\n{kick}"));
+    assert_eq!(project.read("README.tmpl"), "{{body}}\n");
+    assert_eq!(updated(), 0);
 }
 
 fn block_on<F: std::future::Future>(f: F) -> F::Output {

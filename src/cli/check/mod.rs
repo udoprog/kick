@@ -8,12 +8,16 @@ use std::path::Path;
 
 use crate::error::{Context, Error, Message, Result};
 use clap::Parser;
+use relative_path::RelativePath;
 use semver::Version;
 
+use crate::KICK_TOML;
 use crate::actions::latest::{self, LatestVersions};
-use crate::changes;
+use crate::changes::{self, Change};
 use crate::ctxt::{Ctxt, Paths};
+use crate::manifest;
 use crate::model::{Repo, UpdateParams};
+use crate::overlay;
 use crate::tui;
 use crate::urls::{UrlError, Urls};
 use crate::version_groups::{self, ResolvedGroups};
@@ -44,6 +48,7 @@ pub(crate) struct Opts {
 pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<usize> {
     let urls = std::sync::Mutex::new(Urls::default());
     let latest = latest_actions(&with_repos.cx);
+    check_root_manifest(&with_repos.cx)?;
 
     with_repos.run("check", format_args!("check: {opts:?}"), |cx, repo| {
         let mut local_urls = Urls::default();
@@ -143,6 +148,49 @@ fn latest_actions(cx: &Ctxt<'_>) -> Option<LatestVersions> {
     }
 }
 
+/// Check the configuration file in the root of the project, unless the root is
+/// a repo which it is checked with.
+fn check_root_manifest(cx: &Ctxt<'_>) -> Result<()> {
+    let is_root = |repo: &Repo| repo.path().normalize().as_str().is_empty();
+    let mut repos = cx.repos().peekable();
+
+    if repos.peek().is_none() || repos.any(is_root) {
+        return Ok(());
+    }
+
+    if !cx.config.is_base_enabled(crate::lints::CONFIG) {
+        return Ok(());
+    }
+
+    check_manifest(cx, RelativePath::new(KICK_TOML))
+}
+
+/// Stage the update of the configuration file at `path` if it is outdated.
+fn check_manifest(cx: &Ctxt<'_>, path: &RelativePath) -> Result<()> {
+    let path = path.normalize();
+
+    if !cx.config.outdated.iter().any(|p| p.normalize() == path) {
+        return Ok(());
+    }
+
+    // NB: Absolute, since staged changes can be saved from another directory.
+    let files = match manifest::fix::update(&overlay::key(&cx.to_path(&path)), cx.paths.home) {
+        Ok(files) => files,
+        // NB: The file still works as far as it can be loaded, so this
+        // shouldn't prevent the rest from being checked.
+        Err(error) => {
+            tracing::warn!("{}", error.display_chain());
+            return Ok(());
+        }
+    };
+
+    if !files.is_empty() {
+        cx.change(Change::UpdateManifest { path, files })?;
+    }
+
+    Ok(())
+}
+
 #[tracing::instrument(skip_all)]
 fn check(
     cx: &Ctxt<'_>,
@@ -150,6 +198,10 @@ fn check(
     urls: &mut Urls,
     latest: Option<&LatestVersions>,
 ) -> Result<()> {
+    if cx.config.is_enabled(repo, crate::lints::CONFIG) {
+        check_manifest(cx, &repo.path().join(KICK_TOML))?;
+    }
+
     let crates = tui::timed_step("opening workspace", || repo.workspace(cx))?;
     check_crates(cx, repo, crates, urls, latest)
 }
@@ -167,7 +219,7 @@ pub(crate) fn check_crates(
 ) -> Result<()> {
     let primary_manifest = crates.primary_package()?;
     let primary_package = primary_manifest.ensure_package()?;
-    let primary_params = cx.repo_params(primary_package, repo)?;
+    let primary_params = cx.repo_params(crates, primary_package, repo)?;
 
     let documentation = match &cx.config.documentation(repo) {
         Some(documentation) => Some(documentation.render(&primary_params)?),
@@ -249,7 +301,7 @@ pub(crate) fn check_crates(
                     tui::set_sub_progress(idx + 1, pkg_total);
                 }
 
-                let params = cx.repo_params(package, repo)?;
+                let params = cx.repo_params(crates, package, repo)?;
 
                 readme::build(
                     cx,
@@ -505,6 +557,125 @@ mod tests {
             "homepage = \"https://github.com/owner/name\"\n",
         );
         assert!(!manifest.contains("homepage"), "{manifest}");
+    }
+
+    #[test]
+    fn package_params_resolve_inherited_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("name");
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "").unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            r#"
+            [workspace.package]
+            version = "1.2.3"
+            rust-version = "1.85"
+            homepage = "https://example.com"
+            keywords = ["a", "b"]
+            license = "MIT"
+
+            [package]
+            name = "name"
+            version.workspace = true
+            rust-version.workspace = true
+            homepage.workspace = true
+            keywords.workspace = true
+            description = "Hello"
+            "#,
+        )
+        .unwrap();
+
+        git(dir.path(), &["init", "-q", root.to_str().unwrap()]);
+
+        with_repo(&root, |cx, repo| {
+            let variables = crate::cli::variables::variables(cx, repo).unwrap();
+            let package = variables["package"].as_table().unwrap();
+            assert_eq!(package["version"].as_str(), Some("1.2.3"));
+            assert_eq!(package["rust_version"].as_str(), Some("1.85"));
+            assert_eq!(package["homepage"].as_str(), Some("https://example.com"));
+            assert_eq!(package["description"].as_str(), Some("Hello"));
+            assert_eq!(package["keywords"].as_array().unwrap().len(), 2);
+            // Not inherited by the package.
+            assert!(!package.contains_key("license"));
+        });
+    }
+
+    #[test]
+    fn site_badge_requires_distinct_homepage() {
+        let site_badge = |package: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap().join("name");
+
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::write(root.join("src/lib.rs"), "//! Hello.\n").unwrap();
+            fs::write(
+                root.join("Cargo.toml"),
+                format!("[package]\nname = \"name\"\nversion = \"0.1.0\"\n{package}"),
+            )
+            .unwrap();
+            fs::write(
+                root.join("Kick.toml"),
+                r#"
+                kick = "1.0"
+
+                [[badge]]
+                alt = "github"
+                src = "github.svg"
+                href = "https://github.com/{{package.repo}}"
+                height = "20"
+
+                [[badge]]
+                id = "site"
+                alt = "site"
+                src = "site.svg"
+                if = "package.homepage and package.homepage != package.repository"
+                href = "{{package.homepage}}"
+                height = "20"
+                "#,
+            )
+            .unwrap();
+
+            git(dir.path(), &["init", "-q", root.to_str().unwrap()]);
+            let origin = "git@github.com:owner/name.git";
+            git(&root, &["remote", "add", "origin", origin]);
+
+            let mut found = Vec::new();
+
+            with_repo(&root, |cx, repo| {
+                super::check(cx, repo, &mut Urls::default(), None).unwrap();
+
+                for change in cx.changes.lock().unwrap().iter() {
+                    if let Change::UpdateLib { lib: file, .. }
+                    | Change::UpdateReadme { readme: file, .. } = &change.change
+                    {
+                        let text = file.lines().map(|l| l.to_string()).collect::<String>();
+                        assert!(text.contains("github.svg"), "{text}");
+                        assert!(!text.contains("]()"), "{text}");
+                        found.push(text.contains("(https://example.com/name/)"));
+                    }
+                }
+            });
+
+            // Both the crate documentation and the readme are generated.
+            assert_eq!(found.len(), 2);
+            assert_eq!(found[0], found[1]);
+            found[0]
+        };
+
+        assert!(site_badge(
+            "homepage = \"https://example.com/name/\"\nrepository = \"https://github.com/owner/name\"\n"
+        ));
+
+        for package in [
+            "",
+            "homepage = \"\"\n",
+            "repository = \"https://github.com/owner/name\"\n",
+            "homepage = \"https://github.com/owner/name\"\nrepository = \"https://github.com/owner/name\"\n",
+        ] {
+            assert!(!site_badge(package), "{package}");
+        }
     }
 
     /// Check the single repo loaded from `root`, returning its `Cargo.toml` if

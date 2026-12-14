@@ -16,9 +16,13 @@ standard SPDX expression `MIT OR Apache-2.0`. Put a `Kick.toml` in the root of
 the `hello` repository:
 
 ```toml
+kick = "1.0"
 license = "MIT OR Apache-2.0"
 authors = ["Jane Doe <jane@example.com>"]
 ```
+
+The `kick` key says [which version of the
+format](reference/config.md#version) the file uses.
 
 Run `kick check`, and the proposal follows your configuration:
 
@@ -51,7 +55,7 @@ Badges are a good example of configuration using templates—placeholders like
 [[badge]]
 id = "github"
 alt = "github"
-src = "https://img.shields.io/badge/github-{{dash_escape package.repo}}-8da0cb?style=for-the-badge&logo=github"
+src = "https://img.shields.io/badge/github-{{package.repo | dash_escape}}-8da0cb?style=for-the-badge&logo=github"
 href = "https://github.com/{{package.repo}}"
 height = "20"
 ```
@@ -172,6 +176,7 @@ system):
 
 ```toml
 # ~/.config/kick/Kick.toml
+kick = "1.0"
 license = "MIT OR Apache-2.0"
 authors = ["Jane Doe <jane@example.com>"]
 ```
@@ -202,6 +207,7 @@ they layer in ascending order of the `priority` set in each `Kick.toml`:
 
 ```toml
 # ~/.config/kick/repos.d/private/Kick.toml
+kick = "1.0"
 priority = 10
 authors = ["Jane Doe <jane@private.example.com>"]
 ```

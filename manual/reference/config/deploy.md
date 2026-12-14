@@ -1120,9 +1120,8 @@ is refused for it.
 
 #### Templates
 
-Unit templates are rendered with [minijinja], so they use jinja2 syntax, unlike
-values elsewhere in `Kick.toml` which use handlebars (see [template
-syntax](./templates.md)). The template is otherwise used verbatim; it is a
+Unit templates are rendered with [minijinja], so they use jinja2 syntax like
+every other [template](./templates.md). The template is otherwise used verbatim; it is a
 regular unit file with placeholders, and can be linted with
 `systemd-analyze verify` once rendered.
 

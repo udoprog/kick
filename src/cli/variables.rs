@@ -44,7 +44,7 @@ pub(crate) fn variables(cx: &Ctxt<'_>, repo: &Repo) -> Result<toml::Table> {
     };
 
     let package = crates.primary_package()?.ensure_package()?;
-    let params = cx.repo_params(package, repo)?;
+    let params = cx.repo_params(crates, package, repo)?;
     toml::Table::try_from(&params).context(Message::SerializingToml)
 }
 

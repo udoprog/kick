@@ -22,12 +22,14 @@ use termcolor::{Color, ColorSpec, WriteColor};
 use crate::config;
 use crate::error::{Context, Error, Message, Result};
 use crate::global::{self, Global, Location, Project, Projects, REPOS_D, USER_D};
+use crate::manifest;
 use crate::process::Command;
 use crate::system::Git;
 use crate::system::git::strip_git_suffix;
 use crate::tilde::Tilde;
 use crate::tui;
 
+mod fix;
 mod migrate;
 mod repos;
 
@@ -136,6 +138,22 @@ enum Action {
         /// more than one declares it.
         #[arg(long, value_name = "PATH")]
         config: Option<PathBuf>,
+    },
+    /// Update outdated configuration files to the latest version.
+    ///
+    /// This is every file which is loaded from the current directory, which
+    /// inside of a project is the `Kick.toml` of the project and of its repos
+    /// along with the global configuration. With `--id` it is only the files of
+    /// that configuration repo.
+    ///
+    /// The version is added to the top of each file as `kick = "<version>"`,
+    /// and the templates in it and the ones it refers to are converted to the
+    /// syntax of that version. Changes to the global configuration are
+    /// committed, the ones to projects are not.
+    Fix {
+        /// Show what would be changed without changing anything.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Synchronize the global configuration directory with its upstream.
     ///
@@ -255,6 +273,9 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
     };
 
     match &opts.action {
+        Action::Fix { dry_run } => {
+            fix::entry(cx, &global, scope, *dry_run)?;
+        }
         Action::Ls => {
             ls(cx, &global, scope, &files, &mut io::stdout().lock())?;
         }
@@ -737,8 +758,17 @@ fn transfer(
         }
     }
 
+    let depends_on_version = src_projects.depends_on_version(&project.key);
     let entry = src_projects.take_entry(&project.key)?;
     let mut dst_projects = Projects::open_global(&dest_file, global)?;
+
+    if depends_on_version && src_projects.version()? != dst_projects.version()? {
+        return Err(Error::new(Message::ConfigTransferVersions {
+            from: src_projects.path().to_owned(),
+            to: dest_file,
+        }));
+    }
+
     dst_projects.insert_entry(&project.key, &entry)?;
 
     // Save the destination first so a failure doesn't lose the entry.
@@ -794,11 +824,17 @@ fn root(cx: &Cx<'_>, global: &Global, path: Option<&Path>, clear: bool) -> Resul
     Ok(())
 }
 
-/// Commit the global configuration file `file`, just written by `command`, if
-/// it is inside of a git work tree and not ignored.
-///
-/// Only `file` is committed, anything else which is staged is left alone.
+/// Commit the global configuration file `file`, see [`commit_files`].
 fn commit(cx: &Cx<'_>, file: &Path, command: &str) -> Result<()> {
+    commit_files(cx, file, &[], command)
+}
+
+/// Commit the global configuration file `file` along with the `others` it
+/// refers to, just written by `command`, if they are inside of a git work tree
+/// and not ignored.
+///
+/// Only these are committed, anything else which is staged is left alone.
+fn commit_files(cx: &Cx<'_>, file: &Path, others: &[&Path], command: &str) -> Result<()> {
     let (Some(git), Some(dir)) = (cx.git, file.parent()) else {
         return Ok(());
     };
@@ -808,7 +844,15 @@ fn commit(cx: &Cx<'_>, file: &Path, command: &str) -> Result<()> {
             return Ok(false);
         }
 
-        git.commit_path(dir, file, command)
+        let mut files = vec![file];
+
+        for other in others {
+            if !git.is_ignored(dir, other)? {
+                files.push(other);
+            }
+        }
+
+        git.commit_paths(dir, &files, command)
     })();
 
     match committed {
@@ -1240,8 +1284,9 @@ pub(super) fn commits(n: usize) -> String {
 /// Validate the edited settings of the project registered under `key` and
 /// replace its settings with them.
 fn apply(projects: &mut Projects, global: &Global, key: &str, edited: &str) -> Result<()> {
-    let table = toml::from_str::<toml::Table>(edited).context(Message::InvalidToml)?;
-    let errors = config::validate_global_repo(global, table)?;
+    let doc = manifest::parse(edited).context(Message::InvalidToml)?;
+    let table = manifest::settings(&doc);
+    let errors = config::validate_global_repo(global, projects.version()?, table)?;
 
     if !errors.is_empty() {
         let mut details = String::new();
@@ -1669,7 +1714,7 @@ mod tests {
 
             assert_eq!(
                 read(&f.config),
-                format!("[repo.\"~/a\"]\nurl = \"{expected}\"\n"),
+                format!("kick = \"1.0\"\n\n[repo.\"~/a\"]\nurl = \"{expected}\"\n"),
                 "origin {origin:?}, url {url:?}"
             );
         }
@@ -2621,6 +2666,121 @@ mod tests {
             from_config: None,
             to_config: None,
         }
+    }
+
+    /// An outdated configuration with a template which is shared by two repos.
+    const OUTDATED: &str = "# Defaults.\n\
+        documentation = \"{{literal docs}}\"\n\
+        \n\
+        [repo.\"~/a\"]\n\
+        lib = \"lib.md\"\n\
+        [repo.\"~/b\"]\n\
+        lib = \"lib.md\"\n";
+
+    #[test]
+    fn fix_updates_and_commits() {
+        let f = Fixture::new();
+        let g = Git::new("git".into());
+        let dir = f.config.parent().unwrap();
+        let lib = dir.join("lib.md");
+
+        fs::create_dir_all(dir).unwrap();
+        git(dir, &["init", "-q", "."]);
+        fs::write(&f.config, OUTDATED).unwrap();
+        fs::write(&lib, "{{literal body}}\n").unwrap();
+        fs::write(dir.join("other.md"), "other\n").unwrap();
+
+        f.run(Some(&g), Action::Fix { dry_run: true }).unwrap();
+        assert_eq!(read(&f.config), OUTDATED);
+        assert_eq!(read(&lib), "{{literal body}}\n");
+
+        f.run(Some(&g), Action::Fix { dry_run: false }).unwrap();
+        let fixed = OUTDATED.replace("{{literal docs}}", "{{docs}}");
+        let fixed = format!("kick = \"1.0\"\n\n{fixed}");
+        assert_eq!(read(&f.config), fixed);
+        assert_eq!(read(&lib), "{{body}}\n");
+
+        // Only what was changed is committed.
+        assert_eq!(output(dir, &["log", "--format=%s"]), "kick config fix");
+        assert_eq!(output(dir, &["status", "--porcelain"]), "?? other.md");
+
+        // There is nothing left to do.
+        f.run(Some(&g), Action::Fix { dry_run: false }).unwrap();
+        assert_eq!(read(&f.config), fixed);
+    }
+
+    /// The project is found from the current directory, and is not committed.
+    #[test]
+    fn fix_updates_the_project() {
+        let f = Fixture::new();
+        let g = Git::new("git".into());
+        let project = f.home.join("a");
+        let current_dir = project.join("src");
+        let kick = project.join("Kick.toml");
+
+        fs::create_dir_all(&current_dir).unwrap();
+        git(&project, &["init", "-q", "."]);
+        fs::write(&kick, "license = \"MIT\"\n").unwrap();
+
+        let cx = Cx {
+            config: &f.config,
+            home: &f.home,
+            current_dir: &current_dir,
+            git: Some(&g),
+        };
+
+        let opts = Opts {
+            id: None,
+            action: Action::Fix { dry_run: false },
+        };
+
+        entry(&cx, &opts).unwrap();
+        assert_eq!(read(&kick), "kick = \"1.0\"\nlicense = \"MIT\"\n");
+        assert_eq!(output(&project, &["status", "--porcelain"]), "?? Kick.toml");
+    }
+
+    #[test]
+    fn fix_leaves_files_which_cannot_be_converted() {
+        let f = Fixture::new();
+        let dir = f.config.parent().unwrap();
+
+        fs::create_dir_all(dir).unwrap();
+        fs::write(&f.config, OUTDATED).unwrap();
+        fs::write(dir.join("lib.md"), "{{> partial}}\n").unwrap();
+
+        let e = error(f.run(None, Action::Fix { dry_run: false }));
+        assert!(
+            e.contains("1 configuration file could not be updated"),
+            "{e}"
+        );
+        assert_eq!(read(&f.config), OUTDATED);
+    }
+
+    /// Settings with templates mean something else in another version.
+    #[test]
+    fn transfer_needs_the_same_version_for_templates() {
+        let f = Fixture::new();
+        let repos = f.config.parent().unwrap().join("repos.d");
+        let a = repos.join("a/Kick.toml");
+        let b = repos.join("b/Kick.toml");
+
+        for path in [&a, &b] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+
+        let source = "[repo.\"~/a\"]\nurl = \"https://example.com/a\"\n\
+            documentation = \"{{literal docs}}\"\n\
+            [repo.\"~/b\"]\nurl = \"https://example.com/b\"\n";
+
+        fs::write(&a, source).unwrap();
+        fs::write(&b, "kick = \"1.0\"\n").unwrap();
+
+        let e = error(f.run(None, transfer_action("a", "b", Some("~/a"))));
+        assert!(e.contains("kick config fix"), "{e}");
+        assert_eq!(read(&a), source);
+
+        f.run(None, transfer_action("a", "b", Some("~/b"))).unwrap();
+        assert!(read(&b).contains("[repo.\"~/b\"]"));
     }
 
     #[test]

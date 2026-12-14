@@ -20,12 +20,25 @@ use crate::tilde::Tilde;
 use crate::workspace::Crates;
 
 /// Parameters particular to a given package.
-#[derive(Debug, Clone, Copy, Serialize)]
+///
+/// Fields of the `[package]` section have the value they inherit from the
+/// workspace, if any.
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct PackageParams<'a> {
     pub(crate) name: &'a str,
     pub(crate) repo: Option<RepoPath<'a>>,
-    pub(crate) description: Option<&'a str>,
+    pub(crate) version: Option<&'a str>,
+    pub(crate) edition: Option<&'a str>,
     pub(crate) rust_version: Option<RustVersion>,
+    pub(crate) description: Option<&'a str>,
+    pub(crate) license: Option<&'a str>,
+    pub(crate) readme: Option<&'a str>,
+    pub(crate) repository: Option<&'a str>,
+    pub(crate) homepage: Option<&'a str>,
+    pub(crate) documentation: Option<&'a str>,
+    pub(crate) authors: Vec<&'a str>,
+    pub(crate) keywords: Vec<&'a str>,
+    pub(crate) categories: Vec<&'a str>,
 }
 
 /// Global version parameters.

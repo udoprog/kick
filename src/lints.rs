@@ -29,6 +29,7 @@ pub(crate) struct Lint {
 pub(crate) const CI: &str = "ci";
 pub(crate) const CI_ACTION_VERSIONS: &str = "ci-action-versions";
 pub(crate) const README: &str = "readme";
+pub(crate) const CONFIG: &str = "config";
 pub(crate) const CI_FEATURE_EXISTS: &str = "ci-feature-exists";
 pub(crate) const CI_FEATURE_EXISTS_FIX: &str = "ci-feature-exists-fix";
 pub(crate) const CI_FEATURE_COMBOS: &str = "ci-feature-combos";
@@ -248,6 +249,19 @@ when no other arguments remain) in favor of global `RUSTFLAGS` and
 Generates `README.md` from crate-level `//!` documentation, rewriting rustdoc
 item links to docs.rs URLs, maintaining badges and wordmarks, and checking for
 toplevel headings and formatting issues.",
+        vars: &[],
+    },
+    Lint {
+        id: CONFIG,
+        default_enabled: true,
+        summary: "Update an outdated `Kick.toml` to the latest version.",
+        docs: "\
+Updates the `Kick.toml` files of the project which are in an older format than
+the latest one, which is what the `kick` key at the top of the file says. This
+adds the key, and converts the templates in the file and the ones it refers to.
+
+The global configuration is not part of a project, use `kick config fix` to
+update it.",
         vars: &[],
     },
 ];

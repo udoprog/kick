@@ -20,6 +20,48 @@ warnings, the repos and whether they are selected, and the effective
 configuration of the selected repos. Use `kick inspect --json` for a
 machine-readable report.
 
+### Version
+
+The `kick` key in the root of the file is the version of the format it uses, as
+`<major>.<minor>`. Put it at the top of every `Kick.toml`, and every file under
+`user.d/`:
+
+```toml
+kick = "1.0"
+license = "MIT OR Apache-2.0"
+```
+
+| Version | What it means |
+|-|-|
+| Not set | Templates use [handlebars](./config/templates.md#converting-from-handlebars), as they did before files had a version |
+| `1.0` | Templates use [jinja](./config/templates.md), and [badges](./config/badges.md) can have a condition |
+
+Each file has its own version, so one which is outdated can be used together
+with one which is not. An outdated file still works, since it is converted while
+it is loaded, but every command warns about it:
+
+```text
+WARN Kick.toml uses an outdated configuration format, run `kick config fix` to update to version 1.0
+```
+
+There are two ways to update it, both of which add the version to the top of the
+file, and convert the templates in it and the ones it refers to. Comments and
+formatting are kept.
+
+* `kick config fix` updates every outdated file which is loaded from the current
+  directory, including the global configuration. Use `--dry-run` to see what it
+  would change, and `--id <name>` to only update the configuration repo
+  `repos.d/<name>/`.
+* `kick check` proposes to update the `Kick.toml` files of the project, like any
+  other change it finds. This is the [`config` lint](./config/toplevel.md#lints-and-lintid),
+  and does not include the global configuration.
+
+A template which can't be converted is reported with its line, and the file
+using it is left as it is.
+
+A file with a newer major version than kick supports is an error, update kick to
+use it.
+
 ### Problems in the configuration
 
 A problem with a setting, such as an unsupported key, a value of the wrong type

@@ -19,6 +19,7 @@ use crate::config::{
 };
 use crate::ctxt::Paths;
 use crate::global::{ConfigRepo, Global, REPOS_D, USER_D};
+use crate::manifest::ManifestVersion;
 use crate::model::{Repo, RepoSource};
 use crate::systemd::{self, Directives, UnitKind};
 use crate::tilde::Tilde;
@@ -121,6 +122,11 @@ struct SourceReport {
     applies_to: Option<String>,
     /// `built-in`, `loaded`, `missing` or `invalid`.
     state: &'static str,
+    /// The version of the file, which is what its root `kick` key says. `None`
+    /// if it does not have one or could not be loaded.
+    version: Option<String>,
+    /// Whether there is a later version the file can be updated to.
+    outdated: bool,
     keys: Vec<String>,
     repo_sections: Vec<RepoSectionReport>,
     /// The projects which the `discover` entries of a global source find.
@@ -382,6 +388,8 @@ fn build(cx: &Inspect<'_>, opts: &Opts) -> Report {
         path: None,
         applies_to: None,
         state: "built-in",
+        version: None,
+        outdated: false,
         keys: defaults_keys(cx.config.defaults),
         repo_sections: Vec::new(),
         discovered: Vec::new(),
@@ -399,6 +407,9 @@ fn build(cx: &Inspect<'_>, opts: &Opts) -> Report {
             path: Some(absolute(&source.path)),
             applies_to: (!source.dir.as_str().is_empty()).then(|| source.dir.to_string()),
             state: state_name(source.state),
+            version: (source.version != ManifestVersion::UNVERSIONED)
+                .then(|| source.version.to_string()),
+            outdated: source.is_outdated(),
             keys: source.keys.clone(),
             repo_sections: source
                 .repos
@@ -1203,6 +1214,18 @@ fn write_text(o: &mut impl Write, r: &Report) -> io::Result<()> {
                     "       global user configuration, applies to every repo as the least specific layer"
                 )?,
             },
+            None => {}
+        }
+
+        match &source.version {
+            Some(version) if source.outdated => writeln!(
+                o,
+                "       version {version}, update it with `kick config fix`"
+            )?,
+            Some(version) => writeln!(o, "       version {version}")?,
+            None if source.outdated => {
+                writeln!(o, "       no version, update it with `kick config fix`")?
+            }
             None => {}
         }
 
