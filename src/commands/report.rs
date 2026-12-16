@@ -1,10 +1,11 @@
 use std::io::Write;
 use std::process::ExitStatus;
 
-use crate::process::{Command, OsArg};
+use fanfare::Scope;
+
+use crate::process::{self, Command, CommandLog, OsArg};
 use crate::rstr::RStr;
 use crate::shell::Shell;
-use crate::tui::{self, CommandLog};
 
 use super::SessionConfig;
 
@@ -31,9 +32,9 @@ impl Record {
         }
     }
 
-    /// Show that something is not run and why.
-    pub(super) fn skip(&mut self, name: &str, reason: &str) {
-        tui::skip_step(name, reason);
+    /// Show with `scope` that something is not run and why.
+    pub(super) fn skip(&mut self, scope: &Scope, name: &str, reason: &str) {
+        scope.step(name).skip(reason);
         self.line(&format!("○ {name} · skipped: {reason}"));
     }
 }
@@ -65,13 +66,13 @@ impl Presented {
         }
     }
 
-    /// Show that the command starts. This is regardless of `--verbose`, since
-    /// it is up to the batch which commands to show.
-    pub(super) fn start(&self, record: &mut Record) -> CommandLog {
+    /// Show with `scope` that the command starts. This is regardless of
+    /// `--verbose`, since it is up to the batch which commands to show.
+    pub(super) fn start(&self, scope: &Scope, record: &mut Record) -> CommandLog {
         let mut log = CommandLog::default();
 
         for line in &self.lines {
-            log = CommandLog::start(0, self.host.as_deref(), || line.clone());
+            log = CommandLog::start(scope, self.host.as_deref(), line);
             record.line(&format!("$ {line}"));
         }
 
@@ -97,37 +98,46 @@ impl Presented {
         }
     }
 
-    /// Attach the command to the current task or step so it prints below the
-    /// completion line once the task finishes.
-    pub(super) fn attach(&self) {
+    /// Show the command with `scope` once it is over, without telling that it
+    /// starts or ends.
+    pub(super) fn attach(&self, scope: &Scope) {
         for line in &self.lines {
-            tui::attach_command(self.host.as_deref(), line.clone());
+            match &self.host {
+                Some(host) => scope.output(format!("{host}$ {line}\n")),
+                None => scope.output(format!("$ {line}\n")),
+            }
         }
 
         if let Some((shell, script)) = &self.script {
-            let script = format!("# {shell} script:\n{script}");
-            tui::attach_output(script.as_bytes());
+            let mut script = format!("# {shell} script:\n{script}");
+
+            if !script.ends_with('\n') {
+                script.push('\n');
+            }
+
+            scope.output(script);
         }
     }
 }
 
-/// Show what a command printed and how it ended, under the current step if the
-/// command itself isn't shown.
+/// Show what a command printed and how it ended, with `scope` if the command
+/// itself isn't shown.
 ///
 /// The output is not shown if it already was, as given by `streamed`.
 pub(super) fn finish(
+    scope: &Scope,
     record: &mut Record,
     log: &CommandLog,
     status: ExitStatus,
     output: &[u8],
     streamed: bool,
 ) {
-    let described = tui::describe_status(status);
+    let described = process::describe_status(status);
     record.output(output);
 
     if !log.is_shown() {
         if !status.success() {
-            tui::command_failed(described, output);
+            process::command_failed(scope, described, output);
         }
 
         return;
@@ -141,40 +151,42 @@ pub(super) fn finish(
     record.line(&format!("└ {described}"));
 
     if !status.success() {
-        tui::command_failed(described, &[]);
+        process::command_failed(scope, described, &[]);
     }
 }
 
-/// Attach what a command printed and how it ended to the current task or step
-/// so its completion line and merged output are printed atomically together.
+/// Tell with `scope` what a command printed and how it ended, which is shown
+/// together once it is over.
 pub(super) fn finish_attached(
+    scope: &Scope,
     record: &mut Record,
     command: Option<&Presented>,
     host: Option<&str>,
     status: ExitStatus,
     output: &[u8],
 ) {
-    let described = tui::describe_status(status);
+    let described = process::describe_status(status);
     record.output(output);
     record.line(&format!("└ {described}"));
 
     if let Some(command) = command {
-        command.attach();
+        command.attach(scope);
     }
 
-    tui::attach_output(output);
+    if !output.is_empty() {
+        scope.output(output);
+    }
 
-    let outcome = match host {
-        Some(host) => format!("{host} · {described}"),
-        None => described,
-    };
-
-    tui::set_completion(Some(outcome));
+    match host {
+        Some(host) => scope.result(format_args!("{host} · {described}")),
+        None => scope.result(described),
+    }
 }
 
-/// Attach a command-start failure to the current task or step so it prints
-/// atomically on completion.
+/// Tell with `scope` that a command could not be started, which is shown once
+/// it is over.
 pub(super) fn not_started_attached(
+    scope: &Scope,
     record: &mut Record,
     command: Option<&Presented>,
     error: &crate::error::Error,
@@ -183,10 +195,10 @@ pub(super) fn not_started_attached(
     record.line(&format!("└ {reason}"));
 
     if let Some(command) = command {
-        command.attach();
+        command.attach(scope);
     }
 
-    tui::set_completion(Some(reason));
+    scope.result(reason);
 }
 
 /// The lines of a script, ready to be shown.

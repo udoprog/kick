@@ -6,14 +6,18 @@ use std::io::{self, PipeReader, PipeWriter, Read, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::{ChildStderr, ChildStdin, ChildStdout, ExitStatus, Output, Stdio};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+
+use fanfare::Scope;
 
 use crate::error::{Context, Message, Result};
 
 use crate::rstr::{RStr, RString};
 use crate::shell::Shell;
 use crate::tilde::{self, Tilde};
-use crate::tui::{self, CommandLog, CommandOutput};
+use crate::tui;
 
 #[derive(Clone)]
 enum OsArgKind {
@@ -284,15 +288,23 @@ impl Command {
         self.stdin.take()
     }
 
+    /// How many times `--verbose` is needed to show the command, unless it
+    /// isn't to be shown.
+    fn level(&self) -> Option<u8> {
+        match self.shown {
+            Shown::Work => Some(1),
+            Shown::Lookup => Some(2),
+            Shown::Never => None,
+        }
+    }
+
     /// Show that the command starts, unless it isn't to be shown.
-    fn log(&self) -> CommandLog {
-        let level = match self.shown {
-            Shown::Work => 1,
-            Shown::Lookup => 2,
-            Shown::Never => return CommandLog::default(),
+    fn log(&self) -> tui::CommandLog {
+        let Some(level) = self.level() else {
+            return tui::CommandLog::default();
         };
 
-        let log = CommandLog::start(level, None, || self.command_line(Shell::native()));
+        let log = tui::CommandLog::start(level, None, || self.command_line(Shell::native()));
 
         if log.is_shown() && self.secret_output {
             _ = log.output().write_all(b"<secret>\n");
@@ -301,8 +313,24 @@ impl Command {
         log
     }
 
+    /// Show with `scope` that the command starts, unless it isn't to be shown
+    /// with `--verbose` given `verbose` times.
+    fn log_in(&self, scope: &Scope, verbose: u8) -> CommandLog {
+        if self.level().is_none_or(|level| verbose < level) {
+            return CommandLog::default();
+        }
+
+        let log = CommandLog::start(scope, None, &self.command_line(Shell::native()));
+
+        if self.secret_output {
+            _ = log.output().write_all(b"<secret>\n");
+        }
+
+        log
+    }
+
     /// Where what the command prints is shown as it comes, if it is.
-    fn tee(&self, log: &CommandLog) -> Option<CommandOutput> {
+    fn tee(&self, log: &tui::CommandLog) -> Option<tui::CommandOutput> {
         (log.is_shown() && !self.secret_output).then(|| log.output())
     }
 
@@ -342,6 +370,31 @@ impl Command {
         let result = if inherits && tui::is_active() {
             tui::suspend(|| command.status())
         } else {
+            command.status()
+        };
+
+        let status = result
+            .inspect_err(|error| log.not_started(error))
+            .with_context(|| Message::Executing {
+                program: self.command.to_string_lossy().into_owned(),
+                command: self.display().abbreviated().to_string(),
+            })?;
+
+        log.finish(status);
+        tracing::trace!(status = status.to_string());
+        Ok(status)
+    }
+
+    /// Like [`Command::status`], showing the command with `scope` if
+    /// `--verbose` is given `verbose` times, as many as it takes.
+    #[tracing::instrument(skip_all, fields(command = self.display().abbreviated().to_string(), current_dir = ?self.current_dir_repr()))]
+    pub(crate) fn status_in(&mut self, scope: &Scope, verbose: u8) -> Result<ExitStatus> {
+        let inherits = self.stdout.is_none() || self.stderr.is_none();
+        let log = self.log_in(scope, verbose);
+        let mut command = self.command();
+
+        let result = {
+            let _terminal = inherits.then(|| scope.interactive());
             command.status()
         };
 
@@ -404,7 +457,7 @@ impl Command {
     /// Like [`Command::merged_output_to`], showing the command by itself and
     /// returning how it was shown.
     #[tracing::instrument(skip_all, fields(command = self.display().abbreviated().to_string(), current_dir = ?self.current_dir_repr()))]
-    fn merged_output(&mut self) -> Result<(MergedOutput, CommandLog)> {
+    fn merged_output(&mut self) -> Result<(MergedOutput, tui::CommandLog)> {
         let log = self.log();
         let tee = self.tee(&log);
 
@@ -617,13 +670,13 @@ fn is_identifier(name: &str) -> bool {
 
 pub(crate) struct Child {
     child: std::process::Child,
-    log: CommandLog,
+    log: tui::CommandLog,
     secret_output: bool,
 }
 
 impl Child {
     /// How the command is shown, through which a reader of its output shows it.
-    pub(crate) fn log(&self) -> &CommandLog {
+    pub(crate) fn log(&self) -> &tui::CommandLog {
         &self.log
     }
 
@@ -773,7 +826,139 @@ impl MergedOutput {
     fn report_failure(&self, shown: bool) {
         if !self.status.success() {
             let output = if shown { &[][..] } else { &self.output };
-            tui::command_failed(tui::describe_status(self.status), output);
+            tui::command_failed(describe_status(self.status), output);
+        }
+    }
+}
+
+/// How a status is told, which unlike its `Display` is the same everywhere.
+pub(crate) fn describe_status(status: ExitStatus) -> String {
+    match status.code() {
+        Some(code) => format!("exit code {code}"),
+        None => status.to_string(),
+    }
+}
+
+/// Show with `scope` what a command printed, since the command failed with
+/// `status`. Leave `output` empty if it was already shown.
+pub(crate) fn command_failed(scope: &Scope, status: impl fmt::Display, output: &[u8]) {
+    if !output.is_empty() {
+        scope.output(output);
+    }
+
+    scope.result(status);
+}
+
+/// How a command is shown with a task or step: as it starts, what it prints and
+/// how it ends. Clones are of the same command.
+///
+/// It is shown if the task or step fails, or with `--verbose`.
+#[derive(Clone, Default)]
+pub(crate) struct CommandLog {
+    /// Not set if the command isn't shown.
+    inner: Option<Arc<CommandLogInner>>,
+}
+
+struct CommandLogInner {
+    scope: Scope,
+    ended: AtomicBool,
+}
+
+impl CommandLog {
+    /// Show with `scope` that a command starts, on `host` unless it is this
+    /// system. It is shown as it is, so it should be quoted and have any
+    /// secrets redacted.
+    ///
+    /// What it prints goes to [`output`], and [`finish`] ends it.
+    ///
+    /// [`output`]: Self::output
+    /// [`finish`]: Self::finish
+    pub(crate) fn start(scope: &Scope, host: Option<&str>, command: &str) -> Self {
+        scope.output(command_line(host, command));
+
+        Self {
+            inner: Some(Arc::new(CommandLogInner {
+                scope: scope.clone(),
+                ended: AtomicBool::new(false),
+            })),
+        }
+    }
+
+    /// Whether the command is shown, in which case so is what it prints.
+    pub(crate) fn is_shown(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    /// Where to write what the command prints, one for each stream so that
+    /// their lines stay whole.
+    pub(crate) fn output(&self) -> CommandOutput {
+        CommandOutput {
+            log: self.clone(),
+            partial: Vec::new(),
+        }
+    }
+
+    /// Show how the command ended.
+    pub(crate) fn finish(&self, status: ExitStatus) {
+        self.end(&describe_status(status));
+    }
+
+    /// Show that the command could not be started.
+    pub(crate) fn not_started(&self, error: impl fmt::Display) {
+        self.end(&format!("not started: {error}"));
+    }
+
+    fn end(&self, status: &str) {
+        if let Some(inner) = &self.inner
+            && !inner.ended.swap(true, Ordering::Relaxed)
+        {
+            inner.scope.output(format!("ended with {status}\n"));
+        }
+    }
+}
+
+fn command_line(host: Option<&str>, command: &str) -> String {
+    match host {
+        Some(host) => format!("{host}$ {command}\n"),
+        None => format!("$ {command}\n"),
+    }
+}
+
+/// Shows what is written to it as printed by a command, see
+/// [`CommandLog::output`].
+pub(crate) struct CommandOutput {
+    log: CommandLog,
+    /// What is written after the last whole line.
+    partial: Vec<u8>,
+}
+
+impl io::Write for CommandOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if let Some(log) = &self.log.inner {
+            self.partial.extend_from_slice(bytes);
+
+            if let Some(end) = self.partial.iter().rposition(|&b| b == b'\n') {
+                let rest = self.partial.split_off(end.saturating_add(1));
+                log.scope.output(std::mem::replace(&mut self.partial, rest));
+            }
+        }
+
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for CommandOutput {
+    fn drop(&mut self) {
+        if let Some(log) = &self.log.inner
+            && !self.partial.is_empty()
+        {
+            let mut partial = std::mem::take(&mut self.partial);
+            partial.push(b'\n');
+            log.scope.output(partial);
         }
     }
 }

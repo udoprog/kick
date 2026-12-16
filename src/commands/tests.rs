@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use crate::error::{Context, Error, Message, Result};
+use fanfare::Scope;
 use fanfare::testing::{DescribedNode, Outcome};
 use relative_path::RelativePath;
 
@@ -19,13 +20,13 @@ use crate::ctxt::{Ctxt, Paths};
 use crate::env::{Env, GithubToken, SecretString};
 use crate::model::{Repo, RepoSource};
 use crate::overlay::Overlay;
-use crate::process::{Command, MergedOutput};
+use crate::process::{Command, CommandOutput, MergedOutput};
 use crate::repo_sets::RepoSets;
 use crate::rstr::{RStr, RString};
 use crate::shell::Shell;
 use crate::system::{Generic, Node, NodeVersion, System};
 use crate::templates::Templating;
-use crate::tui::{self, CommandOutput, Shown};
+use crate::tui::{self, Shown};
 use crate::workflows::{Matrix, Step};
 
 use super::host::Host;
@@ -145,7 +146,7 @@ impl Host for Fake {
         Ok(())
     }
 
-    fn status(&self, command: &mut Command) -> Result<ExitStatus> {
+    fn status(&self, _: &Scope, command: &mut Command) -> Result<ExitStatus> {
         Ok(self.run(command).status)
     }
 
@@ -464,7 +465,10 @@ async fn run_repos(
         session.runners = actions();
 
         let mut record = Record::default();
-        let result = batch(&c).commit(&mut record, &c, &mut session).await;
+        let scope = tui::scope();
+        let result = batch(&c)
+            .commit(&scope, &mut record, &c, &mut session)
+            .await;
         (record, result)
     };
 
@@ -473,8 +477,6 @@ async fn run_repos(
         reported(&result);
         result
     };
-
-    tui::lines_to_stdout();
 
     let result = if alone {
         with_repos
@@ -615,7 +617,7 @@ fn command_over_several_repos_not_started() {
             Ok(())
         }
 
-        fn status(&self, _: &mut Command) -> Result<ExitStatus> {
+        fn status(&self, _: &Scope, _: &mut Command) -> Result<ExitStatus> {
             unreachable!()
         }
 

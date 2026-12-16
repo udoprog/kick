@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use crate::error::{Message, Result};
 use clap::Parser;
+use fanfare::Scope;
 use relative_path::RelativePathBuf;
 
 use crate::commands::{ActionConfig, BatchOptions, Record, Session};
@@ -100,8 +101,6 @@ async fn run_plan<'repo>(
 
     let mut execution = existing.or(owned_execution.as_mut());
 
-    tui::lines_to_stdout();
-
     let what = format!("action {}", opts.id);
     let hint = format!("for: {opts:?}");
 
@@ -130,7 +129,10 @@ async fn run_plan<'repo>(
     let run = async |cx: &Ctxt<'_>, repo: &Repo| {
         let started = Instant::now();
         let mut record = Record::default();
-        let result = action_with(&mut record, cx, repo, opts, alone).await;
+
+        let scope = tui::scope();
+        let result = action_with(&scope, &mut record, cx, repo, opts, alone).await;
+
         let duration_ms = started.elapsed().as_millis() as u64;
         (repo.path().to_owned(), record, duration_ms, result)
     };
@@ -163,6 +165,7 @@ async fn run_plan<'repo>(
 
 #[tracing::instrument(skip_all)]
 async fn action_with(
+    scope: &Scope,
     record: &mut Record,
     cx: &Ctxt<'_>,
     repo: &Repo,
@@ -192,7 +195,7 @@ async fn action_with(
 
     let mut session = Session::new(&c);
 
-    batch.commit(record, &c, &mut session).await?;
+    batch.commit(scope, record, &c, &mut session).await?;
 
     Ok(())
 }

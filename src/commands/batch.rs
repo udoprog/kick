@@ -7,15 +7,15 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::rc::Rc;
 
+use fanfare::Scope;
 use relative_path::{Component, RelativePath};
 
 use crate::config::Distribution;
 use crate::config::Os;
 use crate::error::{Context, Error, Message, Result};
-use crate::process::{Command, MergedOutput, OsArg};
+use crate::process::{self, Command, CommandLog, MergedOutput, OsArg};
 use crate::rstr::{RStr, RString};
 use crate::shell::Shell;
-use crate::tui::{self, CommandLog};
 use crate::workflows::{Matrix, Step};
 
 use super::host::Host;
@@ -120,9 +120,10 @@ impl Batch {
         }
     }
 
-    /// Run the commands of a batch, showing them as part of the current task.
+    /// Run the commands of a batch, showing them with `scope`.
     pub(crate) async fn commit(
         self,
+        scope: &Scope,
         record: &mut Record,
         c: &SessionConfig<'_, '_>,
         session: &mut Session,
@@ -153,32 +154,39 @@ impl Batch {
 
             // NB: Boxed since every task and step which a future is part of
             // makes it several times larger.
-            let commands = Box::pin(self.commit_on(
-                record,
-                c,
-                session,
-                &mut scheduler,
-                run_on,
-                &os,
-                multiple_runners,
-            ));
+            let mut commands = async |scope: &Scope| {
+                Box::pin(self.commit_on(
+                    scope,
+                    record,
+                    c,
+                    session,
+                    &mut scheduler,
+                    run_on,
+                    &os,
+                    multiple_runners,
+                ))
+                .await
+            };
 
             match self.job_name(run_on, &os, multiple_runners) {
                 Some(name) => {
                     let is_command = matches!(self.kind, BatchKind::Command);
-                    tui::timed_step_async(&name, async {
-                        let tally = commands.await?;
 
-                        if !is_command {
-                            tui::set_result(tally.to_string());
-                        }
+                    scope
+                        .step(name)
+                        .run_async(async |step| {
+                            let tally = commands(&step).await?;
 
-                        Ok::<_, Error>(())
-                    })
-                    .await?;
+                            if !is_command {
+                                step.result(tally);
+                            }
+
+                            Ok::<_, Error>(())
+                        })
+                        .await?;
                 }
                 None => {
-                    commands.await?;
+                    commands(scope).await?;
                 }
             }
         }
@@ -190,6 +198,7 @@ impl Batch {
     #[allow(clippy::too_many_arguments)]
     async fn commit_on(
         &self,
+        scope: &Scope,
         record: &mut Record,
         c: &SessionConfig<'_, '_>,
         session: &mut Session,
@@ -205,11 +214,11 @@ impl Batch {
         let buffered = is_plain_command && !c.alone;
         let mut tally = Tally::default();
 
-        while let Some(next) = scheduler.advance(c, session, os)? {
+        while let Some(next) = scheduler.advance(scope, c, session, os)? {
             let run = match next {
                 Next::Run(run) => run,
                 Next::Skipped { name, reason } => {
-                    record.skip(&name, &reason);
+                    record.skip(scope, &name, &reason);
                     tally.skipped = tally.skipped.saturating_add(1);
                     continue;
                 }
@@ -221,7 +230,7 @@ impl Batch {
             // before setting it up.
             if let Some(reason) = skip_reason(c, &run, run_on) {
                 let name = step_label(name, &skipped_summary(c, &run));
-                record.skip(&name, &reason);
+                record.skip(scope, &name, &reason);
                 tally.skipped = tally.skipped.saturating_add(1);
                 continue;
             }
@@ -237,23 +246,24 @@ impl Batch {
                     presented.record(record);
 
                     if c.verbose >= 1 {
-                        presented.attach();
+                        presented.attach(scope);
                     }
                 } else {
-                    presented.start(record);
+                    presented.start(scope, record);
                 }
 
-                record.skip(&name, "dry run");
+                record.skip(scope, &name, "dry run");
                 tally.skipped = tally.skipped.saturating_add(1);
                 continue;
             }
 
             if buffered {
-                let step = match host_name(run_on) {
-                    Some(host) if !multiple_runners => format!("running {summary} on {host}"),
-                    _ => format!("running {summary}"),
-                };
-                tui::set_step(step);
+                match host_name(run_on) {
+                    Some(host) if !multiple_runners => {
+                        scope.activity(format_args!("running {summary} on {host}"))
+                    }
+                    _ => scope.activity(format_args!("running {summary}")),
+                }
             }
 
             // What the user asked for is shown by itself, and what kick or an
@@ -272,16 +282,19 @@ impl Batch {
             };
 
             if is_plain_command {
-                execute(record, c, session, command, &run, show, None).await?;
+                execute(scope, record, c, session, command, &run, show, None).await?;
             } else {
-                tui::timed_step_async(&name, async {
-                    let status =
-                        execute(record, c, session, command, &run, show, Some(&name)).await?;
-                    incorporate(c, &*session.host, scheduler, &run, run_on)?;
-                    tui::set_result(tui::describe_status(status));
-                    Ok::<_, Error>(())
-                })
-                .await?;
+                scope
+                    .step(&name)
+                    .run_async(async |step| {
+                        let status =
+                            execute(&step, record, c, session, command, &run, show, Some(&name))
+                                .await?;
+                        incorporate(c, &*session.host, scheduler, &run, run_on)?;
+                        step.result(process::describe_status(status));
+                        Ok::<_, Error>(())
+                    })
+                    .await?;
             }
 
             tally.run = tally.run.saturating_add(1);
@@ -631,10 +644,12 @@ fn take_path(command: &mut Command, os: &Os) -> Option<OsString> {
     path
 }
 
-/// Run a command to completion.
+/// Run a command to completion, showing it with `scope`.
 ///
 /// This fails if the command does, as `name` if it is set.
+#[allow(clippy::too_many_arguments)]
 async fn execute(
+    scope: &Scope,
     record: &mut Record,
     c: &SessionConfig<'_, '_>,
     session: &mut Session,
@@ -662,13 +677,13 @@ async fn execute(
         CommandLog::default()
     } else {
         match &show.command {
-            Some(command) => command.start(record),
+            Some(command) => command.start(scope, record),
             None => CommandLog::default(),
         }
     };
 
     let result = if c.interactive {
-        host.status(&mut command).map(|status| MergedOutput {
+        host.status(scope, &mut command).map(|status| MergedOutput {
             status,
             output: Vec::new(),
         })
@@ -679,7 +694,8 @@ async fn execute(
         // has no stdin, such as `sudo` and `ssh`. There is still something to
         // tell that it is running if it is shown.
         if log.is_shown() {
-            tui::suspend(|| host.output(&mut command, tee))
+            let _terminal = scope.interactive_async().await;
+            host.output(&mut command, tee)
         } else {
             host.output(&mut command, tee)
         }
@@ -697,7 +713,7 @@ async fn execute(
                     .verbose_command
                     .then_some(())
                     .and(show.command.as_ref());
-                report::not_started_attached(record, verbose_cmd, &error);
+                report::not_started_attached(scope, record, verbose_cmd, &error);
                 return Err(Message::ReportedCommandError {
                     detail: error.display_chain().to_string(),
                 }
@@ -724,14 +740,14 @@ async fn execute(
             .show_host
             .then(|| show.command.as_ref().and_then(|c| c.host.as_deref()))
             .flatten();
-        report::finish_attached(record, verbose_cmd, host, status, shown);
+        report::finish_attached(scope, record, verbose_cmd, host, status, shown);
     } else {
         let streamed = c.alone && show.output;
-        report::finish(record, &log, status, shown, streamed);
+        report::finish(scope, record, &log, status, shown, streamed);
     }
 
     if !status.success() {
-        let status = tui::describe_status(status);
+        let status = process::describe_status(status);
 
         return Err(match name {
             Some(name) => Message::ReportedStepStatus {

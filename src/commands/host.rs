@@ -3,10 +3,11 @@ use std::io;
 use std::path::Path;
 use std::process::ExitStatus;
 
+use fanfare::Scope;
+
 use crate::error::{Context, Message, Result};
-use crate::process::{Command, MergedOutput};
+use crate::process::{Command, CommandOutput, MergedOutput};
 use crate::rstr::RStr;
-use crate::tui::CommandOutput;
 
 use super::Run;
 
@@ -16,8 +17,8 @@ pub(super) trait Host: Send + Sync {
     /// which it runs if there is one.
     fn prepare(&self, run: &Run, script: Option<(&Path, &RStr)>) -> Result<()>;
 
-    /// Run a command which uses the terminal.
-    fn status(&self, command: &mut Command) -> Result<ExitStatus>;
+    /// Run a command which uses the terminal, which `scope` leaves to it.
+    fn status(&self, scope: &Scope, command: &mut Command) -> Result<ExitStatus>;
 
     /// Run a command and capture what it prints to stdout and stderr in the
     /// order it is printed, which is also written to `tee` as it comes.
@@ -61,8 +62,9 @@ impl Host for System {
         Ok(())
     }
 
-    fn status(&self, command: &mut Command) -> Result<ExitStatus> {
-        command.status()
+    fn status(&self, scope: &Scope, command: &mut Command) -> Result<ExitStatus> {
+        // NB: The command is shown by the batch.
+        command.status_in(scope, 0)
     }
 
     fn output(&self, command: &mut Command, tee: Option<CommandOutput>) -> Result<MergedOutput> {

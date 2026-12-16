@@ -3,6 +3,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::rc::Rc;
 
+use fanfare::Scope;
+
 use crate::error::{Context, Message, Result};
 
 use crate::config::Os;
@@ -164,8 +166,11 @@ impl Scheduler {
         }
     }
 
+    /// The next run, after the preparations it needs, which are shown with
+    /// `scope`.
     pub(super) fn advance(
         &mut self,
+        scope: &Scope,
         config: &SessionConfig<'_, '_>,
         session: &mut Session,
         os: &Os,
@@ -175,15 +180,15 @@ impl Scheduler {
 
             // This will take care to synchronize any actions which are needed
             // to advance the scheduler.
-            let remediations = session.prepare(config, Eval::empty())?;
+            let remediations = session.prepare(scope, config, Eval::empty())?;
 
             if !remediations.is_empty() {
                 if !config.fix {
-                    remediations.print(config);
+                    remediations.print(scope, config);
                     return Err(Message::PrepareCommandsNeedsFix.into());
                 }
 
-                remediations.apply(config)?;
+                remediations.apply(scope, config)?;
             }
 
             match schedule {

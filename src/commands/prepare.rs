@@ -5,10 +5,12 @@ use std::str;
 use std::sync::Arc;
 
 use crate::error::{Message, Result};
+use fanfare::Scope;
 use semver::Version;
 
 use crate::config::{Distribution, Os};
 use crate::process::Command;
+use crate::tui;
 use crate::workflows::Eval;
 
 use super::env::TEMP_DIR;
@@ -89,16 +91,20 @@ impl Session {
         &self.runners
     }
 
-    /// Run all preparations.
+    /// Run all preparations, which are shown with `scope`.
     pub(super) fn prepare(
         &mut self,
+        scope: &Scope,
         config: &SessionConfig<'_, '_>,
         eval: &Eval,
     ) -> Result<Remediations> {
+        // NB: Checking the system and fetching actions still show themselves
+        // with the current task or step.
+        let _current = tui::enter_scope(scope);
         let mut suggestions = Remediations::default();
 
         if !self.dists.is_empty() {
-            self.prepare_wsl(config, &mut suggestions)?;
+            self.prepare_wsl(scope, config, &mut suggestions)?;
         }
 
         if self.is_same && !self.is_same_prepare {
@@ -118,6 +124,7 @@ impl Session {
 
     fn prepare_wsl(
         &mut self,
+        scope: &Scope,
         config: &SessionConfig,
         suggestions: &mut Remediations,
     ) -> Result<()> {
@@ -172,7 +179,7 @@ impl Session {
                     .lookup()
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .status()?;
+                    .status_in(scope, config.verbose)?;
 
                 status.success()
             } else {

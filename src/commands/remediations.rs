@@ -1,8 +1,9 @@
 use std::fmt;
 
+use fanfare::Scope;
+
 use crate::error::{Message, Result};
-use crate::process::Command;
-use crate::tui::{self, CommandLog};
+use crate::process::{Command, CommandLog};
 
 use super::SessionConfig;
 
@@ -25,16 +26,16 @@ impl Remediations {
         });
     }
 
-    /// Apply remediations.
-    pub(crate) fn apply(self, c: &SessionConfig<'_, '_>) -> Result<()> {
+    /// Apply remediations, showing them with `scope`.
+    pub(crate) fn apply(self, scope: &Scope, c: &SessionConfig<'_, '_>) -> Result<()> {
         for remediation in self.remediations {
             match remediation {
                 Remediation::Command { mut command, .. } => {
-                    let log = CommandLog::start(0, None, || command.command_line(c.shell));
+                    let log = CommandLog::start(scope, None, &command.command_line(c.shell));
 
                     let status = command
                         .shown_by_caller()
-                        .status()
+                        .status_in(scope, c.verbose)
                         .inspect_err(|error| log.not_started(error.root_cause()))?;
 
                     log.finish(status);
@@ -51,13 +52,13 @@ impl Remediations {
         Ok(())
     }
 
-    /// Print suggestions.
-    pub(crate) fn print(&self, c: &SessionConfig<'_, '_>) {
+    /// Warn with `scope` about what needs to be remediated, and how.
+    pub(crate) fn print(&self, scope: &Scope, c: &SessionConfig<'_, '_>) {
         for remediation in &self.remediations {
             match remediation {
                 Remediation::Command { title, command } => {
                     let command = command.command_line(c.shell);
-                    tui::show_output(format!("{title}\n  run: {command}").as_bytes());
+                    scope.warning(title).hint(format_args!("run: {command}"));
                 }
             }
         }

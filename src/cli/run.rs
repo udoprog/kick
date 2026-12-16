@@ -4,6 +4,7 @@ use std::iter;
 use std::time::Instant;
 
 use clap::Parser;
+use fanfare::Scope;
 use relative_path::RelativePathBuf;
 use termcolor::{Buffer, WriteColor};
 
@@ -186,13 +187,6 @@ async fn run_plan<'repo>(
 
     let mut execution = existing.or(owned_execution.as_mut());
 
-    let runs = opts.command.is_some() || opts.workflow.is_some() || opts.job.is_some();
-
-    // NB: A list is easier to use by itself.
-    if runs || !opts.list_jobs {
-        tui::lines_to_stdout();
-    }
-
     let what = task_label(opts);
     let hint = format!("for: {opts:?}");
 
@@ -221,7 +215,10 @@ async fn run_plan<'repo>(
     let run = async |cx: &Ctxt<'_>, repo: &Repo| {
         let started = Instant::now();
         let mut record = Record::default();
-        let result = run_with(&mut record, cx, repo, opts, version, alone).await;
+
+        let scope = tui::scope();
+        let result = run_with(&scope, &mut record, cx, repo, opts, version, alone).await;
+
         let duration_ms = started.elapsed().as_millis() as u64;
         (repo.path().to_owned(), record, duration_ms, result)
     };
@@ -298,6 +295,7 @@ fn task_label(opts: &Opts) -> String {
 
 #[tracing::instrument(skip_all)]
 async fn run_with(
+    scope: &Scope,
     record: &mut Record,
     cx: &Ctxt<'_>,
     repo: &Repo,
@@ -393,7 +391,7 @@ async fn run_with(
     let mut session = Session::new(&c);
 
     for batch in batches {
-        batch.commit(record, &c, &mut session).await?;
+        batch.commit(scope, record, &c, &mut session).await?;
     }
 
     Ok(())
