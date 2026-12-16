@@ -1,6 +1,5 @@
 [workspace]
-members = [".", "crates/dylib"]
-exclude = ["site"]
+members = [".", "crates/dylib", "site"]
 
 [package]
 name = "kick"
