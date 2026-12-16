@@ -17,7 +17,7 @@ use gix::progress::{AtomicStep, Id, MessageLevel, StepShared, UNKNOWN, Unit};
 use gix::{Count, NestedProgress, Progress};
 
 use crate::error::Result;
-use crate::tui;
+use crate::terminal;
 
 /// How often the counters of a fetch are shown anew.
 const INTERVAL: Duration = Duration::from_millis(100);
@@ -44,7 +44,7 @@ pub(crate) fn fetch<T>(
     match &result {
         Err(..) => task.fail(),
         // NB: Without a terminal, every task which is finished leaves a line.
-        Ok(..) if received.summary().is_none() && !tui::is_enabled() => drop(task),
+        Ok(..) if received.summary().is_none() && !terminal::is_live() => drop(task),
         Ok(..) => task.ok(),
     }
 
@@ -65,7 +65,7 @@ fn show_while<T>(scope: &Scope, received: &Received, f: impl FnOnce() -> T) -> T
         }
     }
 
-    if !tui::is_enabled() {
+    if !terminal::is_live() {
         return f();
     }
 

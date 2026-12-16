@@ -14,10 +14,9 @@ use crate::cli::WithRepos;
 use crate::ctxt::Ctxt;
 use crate::error::{Context, Error, Message, Result};
 use crate::model::Repo;
-use crate::process::Command;
+use crate::process::{self, Command};
 use crate::restore::Restore;
 use crate::tilde::Tilde;
-use crate::tui;
 use crate::utils::move_paths;
 
 /// Oldest version where rust-version was introduced.
@@ -138,14 +137,12 @@ fn msrv(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
             .args(["run", &version_string, "rustc", "--version"])
             .lookup()
             .stdout(Stdio::null())
-            .output()?;
+            .output(scope)?;
 
         if !output.status.success() {
             scope
                 .step(format!("installing Rust {version}"))
                 .run(|step| {
-                    let _bridge = tui::enter_scope(step);
-
                     let status = Command::new("rustup")
                         .args([
                             "toolchain",
@@ -155,7 +152,7 @@ fn msrv(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
                             &version_string,
                         ])
                         .stdin(Stdio::null())
-                        .status_in_tui()?;
+                        .status_captured(step)?;
 
                     if !status.success() {
                         return Err(Error::new(Message::MsrvInstallFailed {
@@ -250,7 +247,8 @@ fn msrv(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
             .context(Message::MsrvRustupRun)?
             .status;
 
-            Ok((!status.success()).then(|| format!("{name} ({})", tui::describe_status(status))))
+            Ok((!status.success())
+                .then(|| format!("{name} ({})", process::describe_status(status))))
         })?;
 
         if builds {

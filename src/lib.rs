@@ -146,8 +146,8 @@ mod shell;
 mod system;
 mod systemd;
 mod templates;
+mod terminal;
 mod tilde;
-mod tui;
 mod urls;
 mod utils;
 mod version_groups;
@@ -197,7 +197,7 @@ pub async fn main() -> ExitCode {
 
     app.run_async(async |scope| {
         let interrupt = scope.interrupt();
-        tui::run_app(scope.clone(), cli::entry(&scope, opts, interrupt)).await
+        cli::entry(&scope, opts, interrupt).await
     })
     .await
 }

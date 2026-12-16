@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use fanfare::Scope;
+
 use crate::config::Distribution;
 use crate::error::{Context, Error, Message, Result};
 use crate::process::Command;
@@ -30,11 +32,11 @@ impl Wsl {
     }
 
     /// List all WSL distributions.
-    pub(crate) fn list(&self) -> Result<Vec<String>> {
+    pub(crate) fn list(&self, scope: &Scope) -> Result<Vec<String>> {
         let output = Command::new(&self.path)
             .args(["--list", "--quiet"])
             .lookup()
-            .output()?;
+            .output(scope)?;
 
         if !output.status.success() {
             return Err(Error::from(Message::CommandStatus(output.status)));

@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use fanfare::Scope;
 use musli::{Decode, Encode};
 use relative_path::{RelativePath, RelativePathBuf};
 use serde::{Deserialize, Serialize, Serializer};
@@ -536,6 +537,7 @@ impl Deref for Repo {
 
 #[tracing::instrument(skip_all, fields(root = ?root.tilde()))]
 pub(crate) fn load_from_git(
+    scope: &Scope,
     root: &Path,
     git: Option<&Git>,
 ) -> Result<Option<(RelativePathBuf, Option<Url>)>> {
@@ -546,7 +548,7 @@ pub(crate) fn load_from_git(
     if git_path.exists() {
         let git = git.context(Message::NoWorkingGit)?;
         tracing::trace!("Using repository: {}", root.tilde());
-        return Ok(Some(from_git(git, root).with_context(|| {
+        return Ok(Some(from_git(scope, git, root).with_context(|| {
             let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
             Message::LoadingRepoFromGit(root)
         })?));
@@ -570,11 +572,11 @@ pub(crate) fn load_from_git(
 }
 
 /// Process module information from a git repository.
-fn from_git<P>(git: &Git, root: P) -> Result<(RelativePathBuf, Option<Url>)>
+fn from_git<P>(scope: &Scope, git: &Git, root: P) -> Result<(RelativePathBuf, Option<Url>)>
 where
     P: AsRef<Path>,
 {
-    let url = git.remote_url(root, "origin")?;
+    let url = git.remote_url(scope, root, "origin")?;
     Ok((RelativePathBuf::from("."), url))
 }
 

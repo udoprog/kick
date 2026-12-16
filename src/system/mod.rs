@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
 
+use fanfare::Scope;
+
 use crate::commands::Remediations;
 use crate::config::Distribution;
 use crate::error::{Context, Error, Message, Result};
@@ -28,7 +30,7 @@ pub(crate) use self::node::{Node, NodeVersion};
 pub(crate) use self::wsl::Wsl;
 use crate::tilde::Tilde;
 
-type ProbeFn = fn(&mut System, &Path) -> Result<()>;
+type ProbeFn = fn(&Scope, &mut System, &Path) -> Result<()>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Name {
@@ -122,21 +124,21 @@ impl System {
     }
 
     #[cfg(windows)]
-    fn windows(&mut self) -> Result<()> {
+    fn windows(&mut self, scope: &Scope) -> Result<()> {
         let msys = Path::new("C:\\msys64");
 
         if msys.is_dir() {
             let mut path = msys.to_owned();
             path.push("usr");
             path.push("bin");
-            self.test_paths(&mut path, MSYS_TESTS)?;
+            self.test_paths(scope, &mut path, MSYS_TESTS)?;
         }
 
         Ok(())
     }
 
     #[cfg(not(windows))]
-    fn windows(&mut self) -> Result<()> {
+    fn windows(&mut self, _: &Scope) -> Result<()> {
         Ok(())
     }
 
@@ -153,7 +155,13 @@ impl System {
         self.visited.insert((parent, name))
     }
 
-    fn probe_path(&mut self, path: &Path, test_fn: ProbeFn, allow: Allow) -> Result<()> {
+    fn probe_path(
+        &mut self,
+        scope: &Scope,
+        path: &Path,
+        test_fn: ProbeFn,
+        allow: Allow,
+    ) -> Result<()> {
         let mut ignored = false;
 
         if cfg!(windows)
@@ -171,7 +179,7 @@ impl System {
         if !ignored {
             tracing::trace!(path = ?path.tilde(), "testing");
 
-            if let Err(error) = test_fn(self, path) {
+            if let Err(error) = test_fn(scope, self, path) {
                 tracing::trace!(path = ?path.tilde(), %error, "Failed test");
             }
         }
@@ -179,7 +187,12 @@ impl System {
         Ok(())
     }
 
-    fn test_paths(&mut self, path: &mut PathBuf, tests: &[(Name, ProbeFn, Allow)]) -> Result<()> {
+    fn test_paths(
+        &mut self,
+        scope: &Scope,
+        path: &mut PathBuf,
+        tests: &[(Name, ProbeFn, Allow)],
+    ) -> Result<()> {
         let Ok(canonical) = path.canonicalize() else {
             return Ok(());
         };
@@ -193,7 +206,7 @@ impl System {
                 Name::Exact(exact) => {
                     path.push(exact);
                     path.set_extension(EXE_EXTENSION);
-                    self.probe_path(path, test_fn, allow)?;
+                    self.probe_path(scope, path, test_fn, allow)?;
                     path.pop();
                 }
                 Name::Prefix(prefix) => {
@@ -220,7 +233,7 @@ impl System {
                             && n.starts_with(prefix)
                         {
                             path.push(n);
-                            self.probe_path(path, test_fn, allow)?;
+                            self.probe_path(scope, path, test_fn, allow)?;
                             path.pop();
                         }
                     }
@@ -233,6 +246,7 @@ impl System {
 
     pub(crate) fn debian_ensure_packages(
         &self,
+        scope: &Scope,
         what: impl fmt::Display,
         packages: impl IntoIterator<Item: AsRef<str>>,
         suggestions: &mut Remediations,
@@ -265,7 +279,7 @@ impl System {
             Some(installed) => installed,
             None => {
                 let mut set = BTreeSet::new();
-                dpkg_query_list_installed(dpkg_query.command(), |package| {
+                dpkg_query_list_installed(scope, dpkg_query.command(), |package| {
                     set.insert(package.to_owned());
                 })?;
                 cache.insert(set)
@@ -292,6 +306,7 @@ impl System {
 
     pub(crate) fn debian_ensure_wsl_packages(
         &self,
+        scope: &Scope,
         path: impl AsRef<Path>,
         dist: Distribution,
         packages: impl IntoIterator<Item: AsRef<str>>,
@@ -312,7 +327,7 @@ impl System {
         let mut command = wsl.shell(path, dist);
         command.args(["dpkg-query"]);
 
-        dpkg_query_list_installed(command, |package| {
+        dpkg_query_list_installed(scope, command, |package| {
             wanted.remove(package);
         })?;
 
@@ -334,6 +349,7 @@ impl System {
 
     pub(crate) fn fedora_ensure_packages(
         &self,
+        scope: &Scope,
         what: impl fmt::Display,
         packages: impl IntoIterator<Item: AsRef<str>>,
         suggestions: &mut Remediations,
@@ -359,7 +375,7 @@ impl System {
         let installed = match cache.as_ref() {
             Some(installed) => installed,
             None => {
-                let set: BTreeSet<String> = dnf.list_installed()?.into_iter().collect();
+                let set: BTreeSet<String> = dnf.list_installed(scope)?.into_iter().collect();
                 cache.insert(set)
             }
         };
@@ -384,22 +400,24 @@ impl System {
 }
 
 /// Detect everything useful we can find in the environment.
-pub(crate) fn detect() -> Result<System> {
+pub(crate) fn detect(scope: &Scope) -> Result<System> {
     let mut system = System::default();
 
-    system.windows()?;
+    system.windows(scope)?;
 
     if let Some(path) = env::var_os("GIT_PATH") {
         let path = PathBuf::from(path);
 
-        if system.should_visit_parent(&path, Name::Exact("git")) && probe(&path, "--version")? {
+        if system.should_visit_parent(&path, Name::Exact("git"))
+            && probe(scope, &path, "--version")?
+        {
             system.git.push(Git::new(path));
         }
     }
 
     if let Some(path) = env::var_os("PATH") {
         for mut path in env::split_paths(&path) {
-            system.test_paths(&mut path, TESTS)?;
+            system.test_paths(scope, &mut path, TESTS)?;
         }
     }
 
@@ -407,80 +425,80 @@ pub(crate) fn detect() -> Result<System> {
     Ok(system)
 }
 
-fn git_probe(s: &mut System, path: &Path) -> Result<()> {
-    if probe(path, "--version")? {
+fn git_probe(scope: &Scope, s: &mut System, path: &Path) -> Result<()> {
+    if probe(scope, path, "--version")? {
         s.git.push(Git::new(path.to_owned()))
     }
 
     Ok(())
 }
 
-fn wsl_probe(s: &mut System, path: &Path) -> Result<()> {
-    if probe(path, "--version")? {
+fn wsl_probe(scope: &Scope, s: &mut System, path: &Path) -> Result<()> {
+    if probe(scope, path, "--version")? {
         s.wsl.push(Wsl::new(path.to_owned()))
     }
 
     Ok(())
 }
 
-fn powershell_probe(s: &mut System, path: &Path) -> Result<()> {
-    if probe(path, "-Help")? {
+fn powershell_probe(scope: &Scope, s: &mut System, path: &Path) -> Result<()> {
+    if probe(scope, path, "-Help")? {
         s.powershell.push(Generic::new(path.to_owned()));
     }
 
     Ok(())
 }
 
-fn node_probe(s: &mut System, path: &Path) -> Result<()> {
-    if let Some(version) = probe_with_out(path, "--version")?.and_then(NodeVersion::parse) {
+fn node_probe(scope: &Scope, s: &mut System, path: &Path) -> Result<()> {
+    if let Some(version) = probe_with_out(scope, path, "--version")?.and_then(NodeVersion::parse) {
         s.node.push(Node::new(path.to_owned(), version));
     }
 
     Ok(())
 }
 
-fn bash_probe(s: &mut System, path: &Path) -> Result<()> {
-    if probe(path, "--version")? {
+fn bash_probe(scope: &Scope, s: &mut System, path: &Path) -> Result<()> {
+    if probe(scope, path, "--version")? {
         s.bash.push(Generic::new(path.to_owned()));
     }
 
     Ok(())
 }
 
-fn podman_probe(s: &mut System, path: &Path) -> Result<()> {
-    if probe(path, "--version")? {
+fn podman_probe(scope: &Scope, s: &mut System, path: &Path) -> Result<()> {
+    if probe(scope, path, "--version")? {
         s.podman.push(Generic::new(path.to_owned()));
     }
 
     Ok(())
 }
 
-fn dnf_probe(s: &mut System, path: &Path) -> Result<()> {
-    if probe(path, "--version")? {
+fn dnf_probe(scope: &Scope, s: &mut System, path: &Path) -> Result<()> {
+    if probe(scope, path, "--version")? {
         s.dnf.push(Dnf::new(path.to_owned()));
     }
 
     Ok(())
 }
 
-fn sudo_probe(s: &mut System, path: &Path) -> Result<()> {
-    if probe(path, "--version")? {
+fn sudo_probe(scope: &Scope, s: &mut System, path: &Path) -> Result<()> {
+    if probe(scope, path, "--version")? {
         s.sudo.push(Generic::new(path.to_owned()));
     }
 
     Ok(())
 }
 
-fn dpkg_query_probe(s: &mut System, path: &Path) -> Result<()> {
-    if probe(path, "--version")? {
+fn dpkg_query_probe(scope: &Scope, s: &mut System, path: &Path) -> Result<()> {
+    if probe(scope, path, "--version")? {
         s.dpkg_query.push(Generic::new(path.to_owned()));
     }
 
     Ok(())
 }
 
-fn apt_probe(s: &mut System, path: &Path) -> Result<()> {
-    if probe(path, "--version")? {
+fn apt_probe(scope: &Scope, s: &mut System, path: &Path) -> Result<()> {
+    if probe(scope, path, "--version")? {
         s.apt.push(Generic::new(path.to_owned()));
     }
 
@@ -488,8 +506,8 @@ fn apt_probe(s: &mut System, path: &Path) -> Result<()> {
 }
 
 #[cfg_attr(not(windows), allow(unused))]
-fn bash_msys64_probe(s: &mut System, path: &Path) -> Result<()> {
-    if probe(path, "--version")? {
+fn bash_msys64_probe(scope: &Scope, s: &mut System, path: &Path) -> Result<()> {
+    if probe(scope, path, "--version")? {
         let mut generic = Generic::new(path.to_owned());
 
         if let Some(path) = path.parent() {
@@ -589,7 +607,7 @@ fn ensure_present(command: &OsStr) -> Result<()> {
     }
 }
 
-fn probe(command: impl AsRef<OsStr>, arg: impl AsRef<OsStr>) -> Result<bool> {
+fn probe(scope: &Scope, command: impl AsRef<OsStr>, arg: impl AsRef<OsStr>) -> Result<bool> {
     let command = command.as_ref();
     let arg = arg.as_ref();
 
@@ -600,7 +618,7 @@ fn probe(command: impl AsRef<OsStr>, arg: impl AsRef<OsStr>) -> Result<bool> {
         .lookup()
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
+        .status(scope)
     {
         Ok(status) => Ok(status.success()),
         Err(e) => Err(e).with_context(|| Message::ProbingCommandArg {
@@ -610,7 +628,11 @@ fn probe(command: impl AsRef<OsStr>, arg: impl AsRef<OsStr>) -> Result<bool> {
     }
 }
 
-fn probe_with_out(command: impl AsRef<OsStr>, arg: impl AsRef<OsStr>) -> Result<Option<String>> {
+fn probe_with_out(
+    scope: &Scope,
+    command: impl AsRef<OsStr>,
+    arg: impl AsRef<OsStr>,
+) -> Result<Option<String>> {
     let command = command.as_ref();
     let arg = arg.as_ref();
 
@@ -621,7 +643,7 @@ fn probe_with_out(command: impl AsRef<OsStr>, arg: impl AsRef<OsStr>) -> Result<
         .lookup()
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .output(scope)
     {
         Ok(output) => {
             if !output.status.success() {
@@ -642,12 +664,16 @@ fn probe_with_out(command: impl AsRef<OsStr>, arg: impl AsRef<OsStr>) -> Result<
     }
 }
 
-fn dpkg_query_list_installed(mut command: Command, mut visit: impl FnMut(&str)) -> Result<()> {
+fn dpkg_query_list_installed(
+    scope: &Scope,
+    mut command: Command,
+    mut visit: impl FnMut(&str),
+) -> Result<()> {
     let output = command
         .lookup()
         .args(["-W", "-f", "\\${db:Status-Status} \\${Package}\n"])
         .stdout(Stdio::piped())
-        .output()?;
+        .output(scope)?;
 
     if !output.status.success() {
         return Err(Error::from(Message::DpkgQueryFailed(output.status)));
@@ -672,29 +698,34 @@ mod tests {
     use std::io;
     use std::path::Path;
 
+    use fanfare::Scope;
+
     use super::{missing, probe, probe_with_out};
-    use crate::tui;
+    use crate::terminal;
 
     /// Probe with `--verbose` given twice, returning what is shown of the
     /// commands it runs.
-    fn probed<T>(f: impl FnOnce() -> T) -> (T, String) {
-        let (result, shown) = tui::capture(2, || tui::task("probing", || Ok::<_, ()>(f())));
+    fn probed<T>(f: impl FnOnce(&Scope) -> T) -> (T, String) {
+        let (result, shown) = terminal::capture(2, |scope| {
+            let step = scope.step("probing");
+            let result = f(&step);
+            step.ok();
+            result
+        });
+
         let output = shown.group("probing").task("probing").output();
-        (
-            result.unwrap(),
-            String::from_utf8_lossy(output).into_owned(),
-        )
+        (result, String::from_utf8_lossy(output).into_owned())
     }
 
     #[test]
     fn probing_a_missing_program_shows_nothing() {
         let path = env::temp_dir().join("kick-test-no-such-program");
 
-        let (result, shown) = probed(|| probe(&path, "--version"));
+        let (result, shown) = probed(|scope| probe(scope, &path, "--version"));
         assert!(result.is_err());
         assert_eq!(shown, "");
 
-        let (result, shown) = probed(|| probe_with_out(&path, "--version"));
+        let (result, shown) = probed(|scope| probe_with_out(scope, &path, "--version"));
         assert!(result.is_err());
         assert_eq!(shown, "");
     }
@@ -703,16 +734,16 @@ mod tests {
     fn probing_a_program_shows_its_exit_code() {
         let path = env::current_exe().unwrap();
 
-        let (result, shown) = probed(|| probe(&path, "--help"));
+        let (result, shown) = probed(|scope| probe(scope, &path, "--help"));
         assert!(result.unwrap());
         assert!(shown.ends_with("\nended with exit code 0\n"), "{shown}");
 
-        let (result, shown) = probed(|| probe(&path, "--no-such-option"));
+        let (result, shown) = probed(|scope| probe(scope, &path, "--no-such-option"));
         assert!(!result.unwrap());
         assert!(shown.contains("\nended with exit code "), "{shown}");
         assert!(!shown.contains("exit code 0\n"), "{shown}");
 
-        let (result, shown) = probed(|| probe_with_out(&path, "--help"));
+        let (result, shown) = probed(|scope| probe_with_out(scope, &path, "--help"));
         assert!(result.unwrap().is_some());
         assert!(shown.ends_with("\nended with exit code 0\n"), "{shown}");
     }
@@ -721,7 +752,7 @@ mod tests {
     fn probing_what_can_not_be_started_says_why() {
         let directory = env::temp_dir();
 
-        let (result, shown) = probed(|| probe(&directory, "--version"));
+        let (result, shown) = probed(|scope| probe(scope, &directory, "--version"));
         assert!(result.is_err());
         assert!(shown.contains("\nended with not started: "), "{shown}");
     }

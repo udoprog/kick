@@ -7,13 +7,13 @@ use std::str;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use bstr::ByteSlice;
+use fanfare::Scope;
 use reqwest::Url;
 
 use crate::env::SecretString;
 use crate::error::{Context, Error, Message, Result};
 use crate::process::Command;
 use crate::tilde::Tilde;
-use crate::tui;
 
 #[derive(Debug)]
 pub(crate) struct Git {
@@ -27,20 +27,31 @@ impl Git {
     }
 
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn fetch(&self, dir: impl AsRef<Path>, remote: &str, revspec: &str) -> Result<()> {
-        self.run_checked(dir.as_ref(), &["fetch", remote, revspec])?;
+    pub(crate) fn fetch(
+        &self,
+        scope: &Scope,
+        dir: impl AsRef<Path>,
+        remote: &str,
+        revspec: &str,
+    ) -> Result<()> {
+        self.run_checked(scope, dir.as_ref(), &["fetch", remote, revspec])?;
         Ok(())
     }
 
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn force_checkout(&self, dir: impl AsRef<Path>, rev: impl AsRef<str>) -> Result<()> {
+    pub(crate) fn force_checkout(
+        &self,
+        scope: &Scope,
+        dir: impl AsRef<Path>,
+        rev: impl AsRef<str>,
+    ) -> Result<()> {
         let status = Command::new(&self.path)
             .args(["checkout", "--force", rev.as_ref()])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .stdout(Stdio::null())
             .current_dir(dir)
-            .status()?;
+            .status(scope)?;
 
         if !status.success() {
             return Err(Error::from(Message::CommandStatus(status)));
@@ -51,23 +62,29 @@ impl Git {
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
     pub(crate) fn merge_fast_forward(
         &self,
+        scope: &Scope,
         dir: impl AsRef<Path>,
         revspec: impl AsRef<str>,
     ) -> Result<()> {
-        self.run_checked(dir.as_ref(), &["merge", "--ff-only", revspec.as_ref()])?;
+        self.run_checked(
+            scope,
+            dir.as_ref(),
+            &["merge", "--ff-only", revspec.as_ref()],
+        )?;
         Ok(())
     }
 
     /// Get the full ref name `HEAD` points to, or `None` if it is detached.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn head_ref(&self, dir: impl AsRef<Path>) -> Result<Option<String>> {
-        self.output_line(dir.as_ref(), &["symbolic-ref", "--quiet", "HEAD"])
+    pub(crate) fn head_ref(&self, scope: &Scope, dir: impl AsRef<Path>) -> Result<Option<String>> {
+        self.output_line(scope, dir.as_ref(), &["symbolic-ref", "--quiet", "HEAD"])
     }
 
     /// Test if the local `branch` exists and already contains `rev`.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
     pub(crate) fn branch_contains(
         &self,
+        scope: &Scope,
         dir: impl AsRef<Path>,
         branch: &str,
         rev: &str,
@@ -76,14 +93,14 @@ impl Git {
         let name = format!("refs/heads/{branch}");
 
         if self
-            .output_line(dir, &["rev-parse", "--verify", "--quiet", &name])?
+            .output_line(scope, dir, &["rev-parse", "--verify", "--quiet", &name])?
             .is_none()
         {
             return Ok(false);
         }
 
         let args = ["merge-base", "--is-ancestor", rev, &name];
-        let output = self.query(dir, &args)?;
+        let output = self.query(scope, dir, &args)?;
 
         match output.status.code() {
             Some(0) => Ok(true),
@@ -100,19 +117,25 @@ impl Git {
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
     pub(crate) fn fetch_branch(
         &self,
+        scope: &Scope,
         dir: impl AsRef<Path>,
         remote: &str,
         branch: &str,
     ) -> Result<()> {
         let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
-        self.run_checked(dir.as_ref(), &["fetch", remote, &refspec])?;
+        self.run_checked(scope, dir.as_ref(), &["fetch", remote, &refspec])?;
         Ok(())
     }
 
     /// Make a tag.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn tag(&self, dir: impl AsRef<Path>, tag: impl fmt::Display) -> Result<()> {
-        self.run_checked(dir.as_ref(), &["tag", &tag.to_string()])?;
+    pub(crate) fn tag(
+        &self,
+        scope: &Scope,
+        dir: impl AsRef<Path>,
+        tag: impl fmt::Display,
+    ) -> Result<()> {
+        self.run_checked(scope, dir.as_ref(), &["tag", &tag.to_string()])?;
         Ok(())
     }
 
@@ -120,17 +143,17 @@ impl Git {
     ///
     /// Errors raised while running the command name the command and the
     /// directory it was run in.
-    fn run(&self, dir: &Path, args: &[&str]) -> Result<Output> {
+    fn run(&self, scope: &Scope, dir: &Path, args: &[&str]) -> Result<Output> {
         self.command(dir, args)
-            .output()
+            .output(scope)
             .with_context(|| running(dir, args))
     }
 
     /// Like [`Git::run`], for looking something up.
-    fn query(&self, dir: &Path, args: &[&str]) -> Result<Output> {
+    fn query(&self, scope: &Scope, dir: &Path, args: &[&str]) -> Result<Output> {
         self.command(dir, args)
             .lookup()
-            .output()
+            .output(scope)
             .with_context(|| running(dir, args))
     }
 
@@ -149,26 +172,31 @@ impl Git {
 
     /// Run git with the given arguments in `dir`, capturing its output and
     /// erroring with what git printed to stderr if it fails.
-    fn run_checked(&self, dir: &Path, args: &[&str]) -> Result<Output> {
-        let output = self.run(dir, args)?;
+    fn run_checked(&self, scope: &Scope, dir: &Path, args: &[&str]) -> Result<Output> {
+        let output = self.run(scope, dir, args)?;
         check(dir, args, &output)?;
         Ok(output)
     }
 
     /// Like [`Git::run_checked`], for looking something up.
-    fn query_checked(&self, dir: &Path, args: &[&str]) -> Result<Output> {
-        let output = self.query(dir, args)?;
+    fn query_checked(&self, scope: &Scope, dir: &Path, args: &[&str]) -> Result<Output> {
+        let output = self.query(scope, dir, args)?;
         check(dir, args, &output)?;
         Ok(output)
     }
 
     /// Test if `path` is tracked by git, run in `dir`.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn is_tracked(&self, dir: impl AsRef<Path>, path: &Path) -> Result<bool> {
+    pub(crate) fn is_tracked(
+        &self,
+        scope: &Scope,
+        dir: impl AsRef<Path>,
+        path: &Path,
+    ) -> Result<bool> {
         let dir = dir.as_ref();
         let path = path.to_str().context(Message::PathInvalidUtf8)?;
         let args = ["ls-files", "--error-unmatch", "--", path];
-        let output = self.query(dir, &args)?;
+        let output = self.query(scope, dir, &args)?;
 
         // NB: `--error-unmatch` exits with 1 if the path is not tracked.
         match output.status.code() {
@@ -179,10 +207,10 @@ impl Git {
     }
 
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn is_cached(&self, dir: impl AsRef<Path>) -> Result<bool> {
+    pub(crate) fn is_cached(&self, scope: &Scope, dir: impl AsRef<Path>) -> Result<bool> {
         let dir = dir.as_ref();
         let args = ["diff", "--cached", "--exit-code", "--quiet"];
-        let output = self.query(dir, &args)?;
+        let output = self.query(scope, dir, &args)?;
 
         // NB: With `--exit-code`, git exits with 1 if there are differences
         // and with some other non-zero code on errors.
@@ -199,6 +227,7 @@ impl Git {
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
     pub(crate) fn dirty_paths(
         &self,
+        scope: &Scope,
         dir: impl AsRef<Path>,
         exclude: &[&str],
     ) -> Result<Vec<String>> {
@@ -220,7 +249,7 @@ impl Git {
 
         args.extend(exclude.iter().map(String::as_str));
 
-        let output = self.query_checked(dir, &args)?;
+        let output = self.query_checked(scope, dir, &args)?;
         Ok(parse_status(&String::from_utf8_lossy(&output.stdout)))
     }
 
@@ -228,7 +257,11 @@ impl Git {
     /// repository `dir` is in, relative to its root. A rename is both the path
     /// it is from and the one it is to.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn modified_paths(&self, dir: impl AsRef<Path>) -> Result<Vec<String>> {
+    pub(crate) fn modified_paths(
+        &self,
+        scope: &Scope,
+        dir: impl AsRef<Path>,
+    ) -> Result<Vec<String>> {
         let args = [
             "status",
             "--porcelain=v1",
@@ -237,7 +270,7 @@ impl Git {
             "--no-renames",
         ];
 
-        let output = self.query_checked(dir.as_ref(), &args)?;
+        let output = self.query_checked(scope, dir.as_ref(), &args)?;
         Ok(parse_status(&String::from_utf8_lossy(&output.stdout)))
     }
 
@@ -246,6 +279,7 @@ impl Git {
     #[tracing::instrument(skip_all, fields(root = ?root.as_ref(), command = ?self.path))]
     pub(crate) fn untracked_paths(
         &self,
+        scope: &Scope,
         root: impl AsRef<Path>,
         paths: &[&str],
     ) -> Result<Vec<String>> {
@@ -265,7 +299,7 @@ impl Git {
 
         args.extend(paths);
 
-        let output = self.query_checked(root.as_ref(), &args)?;
+        let output = self.query_checked(scope, root.as_ref(), &args)?;
 
         // NB: A repository inside of this one is listed as its directory.
         Ok(String::from_utf8_lossy(&output.stdout)
@@ -281,6 +315,7 @@ impl Git {
     #[tracing::instrument(skip_all, fields(root = ?root.as_ref(), command = ?self.path))]
     pub(crate) fn ignored_paths(
         &self,
+        scope: &Scope,
         root: impl AsRef<Path>,
         paths: &[&str],
     ) -> Result<Vec<String>> {
@@ -291,7 +326,7 @@ impl Git {
         let root = root.as_ref();
         let mut args = vec!["-c", "core.quotePath=false", "check-ignore", "--"];
         args.extend(paths);
-        let output = self.query(root, &args)?;
+        let output = self.query(scope, root, &args)?;
 
         // NB: `check-ignore` exits with 1 if none of the paths are ignored.
         match output.status.code() {
@@ -305,10 +340,10 @@ impl Git {
 
     /// The root of the checkout `dir` is in.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn toplevel(&self, dir: impl AsRef<Path>) -> Result<PathBuf> {
+    pub(crate) fn toplevel(&self, scope: &Scope, dir: impl AsRef<Path>) -> Result<PathBuf> {
         let dir = dir.as_ref();
         let args = ["rev-parse", "--show-toplevel"];
-        let output = self.query_checked(dir, &args)?;
+        let output = self.query_checked(scope, dir, &args)?;
 
         let path = str::from_utf8(&output.stdout)
             .context(Message::OutputInvalidUtf8)
@@ -318,10 +353,10 @@ impl Git {
     }
 
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn is_dirty(&self, dir: impl AsRef<Path>) -> Result<bool> {
+    pub(crate) fn is_dirty(&self, scope: &Scope, dir: impl AsRef<Path>) -> Result<bool> {
         let dir = dir.as_ref();
         let args = ["status", "--short"];
-        let output = self.query(dir, &args)?;
+        let output = self.query(scope, dir, &args)?;
 
         if !output.status.success() {
             tracing::warn!(
@@ -335,11 +370,9 @@ impl Git {
         Ok(!output.stdout.is_empty())
     }
 
-    fn remote_update(&self, dir: &Path) -> Result<()> {
-        // NB: Called by code which doesn't pass a scope along yet.
-        tui::scope().step("fetching").run(|step| {
-            let _bridge = tui::enter_scope(step);
-            self.run_checked(dir, &["remote", "update"])?;
+    fn remote_update(&self, scope: &Scope, dir: &Path) -> Result<()> {
+        scope.step("fetching").run(|step| {
+            self.run_checked(step, dir, &["remote", "update"])?;
             Ok(())
         })
     }
@@ -349,7 +382,11 @@ impl Git {
     /// Returns `None` if `HEAD` is detached, the branch has no commits yet,
     /// or it doesn't track an upstream branch which exists.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn upstream(&self, dir: impl AsRef<Path>) -> Result<Option<Upstream>> {
+    pub(crate) fn upstream(
+        &self,
+        scope: &Scope,
+        dir: impl AsRef<Path>,
+    ) -> Result<Option<Upstream>> {
         let dir = dir.as_ref();
         let args = [
             "status",
@@ -357,7 +394,7 @@ impl Git {
             "--branch",
             "--untracked-files=no",
         ];
-        let output = self.query_checked(dir, &args)?;
+        let output = self.query_checked(scope, dir, &args)?;
 
         let stdout = str::from_utf8(&output.stdout)
             .context(Message::OutputInvalidUtf8)
@@ -371,14 +408,19 @@ impl Git {
     /// A branch without an upstream branch to compare against is not
     /// outdated.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path, ?fetch))]
-    pub(crate) fn is_outdated(&self, dir: impl AsRef<Path>, fetch: bool) -> Result<bool> {
+    pub(crate) fn is_outdated(
+        &self,
+        scope: &Scope,
+        dir: impl AsRef<Path>,
+        fetch: bool,
+    ) -> Result<bool> {
         let dir = dir.as_ref();
 
         if fetch {
-            self.remote_update(dir)?;
+            self.remote_update(scope, dir)?;
         }
 
-        let Some(Upstream { local, remote }) = self.upstream(dir)? else {
+        let Some(Upstream { local, remote }) = self.upstream(scope, dir)? else {
             tracing::debug!(
                 "{}: No upstream branch to compare against, not outdated",
                 absolute(dir).tilde()
@@ -387,7 +429,7 @@ impl Git {
         };
 
         let args = ["diff", "--quiet", &local, &remote];
-        let output = self.query(dir, &args)?;
+        let output = self.query(scope, dir, &args)?;
 
         match output.status.code() {
             Some(0) => Ok(false),
@@ -397,14 +439,14 @@ impl Git {
     }
 
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn init(&self, dir: impl AsRef<Path>) -> Result<()> {
+    pub(crate) fn init(&self, scope: &Scope, dir: impl AsRef<Path>) -> Result<()> {
         let status = Command::new(&self.path)
             .args(["init"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .current_dir(dir)
-            .status()?;
+            .status(scope)?;
 
         if !status.success() {
             return Err(Error::from(Message::CommandStatus(status)));
@@ -415,6 +457,7 @@ impl Git {
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
     pub(crate) fn remote_add(
         &self,
+        scope: &Scope,
         dir: impl AsRef<Path>,
         name: impl AsRef<str>,
         url: impl AsRef<str>,
@@ -425,7 +468,7 @@ impl Git {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .current_dir(dir)
-            .status()?;
+            .status(scope)?;
 
         if !status.success() {
             return Err(Error::from(Message::CommandStatus(status)));
@@ -434,7 +477,12 @@ impl Git {
     }
 
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn remote_get_push_url(&self, dir: impl AsRef<Path>, name: &str) -> Result<String> {
+    pub(crate) fn remote_get_push_url(
+        &self,
+        scope: &Scope,
+        dir: impl AsRef<Path>,
+        name: &str,
+    ) -> Result<String> {
         let output = Command::new(&self.path)
             .args(["remote", "get-url", "--push", name])
             .lookup()
@@ -442,7 +490,7 @@ impl Git {
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .stdout(Stdio::piped())
-            .output()?;
+            .output(scope)?;
 
         if !output.status.success() {
             return Err(Error::from(Message::CommandStatus(output.status)));
@@ -454,6 +502,7 @@ impl Git {
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
     pub(crate) fn remote_set_push_url(
         &self,
+        scope: &Scope,
         dir: impl AsRef<Path>,
         name: impl AsRef<str>,
         url: impl AsRef<str>,
@@ -464,7 +513,7 @@ impl Git {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .current_dir(dir)
-            .status()?;
+            .status(scope)?;
 
         if !status.success() {
             return Err(Error::from(Message::CommandStatus(status)));
@@ -474,7 +523,12 @@ impl Git {
 
     /// Parse a commit.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn rev_parse(&self, dir: impl AsRef<Path>, rev: impl AsRef<str>) -> Result<String> {
+    pub(crate) fn rev_parse(
+        &self,
+        scope: &Scope,
+        dir: impl AsRef<Path>,
+        rev: impl AsRef<str>,
+    ) -> Result<String> {
         let output = Command::new(&self.path)
             .args(["rev-parse", rev.as_ref()])
             .lookup()
@@ -482,7 +536,7 @@ impl Git {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .current_dir(dir)
-            .output()?;
+            .output(scope)?;
 
         if !output.status.success() {
             return Err(Error::from(Message::CommandStatus(output.status)));
@@ -497,17 +551,18 @@ impl Git {
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path, ?fetch))]
     pub(crate) fn describe_tags(
         &self,
+        scope: &Scope,
         dir: impl AsRef<Path>,
         fetch: bool,
     ) -> Result<Option<DescribeTags>> {
         let dir = dir.as_ref();
 
         if fetch {
-            self.remote_update(dir)?;
+            self.remote_update(scope, dir)?;
         }
 
         let args = ["describe", "--tags"];
-        let output = self.query(dir, &args)?;
+        let output = self.query(scope, dir, &args)?;
 
         if !output.status.success() {
             tracing::trace!("{}: {}", running(dir, &args), failed(&output));
@@ -542,19 +597,24 @@ impl Git {
 
     /// Test if `dir` is inside of a git work tree.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn is_work_tree(&self, dir: impl AsRef<Path>) -> Result<bool> {
+    pub(crate) fn is_work_tree(&self, scope: &Scope, dir: impl AsRef<Path>) -> Result<bool> {
         let dir = dir.as_ref();
-        let output = self.query(dir, &["rev-parse", "--is-inside-work-tree"])?;
+        let output = self.query(scope, dir, &["rev-parse", "--is-inside-work-tree"])?;
         Ok(output.status.success() && output.stdout.trim() == b"true")
     }
 
     /// Test if `path` is ignored by git, run in `dir`.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn is_ignored(&self, dir: impl AsRef<Path>, path: &Path) -> Result<bool> {
+    pub(crate) fn is_ignored(
+        &self,
+        scope: &Scope,
+        dir: impl AsRef<Path>,
+        path: &Path,
+    ) -> Result<bool> {
         let dir = dir.as_ref();
         let path = path.to_str().context(Message::PathInvalidUtf8)?;
         let args = ["check-ignore", "--quiet", "--", path];
-        let output = self.query(dir, &args)?;
+        let output = self.query(scope, dir, &args)?;
 
         // NB: `check-ignore` exits with 1 if the path is not ignored.
         match output.status.code() {
@@ -571,6 +631,7 @@ impl Git {
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
     pub(crate) fn commit_paths(
         &self,
+        scope: &Scope,
         dir: impl AsRef<Path>,
         paths: &[&Path],
         message: &str,
@@ -589,15 +650,15 @@ impl Git {
             args
         };
 
-        self.run_checked(dir, &with_paths(&["add"]))?;
+        self.run_checked(scope, dir, &with_paths(&["add"]))?;
 
         // NB: Without a `HEAD` there is something to commit, since the paths
         // were just added.
-        let head = self.query(dir, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
+        let head = self.query(scope, dir, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
 
         if head.status.success() {
             let args = with_paths(&["diff", "--cached", "--quiet", "HEAD"]);
-            let output = self.query(dir, &args)?;
+            let output = self.query(scope, dir, &args)?;
 
             match output.status.code() {
                 Some(0) => return Ok(false),
@@ -608,14 +669,19 @@ impl Git {
 
         let mut args = vec!["commit", "--quiet", "-m", message, "--only", "--"];
         args.extend(&paths);
-        self.run_checked(dir, &args)?;
+        self.run_checked(scope, dir, &args)?;
         Ok(true)
     }
 
     /// Track the `paths`, relative to the root of the repository, without
     /// staging what is in them.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn intend_to_add(&self, dir: impl AsRef<Path>, paths: &[String]) -> Result<()> {
+    pub(crate) fn intend_to_add(
+        &self,
+        scope: &Scope,
+        dir: impl AsRef<Path>,
+        paths: &[String],
+    ) -> Result<()> {
         if paths.is_empty() {
             return Ok(());
         }
@@ -623,7 +689,7 @@ impl Git {
         let paths = top_literal(paths);
         let mut args = vec!["add", "--intent-to-add", "--"];
         args.extend(paths.iter().map(String::as_str));
-        self.run_checked(dir.as_ref(), &args)?;
+        self.run_checked(scope, dir.as_ref(), &args)?;
         Ok(())
     }
 
@@ -633,6 +699,7 @@ impl Git {
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
     pub(crate) fn commit_only(
         &self,
+        scope: &Scope,
         dir: impl AsRef<Path>,
         message: &str,
         paths: &[String],
@@ -640,7 +707,7 @@ impl Git {
         let paths = top_literal(paths);
         let mut args = vec!["commit", "--quiet", "-m", message, "--only", "--"];
         args.extend(paths.iter().map(String::as_str));
-        self.run_checked(dir.as_ref(), &args)?;
+        self.run_checked(scope, dir.as_ref(), &args)?;
         Ok(())
     }
 
@@ -650,11 +717,15 @@ impl Git {
     ///
     /// Returns `None` if `HEAD` is detached or the branch tracks nothing.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn tracking(&self, dir: impl AsRef<Path>) -> Result<Option<Tracking>> {
+    pub(crate) fn tracking(
+        &self,
+        scope: &Scope,
+        dir: impl AsRef<Path>,
+    ) -> Result<Option<Tracking>> {
         let dir = dir.as_ref();
 
         let Some(branch) =
-            self.output_line(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])?
+            self.output_line(scope, dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])?
         else {
             return Ok(None);
         };
@@ -662,14 +733,14 @@ impl Git {
         let remote_key = format!("branch.{branch}.remote");
         let merge_key = format!("branch.{branch}.merge");
 
-        let Some(remote) = self.output_line(dir, &["config", "--get", &remote_key])? else {
+        let Some(remote) = self.output_line(scope, dir, &["config", "--get", &remote_key])? else {
             return Ok(Some(Tracking {
                 branch,
                 upstream: None,
             }));
         };
 
-        let Some(merge) = self.output_line(dir, &["config", "--get", &merge_key])? else {
+        let Some(merge) = self.output_line(scope, dir, &["config", "--get", &merge_key])? else {
             return Ok(Some(Tracking {
                 branch,
                 upstream: None,
@@ -685,8 +756,8 @@ impl Git {
     /// Run git and return the first line of its output, or `None` if it exits
     /// with 1, which is how the commands this is used with say there is
     /// nothing.
-    fn output_line(&self, dir: &Path, args: &[&str]) -> Result<Option<String>> {
-        let output = self.query(dir, args)?;
+    fn output_line(&self, scope: &Scope, dir: &Path, args: &[&str]) -> Result<Option<String>> {
+        let output = self.query(scope, dir, args)?;
 
         match output.status.code() {
             Some(0) => {
@@ -702,17 +773,26 @@ impl Git {
 
     /// Fetch from `remote`, failing with what git printed if it fails.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn fetch_remote(&self, dir: impl AsRef<Path>, remote: &str) -> Result<()> {
-        self.run_checked(dir.as_ref(), &["fetch", "--quiet", remote])?;
+    pub(crate) fn fetch_remote(
+        &self,
+        scope: &Scope,
+        dir: impl AsRef<Path>,
+        remote: &str,
+    ) -> Result<()> {
+        self.run_checked(scope, dir.as_ref(), &["fetch", "--quiet", remote])?;
         Ok(())
     }
 
     /// Count the commits `HEAD` is ahead and behind its upstream branch.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn ahead_behind(&self, dir: impl AsRef<Path>) -> Result<(usize, usize)> {
+    pub(crate) fn ahead_behind(
+        &self,
+        scope: &Scope,
+        dir: impl AsRef<Path>,
+    ) -> Result<(usize, usize)> {
         let dir = dir.as_ref();
         let args = ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"];
-        let output = self.query_checked(dir, &args)?;
+        let output = self.query_checked(scope, dir, &args)?;
 
         let stdout = str::from_utf8(&output.stdout)
             .context(Message::OutputInvalidUtf8)
@@ -735,8 +815,9 @@ impl Git {
 
     /// Fast-forward `HEAD` to its upstream branch.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn fast_forward_upstream(&self, dir: impl AsRef<Path>) -> Result<()> {
+    pub(crate) fn fast_forward_upstream(&self, scope: &Scope, dir: impl AsRef<Path>) -> Result<()> {
         self.run_checked(
+            scope,
             dir.as_ref(),
             &["merge", "--quiet", "--ff-only", "@{upstream}"],
         )?;
@@ -748,15 +829,19 @@ impl Git {
     /// If the rebase fails it is aborted, leaving the branch as it was, and
     /// what git printed is returned.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn rebase_upstream(&self, dir: impl AsRef<Path>) -> Result<Option<String>> {
+    pub(crate) fn rebase_upstream(
+        &self,
+        scope: &Scope,
+        dir: impl AsRef<Path>,
+    ) -> Result<Option<String>> {
         let dir = dir.as_ref();
-        let output = self.run(dir, &["rebase", "--quiet", "@{upstream}"])?;
+        let output = self.run(scope, dir, &["rebase", "--quiet", "@{upstream}"])?;
 
         if output.status.success() {
             return Ok(None);
         }
 
-        self.run_checked(dir, &["rebase", "--abort"])?;
+        self.run_checked(scope, dir, &["rebase", "--abort"])?;
 
         let mut message = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -774,17 +859,31 @@ impl Git {
 
     /// Test if `rev` resolves to an existing object in `dir`.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn rev_exists(&self, dir: impl AsRef<Path>, rev: &str) -> Result<bool> {
-        let output = self.query(dir.as_ref(), &["rev-parse", "--verify", "--quiet", rev])?;
+    pub(crate) fn rev_exists(
+        &self,
+        scope: &Scope,
+        dir: impl AsRef<Path>,
+        rev: &str,
+    ) -> Result<bool> {
+        let output = self.query(
+            scope,
+            dir.as_ref(),
+            &["rev-parse", "--verify", "--quiet", rev],
+        )?;
         Ok(output.status.success())
     }
 
     /// Count the commits reachable from `rev`.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn commit_count(&self, dir: impl AsRef<Path>, rev: &str) -> Result<usize> {
+    pub(crate) fn commit_count(
+        &self,
+        scope: &Scope,
+        dir: impl AsRef<Path>,
+        rev: &str,
+    ) -> Result<usize> {
         let dir = dir.as_ref();
         let args = ["rev-list", "--count", rev];
-        let output = self.query_checked(dir, &args)?;
+        let output = self.query_checked(scope, dir, &args)?;
 
         let stdout = str::from_utf8(&output.stdout)
             .context(Message::OutputInvalidUtf8)
@@ -802,10 +901,10 @@ impl Git {
 
     /// List the configured remotes in `dir`.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn remotes(&self, dir: impl AsRef<Path>) -> Result<Vec<String>> {
+    pub(crate) fn remotes(&self, scope: &Scope, dir: impl AsRef<Path>) -> Result<Vec<String>> {
         let dir = dir.as_ref();
         let args = ["remote"];
-        let output = self.query_checked(dir, &args)?;
+        let output = self.query_checked(scope, dir, &args)?;
 
         let stdout = str::from_utf8(&output.stdout)
             .context(Message::OutputInvalidUtf8)
@@ -821,18 +920,29 @@ impl Git {
 
     /// Test if `remote` has any remote-tracking refs locally (after fetching).
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn has_remote_refs(&self, dir: impl AsRef<Path>, remote: &str) -> Result<bool> {
+    pub(crate) fn has_remote_refs(
+        &self,
+        scope: &Scope,
+        dir: impl AsRef<Path>,
+        remote: &str,
+    ) -> Result<bool> {
         let dir = dir.as_ref();
         let prefix = format!("refs/remotes/{remote}");
-        let output = self.query_checked(dir, &["for-each-ref", "--count=1", &prefix])?;
+        let output = self.query_checked(scope, dir, &["for-each-ref", "--count=1", &prefix])?;
         Ok(!output.stdout.is_empty())
     }
 
     /// Push `HEAD` to the branch `merge` on `remote`.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn push_head(&self, dir: impl AsRef<Path>, remote: &str, merge: &str) -> Result<()> {
+    pub(crate) fn push_head(
+        &self,
+        scope: &Scope,
+        dir: impl AsRef<Path>,
+        remote: &str,
+        merge: &str,
+    ) -> Result<()> {
         let refspec = format!("HEAD:{merge}");
-        self.run_checked(dir.as_ref(), &["push", "--quiet", remote, &refspec])?;
+        self.run_checked(scope, dir.as_ref(), &["push", "--quiet", remote, &refspec])?;
         Ok(())
     }
 
@@ -841,12 +951,14 @@ impl Git {
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
     pub(crate) fn push_head_set_upstream(
         &self,
+        scope: &Scope,
         dir: impl AsRef<Path>,
         remote: &str,
         merge: &str,
     ) -> Result<()> {
         let refspec = format!("HEAD:{merge}");
         self.run_checked(
+            scope,
             dir.as_ref(),
             &["push", "--quiet", "--set-upstream", remote, &refspec],
         )?;
@@ -856,9 +968,15 @@ impl Git {
     /// Clone `url` into `dest`, which must be missing or empty, running git in
     /// `dir`.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn clone_into(&self, dir: impl AsRef<Path>, url: &str, dest: &Path) -> Result<()> {
+    pub(crate) fn clone_into(
+        &self,
+        scope: &Scope,
+        dir: impl AsRef<Path>,
+        url: &str,
+        dest: &Path,
+    ) -> Result<()> {
         let dest = dest.to_str().context(Message::DestinationInvalidUtf8)?;
-        self.run_checked(dir.as_ref(), &["clone", "--quiet", "--", url, dest])?;
+        self.run_checked(scope, dir.as_ref(), &["clone", "--quiet", "--", url, dest])?;
         Ok(())
     }
 
@@ -867,12 +985,13 @@ impl Git {
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
     pub(crate) fn remote_url_raw(
         &self,
+        scope: &Scope,
         dir: impl AsRef<Path>,
         remote: &str,
     ) -> Result<Option<String>> {
         let dir = dir.as_ref();
         let args = ["remote", "get-url", remote];
-        let output = self.query(dir, &args)?;
+        let output = self.query(scope, dir, &args)?;
 
         if !output.status.success() {
             // NB: git exits with 2 when the remote does not exist.
@@ -893,10 +1012,10 @@ impl Git {
     /// branch, that is which have not been pushed anywhere as far as is known
     /// without fetching.
     #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
-    pub(crate) fn unpushed(&self, dir: impl AsRef<Path>) -> Result<usize> {
+    pub(crate) fn unpushed(&self, scope: &Scope, dir: impl AsRef<Path>) -> Result<usize> {
         let dir = dir.as_ref();
         let args = ["rev-list", "--count", "--branches", "--not", "--remotes"];
-        let output = self.query_checked(dir, &args)?;
+        let output = self.query_checked(scope, dir, &args)?;
 
         let stdout = str::from_utf8(&output.stdout)
             .context(Message::OutputInvalidUtf8)
@@ -913,10 +1032,15 @@ impl Git {
     }
 
     /// Get remote url.
-    pub(crate) fn get_url(&self, dir: impl AsRef<Path>, remote: &str) -> Result<Url> {
+    pub(crate) fn get_url(
+        &self,
+        scope: &Scope,
+        dir: impl AsRef<Path>,
+        remote: &str,
+    ) -> Result<Url> {
         let dir = dir.as_ref();
 
-        let Some(url) = self.remote_url(dir, remote)? else {
+        let Some(url) = self.remote_url(scope, dir, remote)? else {
             return Err(Error::from(Message::GitMissingRemote {
                 dir: absolute(dir),
                 remote: remote.to_owned(),
@@ -927,10 +1051,15 @@ impl Git {
     }
 
     /// Get remote url, or `None` if the remote does not exist.
-    pub(crate) fn remote_url(&self, dir: impl AsRef<Path>, remote: &str) -> Result<Option<Url>> {
+    pub(crate) fn remote_url(
+        &self,
+        scope: &Scope,
+        dir: impl AsRef<Path>,
+        remote: &str,
+    ) -> Result<Option<Url>> {
         let dir = dir.as_ref();
         let args = ["remote", "get-url", remote];
-        let output = self.query(dir, &args)?;
+        let output = self.query(scope, dir, &args)?;
 
         if !output.status.success() {
             // NB: git exits with 2 when the remote does not exist.
@@ -951,7 +1080,12 @@ impl Git {
     }
 
     /// Get credentials.
-    pub(crate) fn get_credentials(&self, host: &str, protocol: &str) -> Result<Credentials> {
+    pub(crate) fn get_credentials(
+        &self,
+        scope: &Scope,
+        host: &str,
+        protocol: &str,
+    ) -> Result<Credentials> {
         let mut child = Command::new(&self.path)
             .args(["credential-manager-core", "get"])
             .lookup()
@@ -959,7 +1093,7 @@ impl Git {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()?;
+            .spawn(scope)?;
 
         let mut stdin = child.stdin()?;
 
@@ -1224,22 +1358,23 @@ mod tests {
         git(base, &["init", local.to_str().unwrap()]);
 
         let g = Git::new("git".into());
+        let scope = fanfare::testing::Recorder::new();
 
         // No commits yet.
-        assert!(!g.is_outdated(&local, false).unwrap());
+        assert!(!g.is_outdated(&scope, &local, false).unwrap());
 
         git(&local, &["commit", "--allow-empty", "-m", "first"]);
 
         // No upstream configured.
-        assert!(g.upstream(&local).unwrap().is_none());
-        assert!(!g.is_outdated(&local, false).unwrap());
+        assert!(g.upstream(&scope, &local).unwrap().is_none());
+        assert!(!g.is_outdated(&scope, &local, false).unwrap());
 
         git(
             &local,
             &["remote", "add", "origin", upstream.to_str().unwrap()],
         );
         git(&local, &["push", "-u", "origin", "main"]);
-        assert!(!g.is_outdated(&local, false).unwrap());
+        assert!(!g.is_outdated(&scope, &local, false).unwrap());
 
         git(
             base,
@@ -1252,27 +1387,27 @@ mod tests {
         git(&local, &["fetch", "origin"]);
 
         assert_eq!(
-            g.upstream(&local).unwrap(),
+            g.upstream(&scope, &local).unwrap(),
             Some(Upstream {
                 local: "main".into(),
                 remote: "origin/main".into(),
             })
         );
-        assert!(g.is_outdated(&local, false).unwrap());
+        assert!(g.is_outdated(&scope, &local, false).unwrap());
 
         // Detached head.
         git(&local, &["checkout", "--detach"]);
-        assert!(!g.is_outdated(&local, false).unwrap());
+        assert!(!g.is_outdated(&scope, &local, false).unwrap());
 
         // A missing directory names the command and the directory.
         let missing = base.join("missing");
-        let error = g.is_outdated(&missing, false).unwrap_err();
+        let error = g.is_outdated(&scope, &missing, false).unwrap_err();
         let error = error.display_chain().to_string();
         assert!(error.contains("git status"), "{error}");
         assert!(error.contains(missing.to_str().unwrap()), "{error}");
 
         // Not a repository includes git's stderr.
-        let error = g.is_outdated(base, false).unwrap_err();
+        let error = g.is_outdated(&scope, base, false).unwrap_err();
         let error = error.display_chain().to_string();
         assert!(error.contains("not a git repository"), "{error}");
     }
@@ -1286,8 +1421,9 @@ mod tests {
         git(base, &["init", repo.to_str().unwrap()]);
 
         let g = Git::new("git".into());
+        let scope = fanfare::testing::Recorder::new();
 
-        let err = g.get_url(&repo, "origin").unwrap_err();
+        let err = g.get_url(&scope, &repo, "origin").unwrap_err();
         let error = err.display_chain().to_string();
         assert!(error.contains("has no `origin` remote"), "{error}");
         assert!(error.contains(repo.to_str().unwrap()), "{error}");
@@ -1300,7 +1436,7 @@ mod tests {
         );
 
         let error = g
-            .get_url(base, "origin")
+            .get_url(&scope, base, "origin")
             .unwrap_err()
             .display_chain()
             .to_string();
@@ -1313,7 +1449,7 @@ mod tests {
         );
 
         assert_eq!(
-            g.get_url(&repo, "origin").unwrap().as_str(),
+            g.get_url(&scope, &repo, "origin").unwrap().as_str(),
             "https://github.com/udoprog/kick"
         );
     }

@@ -9,6 +9,7 @@ use std::thread;
 
 use crate::error::{Context, Message, Result};
 use bstr::BString;
+use fanfare::Scope;
 use gix::ObjectId;
 use relative_path::RelativePathBuf;
 use semver::Version;
@@ -116,6 +117,7 @@ impl Actions {
     /// all be skipped.
     pub(super) fn synchronize(
         &mut self,
+        scope: &Scope,
         runners: &mut ActionRunners,
         cx: &Ctxt<'_>,
         eval: &Eval,
@@ -175,7 +177,7 @@ impl Actions {
             }
         }
 
-        let fetched = fetch_all(&groups, &opened);
+        let fetched = fetch_all(scope, &groups, &opened);
 
         // Load, export and register in a deterministic order.
         for (repo, name, version) in &pending {
@@ -322,6 +324,7 @@ type Fetched = Option<Option<Vec<(BString, ObjectId)>>>;
 
 /// Fetch every opened repo group, at most [`MAX_CONCURRENT_FETCHES`] at once.
 fn fetch_all(
+    scope: &Scope,
     groups: &[RepoGroup<'_>],
     opened: &[Option<(gix::ThreadSafeRepository, bool)>],
 ) -> Vec<Fetched> {
@@ -338,7 +341,7 @@ fn fetch_all(
         return results;
     }
 
-    let progress = crate::tui::scope().group("fetching actions", jobs.len());
+    let progress = scope.group("fetching actions", jobs.len());
     let next = Mutex::new(jobs.into_iter());
     let workers = MAX_CONCURRENT_FETCHES.min(groups.len());
 

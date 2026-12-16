@@ -12,9 +12,8 @@ use crate::ctxt::Ctxt;
 use crate::error::{Context, Error, Message, Result};
 use crate::model::Repo;
 use crate::overlay::{self, Overlay};
-use crate::process::Command;
+use crate::process::{self, Command};
 use crate::tilde::Tilde;
-use crate::tui;
 use crate::workspace::CARGO_TOML;
 
 const CARGO_LOCK: &str = "Cargo.lock";
@@ -87,7 +86,7 @@ fn upgrade(scope: &Scope, cx: &Ctxt<'_>, opts: &Opts, repo: &Repo) -> Result<()>
             // The step shows what cargo printed.
             if !status.success() {
                 return Err(Error::new(Message::ReportedStatus {
-                    status: tui::describe_status(status),
+                    status: process::describe_status(status),
                 }));
             }
 

@@ -13,8 +13,8 @@ use fanfare::Scope;
 use musli::Decode;
 
 use crate::error::{Context, Error, Message as ErrorMessage, Result};
-use crate::process::{Command, OsArg};
-use crate::tui::{self, CommandLog};
+use crate::process::{self, Command, CommandLog, OsArg};
+use crate::terminal;
 
 const JSON_SUBCOMMANDS: &[&str] = &[
     "build", "b", "check", "c", "test", "t", "bench", "doc", "d", "clippy", "fix", "install",
@@ -228,7 +228,7 @@ impl Printed {
     fn print_status(&self, bytes: &[u8]) {
         if self.log.is_shown() {
             self.print(bytes);
-        } else if !self.quiet && !tui::is_enabled() {
+        } else if !self.quiet && !terminal::is_live() {
             self.show(bytes);
         }
     }
@@ -252,7 +252,7 @@ impl Printed {
         }
 
         if !status.success() && !self.quiet {
-            self.scope.result(tui::describe_status(status));
+            self.scope.result(process::describe_status(status));
         }
     }
 }
@@ -264,7 +264,7 @@ pub(crate) fn run_with(
     command: &mut Command,
     opts: RunOptions<'_>,
 ) -> Result<RunOutput> {
-    let colored = tui::is_stderr_colored();
+    let colored = terminal::is_stderr_colored();
     let (mut cmd, json_mode) = prepare_command(command, colored);
 
     if let Some(stdin) = command.take_stdin() {
@@ -273,11 +273,7 @@ pub(crate) fn run_with(
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    let mut child = {
-        // NB: The command is shown with `--verbose` in the scope.
-        let _bridge = tui::enter_scope(scope);
-        cmd.spawn()?
-    };
+    let mut child = cmd.spawn(scope)?;
 
     let stdout = child.stdout()?;
     let stderr = child.stderr()?;

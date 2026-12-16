@@ -8,6 +8,7 @@ use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 use crate::error::{Context, Error, Message, Result};
+use fanfare::Scope;
 use pulldown_cmark::{Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
 use relative_path::RelativePath;
 use reqwest::Url;
@@ -37,6 +38,7 @@ pub(crate) const README_MD: &str = "README.md";
 const HEADER_MARKER: &str = "<!--- header -->";
 
 struct Readme<'a, 'outer> {
+    scope: &'a Scope,
     repo: &'a Repo,
     readme_path: &'a RelativePath,
     entry: &'a RelativePath,
@@ -52,6 +54,7 @@ struct Readme<'a, 'outer> {
 
 /// Perform readme change.
 pub(crate) fn build(
+    scope: &Scope,
     cx: &Ctxt<'_>,
     manifest_dir: &RelativePath,
     repo: &Repo,
@@ -98,7 +101,7 @@ pub(crate) fn build(
         entry: &entry,
         deps: dependency_crates(cx, crates, manifest)?,
         features: Some(Rc::new(manifest.docs_rs_features())),
-        std: rust_src().cloned(),
+        std: rust_src(scope).cloned(),
         edition: package.and_then(|p| {
             if p.inherits_edition() {
                 crates
@@ -112,6 +115,7 @@ pub(crate) fn build(
     };
 
     let mut readme = Readme {
+        scope,
         repo,
         readme_path: &readme_path,
         entry: &entry,
@@ -134,8 +138,8 @@ pub(crate) fn build(
 /// The `library` directory of the `rust-src` component of the active
 /// toolchain, holding the sources of `std`, `core` and `alloc`, if it is
 /// installed.
-fn rust_src() -> Option<&'static PathBuf> {
-    toolchain().library.as_ref()
+fn rust_src(scope: &Scope) -> Option<&'static PathBuf> {
+    toolchain(scope).library.as_ref()
 }
 
 /// What is known of the active toolchain.
@@ -147,11 +151,11 @@ struct Toolchain {
 }
 
 /// The active toolchain. Found once, by asking `rustc` for its sysroot.
-fn toolchain() -> &'static Toolchain {
+fn toolchain(scope: &Scope) -> &'static Toolchain {
     static TOOLCHAIN: OnceLock<Toolchain> = OnceLock::new();
 
     TOOLCHAIN.get_or_init(|| {
-        let sysroot = sysroot();
+        let sysroot = sysroot(scope);
 
         let library = sysroot.as_ref().and_then(|sysroot| {
             let library = sysroot.join("lib/rustlib/src/rust/library");
@@ -167,7 +171,7 @@ fn toolchain() -> &'static Toolchain {
 }
 
 /// The sysroot of the active toolchain, as `rustc --print sysroot` reports it.
-fn sysroot() -> Option<PathBuf> {
+fn sysroot(scope: &Scope) -> Option<PathBuf> {
     let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
 
     let output = Command::new(rustc)
@@ -175,7 +179,7 @@ fn sysroot() -> Option<PathBuf> {
         .lookup()
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .output()
+        .output(scope)
         .ok()?;
 
     if !output.status.success() {
@@ -961,7 +965,7 @@ fn rewrite_links(
     }
 
     // Said once rather than for each link it would have resolved.
-    let rust_src_hint = rust_src.then(|| rust_src_hint(toolchain().sysroot.as_deref()));
+    let rust_src_hint = rust_src.then(|| rust_src_hint(toolchain(rm.scope).sysroot.as_deref()));
 
     Err(Message::ReadmeLinksRewriteFailed {
         details,
@@ -1975,7 +1979,7 @@ pub use core::prelude::v1::{Clone, Debug};
             }
         }
 
-        let Some(library) = rust_src() else {
+        let Some(library) = rust_src(&fanfare::testing::Recorder::new()) else {
             return;
         };
 

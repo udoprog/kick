@@ -19,7 +19,7 @@ use crate::overlay::Overlay;
 use crate::repo_sets::RepoSets;
 use crate::system::System;
 use crate::templates::Templating;
-use crate::tui;
+use crate::terminal;
 
 use super::{Command, Opts};
 
@@ -48,6 +48,15 @@ fn gh(repos: &[Repo], args: &[&str]) -> Result<()> {
 /// Run `kick gh` with the given arguments against `server`, or as if it was
 /// interrupted if there is none.
 fn run(repos: &[Repo], args: &[&str], server: Option<&Server>) -> Result<()> {
+    run_in(&fanfare::testing::Recorder::new(), repos, args, server)
+}
+
+fn run_in(
+    scope: &fanfare::Scope,
+    repos: &[Repo],
+    args: &[&str],
+    server: Option<&Server>,
+) -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("root");
 
@@ -99,7 +108,7 @@ fn run(repos: &[Repo], args: &[&str], server: Option<&Server>) -> Result<()> {
         overlay: Overlay::new(),
     };
 
-    let mut with_repos = WithRepos::new(&crate::tui::scope(), cx, 1);
+    let mut with_repos = WithRepos::new(scope, cx, 1);
     let client = match server {
         Some(server) => octokit::Client::with_url(&server.url).unwrap(),
         None => octokit::Client::new(octokit::Auth::None).unwrap(),
@@ -213,7 +222,9 @@ fn release_shows_uploads() {
     ]);
 
     let repos = [github("alpha")];
-    let (result, shown) = tui::capture(0, || run(&repos, RELEASE_ARGS, Some(&server)));
+    let (result, shown) = terminal::capture(0, |scope| {
+        run_in(scope, &repos, RELEASE_ARGS, Some(&server))
+    });
     result.unwrap();
 
     let task = shown.group("gh release").task("~/alpha");
@@ -262,7 +273,7 @@ fn trigger_prints_what_was_triggered() {
 
     let repos = [github("alpha")];
     let args = ["trigger", "ci", "--ref", "main", "-f", "who=you"];
-    let (result, shown) = tui::capture(0, || run(&repos, &args, Some(&server)));
+    let (result, shown) = terminal::capture(0, |scope| run_in(scope, &repos, &args, Some(&server)));
     result.unwrap();
 
     let task = shown.group("gh trigger").task("~/alpha");
@@ -322,7 +333,9 @@ fn failed_upload_stands_out() {
     ]);
 
     let repos = [github("alpha")];
-    let (_, shown) = tui::capture(0, || run(&repos, RELEASE_ARGS, Some(&server)));
+    let (_, shown) = terminal::capture(0, |scope| {
+        run_in(scope, &repos, RELEASE_ARGS, Some(&server))
+    });
 
     let task = shown.group("gh release").task("~/alpha");
     assert_eq!(task.outcome(), Outcome::Failed);

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{Context, Message, Result};
 use chrono::Local;
 use clap::Parser;
+use fanfare::Scope;
 
 use crate::KICK_TOML;
 use crate::global::{self, REPOS_D, TOP_LEVEL_ID};
@@ -39,7 +40,7 @@ pub(crate) struct Cx<'a> {
     pub(crate) git: Option<&'a Git>,
 }
 
-pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
+pub(crate) fn entry(scope: &Scope, cx: &Cx<'_>, opts: &Opts) -> Result<()> {
     let repo_dir;
 
     let dir = match opts.id.as_deref() {
@@ -77,7 +78,7 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
 
     fs::create_dir_all(parent).with_context(|| Message::CreatingDir(parent.to_owned()))?;
 
-    if let Err(error) = git.clone_into(parent, &opts.url, dir) {
+    if let Err(error) = git.clone_into(scope, parent, &opts.url, dir) {
         let error = Err::<(), _>(error)
             .with_context(|| Message::CloningInto {
                 url: opts.url.clone(),
@@ -112,7 +113,7 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
         );
     }
 
-    if dir != cx.dir && git.is_work_tree(cx.dir)? && !git.is_ignored(cx.dir, dir)? {
+    if dir != cx.dir && git.is_work_tree(scope, cx.dir)? && !git.is_ignored(scope, cx.dir, dir)? {
         println!(
             "Note: {} is a git checkout which doesn't ignore {}, add `/{REPOS_D}/` to its .gitignore so it stays clean",
             cx.dir.tilde(),
@@ -225,7 +226,7 @@ mod tests {
                 force,
             };
 
-            entry(&cx, &opts)
+            entry(&fanfare::testing::Recorder::new(), &cx, &opts)
         }
 
         fn backups(&self) -> Vec<PathBuf> {

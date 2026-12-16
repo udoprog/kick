@@ -20,8 +20,8 @@ use crate::execution::{
 };
 use crate::model::Repo;
 use crate::system::Git;
+use crate::terminal;
 use crate::tilde::Tilde;
-use crate::tui;
 
 const DIRS: &[(&str, Kind)] = &[(".git", Kind::Git)];
 
@@ -282,12 +282,11 @@ async fn sync_async(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> R
     let push_url = repo.push_url();
     let repo_path = repo.path().to_owned();
     let init = opts.init;
-    let scope = scope.clone();
+    let task = scope.clone();
 
-    // NB: The commands run outside of a step report to the task through this.
-    tokio::task::spawn_blocking(tui::inherit(move || {
-        let outcome = sync_blocking(&scope, path, git, branch, url, push_url, repo_path, init)?;
-        scope.result(outcome);
+    tokio::task::spawn_blocking(terminal::thread(scope, move || {
+        let outcome = sync_blocking(&task, path, git, branch, url, push_url, repo_path, init)?;
+        task.result(outcome);
         Ok(())
     }))
     .await
@@ -359,20 +358,20 @@ fn sync_blocking(
 
     match kind {
         Kind::Git => {
-            if git.is_dirty(&path)? {
+            if git.is_dirty(scope, &path)? {
                 return Err(Error::new(Message::SyncDirtyRepo));
             }
             let branch = branch
                 .as_deref()
                 .ok_or_else(|| Error::new(Message::SyncNoBranch))?;
 
-            run_step(scope, format!("fetching origin/{branch}"), || {
-                git.fetch(&path, "origin", branch)
+            run_step(scope, format!("fetching origin/{branch}"), |scope| {
+                git.fetch(scope, &path, "origin", branch)
             })?;
 
-            let rev = git.rev_parse(&path, "FETCH_HEAD")?;
-            let head = git.head_ref(&path)?;
-            let change = Change::of(&git, &path, branch, &rev)?;
+            let rev = git.rev_parse(scope, &path, "FETCH_HEAD")?;
+            let head = git.head_ref(scope, &path)?;
+            let change = Change::of(scope, &git, &path, branch, &rev)?;
 
             let checked_out = head
                 .as_deref()
@@ -381,8 +380,8 @@ fn sync_blocking(
             let mut outcome = change.to_string();
 
             if checked_out == Some(branch) {
-                run_step(scope, format!("fast-forwarding `{branch}`"), || {
-                    git.merge_fast_forward(&path, &rev)
+                run_step(scope, format!("fast-forwarding `{branch}`"), |scope| {
+                    git.merge_fast_forward(scope, &path, &rev)
                 })?;
             } else {
                 update_branch(scope, &git, &path, branch, &rev)?;
@@ -396,7 +395,7 @@ fn sync_blocking(
             }
 
             if let Some(push_url) = push_url.as_deref() {
-                set_push_url(&git, &path, push_url)?;
+                set_push_url(scope, &git, &path, push_url)?;
             }
 
             Ok(outcome)
@@ -416,16 +415,16 @@ enum Change {
 
 impl Change {
     /// Compare the local `branch` to `rev`.
-    fn of(git: &Git, path: &Path, branch: &str, rev: &str) -> Result<Self> {
+    fn of(scope: &Scope, git: &Git, path: &Path, branch: &str, rev: &str) -> Result<Self> {
         let local = format!("refs/heads/{branch}");
 
-        if !git.rev_exists(path, &local)? {
+        if !git.rev_exists(scope, path, &local)? {
             return Ok(Self::Missing);
         }
 
         Ok(Self::Counted {
-            ahead: git.commit_count(path, &format!("{rev}..{local}"))?,
-            behind: git.commit_count(path, &format!("{local}..{rev}"))?,
+            ahead: git.commit_count(scope, path, &format!("{rev}..{local}"))?,
+            behind: git.commit_count(scope, path, &format!("{local}..{rev}"))?,
         })
     }
 }
@@ -456,29 +455,29 @@ fn init_git(
     url: &str,
     push_url: Option<&str>,
 ) -> Result<()> {
-    run_step(scope, "initializing", || {
-        git.init(path)?;
-        git.remote_add(path, "origin", url)
+    run_step(scope, "initializing", |scope| {
+        git.init(scope, path)?;
+        git.remote_add(scope, path, "origin", url)
     })?;
 
-    run_step(scope, format!("fetching origin/{branch}"), || {
-        git.fetch(path, "origin", branch)
+    run_step(scope, format!("fetching origin/{branch}"), |scope| {
+        git.fetch(scope, path, "origin", branch)
     })?;
 
-    run_step(scope, format!("checking out `{branch}`"), || {
-        git.force_checkout(path, branch)
+    run_step(scope, format!("checking out `{branch}`"), |scope| {
+        git.force_checkout(scope, path, branch)
     })?;
 
     if let Some(push_url) = push_url {
-        set_push_url(git, path, push_url)?;
+        set_push_url(scope, git, path, push_url)?;
     }
 
     Ok(())
 }
 
-fn set_push_url(git: &Git, path: &Path, push_url: &str) -> Result<()> {
-    if git.remote_get_push_url(path, "origin")? != push_url {
-        git.remote_set_push_url(path, "origin", push_url)?;
+fn set_push_url(scope: &Scope, git: &Git, path: &Path, push_url: &str) -> Result<()> {
+    if git.remote_get_push_url(scope, path, "origin")? != push_url {
+        git.remote_set_push_url(scope, path, "origin", push_url)?;
     }
 
     Ok(())
@@ -508,12 +507,12 @@ fn remove_init(path: &Path, created: bool) {
 /// Fast-forward `branch` while something else is checked out.
 fn update_branch(scope: &Scope, git: &Git, path: &Path, branch: &str, rev: &str) -> Result<()> {
     // Like a merge, a branch which is only ahead has nothing to do.
-    if git.branch_contains(path, branch, rev)? {
+    if git.branch_contains(scope, path, branch, rev)? {
         return Ok(());
     }
 
-    run_step(scope, format!("fast-forwarding `{branch}`"), || {
-        git.fetch_branch(path, "origin", branch)
+    run_step(scope, format!("fast-forwarding `{branch}`"), |scope| {
+        git.fetch_branch(scope, path, "origin", branch)
     })
     .with_context(|| Message::SyncFastForwardBranch {
         branch: branch.to_owned(),
@@ -521,11 +520,12 @@ fn update_branch(scope: &Scope, git: &Git, path: &Path, branch: &str, rev: &str)
 }
 
 /// Run git commands as a step, which they report to.
-fn run_step<T>(scope: &Scope, name: impl fmt::Display, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    scope.step(name).run(|step| {
-        let _bridge = tui::enter_scope(step);
-        f()
-    })
+fn run_step<T>(
+    scope: &Scope,
+    name: impl fmt::Display,
+    f: impl FnOnce(&Scope) -> Result<T>,
+) -> Result<T> {
+    scope.step(name).run(f)
 }
 
 #[cfg(test)]
@@ -552,7 +552,9 @@ mod tests {
     use crate::repo_sets::RepoSets;
     use crate::system::{Git, System};
     use crate::templates::Templating;
-    use crate::tui::{self, Shown};
+    use fanfare::Scope;
+
+    use crate::terminal::{self, Shown};
     use crate::worktree::tests::{git, init};
 
     /// An `origin` which is one commit ahead of the `main` branch of a clone.
@@ -625,11 +627,15 @@ mod tests {
     }
 
     fn rev(dir: &Path, rev: &str) -> String {
-        Git::new("git".into()).rev_parse(dir, rev).unwrap()
+        Git::new("git".into())
+            .rev_parse(&Recorder::new(), dir, rev)
+            .unwrap()
     }
 
     fn head(dir: &Path) -> Option<String> {
-        Git::new("git".into()).head_ref(dir).unwrap()
+        Git::new("git".into())
+            .head_ref(&Recorder::new(), dir)
+            .unwrap()
     }
 
     #[test]
@@ -942,6 +948,7 @@ mod tests {
 
         fn run(
             &self,
+            scope: &Scope,
             repos: &[Repo],
             f: impl AsyncFnOnce(&mut WithRepos<'_>) -> Result<()>,
         ) -> Result<()> {
@@ -984,7 +991,7 @@ mod tests {
                 overlay: Overlay::new(),
             };
 
-            let mut with_repos = WithRepos::new(&crate::tui::scope(), cx, 1);
+            let mut with_repos = WithRepos::new(scope, cx, 1);
 
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -994,15 +1001,20 @@ mod tests {
         }
 
         fn sync(&self, repos: &[Repo], args: &[&str]) -> Result<()> {
+            self.sync_in(&Recorder::new(), repos, args)
+        }
+
+        fn sync_in(&self, scope: &Scope, repos: &[Repo], args: &[&str]) -> Result<()> {
             let opts = Opts::try_parse_from(["sync"].iter().chain(args)).unwrap();
-            self.run(repos, async |r| {
+            self.run(scope, repos, async |r| {
                 super::entry(r, &opts, &self.store, false).await
             })
         }
 
         /// Sync and return what is shown.
         fn shown(&self, verbose: u8, repos: &[Repo], args: &[&str]) -> Shown {
-            let (result, shown) = tui::capture(verbose, || self.sync(repos, args));
+            let (result, shown) =
+                terminal::capture(verbose, |scope| self.sync_in(scope, repos, args));
             result.unwrap();
             shown
         }
@@ -1030,7 +1042,7 @@ mod tests {
                 }
             }
 
-            self.run(repos, async |r| {
+            self.run(&Recorder::new(), repos, async |r| {
                 crate::cli::execution::continue_execution(r, &self.store, &mut execution, allow)
                     .await
             })

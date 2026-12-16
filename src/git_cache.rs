@@ -3,16 +3,18 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
+use fanfare::Scope;
 use relative_path::RelativePath;
 
 use crate::ctxt::Paths;
 use crate::error::{Context, Error, Message, Result};
 use crate::model::Repo;
 use crate::system::{Git, System};
-use crate::tui;
+use crate::terminal;
 
 /// Git cache for repository states.
 pub(crate) struct GitCache<'repo, 'a> {
+    scope: Scope,
     repos: &'repo [Repo],
     paths: Paths<'a>,
     system: &'a System,
@@ -30,6 +32,7 @@ pub(crate) struct GitCache<'repo, 'a> {
 
 impl<'repo, 'a> GitCache<'repo, 'a> {
     pub(crate) fn new(
+        scope: &Scope,
         repos: &'repo [Repo],
         paths: Paths<'a>,
         system: &'a System,
@@ -37,6 +40,7 @@ impl<'repo, 'a> GitCache<'repo, 'a> {
         parallelism: usize,
     ) -> Self {
         Self {
+            scope: scope.clone(),
             repos,
             paths,
             system,
@@ -60,7 +64,7 @@ impl<'repo, 'a> GitCache<'repo, 'a> {
         check: F,
     ) -> Result<Vec<&'repo RelativePath>>
     where
-        F: Fn(&Git, &Path) -> Result<bool> + Sync,
+        F: Fn(&Scope, &Git, &Path) -> Result<bool> + Sync,
     {
         let git = self.system.git.first().context(Message::NoWorkingGit)?;
 
@@ -70,7 +74,7 @@ impl<'repo, 'a> GitCache<'repo, 'a> {
             return Ok(Vec::new());
         }
 
-        let group = tui::scope().group(label, repo_paths.len());
+        let group = self.scope.group(label, repo_paths.len());
         let next = AtomicUsize::new(0);
         let failed = AtomicBool::new(false);
         let first_error: Mutex<Option<Error>> = Mutex::new(None);
@@ -89,7 +93,7 @@ impl<'repo, 'a> GitCache<'repo, 'a> {
                 let matches = &matches;
                 let check = &check;
 
-                scope.spawn(tui::inherit(move || {
+                scope.spawn(terminal::thread(&self.scope, move || {
                     loop {
                         if failed.load(Ordering::Relaxed) {
                             break;
@@ -104,13 +108,11 @@ impl<'repo, 'a> GitCache<'repo, 'a> {
                         let task = group.task(display);
                         let path = paths.to_path(repo_path);
 
-                        let result = {
-                            let _bridge = tui::enter_scope(&task);
-                            check(git, &path).with_context(|| Message::GitCacheChecking {
+                        let result =
+                            check(&task, git, &path).with_context(|| Message::GitCacheChecking {
                                 repo: display_label(paths, repo_path),
                                 what: what.to_owned(),
-                            })
-                        };
+                            });
 
                         match result {
                             Ok(matched) => {
@@ -158,9 +160,10 @@ impl<'repo, 'a> GitCache<'repo, 'a> {
 
     pub(crate) fn dirty_set(&mut self) -> Result<&[&'repo RelativePath]> {
         if !self.dirty_init {
-            self.dirty = self.evaluate_parallel("checking @dirty", "is dirty", |git, path| {
-                git.is_dirty(path)
-            })?;
+            self.dirty =
+                self.evaluate_parallel("checking @dirty", "is dirty", |scope, git, path| {
+                    git.is_dirty(scope, path)
+                })?;
             self.dirty_init = true;
         }
 
@@ -169,10 +172,11 @@ impl<'repo, 'a> GitCache<'repo, 'a> {
 
     pub(crate) fn cached_set(&mut self) -> Result<&[&'repo RelativePath]> {
         if !self.cached_init {
-            self.cached =
-                self.evaluate_parallel("checking @cached", "has cached changes", |git, path| {
-                    git.is_cached(path)
-                })?;
+            self.cached = self.evaluate_parallel(
+                "checking @cached",
+                "has cached changes",
+                |scope, git, path| git.is_cached(scope, path),
+            )?;
             self.cached_init = true;
         }
 
@@ -188,8 +192,8 @@ impl<'repo, 'a> GitCache<'repo, 'a> {
                 "checking @outdated"
             };
 
-            self.outdated = self.evaluate_parallel(label, "is outdated", |git, path| {
-                git.is_outdated(path, fetch)
+            self.outdated = self.evaluate_parallel(label, "is outdated", |scope, git, path| {
+                git.is_outdated(scope, path, fetch)
             })?;
             self.outdated_init = true;
         }
@@ -206,19 +210,20 @@ impl<'repo, 'a> GitCache<'repo, 'a> {
                 "checking @unreleased"
             };
 
-            self.unreleased = self.evaluate_parallel(label, "is unreleased", |git, path| {
-                let Some(describe) = git.describe_tags(path, fetch)? else {
-                    tracing::trace!("No tags to describe");
-                    return Ok(true);
-                };
+            self.unreleased =
+                self.evaluate_parallel(label, "is unreleased", |scope, git, path| {
+                    let Some(describe) = git.describe_tags(scope, path, fetch)? else {
+                        tracing::trace!("No tags to describe");
+                        return Ok(true);
+                    };
 
-                if describe.offset.is_none() {
-                    tracing::trace!("No offset detected (tag: {})", describe.tag);
-                    return Ok(true);
-                }
+                    if describe.offset.is_none() {
+                        tracing::trace!("No offset detected (tag: {})", describe.tag);
+                        return Ok(true);
+                    }
 
-                Ok(false)
-            })?;
+                    Ok(false)
+                })?;
             self.unreleased_init = true;
         }
 

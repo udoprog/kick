@@ -18,7 +18,6 @@ use crate::ctxt::{Ctxt, Paths};
 use crate::manifest;
 use crate::model::{Repo, UpdateParams};
 use crate::overlay;
-use crate::tui;
 use crate::urls::{Test as UrlTest, UrlError, Urls};
 use crate::version_groups::{self, ResolvedGroups};
 use crate::workspace::Crates;
@@ -302,10 +301,8 @@ pub(crate) fn check_crates(
 
     if cx.config.is_enabled(repo, crate::lints::README) {
         scope.step("checking README.md").run(|step| {
-            // NB: The rustc it may run is shown with `--verbose` in the step.
-            let _bridge = tui::enter_scope(step);
-
             readme::build(
+                step,
                 cx,
                 repo.path(),
                 repo,
@@ -334,6 +331,7 @@ pub(crate) fn check_crates(
                 let params = cx.repo_params(crates, package, repo)?;
 
                 readme::build(
+                    step,
                     cx,
                     manifest.dir(),
                     repo,
@@ -741,8 +739,13 @@ mod tests {
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
         let git_command = Git::new("git".into());
-        let (repos, _) =
-            crate::cli::collect_repos(&loaded.config, root, Some(&git_command)).unwrap();
+        let (repos, _) = crate::cli::collect_repos(
+            &fanfare::testing::Recorder::new(),
+            &loaded.config,
+            root,
+            Some(&git_command),
+        )
+        .unwrap();
         assert_eq!(repos.len(), 1);
 
         let dir = tempfile::tempdir().unwrap();

@@ -7,6 +7,7 @@ use std::fs;
 use std::path::Path;
 
 use clap::Subcommand;
+use fanfare::Scope;
 
 use crate::KICK_TOML;
 use crate::error::{Context, Error, Message, Result};
@@ -64,18 +65,18 @@ pub(super) enum Action {
     },
 }
 
-pub(super) fn entry(cx: &Cx<'_>, action: &Action) -> Result<()> {
+pub(super) fn entry(ui: &Scope, cx: &Cx<'_>, action: &Action) -> Result<()> {
     let global = Global::new(cx.config, cx.home, false);
 
     match action {
-        Action::Ls => list(cx, &global),
-        Action::Add { name, url } => add(cx, &global, name, url.as_deref()),
-        Action::Rm { name, force } => remove(cx, &global, name, *force),
+        Action::Ls => list(ui, cx, &global),
+        Action::Add { name, url } => add(ui, cx, &global, name, url.as_deref()),
+        Action::Rm { name, force } => remove(ui, cx, &global, name, *force),
         Action::Default { name, clear } => default(cx, &global, name.as_deref(), *clear),
     }
 }
 
-fn list(cx: &Cx<'_>, global: &Global) -> Result<()> {
+fn list(ui: &Scope, cx: &Cx<'_>, global: &Global) -> Result<()> {
     let default = global.default_location().map(|l| l.id().to_owned());
 
     for location in global.locations() {
@@ -99,7 +100,7 @@ fn list(cx: &Cx<'_>, global: &Global) -> Result<()> {
         }
 
         if let Some(git) = cx.git
-            && let Some(remote) = remote(git, location)?
+            && let Some(remote) = remote(ui, git, location)?
         {
             println!("  remote: {remote}");
         }
@@ -114,14 +115,14 @@ fn list(cx: &Cx<'_>, global: &Global) -> Result<()> {
 
 /// The url of the remote the checkout of `location` tracks, or else of
 /// `origin`, if it is a checkout.
-fn remote(git: &Git, location: Location<'_>) -> Result<Option<String>> {
+fn remote(ui: &Scope, git: &Git, location: Location<'_>) -> Result<Option<String>> {
     let dir = location.dir();
 
-    if !is_checkout(git, location)? {
+    if !is_checkout(ui, git, location)? {
         return Ok(None);
     }
 
-    let remote = match git.tracking(dir)? {
+    let remote = match git.tracking(ui, dir)? {
         Some(Tracking {
             upstream: Some((remote, _)),
             ..
@@ -129,21 +130,21 @@ fn remote(git: &Git, location: Location<'_>) -> Result<Option<String>> {
         _ => String::from("origin"),
     };
 
-    git.remote_url_raw(dir, &remote)
+    git.remote_url_raw(ui, dir, &remote)
 }
 
 /// Test if `location` is a git checkout: the top-level directory if it is
 /// inside of any work tree, and a repo if it is a checkout of its own.
-fn is_checkout(git: &Git, location: Location<'_>) -> Result<bool> {
+fn is_checkout(ui: &Scope, git: &Git, location: Location<'_>) -> Result<bool> {
     let dir = location.dir();
 
     match location.repo() {
         Some(..) => Ok(dir.join(".git").exists()),
-        None => Ok(dir.is_dir() && git.is_work_tree(dir)?),
+        None => Ok(dir.is_dir() && git.is_work_tree(ui, dir)?),
     }
 }
 
-fn add(cx: &Cx<'_>, global: &Global, name: &str, url: Option<&str>) -> Result<()> {
+fn add(ui: &Scope, cx: &Cx<'_>, global: &Global, name: &str, url: Option<&str>) -> Result<()> {
     global::check_repo_name(name)?;
 
     let repos_d = global.dir().join(REPOS_D);
@@ -164,7 +165,7 @@ fn add(cx: &Cx<'_>, global: &Global, name: &str, url: Option<&str>) -> Result<()
                 .git
                 .ok_or_else(|| Error::new(Message::ConfigReposMissingGit))?;
 
-            git.clone_into(&repos_d, url, &dir)
+            git.clone_into(ui, &repos_d, url, &dir)
                 .with_context(|| Message::CloningInto {
                     url: url.to_owned(),
                     dir: dir.clone(),
@@ -189,7 +190,7 @@ fn add(cx: &Cx<'_>, global: &Global, name: &str, url: Option<&str>) -> Result<()
 
             match cx.git {
                 Some(git) => {
-                    git.init(&dir)
+                    git.init(ui, &dir)
                         .with_context(|| Message::InitializingGitIn(dir.clone()))?;
                     println!("Created {} as a new git repository", dir.tilde());
                     println!(
@@ -204,7 +205,7 @@ fn add(cx: &Cx<'_>, global: &Global, name: &str, url: Option<&str>) -> Result<()
         }
     }
 
-    ignore_hint(cx, global, &dir)?;
+    ignore_hint(ui, cx, global, &dir)?;
     Ok(())
 }
 
@@ -218,14 +219,14 @@ fn new_kick_toml(name: &str) -> String {
 /// Point out that the top-level checkout sees the new repo `dir` as
 /// untracked, which keeps it dirty and so stops `kick config sync`, unless it
 /// is ignored.
-fn ignore_hint(cx: &Cx<'_>, global: &Global, dir: &Path) -> Result<()> {
+fn ignore_hint(ui: &Scope, cx: &Cx<'_>, global: &Global, dir: &Path) -> Result<()> {
     let Some(git) = cx.git else {
         return Ok(());
     };
 
     let top = global.dir();
 
-    if !git.is_work_tree(top)? || git.is_ignored(top, dir)? {
+    if !git.is_work_tree(ui, top)? || git.is_ignored(ui, top, dir)? {
         return Ok(());
     }
 
@@ -238,7 +239,7 @@ fn ignore_hint(cx: &Cx<'_>, global: &Global, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn remove(cx: &Cx<'_>, global: &Global, name: &str, force: bool) -> Result<()> {
+fn remove(ui: &Scope, cx: &Cx<'_>, global: &Global, name: &str, force: bool) -> Result<()> {
     if name == TOP_LEVEL_ID {
         return Err(Error::new(Message::ConfigRepoCannotRemoveTopLevel {
             repos_d: REPOS_D,
@@ -248,7 +249,7 @@ fn remove(cx: &Cx<'_>, global: &Global, name: &str, force: bool) -> Result<()> {
     let location = global.location(name)?;
     let dir = location.dir();
 
-    if !force && let Some(reason) = keep_reason(cx, global, location)? {
+    if !force && let Some(reason) = keep_reason(ui, cx, global, location)? {
         return Err(Error::new(Message::ConfigRepoNotSafeToRemove {
             dir: dir.to_owned(),
             reason,
@@ -280,7 +281,12 @@ fn remove(cx: &Cx<'_>, global: &Global, name: &str, force: bool) -> Result<()> {
 
 /// Why the repo at `location` should be kept: it has changes which exist
 /// only on this machine, or that can't be told.
-fn keep_reason(cx: &Cx<'_>, global: &Global, location: Location<'_>) -> Result<Option<String>> {
+fn keep_reason(
+    ui: &Scope,
+    cx: &Cx<'_>,
+    global: &Global,
+    location: Location<'_>,
+) -> Result<Option<String>> {
     let Some(git) = cx.git else {
         return Ok(Some(String::from(
             "can't be checked for unsaved changes without git",
@@ -289,10 +295,10 @@ fn keep_reason(cx: &Cx<'_>, global: &Global, location: Location<'_>) -> Result<O
 
     let dir = location.dir();
 
-    if !is_checkout(git, location)? {
+    if !is_checkout(ui, git, location)? {
         let top = global.dir();
 
-        let reason = if git.is_work_tree(top)? && !git.is_ignored(top, dir)? {
+        let reason = if git.is_work_tree(ui, top)? && !git.is_ignored(ui, top, dir)? {
             format!(
                 "is part of the checkout {}, not one of its own",
                 top.tilde()
@@ -304,11 +310,11 @@ fn keep_reason(cx: &Cx<'_>, global: &Global, location: Location<'_>) -> Result<O
         return Ok(Some(reason));
     }
 
-    if git.is_dirty(dir)? {
+    if git.is_dirty(ui, dir)? {
         return Ok(Some(String::from("has uncommitted changes")));
     }
 
-    let unpushed = git.unpushed(dir)?;
+    let unpushed = git.unpushed(ui, dir)?;
 
     if unpushed > 0 {
         let commits = if unpushed == 1 {

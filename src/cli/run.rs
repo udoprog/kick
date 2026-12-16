@@ -17,7 +17,7 @@ use crate::execution::{
 };
 use crate::model::Repo;
 use crate::release::{Date, ReleaseOpts};
-use crate::tui;
+use crate::terminal;
 
 #[derive(Default, Debug, Clone, Parser)]
 pub(crate) struct Opts {
@@ -356,9 +356,9 @@ async fn run_with(
         let w = c.load_github_workflows(repo)?;
 
         if opts.list_jobs {
-            let mut o = tui::stdout_buffer();
+            let mut o = terminal::stdout_buffer();
             list_jobs(&mut o, cx, repo, &w).context(Message::WritingOutput)?;
-            tui::write_output(o.as_slice(), &[]);
+            terminal::write_output(scope, o.as_slice(), &[]);
             record.output(o.as_slice());
         }
 

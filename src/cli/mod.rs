@@ -47,6 +47,7 @@ use std::thread;
 
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use directories::{BaseDirs, ProjectDirs};
+use fanfare::Scope;
 use relative_path::{RelativePath, RelativePathBuf};
 use termcolor::StandardStream;
 
@@ -61,7 +62,7 @@ use crate::repo_sets::{RepoSet, SpecialSet, is_expression_char};
 use crate::tilde::Tilde;
 use crate::{GITHUB_TOKEN, KICK_TOML, PARALLELISM, VERSION};
 use crate::{
-    ctxt, env, fs, global, model, overlay, repo_sets, system, templates, tilde, tui, worktree,
+    ctxt, env, fs, global, model, overlay, repo_sets, system, templates, terminal, tilde, worktree,
 };
 
 #[derive(Subcommand)]
@@ -706,11 +707,15 @@ where
 
 /// Parse the arguments, exiting with help or a usage error.
 pub(crate) fn parse() -> Opts {
-    tui::configure_colors();
+    terminal::configure_colors();
 
     let args = std::env::args_os();
 
-    match parse_args(args, tui::is_stdout_colored(), tui::is_stderr_colored()) {
+    match parse_args(
+        args,
+        terminal::is_stdout_colored(),
+        terminal::is_stderr_colored(),
+    ) {
         Ok(opts) => opts,
         Err((colored, error)) => error.with_cmd(&command(colored)).exit(),
     }
@@ -720,7 +725,7 @@ impl Opts {
     /// Configure how much is shown, giving the flags which say so to fanfare.
     pub(crate) fn flags(&self) -> fanfare::Flags {
         let shared = self.action.shared();
-        tui::configure(shared.no_tui, shared.verbose, shared.debug, shared.trace)
+        terminal::configure(shared.no_tui, shared.verbose, shared.debug, shared.trace)
     }
 }
 
@@ -729,7 +734,7 @@ fn update_removed() -> Error {
 }
 
 pub(crate) async fn entry(
-    scope: &fanfare::Scope,
+    scope: &Scope,
     opts: Opts,
     interrupt: fanfare::Interrupt,
 ) -> Result<ExitCode> {
@@ -767,14 +772,14 @@ pub(crate) async fn entry(
             return Err(Error::new(Message::MissingConfigDir));
         };
 
-        let system = system::detect()?;
+        let system = system::detect(scope)?;
 
         let cx = self::init::Cx {
             dir: project_dirs.config_dir(),
             git: system.git.first(),
         };
 
-        self::init::entry(&cx, &init.action)?;
+        self::init::entry(scope, &cx, &init.action)?;
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -789,7 +794,7 @@ pub(crate) async fn entry(
         };
 
         let current_dir = std::env::current_dir().context(Message::GettingCurrentDir)?;
-        let system = system::detect()?;
+        let system = system::detect(scope)?;
 
         let cx = self::config::Cx {
             config: global_path,
@@ -798,7 +803,7 @@ pub(crate) async fn entry(
             git: system.git.first(),
         };
 
-        self::config::entry(&cx, &config.action)?;
+        self::config::entry(scope, &cx, &config.action)?;
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -884,6 +889,7 @@ pub(crate) async fn entry(
                             && ((opts.action.prefers_global_repos()
                                 && global.declares_repos())
                                 || selects_global_repos(
+                                    scope,
                                     &current_dir,
                                     &found.0,
                                     repo_opts,
@@ -994,7 +1000,7 @@ pub(crate) async fn entry(
         _ => Distribution::Other,
     };
 
-    let system = system::detect()?;
+    let system = system::detect(scope)?;
 
     if shared.list_tools {
         println!("Os: {os}, Dist: {dist}");
@@ -1015,7 +1021,7 @@ pub(crate) async fn entry(
         tracing::debug!("Os: {os}, Dist: {dist}");
     }
 
-    let (mut repos, from_group) = match collect_repos(&config, &root, system.git.first()) {
+    let (mut repos, from_group) = match collect_repos(scope, &config, &root, system.git.first()) {
         Ok(collected) => collected,
         Err(error) if inspecting => {
             report.selection_error = Some(error);
@@ -1091,6 +1097,7 @@ pub(crate) async fn entry(
 
     if let Some(opts) = repo_opts {
         let result = apply_repo_options(
+            scope,
             opts,
             paths,
             &current_dir,
@@ -1117,7 +1124,7 @@ pub(crate) async fn entry(
     }
 
     if repo_opts.is_some() || continuing_execution.is_some() {
-        load_discovered_urls(&mut repos, &root, system.git.first());
+        load_discovered_urls(scope, &mut repos, &root, system.git.first());
     }
 
     if let Command::Inspect(inspect) = &opts.action {
@@ -1165,7 +1172,7 @@ pub(crate) async fn entry(
     );
 
     let git_credentials = match system.git.first() {
-        Some(git) => match git.get_credentials("github.com", "https") {
+        Some(git) => match git.get_credentials(scope, "github.com", "https") {
             Ok(credentials) => {
                 tracing::trace!("Using git credentials for github.com");
                 Some(credentials)
@@ -1191,7 +1198,7 @@ pub(crate) async fn entry(
         paths,
         config: &config,
         repos: &repos,
-        rustc_version: ctxt::rustc_version(),
+        rustc_version: ctxt::rustc_version(scope),
         warnings: std::sync::Mutex::new(Vec::new()),
         changes: std::sync::Mutex::new(Vec::new()),
         sets: &mut sets,
@@ -1329,7 +1336,12 @@ pub(crate) async fn entry(
         }
         Command::Set(opts) => {
             read_only = true;
-            self::set::entry(&mut with_repos.cx, &opts.action, opts.shared.parallelism())?;
+            self::set::entry(
+                scope,
+                &mut with_repos.cx,
+                &opts.action,
+                opts.shared.parallelism(),
+            )?;
         }
         Command::Config(..) => {
             unreachable!("config is handled before configuration is loaded")
@@ -1408,7 +1420,7 @@ pub(crate) async fn entry(
 
     let cx = with_repos.into_cx();
 
-    let mut o = StandardStream::stdout(tui::color_choice());
+    let mut o = StandardStream::stdout(terminal::color_choice());
 
     if shared.save && read_only && cx.can_save() {
         tracing::warn!("Not saving changes since they are only being shown");
@@ -1735,6 +1747,7 @@ fn evaluate_sets(
 }
 
 fn apply_repo_options(
+    scope: &Scope,
     repo_opts: &RepoOptions,
     paths: Paths<'_>,
     current_dir: &Path,
@@ -1767,7 +1780,7 @@ fn apply_repo_options(
         let url = system
             .git
             .first()
-            .and_then(|git| git.get_url(&dir, "origin").ok());
+            .and_then(|git| git.get_url(scope, &dir, "origin").ok());
 
         return Err(Error::new(Message::UnregisteredCheckout {
             root: canonical_root(paths.root),
@@ -1803,7 +1816,7 @@ fn apply_repo_options(
         filters.extend(selected.into_iter().map(PathFilter::Repo));
     }
 
-    let mut git_cache = GitCache::new(repos, paths, system, repo_opts.fetch, parallelism);
+    let mut git_cache = GitCache::new(scope, repos, paths, system, repo_opts.fetch, parallelism);
 
     let set = if has_set {
         Some(evaluate_sets(
@@ -2188,6 +2201,7 @@ fn repo_containing<'r>(dir: &Path, root: &Path, repos: &'r [Repo]) -> Option<&'r
 /// `--all` or `--set` is passed, or a `-p`/`--path` argument names a directory
 /// outside of the project which is inside of one of the global repos.
 fn selects_global_repos(
+    scope: &Scope,
     current_dir: &Path,
     root: &Path,
     repo_opts: Option<&RepoOptions>,
@@ -2226,12 +2240,17 @@ fn selects_global_repos(
         })
     });
 
-    by_path || names_select_global_repos(&opts.names, &root, &global)
+    by_path || names_select_global_repos(scope, &opts.names, &root, &global)
 }
 
 /// Test if a `-n`/`--repo-name` argument matches no repo in the project at `root`
 /// but does match one of the repos declared in the `global` configuration.
-fn names_select_global_repos(names: &[String], root: &Path, global: &global::Global) -> bool {
+fn names_select_global_repos(
+    scope: &Scope,
+    names: &[String],
+    root: &Path,
+    global: &global::Global,
+) -> bool {
     if names.is_empty() {
         return false;
     }
@@ -2247,7 +2266,7 @@ fn names_select_global_repos(names: &[String], root: &Path, global: &global::Glo
         ..global.clone()
     };
 
-    let in_project = repo_names(root, &project, &templating, &defaults);
+    let in_project = repo_names(scope, root, &project, &templating, &defaults);
 
     let unmatched = names
         .iter()
@@ -2258,7 +2277,7 @@ fn names_select_global_repos(names: &[String], root: &Path, global: &global::Glo
         return false;
     }
 
-    let in_global = repo_names(&global.home, global, &templating, &defaults);
+    let in_global = repo_names(scope, &global.home, global, &templating, &defaults);
     unmatched
         .iter()
         .any(|name| in_global.iter().any(|n| n == *name))
@@ -2269,6 +2288,7 @@ fn names_select_global_repos(names: &[String], root: &Path, global: &global::Glo
 /// Errors loading the configuration are ignored here, they are reported when
 /// the configuration is loaded for real.
 fn repo_names(
+    scope: &Scope,
     root: &Path,
     global: &global::Global,
     templating: &templates::Templating,
@@ -2285,7 +2305,7 @@ fn repo_names(
 
     let loaded = crate::config::load_all_with(paths, templating, defaults, Some(global));
 
-    let Ok((repos, _)) = collect_repos(&loaded.config, root, None) else {
+    let Ok((repos, _)) = collect_repos(scope, &loaded.config, root, None) else {
         return Vec::new();
     };
 
@@ -2337,7 +2357,7 @@ fn find_root(
 
 /// Set the url of each selected repo which was discovered without one from its
 /// `origin` remote, if it has one.
-fn load_discovered_urls(repos: &mut [Repo], root: &Path, git: Option<&system::Git>) {
+fn load_discovered_urls(scope: &Scope, repos: &mut [Repo], root: &Path, git: Option<&system::Git>) {
     let Some(git) = git else {
         return;
     };
@@ -2359,7 +2379,7 @@ fn load_discovered_urls(repos: &mut [Repo], root: &Path, git: Option<&system::Gi
             continue;
         }
 
-        match git.remote_url(&dir, "origin") {
+        match git.remote_url(scope, &dir, "origin") {
             Ok(Some(url)) => *repo = repo.with_url(url),
             Ok(None) => {}
             Err(error) => {
@@ -2378,6 +2398,7 @@ fn load_discovered_urls(repos: &mut [Repo], root: &Path, git: Option<&system::Gi
 ///
 /// A discovered repo might not have a url, see [`load_discovered_urls`].
 pub(crate) fn collect_repos(
+    scope: &Scope,
     config: &Config<'_>,
     root: &Path,
     git: Option<&system::Git>,
@@ -2422,7 +2443,7 @@ pub(crate) fn collect_repos(
         return Ok((repos, true));
     }
 
-    if let Some((path, url)) = load_from_git(root, git)? {
+    if let Some((path, url)) = load_from_git(scope, root, git)? {
         repos.push(Repo::new(BTreeSet::from([RepoSource::Git]), path, url));
     }
 
@@ -2563,7 +2584,8 @@ mod tests {
             home: None,
         };
         let system = system::System::default();
-        let mut cache = git_cache::GitCache::new(&repos, paths, &system, false, 1);
+        let scope = fanfare::testing::Recorder::new();
+        let mut cache = git_cache::GitCache::new(&scope, &repos, paths, &system, false, 1);
 
         sets.create_persistent(
             "core",
@@ -2839,7 +2861,13 @@ groups = ["rust"]
 
         let config = config::load(paths, &templating, &defaults).unwrap();
         let git = Git::new("git".into());
-        let (repos, from_group) = collect_repos(&config, root, Some(&git)).unwrap();
+        let (repos, from_group) = collect_repos(
+            &fanfare::testing::Recorder::new(),
+            &config,
+            root,
+            Some(&git),
+        )
+        .unwrap();
 
         assert!(!from_group);
 
@@ -3149,7 +3177,8 @@ groups = ["rust"]
         let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
         assert_eq!(keys, ["../elsewhere/c", "a", "b"]);
 
-        let (repos, from_group) = collect_repos(&config, &home, None).unwrap();
+        let (repos, from_group) =
+            collect_repos(&fanfare::testing::Recorder::new(), &config, &home, None).unwrap();
         assert!(from_group);
         assert_eq!(repos.len(), 3);
 
@@ -3259,7 +3288,8 @@ license = \"private\"\n",
         let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
         assert_eq!(keys, ["a", "repo/projects/b"]);
 
-        let (repos, _) = collect_repos(&config, &home, None).unwrap();
+        let (repos, _) =
+            collect_repos(&fanfare::testing::Recorder::new(), &config, &home, None).unwrap();
         let a = repos.iter().find(|r| r.path() == "a").unwrap();
 
         // Later layers override earlier ones.
@@ -3371,7 +3401,8 @@ license = \"private\"\n",
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let config = loaded.config;
 
-        let (repos, _) = collect_repos(&config, &home, None).unwrap();
+        let (repos, _) =
+            collect_repos(&fanfare::testing::Recorder::new(), &config, &home, None).unwrap();
         let pub_repo = repos.iter().find(|r| r.path() == "pub").unwrap();
         let priv_repo = repos.iter().find(|r| r.path() == "priv").unwrap();
 
@@ -3547,7 +3578,8 @@ license = \"private\"\n",
         let source = loaded.sources.iter().find(|s| s.global).unwrap();
         assert!(source.repos.iter().any(|r| r.path == "sync-root/repos/a"));
 
-        let (repos, _) = collect_repos(&config, &home, None).unwrap();
+        let (repos, _) =
+            collect_repos(&fanfare::testing::Recorder::new(), &config, &home, None).unwrap();
         let a = &repos[0];
         assert_eq!(a.path(), "sync-root/repos/a");
 
@@ -3622,7 +3654,8 @@ license = \"private\"\n",
         let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
         assert_eq!(keys, ["a", "work/repos/army"]);
 
-        let (repos, _) = collect_repos(&config, &home, None).unwrap();
+        let (repos, _) =
+            collect_repos(&fanfare::testing::Recorder::new(), &config, &home, None).unwrap();
         let army = repos.iter().find(|r| r.path() != "a").unwrap();
         let a = repos.iter().find(|r| r.path() == "a").unwrap();
 
@@ -3693,7 +3726,13 @@ license = \"private\"\n",
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
-        let (repos, _) = collect_repos(&loaded.config, &root, None).unwrap();
+        let (repos, _) = collect_repos(
+            &fanfare::testing::Recorder::new(),
+            &loaded.config,
+            &root,
+            None,
+        )
+        .unwrap();
         assert_eq!(loaded.config.license(&repos[0]), "c");
     }
 
@@ -3741,7 +3780,8 @@ license = \"private\"\n",
         let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
         assert_eq!(keys, ["x"], "global repos are not merged into a project");
 
-        let (repos, _) = collect_repos(&config, &root, None).unwrap();
+        let (repos, _) =
+            collect_repos(&fanfare::testing::Recorder::new(), &config, &root, None).unwrap();
         let x = &repos[0];
 
         assert_eq!(config.deploy(x).user.as_deref(), Some("project"));
@@ -3919,7 +3959,8 @@ license = \"private\"\n",
         let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
         assert_eq!(keys, ["x"]);
 
-        let (repos, _) = collect_repos(&config, &root, None).unwrap();
+        let (repos, _) =
+            collect_repos(&fanfare::testing::Recorder::new(), &config, &root, None).unwrap();
         let root_repo = &Repo::new([RepoSource::Git], Default::default(), None);
         let x = repos.iter().find(|r| r.path() == "x").unwrap();
 
@@ -3996,7 +4037,8 @@ license = \"private\"\n",
         let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
         assert_eq!(keys, ["../home/elsewhere", "repos/kick"]);
 
-        let (repos, _) = collect_repos(&config, &root, None).unwrap();
+        let (repos, _) =
+            collect_repos(&fanfare::testing::Recorder::new(), &config, &root, None).unwrap();
         let kick = repos.iter().find(|r| r.path() == "repos/kick").unwrap();
 
         // `$$` is a literal `$`.
@@ -4060,7 +4102,8 @@ license = \"private\"\n",
         let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
         assert_eq!(keys, ["repo/~/other", "src/kick"]);
 
-        let (repos, _) = collect_repos(&config, &home, None).unwrap();
+        let (repos, _) =
+            collect_repos(&fanfare::testing::Recorder::new(), &config, &home, None).unwrap();
         let kick = repos.iter().find(|r| r.path() == "src/kick").unwrap();
 
         // The key is kept as written.
@@ -4341,7 +4384,13 @@ license = \"private\"\n",
         };
 
         let switch = |opts: &RepoOptions, global: &crate::global::Global| {
-            selects_global_repos(&current, &root, Some(opts), global)
+            selects_global_repos(
+                &fanfare::testing::Recorder::new(),
+                &current,
+                &root,
+                Some(opts),
+                global,
+            )
         };
 
         // A directory outside of the project inside of a global repo.
@@ -4395,7 +4444,13 @@ license = \"private\"\n",
         let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
-        let (repos, from_group) = collect_repos(&loaded.config, &home, None).unwrap();
+        let (repos, from_group) = collect_repos(
+            &fanfare::testing::Recorder::new(),
+            &loaded.config,
+            &home,
+            None,
+        )
+        .unwrap();
         assert!(from_group);
 
         let mut all = repos
@@ -4593,8 +4648,15 @@ license = \"private\"\n",
             ..RepoOptions::default()
         };
 
-        let switch =
-            |opts: &RepoOptions| selects_global_repos(&current, &root, Some(opts), &global);
+        let switch = |opts: &RepoOptions| {
+            selects_global_repos(
+                &fanfare::testing::Recorder::new(),
+                &current,
+                &root,
+                Some(opts),
+                &global,
+            )
+        };
 
         // Names only found among the global repos switch to them.
         assert!(switch(&opts(&["other"])));
@@ -4612,6 +4674,7 @@ license = \"private\"\n",
         // Without global repos nothing changes.
         let empty = global_config(&base, "license = \"MIT\"\n", true);
         assert!(!selects_global_repos(
+            &fanfare::testing::Recorder::new(),
             &current,
             &root,
             Some(&opts(&["other"])),
@@ -4643,6 +4706,7 @@ license = \"private\"\n",
         };
 
         assert!(!selects_global_repos(
+            &fanfare::testing::Recorder::new(),
             &project,
             &project,
             Some(&opts),
@@ -4685,7 +4749,13 @@ license = \"private\"\n",
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
-        let (repos, _) = collect_repos(&loaded.config, home, None).unwrap();
+        let (repos, _) = collect_repos(
+            &fanfare::testing::Recorder::new(),
+            &loaded.config,
+            home,
+            None,
+        )
+        .unwrap();
 
         repos
             .iter()
@@ -4984,6 +5054,7 @@ license = \"private\"\n",
         let global = discover_config(&base, &files, true);
         assert!(!find(&global));
         assert!(!selects_global_repos(
+            &fanfare::testing::Recorder::new(),
             &project,
             &project,
             Some(&all),
@@ -4996,7 +5067,13 @@ license = \"private\"\n",
 
         for opts in [&all, &by_path, &by_name] {
             assert!(
-                selects_global_repos(&project, &project, Some(opts), &global),
+                selects_global_repos(
+                    &fanfare::testing::Recorder::new(),
+                    &project,
+                    &project,
+                    Some(opts),
+                    &global
+                ),
                 "{opts:?}"
             );
         }
@@ -5067,7 +5144,13 @@ license = \"private\"\n",
         let loaded =
             config::load_all_with(root_paths(&home), &templating, &defaults, Some(&global));
 
-        let (mut repos, _) = collect_repos(&loaded.config, &home, None).unwrap();
+        let (mut repos, _) = collect_repos(
+            &fanfare::testing::Recorder::new(),
+            &loaded.config,
+            &home,
+            None,
+        )
+        .unwrap();
         assert!(repos.iter().all(|r| r.url().is_none()));
 
         repos
@@ -5076,8 +5159,13 @@ license = \"private\"\n",
             .unwrap()
             .disable();
 
-        let system = crate::system::detect().unwrap();
-        super::load_discovered_urls(&mut repos, &home, system.git.first());
+        let system = crate::system::detect(&fanfare::testing::Recorder::new()).unwrap();
+        super::load_discovered_urls(
+            &fanfare::testing::Recorder::new(),
+            &mut repos,
+            &home,
+            system.git.first(),
+        );
 
         let urls = repos
             .iter()

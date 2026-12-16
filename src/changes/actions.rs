@@ -19,30 +19,47 @@ use crate::cli::publish::{self, CargoPublish, CircularDev, ManifestBackup};
 use crate::ctxt::Ctxt;
 use crate::error::{Context, Error, Message, Result};
 use crate::overlay;
-use crate::process::Command;
-use crate::tui;
+use crate::process::{self, Command};
 
 /// What cargo is needed for to publish a crate.
 pub(super) trait Cargo {
     /// Build the trug module `name` in `dir` as `wasm`, and make sure that it
     /// is part of the package.
-    fn build_trug_module(&mut self, dir: &Path, name: &str, wasm: &RelativePathBuf) -> Result<()>;
+    fn build_trug_module(
+        &mut self,
+        scope: &Scope,
+        dir: &Path,
+        name: &str,
+        wasm: &RelativePathBuf,
+    ) -> Result<()>;
 
     /// Run a `cargo publish` command for the crate `name`.
-    fn publish(&mut self, command: &mut Command, name: &str) -> Result<CargoPublish>;
+    fn publish(&mut self, scope: &Scope, command: &mut Command, name: &str)
+    -> Result<CargoPublish>;
 }
 
 /// The real thing.
 pub(super) struct SystemCargo;
 
 impl Cargo for SystemCargo {
-    fn build_trug_module(&mut self, dir: &Path, name: &str, wasm: &RelativePathBuf) -> Result<()> {
-        publish::build_trug_module(dir, name, wasm)?;
-        publish::check_trug_packaged(dir, name, wasm)
+    fn build_trug_module(
+        &mut self,
+        scope: &Scope,
+        dir: &Path,
+        name: &str,
+        wasm: &RelativePathBuf,
+    ) -> Result<()> {
+        publish::build_trug_module(scope, dir, name, wasm)?;
+        publish::check_trug_packaged(scope, dir, name, wasm)
     }
 
-    fn publish(&mut self, command: &mut Command, name: &str) -> Result<CargoPublish> {
-        publish::run_cargo_publish(command, name)
+    fn publish(
+        &mut self,
+        scope: &Scope,
+        command: &mut Command,
+        name: &str,
+    ) -> Result<CargoPublish> {
+        publish::run_cargo_publish(scope, command, name)
     }
 }
 
@@ -184,10 +201,7 @@ impl RepoActions {
 fn step<T>(scope: &Scope, name: &str, f: impl FnOnce(&Scope) -> Result<T>) -> Result<T> {
     let step = scope.step(name);
 
-    let result = {
-        let _bridge = tui::enter_scope(&step);
-        f(&step)
-    };
+    let result = f(&step);
 
     if result.is_ok() {
         step.ok();
@@ -316,8 +330,6 @@ where
         };
 
         let result = {
-            let _bridge = tui::enter_scope(&task);
-
             match change {
                 Change::ReleaseCommit {
                     path,
@@ -381,7 +393,7 @@ where
                 .map(|(_, path)| path.clone())
                 .collect::<Vec<_>>();
 
-            let release = ReleaseFiles::find(git, &path, &files)?;
+            let release = ReleaseFiles::find(step, git, &path, &files)?;
             release.warn_left_out(&dir);
 
             if release.commit.is_empty() {
@@ -392,8 +404,8 @@ where
                 .into());
             }
 
-            git.intend_to_add(&path, &release.untracked)?;
-            git.commit_only(&path, &message, &release.commit)?;
+            git.intend_to_add(step, &path, &release.untracked)?;
+            git.commit_only(step, &path, &message, &release.commit)?;
 
             let count = release.commit.len();
             step.result(format!("`{message}`, {}", super::files(count)));
@@ -403,7 +415,7 @@ where
         for tag in release_tags(version, packages) {
             step(scope, "tagging", |step| {
                 step.result(format!("`{tag}`"));
-                git.tag(&path, &tag)
+                git.tag(step, &path, &tag)
             })?;
         }
 
@@ -525,10 +537,10 @@ fn publish_crate(
     if let Some(wasm) = trug_wasm {
         part(scope, "building trug module", count, |part| {
             if allow_dirty.is_none() {
-                publish::check_clean_except(cx.require_git()?, &path, name, wasm)?;
+                publish::check_clean_except(part, cx.require_git()?, &path, name, wasm)?;
             }
 
-            cargo.build_trug_module(&path, name, wasm)?;
+            cargo.build_trug_module(part, &path, name, wasm)?;
             part.result(wasm.as_str());
             Ok(())
         })
@@ -554,7 +566,7 @@ fn publish_crate(
         None
     };
 
-    let result = cargo.publish(&mut command, name);
+    let result = cargo.publish(scope, &mut command, name);
 
     if let Some(mut backup) = backup {
         part(scope, "restoring Cargo.toml", count, |_| backup.restore()).with_context(|| {
@@ -579,7 +591,7 @@ fn publish_crate(
 
     if !published.status.success() {
         return Err(Message::ReportedStatus {
-            status: tui::describe_status(published.status),
+            status: process::describe_status(published.status),
         }
         .into());
     }

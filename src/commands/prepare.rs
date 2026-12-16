@@ -10,7 +10,6 @@ use semver::Version;
 
 use crate::config::{Distribution, Os};
 use crate::process::Command;
-use crate::tui;
 use crate::workflows::Eval;
 
 use super::env::TEMP_DIR;
@@ -98,9 +97,6 @@ impl Session {
         config: &SessionConfig<'_, '_>,
         eval: &Eval,
     ) -> Result<Remediations> {
-        // NB: Checking the system and fetching actions still show themselves
-        // with the current task or step.
-        let _current = tui::enter_scope(scope);
         let mut suggestions = Remediations::default();
 
         if !self.dists.is_empty() {
@@ -108,15 +104,15 @@ impl Session {
         }
 
         if self.is_same && !self.is_same_prepare {
-            self.prepare_same(config, &mut suggestions)?;
+            self.prepare_same(scope, config, &mut suggestions)?;
             self.is_same_prepare = true;
         }
 
         self.actions
-            .synchronize(&mut self.runners, config.cx, eval)?;
+            .synchronize(scope, &mut self.runners, config.cx, eval)?;
 
         while let Some(version) = self.actions.found_node_versions.pop_first() {
-            self.prepare_node_version(&version, config, &mut suggestions)?;
+            self.prepare_node_version(scope, &version, config, &mut suggestions)?;
         }
 
         Ok(suggestions)
@@ -132,7 +128,7 @@ impl Session {
             return Err(Message::WslNotAvailable.into());
         };
 
-        let available = wsl.list()?;
+        let available = wsl.list(scope)?;
 
         let available = available
             .into_iter()
@@ -197,6 +193,7 @@ impl Session {
             match dist {
                 Distribution::Ubuntu | Distribution::Debian => {
                     config.cx.system.debian_ensure_wsl_packages(
+                        scope,
                         &config.path,
                         dist,
                         DEBIAN_WANTED,
@@ -213,6 +210,7 @@ impl Session {
     /// Prepare the same distro.
     fn prepare_same(
         &mut self,
+        scope: &Scope,
         config: &SessionConfig,
         suggestions: &mut Remediations,
     ) -> Result<()> {
@@ -223,16 +221,20 @@ impl Session {
             Os::Windows => {}
             Os::Linux => match dist {
                 Distribution::Ubuntu | Distribution::Debian => {
-                    config
-                        .cx
-                        .system
-                        .debian_ensure_packages(dist, DEBIAN_WANTED, suggestions)?;
+                    config.cx.system.debian_ensure_packages(
+                        scope,
+                        dist,
+                        DEBIAN_WANTED,
+                        suggestions,
+                    )?;
                 }
                 Distribution::Fedora => {
-                    config
-                        .cx
-                        .system
-                        .fedora_ensure_packages(dist, FEDORA_WANTED, suggestions)?;
+                    config.cx.system.fedora_ensure_packages(
+                        scope,
+                        dist,
+                        FEDORA_WANTED,
+                        suggestions,
+                    )?;
                 }
                 Distribution::Other => {}
             },
@@ -245,6 +247,7 @@ impl Session {
 
     fn prepare_node_version(
         &mut self,
+        scope: &Scope,
         version: &Version,
         config: &SessionConfig,
         suggestions: &mut Remediations,
@@ -269,7 +272,7 @@ impl Session {
                     return Err(Message::WslNotAvailable.into());
                 };
 
-                let available = wsl.list()?;
+                let available = wsl.list(scope)?;
 
                 let available = available
                     .into_iter()
@@ -287,6 +290,7 @@ impl Session {
                     match dist {
                         Distribution::Ubuntu | Distribution::Debian => {
                             config.cx.system.debian_ensure_wsl_packages(
+                                scope,
                                 &config.path,
                                 dist,
                                 [format!("nodejs{}", version.major)],
@@ -302,6 +306,7 @@ impl Session {
                     match dist {
                         Distribution::Ubuntu | Distribution::Debian => {
                             config.cx.system.debian_ensure_packages(
+                                scope,
                                 dist,
                                 [format!("nodejs{}", version.major)],
                                 suggestions,
@@ -309,6 +314,7 @@ impl Session {
                         }
                         Distribution::Fedora => {
                             config.cx.system.fedora_ensure_packages(
+                                scope,
                                 dist,
                                 [format!("nodejs{}", version.major)],
                                 suggestions,

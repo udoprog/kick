@@ -6,6 +6,7 @@ use std::process::{ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use fanfare::Scope;
 use relative_path::{RelativePath, RelativePathBuf};
 
 use super::system::{Git, System};
@@ -384,14 +385,14 @@ impl<'a> Ctxt<'a> {
 }
 
 /// Minor version from rustc.
-pub(crate) fn rustc_version() -> Option<RustVersion> {
+pub(crate) fn rustc_version(scope: &Scope) -> Option<RustVersion> {
     let output = Command::new("rustc")
         .arg("--version")
         .lookup()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .output(scope)
         .ok()?;
 
     let output = String::from_utf8(output.stdout).ok()?;

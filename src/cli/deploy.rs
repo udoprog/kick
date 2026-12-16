@@ -23,10 +23,10 @@ use crate::glob::Glob;
 use crate::manifest::{Table, Value};
 use crate::model::Repo;
 use crate::packaging::{self, Mode};
-use crate::process::Command;
+use crate::process::{self, Command, CommandLog};
 use crate::shell::Shell;
 use crate::systemd::{self, UnitKind};
-use crate::tui::{self, CommandLog};
+use crate::terminal;
 
 use self::events::Marker;
 use self::follow::{Message, Script};
@@ -247,7 +247,7 @@ fn details<'a>(
 pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
     // NB: Every repo is planned before any of them is deployed, since how many
     // there are decides whether to go ahead at all.
-    let plans = plan_repos(with_repos.cx(), opts);
+    let plans = plan_repos(with_repos.scope(), with_repos.cx(), opts);
     let would_need = confirm(with_repos.cx(), &plans, opts)?;
     let plans = Mutex::new(plans);
 
@@ -261,9 +261,9 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
                 .remove(repo.path())
                 .ok_or_else(|| Error::new(ErrorMessage::MissingDeploymentPlan))??;
 
-            let mut buf = tui::stdout_buffer();
+            let mut buf = terminal::stdout_buffer();
             let result = deploy(scope, &mut buf, cx, opts, repo, &planned);
-            tui::write_output(buf.as_slice(), &[]);
+            terminal::write_output(scope, buf.as_slice(), &[]);
             result
         },
     )?;
@@ -279,7 +279,7 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
 type Plans<'repo> = HashMap<&'repo RelativePath, Result<Planned>>;
 
 /// Plan the deployment of every selected repo, asking for profiles as needed.
-fn plan_repos<'repo>(cx: &Ctxt<'repo>, opts: &Opts) -> Plans<'repo> {
+fn plan_repos<'repo>(scope: &Scope, cx: &Ctxt<'repo>, opts: &Opts) -> Plans<'repo> {
     cx.repos()
         .map(|repo| {
             let span = tracing::info_span!(
@@ -288,7 +288,7 @@ fn plan_repos<'repo>(cx: &Ctxt<'repo>, opts: &Opts) -> Plans<'repo> {
                 path = repo_label(cx, repo.path())
             );
 
-            let planned = span.in_scope(|| Planned::new(cx, opts, repo, Section::Deploy));
+            let planned = span.in_scope(|| Planned::new(scope, cx, opts, repo, Section::Deploy));
             (repo.path(), planned)
         })
         .collect()
@@ -543,13 +543,19 @@ impl Planned {
     ///
     /// This might ask for the profile to use, but runs nothing and contacts no
     /// host.
-    pub(crate) fn new(cx: &Ctxt<'_>, opts: &Opts, repo: &Repo, section: Section) -> Result<Self> {
+    pub(crate) fn new(
+        scope: &Scope,
+        cx: &Ctxt<'_>,
+        opts: &Opts,
+        repo: &Repo,
+        section: Section,
+    ) -> Result<Self> {
         let base = match section {
             Section::Install => cx.config.install(repo),
             Section::Deploy => cx.config.deploy(repo),
         };
 
-        let selected = select_profile(cx, repo, &base, section, opts)?;
+        let selected = select_profile(scope, cx, repo, &base, section, opts)?;
 
         let config = match &selected {
             Some(name) => {
@@ -588,11 +594,7 @@ fn step<T>(
         return f(scope);
     }
 
-    scope.step(name).run(|step| {
-        // NB: The commands which are run report to the step through this.
-        let _bridge = tui::enter_scope(step);
-        f(step)
-    })
+    scope.step(name).run(f)
 }
 
 /// Show something which is worth it even if all went well, such as a warning
@@ -635,7 +637,7 @@ pub(crate) fn deploy(
 
     // NB: Closes any connections the access check leaves open when dropped,
     // whether the deployment succeeds or not.
-    let mut ssh = Ssh::new(plan, opts)?;
+    let mut ssh = Ssh::new(scope, plan, opts)?;
     let homes = check_access(scope, o, opts, plan, targets, &mut ssh)?;
 
     let binary = match &plan.binary {
@@ -655,7 +657,7 @@ pub(crate) fn deploy(
     // configured commands.
     let installed = match (&binary, plan.custom) {
         (Some(binary), false) => Some((
-            built_binary(opts, plan, &manifest_dir, binary)?,
+            built_binary(scope, opts, plan, &manifest_dir, binary)?,
             binary.as_str(),
         )),
         _ => None,
@@ -815,6 +817,7 @@ pub(crate) fn deploy(
 /// Pick the profile to deploy, asking the user if needs be and they are there
 /// to be asked.
 fn select_profile(
+    scope: &Scope,
     cx: &Ctxt<'_>,
     repo: &Repo,
     base: &Deploy,
@@ -832,7 +835,10 @@ fn select_profile(
             Choice::Profile(name) => Some(name.to_owned()),
             Choice::Ask(names) => {
                 let label = repo_label(cx, repo.path());
-                Some(tui::suspend(|| ask_profile(&label, &names))?.to_owned())
+                // NB: Ctrl-C is only seen once this is answered, until fanfare
+                // can interrupt a blocking read of stdin.
+                let _terminal = scope.interactive();
+                Some(ask_profile(&label, &names)?.to_owned())
             }
         },
     )
@@ -1068,15 +1074,21 @@ fn run_configured(
             }
         }
 
-        run(o, opts, &mut command)?;
+        run(scope, o, opts, &mut command)?;
     }
 
     Ok(())
 }
 
 /// The path of the built binary which is installed.
-fn built_binary(opts: &Opts, plan: &Plan, manifest_dir: &Path, binary: &str) -> Result<PathBuf> {
-    let mut path = target_dir(manifest_dir);
+fn built_binary(
+    scope: &Scope,
+    opts: &Opts,
+    plan: &Plan,
+    manifest_dir: &Path,
+    binary: &str,
+) -> Result<PathBuf> {
+    let mut path = target_dir(scope, manifest_dir);
     path.push(profile_dir(&plan.cargo_profile));
     path.push(binary);
     path.set_extension(EXE_EXTENSION);
@@ -1788,16 +1800,16 @@ impl Session<'_> {
         let output = if self.prompts(index) {
             command.stderr(Stdio::inherit());
             let _terminal = scope.interactive();
-            self.ssh.client.output(&mut command)?
+            self.ssh.client.output(scope, &mut command)?
         } else {
             command.stderr(Stdio::piped());
-            self.ssh.client.output(&mut command)?
+            self.ssh.client.output(scope, &mut command)?
         };
 
         let host = &target.ssh;
 
         if !output.status.success() {
-            let status = tui::describe_status(output.status);
+            let status = process::describe_status(output.status);
 
             // NB: With `--verbose` it has already been shown.
             let printed = match self.opts.verbose {
@@ -1879,13 +1891,14 @@ impl Session<'_> {
 
         // NB: The commands in the script are shown as they run, and how this
         // one ends comes after all of them.
-        let log = CommandLog::start(1, None, || command.command_line(Shell::native()));
+        let log =
+            CommandLog::start_by_level(scope, 1, None, || command.command_line(Shell::native()));
         command.shown_by_caller();
 
         let messages = self
             .ssh
             .client
-            .start(&mut command, remote.then_some(uploads))
+            .start(scope, &mut command, remote.then_some(uploads))
             .inspect_err(|error| log.not_started(error))?;
 
         let mut script = Script::new(&target.host, remote, &marker, log, messages);
@@ -1907,7 +1920,7 @@ impl Session<'_> {
 /// What is running isn't drawn in the meantime since ssh might ask for
 /// something, so it would otherwise look as if nothing happens.
 fn tell_login(scope: &Scope, target: &Target) {
-    if tui::is_enabled() {
+    if terminal::is_live() {
         show(scope, format!("logging into {}", target.ssh).as_bytes());
     }
 }
@@ -2280,7 +2293,7 @@ fn cargo_build(
     }
 
     command.current_dir(manifest_dir);
-    run(o, opts, &mut command)
+    run(scope, o, opts, &mut command)
 }
 
 /// The binary installed when none is configured, which is the name of the
@@ -2321,13 +2334,13 @@ fn manifest_dir(cx: &Ctxt<'_>, repo: &Repo) -> PathBuf {
 /// This asks cargo, since a workspace, `CARGO_TARGET_DIR` and the
 /// `build.target-dir` setting all change it, and falls back to `target` in
 /// the manifest directory.
-fn target_dir(manifest_dir: &Path) -> PathBuf {
+fn target_dir(scope: &Scope, manifest_dir: &Path) -> PathBuf {
     let output = Command::new("cargo")
         .args(["metadata", "--format-version", "1", "--no-deps"])
         .lookup()
         .current_dir(manifest_dir)
         .stderr(Stdio::null())
-        .output();
+        .output(scope);
 
     if let Ok(output) = output
         && output.status.success()
@@ -2359,17 +2372,18 @@ const CONTROL_PERSIST: &str = "1h";
 /// looks for control sockets.
 trait Client {
     /// Run a command to completion, returning what it captured.
-    fn output(&self, command: &mut Command) -> Result<Output>;
+    fn output(&self, scope: &Scope, command: &mut Command) -> Result<Output>;
 
     /// Start a command, see [`follow::start`].
     fn start(
         &self,
+        scope: &Scope,
         command: &mut Command,
         files: Option<Vec<(PathBuf, String)>>,
     ) -> Result<Receiver<Message>>;
 
     /// Run a command to completion without capturing anything.
-    fn status(&self, command: &mut Command) -> Result<ExitStatus>;
+    fn status(&self, scope: &Scope, command: &mut Command) -> Result<ExitStatus>;
 
     /// Whether there is a control socket at the given path.
     fn has_socket(&self, path: &Path) -> bool;
@@ -2379,20 +2393,21 @@ trait Client {
 struct ProcessClient;
 
 impl Client for ProcessClient {
-    fn output(&self, command: &mut Command) -> Result<Output> {
-        command.output()
+    fn output(&self, scope: &Scope, command: &mut Command) -> Result<Output> {
+        command.output(scope)
     }
 
     fn start(
         &self,
+        scope: &Scope,
         command: &mut Command,
         files: Option<Vec<(PathBuf, String)>>,
     ) -> Result<Receiver<Message>> {
-        follow::start(command, files)
+        follow::start(scope, command, files)
     }
 
-    fn status(&self, command: &mut Command) -> Result<ExitStatus> {
-        command.status()
+    fn status(&self, scope: &Scope, command: &mut Command) -> Result<ExitStatus> {
+        command.status(scope)
     }
 
     fn has_socket(&self, path: &Path) -> bool {
@@ -2412,6 +2427,8 @@ impl Client for ProcessClient {
 /// `--no-check` where nothing opens a connection up front, or when the
 /// configured `options` set up multiplexing of their own.
 struct Ssh {
+    /// What closing the masters is shown with.
+    scope: Scope,
     client: Box<dyn Client>,
     /// The directory holding the control sockets, if connections are shared.
     control: Option<tempfile::TempDir>,
@@ -2420,16 +2437,16 @@ struct Ssh {
 }
 
 impl Ssh {
-    fn new(plan: &Plan, opts: &Opts) -> Result<Self> {
+    fn new(scope: &Scope, plan: &Plan, opts: &Opts) -> Result<Self> {
         let multiplex = plan.kind == DeployKind::Ssh
             && !cfg!(windows)
             && !opts.no_check
             && !configures_multiplexing(&plan.config.options);
 
-        Self::with_client(Box::new(ProcessClient), multiplex)
+        Self::with_client(scope, Box::new(ProcessClient), multiplex)
     }
 
-    fn with_client(client: Box<dyn Client>, multiplex: bool) -> Result<Self> {
+    fn with_client(scope: &Scope, client: Box<dyn Client>, multiplex: bool) -> Result<Self> {
         let control = if multiplex {
             // NB: Control sockets are unix sockets, whose paths are limited to
             // around a hundred bytes, so they are kept short.
@@ -2443,6 +2460,7 @@ impl Ssh {
         };
 
         Ok(Self {
+            scope: scope.clone(),
             client,
             control,
             masters: Vec::new(),
@@ -2521,7 +2539,7 @@ impl Drop for Ssh {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
 
-            if let Err(error) = self.client.status(&mut command) {
+            if let Err(error) = self.client.status(&self.scope, &mut command) {
                 tracing::warn!("Failed to close the ssh connection to `{destination}`: {error}");
             }
         }
@@ -2623,24 +2641,30 @@ fn options(command: &mut Command, opts: &Opts, config: &Deploy) {
 ///
 /// Long arguments are abbreviated in what is printed and logged, see
 /// [`Display::abbreviated`](crate::process::Display::abbreviated).
-fn run(o: &mut dyn WriteColor, opts: &Opts, command: &mut Command) -> Result<()> {
+fn run(scope: &Scope, o: &mut dyn WriteColor, opts: &Opts, command: &mut Command) -> Result<()> {
     let repr = command.display().abbreviated().to_string();
-    run_as(o, opts, command, &repr)
+    run_as(scope, o, opts, command, &repr)
 }
 
 /// Run a command, printing it as `repr`.
-fn run_as(o: &mut dyn WriteColor, opts: &Opts, command: &mut Command, repr: &str) -> Result<()> {
+fn run_as(
+    scope: &Scope,
+    o: &mut dyn WriteColor,
+    opts: &Opts,
+    command: &mut Command,
+    repr: &str,
+) -> Result<()> {
     if opts.dry_run {
         writeln!(o, "{repr}").context(ErrorMessage::WritingOutput)?;
         return Ok(());
     }
 
     // NB: Neither cargo nor any other command may write to the terminal
-    // while the TUI is drawing, see `Command::status_in_tui`.
+    // while what runs is drawn, see `Command::status_captured`.
     let status = if crate::cargo::runner::is_cargo_command(command) {
-        crate::cargo::runner::run(&crate::tui::scope(), command)?.status
+        crate::cargo::runner::run(scope, command)?.status
     } else {
-        command.status_in_tui()?
+        command.status_captured(scope)?
     };
 
     if !status.success() {
@@ -2743,11 +2767,11 @@ fn check(
     // and any prompts it needs to make over stderr.
     command.stdout(Stdio::piped()).stderr(Stdio::inherit());
     let terminal = scope.interactive();
-    let output = ssh.client.output(&mut command)?;
+    let output = ssh.client.output(scope, &mut command)?;
     drop(terminal);
 
     if !output.status.success() {
-        let status = tui::describe_status(output.status);
+        let status = process::describe_status(output.status);
         command_failed(scope, &status, &[]);
         return Err(ErrorMessage::DeploySshAccessFailed {
             host: host.to_owned(),
@@ -3366,7 +3390,11 @@ systemd = { scope = "user", sysusers = {} }
                 overlay: Overlay::new(),
             };
 
-            f(&mut WithRepos::new(&crate::tui::scope(), cx, 1))
+            f(&mut WithRepos::new(
+                &fanfare::testing::Recorder::new(),
+                cx,
+                1,
+            ))
         }
 
         fn deploy(repos: &[Repo], args: &[&str]) -> crate::error::Result<()> {
@@ -3378,7 +3406,7 @@ systemd = { scope = "user", sysusers = {} }
             let opts = opts(&[args, &["--dry-run"]].concat());
 
             with_repos(repos, CONFIG, false, |repos| {
-                let plans = plan_repos(repos.cx(), &opts);
+                let plans = plan_repos(repos.scope(), repos.cx(), &opts);
                 confirm(repos.cx(), &plans, &opts).unwrap()
             })
         }
@@ -3571,7 +3599,7 @@ systemd = { scope = "user", sysusers = {} }
         use crate::config::{Build, CommandLine, ConfigCommand, Deploy, DeployKind, Section};
         use crate::packaging::Mode;
         use crate::process::Command;
-        use crate::tui::{self, Shown};
+        use crate::terminal::{self, Shown};
 
         use super::super::state::Checksum;
         use super::super::{
@@ -3701,7 +3729,7 @@ systemd = { scope = "user", sysusers = {} }
         }
 
         impl Client for FakeClient {
-            fn output(&self, command: &mut Command) -> Result<Output> {
+            fn output(&self, _: &Scope, command: &mut Command) -> Result<Output> {
                 self.call(command);
 
                 let stdout = if script(command).contains("kick-state") {
@@ -3725,6 +3753,7 @@ systemd = { scope = "user", sysusers = {} }
             /// fails.
             fn start(
                 &self,
+                _: &Scope,
                 command: &mut Command,
                 files: Option<Vec<(PathBuf, String)>>,
             ) -> Result<Receiver<Message>> {
@@ -3790,7 +3819,7 @@ systemd = { scope = "user", sysusers = {} }
                 Ok(messages)
             }
 
-            fn status(&self, command: &mut Command) -> Result<ExitStatus> {
+            fn status(&self, _: &Scope, command: &mut Command) -> Result<ExitStatus> {
                 self.call(command);
                 Ok(ExitStatus::default())
             }
@@ -3901,10 +3930,9 @@ systemd = { scope = "user", sysusers = {} }
                 let mut o = NoColor::new(Vec::new());
                 let mut paths = Vec::new();
 
-                let (result, shown) = tui::capture(opts.verbose, || {
-                    tui::scope().step("deploy").run(|scope| {
-                        let _bridge = tui::enter_scope(scope);
-                        let mut ssh = Ssh::with_client(Box::new(client.clone()), multiplex)?;
+                let (result, shown) = terminal::capture(opts.verbose, |scope| {
+                    scope.step("deploy").run(|scope| {
+                        let mut ssh = Ssh::with_client(scope, Box::new(client.clone()), multiplex)?;
                         self.deploy_with(scope, &mut o, &mut ssh, opts, &mut paths)
                     })
                 });

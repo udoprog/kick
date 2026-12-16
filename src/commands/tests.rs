@@ -26,7 +26,7 @@ use crate::rstr::{RStr, RString};
 use crate::shell::Shell;
 use crate::system::{Generic, Node, NodeVersion, System};
 use crate::templates::Templating;
-use crate::tui::{self, Shown};
+use crate::terminal::{self, Shown};
 use crate::workflows::{Matrix, Step};
 
 use super::host::Host;
@@ -336,8 +336,19 @@ fn run(
         }
     };
 
-    let run = run_repos(verbose, repos, 1, host.clone(), configure, batch, reported);
-    let (recorded, shown) = block_on(tui::capture_async(verbose, run));
+    let run = |scope| {
+        run_repos(
+            scope,
+            verbose,
+            repos,
+            1,
+            host.clone(),
+            configure,
+            batch,
+            reported,
+        )
+    };
+    let (recorded, shown) = block_on(terminal::capture_async(verbose, run));
     (shown, recorded)
 }
 
@@ -387,6 +398,7 @@ fn block_on<T>(f: impl Future<Output = T>) -> T {
 /// Run over up to `parallelism` repos at once, returning what is recorded.
 /// Calls `reported` with how it went as each of the repos is done.
 async fn run_repos(
+    scope: Scope,
     verbose: u8,
     repos: &[&str],
     parallelism: usize,
@@ -451,7 +463,7 @@ async fn run_repos(
     };
 
     let alone = repos.len() == 1;
-    let mut with_repos = WithRepos::new(&tui::scope(), cx, parallelism);
+    let mut with_repos = WithRepos::new(&scope, cx, parallelism);
     let mut recorded = Vec::new();
 
     let body = async |scope: &Scope, cx: &Ctxt<'_>, repo: &Repo| {
@@ -645,16 +657,19 @@ fn command_over_several_repos_not_started() {
         }
     }
 
-    let run = run_repos(
-        0,
-        &["a", "b"],
-        1,
-        Arc::new(Missing),
-        |_| {},
-        command(&["status"]),
-        |_| {},
-    );
-    let (recorded, shown) = block_on(tui::capture_async(0, run));
+    let run = |scope| {
+        run_repos(
+            scope,
+            0,
+            &["a", "b"],
+            1,
+            Arc::new(Missing),
+            |_| {},
+            command(&["status"]),
+            |_| {},
+        )
+    };
+    let (recorded, shown) = block_on(terminal::capture_async(0, run));
     let not_started = Some("not started: No such file or directory");
 
     assert_eq!(
@@ -1984,8 +1999,8 @@ fn sessions_share_nothing_but_tools() {
 
     let host = Fake::new(&[(0, ""); 15]);
     let batch = job(steps_with_files);
-    let run = run_repos(0, REPOS, 3, host.clone(), |_| {}, batch, |_| {});
-    block_on(tui::capture_async(0, run));
+    let run = |scope| run_repos(scope, 0, REPOS, 3, host.clone(), |_| {}, batch, |_| {});
+    block_on(terminal::capture_async(0, run));
 
     let removed = host.removed.lock().unwrap();
     let sessions = removed.iter().filter(|path| !path.ends_with("temp"));

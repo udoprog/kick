@@ -3,6 +3,7 @@ use std::fs;
 use std::io;
 
 use clap::Parser;
+use fanfare::Scope;
 use relative_path::RelativePath;
 use semver::{Op, Version, VersionReq};
 
@@ -137,7 +138,7 @@ pub(crate) async fn entry(with_repos: &mut WithRepos<'_>, opts: &Opts) -> Result
         format_args!("deps: {spec:?}"),
         |scope, cx, repo| {
             scope.activity("scanning manifests");
-            let count = deps(cx, repo, &spec)?;
+            let count = deps(scope, cx, repo, &spec)?;
 
             if count > 0 {
                 matches.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
@@ -159,7 +160,7 @@ pub(crate) async fn entry(with_repos: &mut WithRepos<'_>, opts: &Opts) -> Result
     Ok(())
 }
 
-fn deps(cx: &Ctxt<'_>, repo: &Repo, spec: &Spec) -> Result<usize> {
+fn deps(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, spec: &Spec) -> Result<usize> {
     use std::fmt::Write as _;
 
     let Some(crates) = workspace::open(cx, repo)? else {
@@ -178,7 +179,7 @@ fn deps(cx: &Ctxt<'_>, repo: &Repo, spec: &Spec) -> Result<usize> {
 
             let _ = writeln!(out, "{}: {manifest} {found}", cx.display(repo.path()));
         }
-        crate::tui::write_output(out.as_bytes(), &[]);
+        crate::terminal::write_output(scope, out.as_bytes(), &[]);
     }
 
     Ok(found.len())
@@ -226,7 +227,7 @@ fn patched_entry(with_repos: &mut WithRepos<'_>, opts: &Opts) -> Result<()> {
 
                     let _ = writeln!(out, "{}: {manifest} {found}", cx.display(repo.path()));
                 }
-                crate::tui::write_output(out.as_bytes(), &[]);
+                crate::terminal::write_output(scope, out.as_bytes(), &[]);
 
                 matches.fetch_add(found.len(), std::sync::atomic::Ordering::Relaxed);
                 repos.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

@@ -18,8 +18,8 @@ use crate::error::{Context, Error, Message as ErrorMessage, Result};
 
 use fanfare::Scope;
 
-use crate::process::Command;
-use crate::tui::{self, CommandLog, CommandOutput};
+use crate::process::{self, Command, CommandLog, CommandOutput};
+use crate::terminal;
 
 use super::command_failed;
 use super::events::{Decoder, Event, Marker};
@@ -49,6 +49,7 @@ pub(super) enum Message {
 /// Any `files` are streamed to its stdin as a tar archive, which is otherwise
 /// inherited.
 pub(super) fn start(
+    scope: &Scope,
     command: &mut Command,
     files: Option<Vec<(PathBuf, String)>>,
 ) -> Result<Receiver<Message>> {
@@ -58,7 +59,7 @@ pub(super) fn start(
         command.stdin(Stdio::piped());
     }
 
-    let mut child = command.spawn()?;
+    let mut child = command.spawn(scope)?;
     let stdout = child.stdout()?;
     let stderr = child.stderr()?;
 
@@ -234,9 +235,9 @@ pub(super) struct Script<'a> {
     sent: u64,
     not_sent: Option<Error>,
     uploading: bool,
-    /// Whether the terminal is left to the command, so that what it prints
-    /// itself has to show up as it comes.
-    interactive: bool,
+    /// What left the terminal to the command, if anything, so that what it
+    /// prints itself has to show up as it comes.
+    interactive: Option<Scope>,
     /// What has been printed by the command which is running.
     printed: Vec<u8>,
     /// What the command which runs the script has printed itself.
@@ -273,7 +274,7 @@ impl<'a> Script<'a> {
             sent: 0,
             not_sent: None,
             uploading: false,
-            interactive: false,
+            interactive: None,
             printed: Vec::new(),
             complaints: Vec::new(),
             running: None,
@@ -287,7 +288,7 @@ impl<'a> Script<'a> {
     /// Wait for the script to get going with the terminal left alone, since
     /// `ssh` might ask for something to log in.
     pub(super) fn login(&mut self, scope: &Scope) {
-        self.interactive = true;
+        self.interactive = Some(scope.clone());
         let terminal = scope.interactive();
 
         while self.events.is_empty()
@@ -297,13 +298,13 @@ impl<'a> Script<'a> {
         }
 
         drop(terminal);
-        self.interactive = false;
+        self.interactive = None;
     }
 
     /// Follow the script to its end with the terminal left alone, since any
     /// command might ask for something.
     pub(super) fn follow_interactive(mut self, scope: &Scope, steps: &Steps) -> Result<()> {
-        self.interactive = true;
+        self.interactive = Some(scope.clone());
         let _terminal = scope.interactive();
         self.follow(scope, steps)
     }
@@ -316,8 +317,6 @@ impl<'a> Script<'a> {
 
         for (index, step) in steps.steps.iter().enumerate() {
             scope.step(&step.action).run(|running| {
-                // NB: How each command goes is shown through this.
-                let _bridge = tui::enter_scope(running);
                 running.progress(index.saturating_add(1), total);
 
                 self.running = Some(running.clone());
@@ -334,7 +333,7 @@ impl<'a> Script<'a> {
         }
 
         if let Some(status) = self.status.filter(|status| !status.success()) {
-            let status = tui::describe_status(status);
+            let status = process::describe_status(status);
             command_failed(scope, &status, &self.complaints);
             return Err(ErrorMessage::DeployFailedAtEnd {
                 host: self.host.to_owned(),
@@ -361,7 +360,7 @@ impl<'a> Script<'a> {
         for (n, line) in step.commands.iter().enumerate() {
             self.printed.clear();
 
-            match self.command(index, n, line) {
+            match self.command(scope, index, n, line) {
                 Ended::Code(0) => {}
                 ended => return Err(self.failed(scope, index, step, ended)),
             }
@@ -378,7 +377,7 @@ impl<'a> Script<'a> {
     }
 
     /// Follow a command in the script, from when it starts until it ends.
-    fn command(&mut self, step: usize, command: usize, line: &str) -> Ended {
+    fn command(&mut self, scope: &Scope, step: usize, command: usize, line: &str) -> Ended {
         loop {
             match self.next() {
                 Some(Event::Started {
@@ -394,7 +393,7 @@ impl<'a> Script<'a> {
         }
 
         let host = self.remote.then_some(self.host);
-        let log = CommandLog::start(1, host, || line.to_owned());
+        let log = CommandLog::start_by_level(scope, 1, host, || line.to_owned());
         let mut shown = log.output();
 
         let (ended, code) = loop {
@@ -432,7 +431,7 @@ impl<'a> Script<'a> {
         if self.exit.is_none()
             && let (Ended::Code(..), Some(line)) = (ended, &step.on_failure)
         {
-            self.command(index, step.commands.len(), line);
+            self.command(scope, index, step.commands.len(), line);
         }
 
         self.wind_down();
@@ -443,7 +442,9 @@ impl<'a> Script<'a> {
                 None => format!("exit code {code}"),
             },
             (Ended::Early, _) => String::from("ended early"),
-            (Ended::Lost, Some(status)) => format!("cut short, {}", tui::describe_status(status)),
+            (Ended::Lost, Some(status)) => {
+                format!("cut short, {}", process::describe_status(status))
+            }
             (Ended::Lost, None) => String::from("cut short"),
         };
 
@@ -550,8 +551,8 @@ impl<'a> Script<'a> {
             Message::Stderr(bytes) => {
                 if self.log.is_shown() {
                     _ = self.errors.write_all(&bytes);
-                } else if self.interactive {
-                    tui::write_stderr(&bytes);
+                } else if let Some(scope) = &self.interactive {
+                    terminal::write_stderr(scope, &bytes);
                 } else {
                     self.complaints.extend_from_slice(&bytes);
                 }
@@ -598,11 +599,13 @@ mod tests {
     use std::sync::mpsc::{self, Receiver};
     use std::time::Duration;
 
+    use fanfare::Scope;
     use fanfare::testing::{DescribedNode, Outcome};
 
     use crate::error::Result;
 
-    use crate::tui::{self, CommandLog, Shown};
+    use crate::process::CommandLog;
+    use crate::terminal::{self, Shown};
 
     use super::super::events::Marker;
     use super::super::steps::{Action, Step, Steps, Why};
@@ -698,15 +701,15 @@ mod tests {
         "*exit 3",
     ];
 
-    fn follow(messages: Receiver<Message>) -> Result<()> {
-        follow_steps(&steps(), messages)
+    fn follow(scope: &Scope, messages: Receiver<Message>) -> Result<()> {
+        follow_steps(scope, &steps(), messages)
     }
 
-    fn follow_steps(steps: &Steps, messages: Receiver<Message>) -> Result<()> {
-        tui::scope().step("deploy").run(|deploy| {
+    fn follow_steps(scope: &Scope, steps: &Steps, messages: Receiver<Message>) -> Result<()> {
+        scope.step("deploy").run(|deploy| {
             deploy.step("moore").run(|moore| {
-                let _bridge = tui::enter_scope(moore);
-                let log = CommandLog::start(1, None, || String::from("ssh moore '...'"));
+                let log =
+                    CommandLog::start_by_level(moore, 1, None, || String::from("ssh moore '...'"));
                 let mut script = Script::new("moore", true, &Marker::new(1), log, messages);
                 script.size = Some(4_000_000);
                 script.follow(moore, steps)?;
@@ -728,7 +731,7 @@ mod tests {
 
     /// The error, and what is shown without a terminal.
     fn lines(verbose: u8, streams: &[&[&str]]) -> (Option<String>, Shown) {
-        let (result, shown) = tui::capture(verbose, || follow(receive(streams)));
+        let (result, shown) = terminal::capture(verbose, |scope| follow(scope, receive(streams)));
         (result.err().map(|e| format!("{e:#}")), shown)
     }
 
@@ -775,7 +778,8 @@ mod tests {
         assert_eq!(told(&moore), expected);
 
         // The same on a terminal.
-        let (result, shown) = tui::capture_live(80, 0, || follow(receive(&streams)));
+        let (result, shown) =
+            terminal::capture_live(80, 0, |scope| follow(scope, receive(&streams)));
         result.unwrap();
         assert_eq!(told(&self::moore(&shown)), expected);
     }
@@ -899,13 +903,17 @@ ended with exit code 0
             output(running)
         };
 
-        let (_, shown) = tui::capture(0, || follow_steps(&steps, receive(&streams)));
+        let (_, shown) =
+            terminal::capture(0, |scope| follow_steps(scope, &steps, receive(&streams)));
         assert_eq!(running(&shown), "no such table\n");
 
-        let (_, shown) = tui::capture_live(80, 0, || follow_steps(&steps, receive(&streams)));
+        let (_, shown) = terminal::capture_live(80, 0, |scope| {
+            follow_steps(scope, &steps, receive(&streams))
+        });
         assert_eq!(running(&shown), "no such table\n");
 
-        let (_, shown) = tui::capture(1, || follow_steps(&steps, receive(&streams)));
+        let (_, shown) =
+            terminal::capture(1, |scope| follow_steps(scope, &steps, receive(&streams)));
         assert_eq!(running(&shown).matches("no such table").count(), 1);
     }
 
@@ -956,11 +964,11 @@ ended with exit code 0
             sender.send(message).unwrap();
         }
 
-        let (result, _) = tui::capture(0, || {
+        let (result, _) = terminal::capture(0, |scope| {
             let log = CommandLog::default();
             let mut script = Script::new("moore", true, &Marker::new(1), log, receiver);
             script.grace = Duration::ZERO;
-            script.follow(&tui::scope(), &steps())
+            script.follow(scope, &steps())
         });
 
         result.unwrap();

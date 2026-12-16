@@ -1965,7 +1965,13 @@ mod tests {
         let templating = Templating::new().unwrap();
         let defaults = config::defaults();
         let loaded = config::load_all_with(paths(root), &templating, &defaults, Some(global));
-        let (repos, from_group) = collect_repos(&loaded.config, root, None).unwrap();
+        let (repos, from_group) = collect_repos(
+            &fanfare::testing::Recorder::new(),
+            &loaded.config,
+            root,
+            None,
+        )
+        .unwrap();
 
         let cx = Inspect {
             paths: paths(root),

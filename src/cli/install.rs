@@ -4,7 +4,7 @@ use crate::cli::WithRepos;
 use crate::cli::deploy::{self, Common, Planned};
 use crate::config::Section;
 use crate::error::Result;
-use crate::tui;
+use crate::terminal;
 
 #[derive(Default, Debug, Clone, Parser)]
 pub(crate) struct Opts {
@@ -21,10 +21,10 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
         "install",
         format_args!("install: {opts:?}"),
         |scope, cx, repo| {
-            let planned = Planned::new(cx, &opts, repo, Section::Install)?;
-            let mut buf = tui::stdout_buffer();
+            let planned = Planned::new(scope, cx, &opts, repo, Section::Install)?;
+            let mut buf = terminal::stdout_buffer();
             let result = deploy::deploy(scope, &mut buf, cx, &opts, repo, &planned);
-            tui::write_output(buf.as_slice(), &[]);
+            terminal::write_output(scope, buf.as_slice(), &[]);
             result
         },
     )?;

@@ -2,7 +2,7 @@ use crate::error::{Context, Message, Result};
 use clap::{Parser, Subcommand};
 use termcolor::{Color, ColorSpec, StandardStream, WriteColor};
 
-use crate::{lints, tui};
+use crate::{lints, terminal};
 
 #[derive(Debug, Parser)]
 pub(crate) struct Opts {
@@ -23,7 +23,7 @@ enum Action {
 }
 
 pub(crate) fn entry(opts: &Opts) -> Result<()> {
-    let mut o = StandardStream::stdout(tui::color_choice());
+    let mut o = StandardStream::stdout(terminal::color_choice());
 
     let lint = match &opts.action {
         Action::Ls => None,

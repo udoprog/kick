@@ -21,8 +21,9 @@ use termcolor::WriteColor;
 
 use crate::cargo::runner::{parse_cargo_status, strip_ansi};
 use crate::config::Build;
+use crate::process::CommandLog;
 use crate::process::{Command, OsArg};
-use crate::tui::{self, CommandLog};
+use crate::terminal;
 
 use super::show;
 
@@ -63,7 +64,7 @@ pub(super) fn build(
         return Ok(());
     }
 
-    let color = if tui::is_stderr_colored() {
+    let color = if terminal::is_stderr_colored() {
         "always"
     } else {
         "never"
@@ -137,7 +138,7 @@ impl Parts {
 fn run(command: &mut Command, parts: &Parts, repr: &str) -> Result<()> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    let mut child = command.spawn().map_err(missing)?;
+    let mut child = command.spawn(&parts.build).map_err(missing)?;
     let stdout = child.stdout()?;
     let stderr = child.stderr()?;
     let log = child.log().clone();
@@ -239,7 +240,7 @@ fn stderr_line(parts: &Parts, log: &CommandLog, line: &str) {
     if let Some(status) = parse_cargo_status(strip_ansi(line).trim()) {
         parts.activity(status);
 
-        if tui::is_enabled() && !log.is_shown() {
+        if terminal::is_live() && !log.is_shown() {
             return;
         }
     }
@@ -269,7 +270,7 @@ fn apply(parts: &Parts, log: &CommandLog, event: Event) {
 }
 
 fn print_diagnostic(parts: &Parts, log: &CommandLog, level: &str, color: &str, message: &str) {
-    if tui::is_stderr_colored() {
+    if terminal::is_stderr_colored() {
         print(parts, log, &format!("{color}{level}\x1b[0m: {message}"));
     } else {
         print(parts, log, &format!("{level}: {message}"));
@@ -658,7 +659,7 @@ mod tests {
         use fanfare::testing::Recorder;
 
         use crate::process::Command;
-        use crate::tui::CommandLog;
+        use crate::process::CommandLog;
 
         use super::super::{Parts, read_output};
 

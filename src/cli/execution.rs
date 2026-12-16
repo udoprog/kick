@@ -7,8 +7,8 @@ use termcolor::{Color, ColorSpec, StandardStream, WriteColor};
 use crate::cli::WithRepos;
 use crate::error::{Context, Message, Result};
 use crate::execution::{Execution, ExecutionSpec, ExecutionStore, ItemStatus, gc_all};
+use crate::terminal;
 use crate::tilde::Tilde;
-use crate::tui;
 
 #[derive(Debug, Parser)]
 pub(crate) struct Opts {
@@ -156,7 +156,7 @@ fn list_executions(store: &ExecutionStore) -> Result<()> {
         return Ok(());
     }
 
-    let mut o = StandardStream::stdout(tui::color_choice());
+    let mut o = StandardStream::stdout(terminal::color_choice());
     let id_width = summaries.iter().map(|s| s.id.len()).max().unwrap_or(0);
 
     let write = || -> io::Result<()> {
@@ -212,7 +212,7 @@ fn list_executions(store: &ExecutionStore) -> Result<()> {
 }
 
 fn show_execution(exec: &Execution, show_all_output: bool) -> Result<()> {
-    let mut o = StandardStream::stdout(tui::color_choice());
+    let mut o = StandardStream::stdout(terminal::color_choice());
     let (succeeded, failed, pending) = exec.counts();
 
     let mut bold = ColorSpec::new();

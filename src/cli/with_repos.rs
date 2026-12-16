@@ -6,7 +6,7 @@ use std::thread;
 use crate::ctxt::Ctxt;
 use crate::error::Result;
 use crate::model::Repo;
-use crate::tui;
+use crate::terminal;
 
 use fanfare::{Group, Scope};
 use futures_util::stream::StreamExt;
@@ -73,8 +73,7 @@ async fn with_repos_async<'repo, T>(
 
                 futures.push(async move {
                     tracing::trace!("Running `{what}`");
-                    let body = f(&task, cx, repo).instrument(span.clone());
-                    let result = tui::enter_scope_async(&task, body).await;
+                    let result = f(&task, cx, repo).instrument(span.clone()).await;
                     (result, repo, span, task)
                 });
 
@@ -162,8 +161,7 @@ async fn with_repos_direct_async<'repo, T>(
         let task = group.task(label);
 
         tracing::trace!("Running `{what}`");
-        let body = f(&task, cx, repo).instrument(span.clone());
-        let result = tui::enter_scope_async(&task, body).await;
+        let result = f(&task, cx, repo).instrument(span.clone()).await;
 
         let _span = span.enter();
 
@@ -230,47 +228,42 @@ fn with_repos<'repo, T>(
 
         thread::scope(|threads| {
             for _ in 0..workers {
-                threads.spawn(fanfare::host::thread(
-                    scope,
-                    tui::inherit(move || {
-                        loop {
-                            if cx.is_terminated() {
-                                break;
-                            }
-
-                            let idx = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(&repo) = repos.get(idx) else {
-                                break;
-                            };
-
-                            let label = repo_label(cx, repo.path());
-                            let span = tracing::info_span!(
-                                "repo",
-                                sources = repo.sources().to_string(),
-                                path = label.as_str()
-                            );
-                            let _span = span.enter();
-
-                            let task = group.task(label);
-                            let _bridge = tui::enter_scope(&task);
-
-                            tracing::trace!("Running `{what}`");
-                            let result = f(&task, cx, repo);
-                            drop(_bridge);
-
-                            if let Err(error) = result {
-                                task.fail_with(&error);
-
-                                repo.set_error();
-                                bad.lock().unwrap_or_else(|e| e.into_inner()).insert(repo);
-                            } else {
-                                task.ok();
-                                repo.set_success();
-                                good.lock().unwrap_or_else(|e| e.into_inner()).insert(repo);
-                            }
+                threads.spawn(terminal::thread(scope, move || {
+                    loop {
+                        if cx.is_terminated() {
+                            break;
                         }
-                    }),
-                ));
+
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&repo) = repos.get(idx) else {
+                            break;
+                        };
+
+                        let label = repo_label(cx, repo.path());
+                        let span = tracing::info_span!(
+                            "repo",
+                            sources = repo.sources().to_string(),
+                            path = label.as_str()
+                        );
+                        let _span = span.enter();
+
+                        let task = group.task(label);
+
+                        tracing::trace!("Running `{what}`");
+                        let result = f(&task, cx, repo);
+
+                        if let Err(error) = result {
+                            task.fail_with(&error);
+
+                            repo.set_error();
+                            bad.lock().unwrap_or_else(|e| e.into_inner()).insert(repo);
+                        } else {
+                            task.ok();
+                            repo.set_success();
+                            good.lock().unwrap_or_else(|e| e.into_inner()).insert(repo);
+                        }
+                    }
+                }));
             }
         });
     }

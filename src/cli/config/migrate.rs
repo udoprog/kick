@@ -13,6 +13,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use fanfare::Scope;
+
 use crate::GITHUB_TOKEN;
 use crate::error::{Context, Error, Message, Result};
 use crate::global::{self, CONFIG_TOML, Global, REPOS_D, REPOS_TOML, TOP_LEVEL_ID};
@@ -49,7 +51,7 @@ pub(super) struct Options<'a> {
     pub(super) force: bool,
 }
 
-pub(super) fn entry(cx: &Cx<'_>, opts: &Options<'_>) -> Result<()> {
+pub(super) fn entry(ui: &Scope, cx: &Cx<'_>, opts: &Options<'_>) -> Result<()> {
     let name = opts.name;
     global::check_repo_name(name)?;
 
@@ -112,7 +114,7 @@ pub(super) fn entry(cx: &Cx<'_>, opts: &Options<'_>) -> Result<()> {
         && dot_git.exists()
     {
         for entry in &kept {
-            if git.is_tracked(&top, Path::new(entry))? {
+            if git.is_tracked(ui, &top, Path::new(entry))? {
                 tracing::warn!(
                     "{} is tracked by the checkout but stays at the top level as machine-local state, so the migrated checkout sees it as deleted",
                     top.join(entry).tilde()

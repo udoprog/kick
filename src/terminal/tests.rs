@@ -1,8 +1,12 @@
+use std::cell::RefCell;
 use std::ffi::OsString;
 use std::fmt;
+use std::future::{self, Future};
 use std::ops::Deref;
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
 
+use fanfare::Scope;
 use fanfare::testing::{Described, Recorder};
 use termcolor::ColorChoice;
 use tracing::Subscriber;
@@ -12,11 +16,7 @@ use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::registry::LookupSpan;
 
-use super::{
-    ColorMode, CommandLog, Current, enter, enter_async, env_color_mode, is_env_truthy,
-    select_color_mode, set_step, stream_color_choice, timed_step,
-};
-use crate::error::{Error, Message};
+use super::{ColorMode, env_color_mode, is_env_truthy, select_color_mode, stream_color_choice};
 
 /// What takes the place of the terminal on a thread.
 pub(super) struct Captured {
@@ -35,20 +35,41 @@ impl Captured {
     }
 }
 
-fn recorder(live: bool, verbose: u8) -> (Recorder, Current) {
-    let recorder = Recorder::new().errors(crate::error::errors());
+thread_local! {
+    static CAPTURED: RefCell<Option<Arc<Captured>>> = const { RefCell::new(None) };
+}
 
-    let current = Current {
-        root: Some(fanfare::Scope::clone(&recorder)),
-        node: None,
-        captured: Some(Arc::new(Captured {
-            verbose,
-            live,
-            written: Mutex::default(),
-        })),
-    };
+/// What takes the place of the terminal on the current thread, if anything.
+pub(super) fn captured() -> Option<Arc<Captured>> {
+    CAPTURED.with(|cell| cell.borrow().clone())
+}
 
-    (recorder, current)
+/// Restores what took the place of the terminal before when dropped.
+struct Guard(Option<Arc<Captured>>);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        CAPTURED.with(|cell| *cell.borrow_mut() = self.0.take());
+    }
+}
+
+fn enter(captured: Option<Arc<Captured>>) -> Guard {
+    Guard(CAPTURED.with(|cell| cell.replace(captured)))
+}
+
+/// Have `f` capture the terminal as the current thread does, wherever it runs.
+pub(super) fn inherit<T, F>(f: F) -> impl FnOnce() -> T + use<T, F>
+where
+    F: FnOnce() -> T,
+{
+    let captured = captured();
+    let dispatch = tracing::dispatcher::get_default(|dispatch| dispatch.clone());
+
+    move || {
+        let _captured = enter(captured);
+        let _dispatch = tracing::dispatcher::set_default(&dispatch);
+        f()
+    }
 }
 
 /// What a test described, followed by what it wrote straight to stdout and
@@ -87,18 +108,24 @@ impl fmt::Debug for Shown {
     }
 }
 
-fn finish(recorder: Recorder, current: Current) -> Shown {
-    let written = current
-        .captured
-        .map(|captured| {
-            let written = captured.written.lock().unwrap().clone();
-            String::from_utf8(written).unwrap()
-        })
-        .unwrap_or_default();
+fn recorder(live: bool, verbose: u8) -> (Recorder, Arc<Captured>) {
+    let recorder = Recorder::new().errors(crate::error::errors());
+
+    let captured = Arc::new(Captured {
+        verbose,
+        live,
+        written: Mutex::default(),
+    });
+
+    (recorder, captured)
+}
+
+fn finish(recorder: Recorder, captured: Arc<Captured>) -> Shown {
+    let written = captured.written.lock().unwrap().clone();
 
     Shown {
         described: recorder.end(),
-        written,
+        written: String::from_utf8(written).unwrap(),
     }
 }
 
@@ -110,50 +137,58 @@ where
     recorder.log_layer().with_filter(LevelFilter::INFO)
 }
 
-fn capture_with<T>(live: bool, verbose: u8, f: impl FnOnce() -> T) -> (T, Shown) {
-    let (recorder, current) = recorder(live, verbose);
+fn capture_with<T>(live: bool, verbose: u8, f: impl FnOnce(&Scope) -> T) -> (T, Shown) {
+    let (recorder, captured) = recorder(live, verbose);
     let subscriber = tracing_subscriber::registry().with(log_layer(&recorder));
 
     let result = tracing::subscriber::with_default(subscriber, || {
-        let _current = enter(current.clone());
-        f()
+        let _captured = enter(Some(captured.clone()));
+        f(&recorder)
     });
 
-    (result, finish(recorder, current))
+    (result, finish(recorder, captured))
 }
 
-async fn capture_async_with<T>(live: bool, verbose: u8, f: impl Future<Output = T>) -> (T, Shown) {
-    let (recorder, current) = recorder(live, verbose);
-    let subscriber = tracing_subscriber::registry().with(log_layer(&recorder));
-
-    let result = enter_async(current.clone(), f)
-        .with_subscriber(subscriber)
-        .await;
-
-    (result, finish(recorder, current))
-}
-
-/// Run `f` as if without a terminal and with `--verbose` given `verbose` times,
-/// returning what it described.
+/// Run `f` with the scope of an application which is recorded, as if without a
+/// terminal and with `--verbose` given `verbose` times, returning what it
+/// described.
 ///
-/// This goes for the current thread, for those which enter a task started while
-/// `f` runs, and for what is wrapped with [`inherit`].
-pub(crate) fn capture<T>(verbose: u8, f: impl FnOnce() -> T) -> (T, Shown) {
+/// This goes for the current thread and for those started with
+/// [`thread`](super::thread).
+pub(crate) fn capture<T>(verbose: u8, f: impl FnOnce(&Scope) -> T) -> (T, Shown) {
     capture_with(false, verbose, f)
 }
 
 /// Like [`capture`], but as if on a terminal.
-pub(crate) fn capture_live<T>(_columns: u16, verbose: u8, f: impl FnOnce() -> T) -> (T, Shown) {
+pub(crate) fn capture_live<T>(
+    _columns: u16,
+    verbose: u8,
+    f: impl FnOnce(&Scope) -> T,
+) -> (T, Shown) {
     capture_with(true, verbose, f)
 }
 
 /// Like [`capture`], for a future.
-pub(crate) async fn capture_async<T>(verbose: u8, f: impl Future<Output = T>) -> (T, Shown) {
-    capture_async_with(false, verbose, f).await
-}
+pub(crate) async fn capture_async<F>(verbose: u8, f: impl FnOnce(Scope) -> F) -> (F::Output, Shown)
+where
+    F: Future,
+{
+    let (recorder, captured) = recorder(false, verbose);
+    let subscriber = tracing_subscriber::registry().with(log_layer(&recorder));
 
-fn failed() -> Error {
-    Error::new(Message::MissingStdin)
+    let mut future = pin!(f(Scope::clone(&recorder)).with_subscriber(subscriber));
+
+    let result = {
+        let captured = captured.clone();
+
+        future::poll_fn(move |cx| {
+            let _captured = enter(Some(captured.clone()));
+            future.as_mut().poll(cx)
+        })
+        .await
+    };
+
+    (result, finish(recorder, captured))
 }
 
 #[test]
@@ -249,44 +284,4 @@ fn color_choice_of_reports_follows_terminal_and_environment() {
 
     let always = [("KICK_COLOR", "always"), ("TERM", "dumb")];
     assert_eq!(choice(&always, false), on);
-}
-
-#[test]
-fn nothing_is_told_outside_of_a_task() {
-    let (result, shown) = capture(0, || {
-        set_step("not shown");
-        timed_step("copying", || Ok::<_, Error>(1))
-    });
-
-    assert_eq!(result.unwrap(), 1);
-    assert_eq!(shown.to_string(), "nothing\n");
-}
-
-#[test]
-fn commands_are_shown_by_level() {
-    let ((), shown) = capture(1, || {
-        let group = super::scope().group("build", 1);
-        let task = group.task("a");
-
-        {
-            let _current = super::enter_scope(&task);
-
-            let log = CommandLog::start(1, Some("host"), || String::from("cargo build"));
-            assert!(log.is_shown());
-            _ = std::io::Write::write_all(&mut log.output(), b"compiling\npartial");
-            log.finish_code(0);
-
-            let lookup = CommandLog::start(2, None, || String::from("git rev-parse"));
-            assert!(!lookup.is_shown());
-        }
-
-        task.ok();
-    });
-
-    let output = shown.group("build").task("a").output();
-
-    assert_eq!(
-        String::from_utf8_lossy(output),
-        "host$ cargo build\ncompiling\npartial\nended with exit code 0\n"
-    );
 }

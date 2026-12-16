@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand};
+use fanfare::Scope;
 use relative_path::RelativePathBuf;
 
 use super::{RepoOptions, Set, SetOp, SetOperations, evaluate_sets};
@@ -103,7 +104,12 @@ pub(crate) enum Action {
     },
 }
 
-pub(crate) fn entry(cx: &mut Ctxt<'_>, opts: &Opts, parallelism: usize) -> Result<()> {
+pub(crate) fn entry(
+    scope: &Scope,
+    cx: &mut Ctxt<'_>,
+    opts: &Opts,
+    parallelism: usize,
+) -> Result<()> {
     match &opts.action {
         Action::Ls => {
             let summaries = cx.sets.list()?;
@@ -168,7 +174,8 @@ pub(crate) fn entry(cx: &mut Ctxt<'_>, opts: &Opts, parallelism: usize) -> Resul
                 return Ok(());
             }
 
-            let mut git_cache = GitCache::new(cx.repos, cx.paths, cx.system, *fetch, parallelism);
+            let mut git_cache =
+                GitCache::new(scope, cx.repos, cx.paths, cx.system, *fetch, parallelism);
             let selected = evaluate_sets(
                 &[ops],
                 cx.config,
@@ -225,7 +232,7 @@ pub(crate) fn entry(cx: &mut Ctxt<'_>, opts: &Opts, parallelism: usize) -> Resul
         }
         Action::Edit { name } => {
             let path = cx.sets.persistent_path_for_edit(name)?;
-            crate::cli::config::run_editor(&path)?;
+            crate::cli::config::run_editor(scope, &path)?;
         }
     }
 

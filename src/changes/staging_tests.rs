@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::error::Result;
 use clap::Parser;
-use fanfare::testing::{DescribedNode, Outcome};
+use fanfare::Scope;
+use fanfare::testing::{DescribedNode, Outcome, Recorder};
 use relative_path::RelativePath;
 use termcolor::NoColor;
 
@@ -20,7 +21,7 @@ use crate::overlay::Overlay;
 use crate::repo_sets::RepoSets;
 use crate::system::{Git, System};
 use crate::templates::Templating;
-use crate::tui;
+use crate::terminal;
 use crate::worktree::tests::git;
 
 const LIB_RS: &str = "\
@@ -197,7 +198,7 @@ impl Project {
         let config = Box::leak(Box::new(loaded.config));
 
         let repos: &[Repo] = Box::leak(
-            crate::cli::collect_repos(config, root, None)
+            crate::cli::collect_repos(&fanfare::testing::Recorder::new(), config, root, None)
                 .unwrap()
                 .0
                 .into_boxed_slice(),
@@ -234,7 +235,7 @@ impl Project {
             overlay: Overlay::new(),
         };
 
-        let mut with_repos = WithRepos::new(&tui::scope(), cx, 1);
+        let mut with_repos = WithRepos::new(&Recorder::new(), cx, 1);
         let output = f(&mut with_repos).unwrap();
         (output, with_repos.into_cx())
     }
@@ -245,8 +246,12 @@ fn version(args: &[&str]) -> crate::cli::version::Opts {
 }
 
 fn apply(cx: &Ctxt<'_>, save: bool, partial: bool) -> (String, usize) {
+    apply_in(&Recorder::new(), cx, save, partial)
+}
+
+fn apply_in(scope: &Scope, cx: &Ctxt<'_>, save: bool, partial: bool) -> (String, usize) {
     let mut o = NoColor::new(Vec::new());
-    let failed = super::apply_changes(&tui::scope(), &mut o, cx, save, partial).unwrap();
+    let failed = super::apply_changes(scope, &mut o, cx, save, partial).unwrap();
     (String::from_utf8(o.into_inner()).unwrap(), failed)
 }
 
@@ -1528,7 +1533,7 @@ fn release_files_are_found_through_symbolic_links() {
     let files = ["new/a[b].txt", "new/a.log", "new/Cargo.lock"].map(|path| link.join(path));
     let git = Git::new("git".into());
 
-    let release = super::ReleaseFiles::find(&git, &link, &files).unwrap();
+    let release = super::ReleaseFiles::find(&Recorder::new(), &git, &link, &files).unwrap();
     assert!(release.commit.is_empty());
     assert_eq!(release.ignored, ["new/a.log"]);
 
@@ -1538,7 +1543,7 @@ fn release_files_are_found_through_symbolic_links() {
         fs::write(path, "").unwrap();
     }
 
-    let release = super::ReleaseFiles::find(&git, &link, &files).unwrap();
+    let release = super::ReleaseFiles::find(&Recorder::new(), &git, &link, &files).unwrap();
     assert_eq!(release.commit, ["new/a[b].txt"]);
     assert_eq!(release.untracked, ["new/a[b].txt"]);
     assert_eq!(release.ignored, ["new/a.log"]);
@@ -1674,6 +1679,7 @@ struct FakeCargo {
 impl super::Cargo for FakeCargo {
     fn build_trug_module(
         &mut self,
+        _: &fanfare::Scope,
         _: &Path,
         name: &str,
         wasm: &relative_path::RelativePathBuf,
@@ -1685,6 +1691,7 @@ impl super::Cargo for FakeCargo {
 
     fn publish(
         &mut self,
+        scope: &fanfare::Scope,
         command: &mut crate::process::Command,
         name: &str,
     ) -> Result<crate::cli::publish::CargoPublish> {
@@ -1712,7 +1719,7 @@ impl super::Cargo for FakeCargo {
         let ok = !already_exists && !self.fail.contains(&name);
 
         if !ok {
-            crate::tui::command_failed("exit code 101", b"error: no\n");
+            crate::process::command_failed(scope, "exit code 101", b"error: no\n");
         }
 
         Ok(crate::cli::publish::CargoPublish {
@@ -1757,11 +1764,10 @@ fn apply_publish(
     project: &Project,
     cx: &Ctxt<'_>,
     cargo: FakeCargo,
-) -> (tui::Shown, String, usize) {
-    let ((output, failed), shown) = tui::capture(0, || {
+) -> (terminal::Shown, String, usize) {
+    let ((output, failed), shown) = terminal::capture(0, |scope| {
         let mut o = NoColor::new(Vec::new());
-        let failed =
-            super::apply_changes_with(&tui::scope(), &mut o, cx, true, false, cargo).unwrap();
+        let failed = super::apply_changes_with(scope, &mut o, cx, true, false, cargo).unwrap();
         (String::from_utf8(o.into_inner()).unwrap(), failed)
     });
 
@@ -1978,7 +1984,7 @@ fn saving_and_releasing_are_shown_per_repo() {
     init_git(&project);
 
     let ((), cx) = project.with_cx(|r| crate::cli::version::entry(r, &version(RELEASE)));
-    let ((_, failed), shown) = tui::capture(0, || apply(&cx, true, false));
+    let ((_, failed), shown) = terminal::capture(0, |scope| apply_in(scope, &cx, true, false));
     assert_eq!(failed, 0);
 
     let saving = shown.group("saving files").task(repo(&project, "proj"));
@@ -2004,7 +2010,7 @@ fn files_which_are_not_saved_are_shown() {
         project.with_cx(|r| crate::cli::version::entry(r, &version(&["--minor", "--no-check"])));
     fs::write(project.path("src/lib.rs"), "// edited\n").unwrap();
 
-    let ((_, failed), shown) = tui::capture(0, || apply(&cx, true, true));
+    let ((_, failed), shown) = terminal::capture(0, |scope| apply_in(scope, &cx, true, true));
     assert_eq!(failed, 1);
 
     let saving = shown.group("saving files").task(repo(&project, "proj"));

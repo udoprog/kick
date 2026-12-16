@@ -1209,7 +1209,7 @@ where
                     .map(|(_, path)| path.clone())
                     .collect::<Vec<_>>();
 
-                preview_action(cx, change, &files)
+                preview_action(scope, cx, change, &files)
             });
         }
     }
@@ -1637,7 +1637,7 @@ where
 ///
 /// The `files` are those written by the staged changes to the same repo, which
 /// is what a release commit is made of.
-fn preview_action(cx: &Ctxt<'_>, change: &Change, files: &[PathBuf]) -> Result<()> {
+fn preview_action(scope: &Scope, cx: &Ctxt<'_>, change: &Change, files: &[PathBuf]) -> Result<()> {
     match change {
         Change::ReleaseCommit {
             path,
@@ -1650,7 +1650,7 @@ fn preview_action(cx: &Ctxt<'_>, change: &Change, files: &[PathBuf]) -> Result<(
 
             let release = cx
                 .require_git()
-                .and_then(|git| ReleaseFiles::find(git, &path, files));
+                .and_then(|git| ReleaseFiles::find(scope, git, &path, files));
 
             match release {
                 Ok(release) => release.warn_left_out(&dir),
@@ -2184,8 +2184,8 @@ impl ReleaseFiles {
     ///
     /// The files may be yet to be written, in which case those which are new
     /// are only looked at to tell if they are ignored.
-    fn find(git: &Git, dir: &Path, files: &[PathBuf]) -> Result<Self> {
-        let root = canonicalize(&git.toplevel(dir)?);
+    fn find(scope: &Scope, git: &Git, dir: &Path, files: &[PathBuf]) -> Result<Self> {
+        let root = canonicalize(&git.toplevel(scope, dir)?);
 
         let files = files
             .iter()
@@ -2198,7 +2198,7 @@ impl ReleaseFiles {
             .collect::<BTreeSet<_>>();
 
         let (mut commit, left_out): (Vec<_>, Vec<_>) = git
-            .modified_paths(dir)?
+            .modified_paths(scope, dir)?
             .into_iter()
             .partition(|path| files.contains(RelativePath::new(path)));
 
@@ -2211,8 +2211,8 @@ impl ReleaseFiles {
             .map(|path| path.as_str())
             .collect::<Vec<_>>();
 
-        let untracked = git.untracked_paths(&root, &rest)?;
-        let mut ignored = git.ignored_paths(&root, &rest)?;
+        let untracked = git.untracked_paths(scope, &root, &rest)?;
+        let mut ignored = git.ignored_paths(scope, &root, &rest)?;
         // NB: Libraries often ignore theirs, so there is nothing odd about it.
         ignored.retain(|path| RelativePath::new(path).file_name() != Some("Cargo.lock"));
         commit.extend(untracked.iter().cloned());

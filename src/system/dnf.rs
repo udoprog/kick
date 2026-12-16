@@ -3,6 +3,7 @@ use std::process::Stdio;
 
 use bstr::ByteSlice;
 use bstr::io::BufReadExt;
+use fanfare::Scope;
 
 use crate::error::{Context, Message, Result};
 use crate::process::Command;
@@ -19,14 +20,14 @@ impl Dnf {
     }
 
     /// Set up a command.
-    pub(crate) fn list_installed(&self) -> Result<Vec<String>> {
+    pub(crate) fn list_installed(&self, scope: &Scope) -> Result<Vec<String>> {
         let mut out = Vec::new();
 
         let mut dnf = Command::new(&self.path);
         dnf.args(["list", "--installed"]).lookup();
         dnf.stdout(Stdio::piped());
 
-        let output = dnf.output()?.stdout;
+        let output = dnf.output(scope)?.stdout;
 
         for line in output.byte_lines().skip(1) {
             let mut line = line.context(Message::DnfReadOutput)?;

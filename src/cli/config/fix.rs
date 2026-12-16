@@ -145,7 +145,7 @@ fn fix(ui: &Scope, cx: &Cx<'_>, global: &Global, path: &Path, dry_run: bool) -> 
             .filter(|path| path.starts_with(location.dir()))
             .collect::<Vec<_>>();
 
-        super::commit_files(cx, path, &templates, "kick config fix")?;
+        super::commit_files(ui, cx, path, &templates, "kick config fix")?;
     }
 
     Ok(true)

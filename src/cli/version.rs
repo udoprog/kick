@@ -735,13 +735,13 @@ fn version(
             &version.semver()?,
         )?;
 
-        print_line(cx, repo, &line);
+        print_line(scope, cx, repo, &line);
         return Ok(());
     }
 
     if !opts.is_change() {
         for line in listing(&candidates, &groups, filter) {
-            print_line(cx, repo, &line);
+            print_line(scope, cx, repo, &line);
         }
 
         return Ok(());
@@ -750,7 +750,7 @@ fn version(
     let plan = plan(&candidates, &groups, filter, version_set)?;
 
     for line in report(&candidates, workspace_version.as_ref(), &plan) {
-        print_line(cx, repo, &line);
+        print_line(scope, cx, repo, &line);
     }
 
     let Plan {
@@ -843,7 +843,7 @@ fn version(
 
     scope
         .step("updating Cargo.lock")
-        .run(|_| update_locks(cx, workspace, &versions))?;
+        .run(|step| update_locks(step, cx, workspace, &versions))?;
 
     if opts.commit {
         let per_crate = is_per_crate_release(&candidates, &groups, filter, version_set, &versions);
@@ -891,9 +891,9 @@ fn version(
     Ok(())
 }
 
-fn print_line(cx: &Ctxt<'_>, repo: &Repo, line: &str) {
+fn print_line(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, line: &str) {
     let line = format!("{}: {line}\n", cx.display(repo.path()));
-    crate::tui::write_output(line.as_bytes(), &[]);
+    crate::terminal::write_output(scope, line.as_bytes(), &[]);
 }
 
 /// The name of the lock file cargo keeps next to a workspace root.
@@ -910,6 +910,7 @@ const CARGO_LOCK: &str = "Cargo.lock";
 /// registry index is needed. A missing lock is not created, and one which is
 /// not tracked by git is left alone.
 fn update_locks(
+    scope: &Scope,
     cx: &Ctxt<'_>,
     workspace: &crate::workspace::Crates,
     versions: &HashMap<String, VersionChange>,
@@ -939,7 +940,7 @@ fn update_locks(
                 .ok_or_else(|| Error::new(Message::LockFileNoParent))?;
 
             if !git
-                .is_tracked(dir, std::path::Path::new(CARGO_LOCK))
+                .is_tracked(scope, dir, std::path::Path::new(CARGO_LOCK))
                 .with_context(|| Message::TestingTracked {
                     path: cx.display(&path).to_string(),
                 })?

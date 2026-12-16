@@ -54,7 +54,7 @@ async fn do_status(
     let sha = match cx.system.git.first() {
         Some(git) => {
             let sha = git
-                .rev_parse(cx.to_path(repo.path()), "HEAD")
+                .rev_parse(scope, cx.to_path(repo.path()), "HEAD")
                 .context(Message::GhGettingHeadCommit)?;
             Some(sha.trim().to_owned())
         }

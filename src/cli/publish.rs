@@ -27,7 +27,6 @@ use crate::process::Command;
 use crate::restore::restore_written;
 use crate::system::Git;
 use crate::tilde::Tilde;
-use crate::tui;
 use crate::version_groups::{self, ResolvedGroups};
 use crate::workspace::{CARGO_TOML, Crates};
 
@@ -1011,7 +1010,7 @@ fn wasm_artifact(messages: &str, manifest: &Path) -> Option<PathBuf> {
 }
 
 /// Fail unless the toolchain cargo uses in `dir` has the wasm target.
-fn check_wasm_target(dir: &Path) -> Result<()> {
+fn check_wasm_target(scope: &Scope, dir: &Path) -> Result<()> {
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
 
     let output = Command::new(rustc)
@@ -1021,7 +1020,7 @@ fn check_wasm_target(dir: &Path) -> Result<()> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .current_dir(dir)
-        .output()?;
+        .output(scope)?;
 
     if !output.status.success() {
         return Err(Message::RustcSysrootFailed {
@@ -1048,8 +1047,13 @@ fn check_wasm_target(dir: &Path) -> Result<()> {
 
 /// Build the trug module `name` in `dir` and copy its wasm to `wasm` in the
 /// crate root.
-pub(crate) fn build_trug_module(dir: &Path, name: &str, wasm: &RelativePathBuf) -> Result<()> {
-    check_wasm_target(dir)?;
+pub(crate) fn build_trug_module(
+    scope: &Scope,
+    dir: &Path,
+    name: &str,
+    wasm: &RelativePathBuf,
+) -> Result<()> {
+    check_wasm_target(scope, dir)?;
 
     let mut command = Command::new("cargo");
     command
@@ -1057,7 +1061,7 @@ pub(crate) fn build_trug_module(dir: &Path, name: &str, wasm: &RelativePathBuf) 
         .stdin(Stdio::null())
         .current_dir(dir);
 
-    let output = crate::cargo::runner::run(&crate::tui::scope(), &mut command)?;
+    let output = crate::cargo::runner::run(scope, &mut command)?;
 
     if !output.status.success() {
         return Err(Message::TrugBuildFailed {
@@ -1100,7 +1104,12 @@ fn is_packaged(list: &str, wasm: &RelativePathBuf) -> bool {
 }
 
 /// Fail unless the crate `name` in `dir` packages `wasm`.
-pub(crate) fn check_trug_packaged(dir: &Path, name: &str, wasm: &RelativePathBuf) -> Result<()> {
+pub(crate) fn check_trug_packaged(
+    scope: &Scope,
+    dir: &Path,
+    name: &str,
+    wasm: &RelativePathBuf,
+) -> Result<()> {
     // The wasm is not committed, so cargo would count it as dirty.
     let output = Command::new("cargo")
         .args(["package", "--list", "--allow-dirty", "-p", name])
@@ -1108,7 +1117,7 @@ pub(crate) fn check_trug_packaged(dir: &Path, name: &str, wasm: &RelativePathBuf
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .current_dir(dir)
-        .output()?;
+        .output(scope)?;
 
     if !output.status.success() {
         return Err(Message::CargoPackageListFailed {
@@ -1133,12 +1142,13 @@ pub(crate) fn check_trug_packaged(dir: &Path, name: &str, wasm: &RelativePathBuf
 /// Fail like cargo would if the crate `name` in `dir` has uncommitted changes,
 /// apart from the trug module `wasm`.
 pub(crate) fn check_clean_except(
+    scope: &Scope,
     git: &Git,
     dir: &Path,
     name: &str,
     wasm: &RelativePathBuf,
 ) -> Result<()> {
-    let dirty = git.dirty_paths(dir, &[wasm.as_str()])?;
+    let dirty = git.dirty_paths(scope, dir, &[wasm.as_str()])?;
 
     if !dirty.is_empty() {
         return Err(Message::CrateDirtyFiles {
@@ -1161,18 +1171,22 @@ pub(crate) struct CargoPublish {
 
 /// Run a `cargo publish` command for the crate `name`, passing its output
 /// through while checking whether the crate is already published.
-pub(crate) fn run_cargo_publish(command: &mut Command, name: &str) -> Result<CargoPublish> {
+pub(crate) fn run_cargo_publish(
+    scope: &Scope,
+    command: &mut Command,
+    name: &str,
+) -> Result<CargoPublish> {
     let mut already_exists = false;
     let mut check_line = |line: &str| {
         already_exists |= is_already_exists(line, name);
 
         if is_waiting_for_index(line) {
-            tui::set_step("waiting for the index");
+            scope.activity("waiting for the index");
         }
     };
 
     let output = crate::cargo::runner::run_with(
-        &crate::tui::scope(),
+        scope,
         command,
         crate::cargo::runner::RunOptions {
             on_stderr_line: Some(&mut check_line),

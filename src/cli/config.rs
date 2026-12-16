@@ -27,8 +27,8 @@ use crate::manifest;
 use crate::process::Command;
 use crate::system::Git;
 use crate::system::git::strip_git_suffix;
+use crate::terminal;
 use crate::tilde::Tilde;
-use crate::tui;
 
 mod fix;
 mod migrate;
@@ -226,9 +226,7 @@ pub(crate) struct Cx<'a> {
     pub(crate) git: Option<&'a Git>,
 }
 
-pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
-    let ui = tui::scope();
-
+pub(crate) fn entry(ui: &Scope, cx: &Cx<'_>, opts: &Opts) -> Result<()> {
     if let Action::Repos(action) = &opts.action {
         if opts.id.is_some() {
             return Err(Error::new(Message::ConfigIdNotApplicable {
@@ -237,7 +235,7 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
             }));
         }
 
-        return repos::entry(cx, action);
+        return repos::entry(ui, cx, action);
     }
 
     if let Action::Migrate {
@@ -254,6 +252,7 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
         }
 
         return migrate::entry(
+            ui,
             cx,
             &migrate::Options {
                 name,
@@ -277,7 +276,7 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
 
     match &opts.action {
         Action::Fix { dry_run } => {
-            fix::entry(&ui, cx, &global, scope, *dry_run)?;
+            fix::entry(ui, cx, &global, scope, *dry_run)?;
         }
         Action::Ls => {
             let mut out = Vec::new();
@@ -292,7 +291,7 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
 
             let url = match url {
                 Some(url) => url.clone(),
-                None => detect_url(cx.git, &dir)?,
+                None => detect_url(ui, cx.git, &dir)?,
             };
 
             let file = match config {
@@ -316,7 +315,7 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
             let mut projects = Projects::open_global(&file, &global)?;
             let key = projects.add(&dir, &url)?;
             projects.save()?;
-            commit(cx, &file, &format!("kick config add {key}"))?;
+            commit(ui, cx, &file, &format!("kick config add {key}"))?;
             println!(
                 "Registered {key} ({url}) in {}",
                 global::display(cx.home, &file)
@@ -336,6 +335,7 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
             let removed = projects.remove(&project.key, &dir)?;
             projects.save()?;
             commit(
+                ui,
                 cx,
                 projects.path(),
                 &format!("kick config rm {}", removed.key),
@@ -373,6 +373,7 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
             let key = projects.rename(&project.key, &new_dir)?;
             projects.save()?;
             commit(
+                ui,
                 cx,
                 projects.path(),
                 &format!("kick config mv {} {key}", project.key),
@@ -391,10 +392,10 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
 
             let (projects, project) =
                 declaring(cx, &global, scope, &files, config.as_deref(), raw, &dir)?;
-            edit(cx, &global, projects, project)?;
+            edit(ui, cx, &global, projects, project)?;
         }
         Action::Sync => {
-            sync_locations(&ui, cx, &global, scope)?;
+            sync_locations(ui, cx, &global, scope)?;
         }
         Action::Transfer {
             old_id,
@@ -411,6 +412,7 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
             }
 
             transfer(
+                ui,
                 cx,
                 &global,
                 old_id,
@@ -640,7 +642,13 @@ fn refuse_discovered(cx: &Cx<'_>, global: &Global, dir: &Path) -> Result<()> {
 
 /// Edit the settings of `project` in an editor, saving them to the global
 /// configuration file `projects` which declares it.
-fn edit(cx: &Cx<'_>, global: &Global, mut projects: Projects, project: Project) -> Result<()> {
+fn edit(
+    ui: &Scope,
+    cx: &Cx<'_>,
+    global: &Global,
+    mut projects: Projects,
+    project: Project,
+) -> Result<()> {
     let original = projects.settings(&project.key)?;
 
     let file = tempfile::Builder::new()
@@ -652,7 +660,7 @@ fn edit(cx: &Cx<'_>, global: &Global, mut projects: Projects, project: Project) 
 
     fs::write(&file, &original).with_context(|| Message::WritingFile(file.to_path_buf()))?;
 
-    run_editor(&file)?;
+    run_editor(ui, &file)?;
 
     let edited =
         fs::read_to_string(&file).with_context(|| Message::ReadingFile(file.to_path_buf()))?;
@@ -680,6 +688,7 @@ fn edit(cx: &Cx<'_>, global: &Global, mut projects: Projects, project: Project) 
 
     projects.save()?;
     commit(
+        ui,
         cx,
         projects.path(),
         &format!("kick config edit {}", project.key),
@@ -710,6 +719,7 @@ fn edit(cx: &Cx<'_>, global: &Global, mut projects: Projects, project: Project) 
 /// `new_id`, preserving its settings and comments and committing both files
 /// if they are in git checkouts.
 fn transfer(
+    ui: &Scope,
     cx: &Cx<'_>,
     global: &Global,
     old_id: &str,
@@ -786,8 +796,8 @@ fn transfer(
         new_loc.id(),
         project.key
     );
-    commit(cx, dst_projects.path(), &message)?;
-    commit(cx, src_projects.path(), &message)?;
+    commit(ui, cx, dst_projects.path(), &message)?;
+    commit(ui, cx, src_projects.path(), &message)?;
 
     println!(
         "Transferred {} from {} ({}) to {} ({})",
@@ -830,8 +840,8 @@ fn root(cx: &Cx<'_>, global: &Global, path: Option<&Path>, clear: bool) -> Resul
 }
 
 /// Commit the global configuration file `file`, see [`commit_files`].
-fn commit(cx: &Cx<'_>, file: &Path, command: &str) -> Result<()> {
-    commit_files(cx, file, &[], command)
+fn commit(ui: &Scope, cx: &Cx<'_>, file: &Path, command: &str) -> Result<()> {
+    commit_files(ui, cx, file, &[], command)
 }
 
 /// Commit the global configuration file `file` along with the `others` it
@@ -839,25 +849,31 @@ fn commit(cx: &Cx<'_>, file: &Path, command: &str) -> Result<()> {
 /// and not ignored.
 ///
 /// Only these are committed, anything else which is staged is left alone.
-fn commit_files(cx: &Cx<'_>, file: &Path, others: &[&Path], command: &str) -> Result<()> {
+fn commit_files(
+    ui: &Scope,
+    cx: &Cx<'_>,
+    file: &Path,
+    others: &[&Path],
+    command: &str,
+) -> Result<()> {
     let (Some(git), Some(dir)) = (cx.git, file.parent()) else {
         return Ok(());
     };
 
     let committed = (|| {
-        if !git.is_work_tree(dir)? || git.is_ignored(dir, file)? {
+        if !git.is_work_tree(ui, dir)? || git.is_ignored(ui, dir, file)? {
             return Ok(false);
         }
 
         let mut files = vec![file];
 
         for other in others {
-            if !git.is_ignored(dir, other)? {
+            if !git.is_ignored(ui, dir, other)? {
                 files.push(other);
             }
         }
 
-        git.commit_paths(dir, &files, command)
+        git.commit_paths(ui, dir, &files, command)
     })();
 
     match committed {
@@ -922,7 +938,7 @@ fn sync_locations(
 
             let checkout = match location.repo() {
                 Some(..) => dir.join(".git").exists(),
-                None => dir.is_dir() && git.is_work_tree(dir)?,
+                None => dir.is_dir() && git.is_work_tree(ui, dir)?,
             };
 
             if checkout {
@@ -947,11 +963,8 @@ fn sync_locations(
             .into_iter()
             .map(|(id, dir)| {
                 let task = group.task(&id);
-                s.spawn(tui::inherit(move || {
-                    let result = {
-                        let _bridge = tui::enter_scope(&task);
-                        sync_checkout(&task, git, &dir)
-                    };
+                s.spawn(terminal::thread(ui, move || {
+                    let result = sync_checkout(&task, git, &dir);
 
                     match result {
                         Ok(outcome) => {
@@ -1026,15 +1039,15 @@ impl fmt::Display for SyncOutcome {
 /// Synchronize the git checkout `dir` holding global configuration with its
 /// upstream branch.
 fn sync_checkout(scope: &Scope, git: &Git, dir: &Path) -> Result<SyncOutcome> {
-    if !dir.is_dir() || !git.is_work_tree(dir)? {
+    if !dir.is_dir() || !git.is_work_tree(scope, dir)? {
         return Err(Error::new(Message::ConfigNotGitCheckout(dir.to_owned())));
     }
 
-    if git.is_dirty(dir)? {
+    if git.is_dirty(scope, dir)? {
         return Err(Error::new(Message::ConfigDirtyCheckout(dir.to_owned())));
     }
 
-    let Some(tracking) = git.tracking(dir)? else {
+    let Some(tracking) = git.tracking(scope, dir)? else {
         return Err(Error::new(Message::ConfigDetachedHead(dir.to_owned())));
     };
 
@@ -1044,7 +1057,7 @@ fn sync_checkout(scope: &Scope, git: &Git, dir: &Path) -> Result<SyncOutcome> {
             // If the branch has no upstream configured yet, check if there is
             // an empty remote (such as a newly added `origin` with no commits)
             // so the initial push can set up tracking automatically.
-            let remotes = git.remotes(dir)?;
+            let remotes = git.remotes(scope, dir)?;
             let candidate = remotes
                 .iter()
                 .find(|r| r.as_str() == "origin")
@@ -1057,14 +1070,14 @@ fn sync_checkout(scope: &Scope, git: &Git, dir: &Path) -> Result<SyncOutcome> {
                 }));
             };
 
-            step(scope, format_args!("fetching {remote}"), || {
-                git.fetch_remote(dir, remote)
+            step(scope, format_args!("fetching {remote}"), |scope| {
+                git.fetch_remote(scope, dir, remote)
             })
             .with_context(|| Message::GitFetching {
                 remote: remote.clone(),
             })?;
 
-            if git.has_remote_refs(dir, remote)? {
+            if git.has_remote_refs(scope, dir, remote)? {
                 return Err(Error::new(Message::ConfigNoUpstreamBranch {
                     branch: tracking.branch,
                     dir: dir.to_owned(),
@@ -1086,21 +1099,23 @@ fn sync_checkout(scope: &Scope, git: &Git, dir: &Path) -> Result<SyncOutcome> {
     );
 
     if !already_fetched {
-        step(scope, format_args!("fetching {upstream}"), || {
-            git.fetch_remote(dir, &remote)
+        step(scope, format_args!("fetching {upstream}"), |scope| {
+            git.fetch_remote(scope, dir, &remote)
         })
         .with_context(|| Message::GitFetching {
             remote: upstream.clone(),
         })?;
     }
 
-    let has_head = git.rev_exists(dir, "HEAD")?;
-    let has_upstream = !set_upstream && git.rev_exists(dir, "@{upstream}")?;
+    let has_head = git.rev_exists(scope, dir, "HEAD")?;
+    let has_upstream = !set_upstream && git.rev_exists(scope, dir, "@{upstream}")?;
 
     let fast_forward = || {
-        step(scope, format_args!("fast-forwarding to {upstream}"), || {
-            git.fast_forward_upstream(dir)
-        })
+        step(
+            scope,
+            format_args!("fast-forwarding to {upstream}"),
+            |scope| git.fast_forward_upstream(scope, dir),
+        )
         .with_context(|| Message::GitFastForwarding {
             upstream: upstream.clone(),
         })
@@ -1109,15 +1124,15 @@ fn sync_checkout(scope: &Scope, git: &Git, dir: &Path) -> Result<SyncOutcome> {
     match (has_head, has_upstream) {
         (false, false) => Ok(SyncOutcome::Empty { upstream }),
         (true, false) => {
-            let ahead =
-                git.commit_count(dir, "HEAD")
-                    .with_context(|| Message::GitCountingCommits {
-                        ref_name: tracking.branch.clone(),
-                    })?;
+            let ahead = git.commit_count(scope, dir, "HEAD").with_context(|| {
+                Message::GitCountingCommits {
+                    ref_name: tracking.branch.clone(),
+                }
+            })?;
             step(
                 scope,
                 format_args!("pushing {} to {upstream}", commits(ahead)),
-                || git.push_head_set_upstream(dir, &remote, &merge),
+                |scope| git.push_head_set_upstream(scope, dir, &remote, &merge),
             )
             .with_context(|| Message::GitPushing {
                 branch: tracking.branch.clone(),
@@ -1126,27 +1141,27 @@ fn sync_checkout(scope: &Scope, git: &Git, dir: &Path) -> Result<SyncOutcome> {
             Ok(SyncOutcome::Pushed { upstream, ahead })
         }
         (false, true) => {
-            let behind = git.commit_count(dir, "@{upstream}").with_context(|| {
-                Message::GitCountingCommits {
+            let behind = git
+                .commit_count(scope, dir, "@{upstream}")
+                .with_context(|| Message::GitCountingCommits {
                     ref_name: upstream.clone(),
-                }
-            })?;
+                })?;
             fast_forward()?;
             Ok(SyncOutcome::FastForwarded { upstream, behind })
         }
         (true, true) => {
-            let (ahead, behind) = git
-                .ahead_behind(dir)
-                .with_context(|| Message::GitComparing {
-                    branch: tracking.branch.clone(),
-                    upstream: upstream.clone(),
-                })?;
+            let (ahead, behind) =
+                git.ahead_behind(scope, dir)
+                    .with_context(|| Message::GitComparing {
+                        branch: tracking.branch.clone(),
+                        upstream: upstream.clone(),
+                    })?;
 
             let push = || {
                 step(
                     scope,
                     format_args!("pushing {} to {upstream}", commits(ahead)),
-                    || git.push_head(dir, &remote, &merge),
+                    |scope| git.push_head(scope, dir, &remote, &merge),
                 )
                 .with_context(|| Message::GitPushing {
                     branch: tracking.branch.clone(),
@@ -1165,8 +1180,8 @@ fn sync_checkout(scope: &Scope, git: &Git, dir: &Path) -> Result<SyncOutcome> {
                     Ok(SyncOutcome::Pushed { upstream, ahead })
                 }
                 (ahead, behind) => {
-                    step(scope, format_args!("rebasing onto {upstream}"), || {
-                        if let Some(output) = git.rebase_upstream(dir)? {
+                    step(scope, format_args!("rebasing onto {upstream}"), |scope| {
+                        if let Some(output) = git.rebase_upstream(scope, dir)? {
                             return Err(Error::new(Message::ConfigRebaseConflict {
                                 commits: commits(ahead),
                                 dir: dir.to_owned(),
@@ -1190,13 +1205,13 @@ fn sync_checkout(scope: &Scope, git: &Git, dir: &Path) -> Result<SyncOutcome> {
     }
 }
 
-/// Run `f` as the step `name` of `scope`, which what `f` runs through the bridge
-/// reports to.
-fn step<T>(scope: &Scope, name: impl fmt::Display, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    scope.step(name).run(|step| {
-        let _bridge = tui::enter_scope(step);
-        f()
-    })
+/// Run `f` as the step `name` of `scope`.
+fn step<T>(
+    scope: &Scope,
+    name: impl fmt::Display,
+    f: impl FnOnce(&Scope) -> Result<T>,
+) -> Result<T> {
+    scope.step(name).run(f)
 }
 
 /// Describe a number of commits.
@@ -1234,7 +1249,7 @@ fn apply(projects: &mut Projects, global: &Global, key: &str, edited: &str) -> R
 
 /// Open `path` in the editor of the user, which is taken from `$VISUAL` or
 /// `$EDITOR` and may include arguments, such as `code --wait`.
-pub(crate) fn run_editor(path: &Path) -> Result<()> {
+pub(crate) fn run_editor(scope: &Scope, path: &Path) -> Result<()> {
     let editor = ["VISUAL", "EDITOR"]
         .into_iter()
         .filter_map(std::env::var_os)
@@ -1253,7 +1268,7 @@ pub(crate) fn run_editor(path: &Path) -> Result<()> {
 
     let status = command
         .arg(path)
-        .status()
+        .status(scope)
         .with_context(|| Message::RunningEditor {
             editor: display.clone(),
         })?;
@@ -1310,11 +1325,11 @@ fn checkout_root(dir: &Path) -> PathBuf {
         .unwrap_or(dir)
 }
 
-fn detect_url(git: Option<&Git>, dir: &Path) -> Result<String> {
+fn detect_url(ui: &Scope, git: Option<&Git>, dir: &Path) -> Result<String> {
     let git = git.ok_or_else(|| Error::new(Message::ConfigNoUrlNoGit))?;
 
     let mut url = git
-        .get_url(dir, "origin")
+        .get_url(ui, dir, "origin")
         .with_context(|| Message::ConfigDetectingOriginUrl(dir.to_owned()))?;
 
     // The registered url is also used for fetching, and other hosts might need
@@ -1330,6 +1345,9 @@ fn detect_url(git: Option<&Git>, dir: &Path) -> Result<String> {
 mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
+
+    use fanfare::Scope;
+    use fanfare::testing::Recorder;
 
     use super::{Action, Cx, Opts, entry, repos};
     use crate::global::Global;
@@ -1366,6 +1384,15 @@ mod tests {
         }
 
         fn run(&self, git: Option<&Git>, action: Action) -> crate::error::Result<()> {
+            self.run_in(&Recorder::new(), git, action)
+        }
+
+        fn run_in(
+            &self,
+            scope: &Scope,
+            git: Option<&Git>,
+            action: Action,
+        ) -> crate::error::Result<()> {
             let cx = Cx {
                 config: &self.config,
                 home: &self.home,
@@ -1373,7 +1400,7 @@ mod tests {
                 git,
             };
 
-            entry(&cx, &Opts { id: None, action })
+            entry(scope, &cx, &Opts { id: None, action })
         }
 
         fn mv(&self, old: &str, new: &str) -> crate::error::Result<()> {
@@ -1389,6 +1416,7 @@ mod tests {
             };
 
             entry(
+                &Recorder::new(),
                 &cx,
                 &Opts {
                     id: Some(id.to_owned()),
@@ -1516,7 +1544,11 @@ mod tests {
         }
 
         fn sync(&self) -> crate::error::Result<()> {
-            self.f.run(Some(&self.git), Action::Sync)
+            self.sync_in(&Recorder::new())
+        }
+
+        fn sync_in(&self, scope: &Scope) -> crate::error::Result<()> {
+            self.f.run_in(scope, Some(&self.git), Action::Sync)
         }
 
         fn commit_other(&self, name: &str, content: &str) {
@@ -1702,7 +1734,7 @@ mod tests {
         s.commit_local("user.d/local.toml", "");
         let other = s.head(&s.other);
 
-        let (result, shown) = crate::tui::capture(1, || s.sync());
+        let (result, shown) = crate::terminal::capture(1, |scope| s.sync_in(scope));
         result.unwrap();
         let shown = shown.to_string();
 
@@ -2582,7 +2614,13 @@ mod tests {
 
         // Sync detects the empty remote, pushes, and sets up upstream tracking.
         f.run_id(Some(&g), "c", Action::Sync).unwrap();
-        assert!(g.tracking(repo_c).unwrap().unwrap().upstream.is_some());
+        assert!(
+            g.tracking(&Recorder::new(), repo_c)
+                .unwrap()
+                .unwrap()
+                .upstream
+                .is_some()
+        );
 
         // Subsequent sync works normally.
         let outcome = super::sync_checkout(&fanfare::testing::Recorder::new(), &g, repo_c).unwrap();
@@ -2665,7 +2703,7 @@ mod tests {
             action: Action::Fix { dry_run: false },
         };
 
-        entry(&cx, &opts).unwrap();
+        entry(&Recorder::new(), &cx, &opts).unwrap();
         assert_eq!(read(&kick), "kick = \"1.0\"\nlicense = \"MIT\"\n");
         assert_eq!(output(&project, &["status", "--porcelain"]), "?? Kick.toml");
     }
@@ -2691,7 +2729,7 @@ mod tests {
             action: Action::Fix { dry_run: true },
         };
 
-        let (result, shown) = crate::tui::capture(0, || entry(&cx, &opts));
+        let (result, shown) = crate::terminal::capture(0, |scope| entry(scope, &cx, &opts));
         result.unwrap();
 
         let diff = shown.diff();
@@ -2832,6 +2870,7 @@ mod tests {
             git: Some(&g),
         };
         entry(
+            &Recorder::new(),
             &cx,
             &Opts {
                 id: None,

@@ -16,8 +16,8 @@ use crate::error::{Context, Message, Result};
 
 use crate::rstr::{RStr, RString};
 use crate::shell::Shell;
+use crate::terminal;
 use crate::tilde::{self, Tilde};
-use crate::tui;
 
 #[derive(Clone)]
 enum OsArgKind {
@@ -298,21 +298,6 @@ impl Command {
         }
     }
 
-    /// Show that the command starts, unless it isn't to be shown.
-    fn log(&self) -> tui::CommandLog {
-        let Some(level) = self.level() else {
-            return tui::CommandLog::default();
-        };
-
-        let log = tui::CommandLog::start(level, None, || self.command_line(Shell::native()));
-
-        if log.is_shown() && self.secret_output {
-            _ = log.output().write_all(b"<secret>\n");
-        }
-
-        log
-    }
-
     /// Show with `scope` that the command starts, unless it isn't to be shown
     /// with `--verbose` given `verbose` times.
     fn log_in(&self, scope: &Scope, verbose: u8) -> CommandLog {
@@ -330,17 +315,17 @@ impl Command {
     }
 
     /// Where what the command prints is shown as it comes, if it is.
-    fn tee(&self, log: &tui::CommandLog) -> Option<tui::CommandOutput> {
+    fn tee(&self, log: &CommandLog) -> Option<CommandOutput> {
         (log.is_shown() && !self.secret_output).then(|| log.output())
     }
 
-    /// Start the command.
+    /// Start the command, shown with `scope`.
     ///
     /// It ends once waited for. Showing what it prints in the meantime is up to
     /// whoever reads it, through [`Child::log`].
     #[tracing::instrument(skip_all, fields(command = self.display().abbreviated().to_string(), current_dir = ?self.current_dir_repr()))]
-    pub(crate) fn spawn(&mut self) -> Result<Child> {
-        let log = self.log();
+    pub(crate) fn spawn(&mut self, scope: &Scope) -> Result<Child> {
+        let log = self.log_in(scope, terminal::verbose());
         let secret_output = self.secret_output;
 
         let child = self
@@ -359,30 +344,10 @@ impl Command {
         })
     }
 
-    /// Run the command, which writes straight to the terminal unless its output
-    /// is redirected, so nothing is drawn while it runs.
-    #[tracing::instrument(skip_all, fields(command = self.display().abbreviated().to_string(), current_dir = ?self.current_dir_repr()))]
-    pub(crate) fn status(&mut self) -> Result<ExitStatus> {
-        let inherits = self.stdout.is_none() || self.stderr.is_none();
-        let log = self.log();
-        let mut command = self.command();
-
-        let result = if inherits && tui::is_active() {
-            tui::suspend(|| command.status())
-        } else {
-            command.status()
-        };
-
-        let status = result
-            .inspect_err(|error| log.not_started(error))
-            .with_context(|| Message::Executing {
-                program: self.command.to_string_lossy().into_owned(),
-                command: self.display().abbreviated().to_string(),
-            })?;
-
-        log.finish(status);
-        tracing::trace!(status = status.to_string());
-        Ok(status)
+    /// Run the command, shown with `scope`. It writes straight to the terminal
+    /// unless its output is redirected, so nothing is drawn while it runs.
+    pub(crate) fn status(&mut self, scope: &Scope) -> Result<ExitStatus> {
+        self.status_in(scope, terminal::verbose())
     }
 
     /// Like [`Command::status`], showing the command with `scope` if
@@ -411,8 +376,8 @@ impl Command {
     }
 
     #[tracing::instrument(skip_all, fields(command = self.display().abbreviated().to_string(), current_dir = ?self.current_dir_repr()))]
-    pub(crate) fn output(&mut self) -> Result<Output> {
-        let log = self.log();
+    pub(crate) fn output(&mut self, scope: &Scope) -> Result<Output> {
+        let log = self.log_in(scope, terminal::verbose());
 
         let result = match (self.tee(&log), self.tee(&log)) {
             (Some(stdout), Some(stderr)) => {
@@ -457,8 +422,8 @@ impl Command {
     /// Like [`Command::merged_output_to`], showing the command by itself and
     /// returning how it was shown.
     #[tracing::instrument(skip_all, fields(command = self.display().abbreviated().to_string(), current_dir = ?self.current_dir_repr()))]
-    fn merged_output(&mut self) -> Result<(MergedOutput, tui::CommandLog)> {
-        let log = self.log();
+    fn merged_output(&mut self, scope: &Scope) -> Result<(MergedOutput, CommandLog)> {
+        let log = self.log_in(scope, terminal::verbose());
         let tee = self.tee(&log);
 
         let output = run_merged(self.command(), tee)
@@ -473,16 +438,12 @@ impl Command {
         Ok((output, log))
     }
 
-    /// Run the command as part of a task, whose step shows what it printed if
-    /// it fails. Outside of a task it writes straight to the terminal.
-    pub(crate) fn status_in_tui(&mut self) -> Result<ExitStatus> {
-        if !tui::in_task() && !tui::is_active() {
-            return self.status();
-        }
-
+    /// Run the command with what it prints captured, which `scope` shows if it
+    /// fails.
+    pub(crate) fn status_captured(&mut self, scope: &Scope) -> Result<ExitStatus> {
         let secret_output = self.secret_output;
-        let (merged, log) = self.merged_output()?;
-        merged.report_failure(log.is_shown() || secret_output);
+        let (merged, log) = self.merged_output(scope)?;
+        merged.report_failure(scope, log.is_shown() || secret_output);
         Ok(merged.status)
     }
 
@@ -670,13 +631,13 @@ fn is_identifier(name: &str) -> bool {
 
 pub(crate) struct Child {
     child: std::process::Child,
-    log: tui::CommandLog,
+    log: CommandLog,
     secret_output: bool,
 }
 
 impl Child {
     /// How the command is shown, through which a reader of its output shows it.
-    pub(crate) fn log(&self) -> &tui::CommandLog {
+    pub(crate) fn log(&self) -> &CommandLog {
         &self.log
     }
 
@@ -821,12 +782,12 @@ pub(crate) struct MergedOutput {
 }
 
 impl MergedOutput {
-    /// Have the current step show why the command failed, if it did, along with
-    /// its output unless that is `shown` already or never to be.
-    fn report_failure(&self, shown: bool) {
+    /// Have `scope` show why the command failed, if it did, along with its
+    /// output unless that is `shown` already or never to be.
+    fn report_failure(&self, scope: &Scope, shown: bool) {
         if !self.status.success() {
             let output = if shown { &[][..] } else { &self.output };
-            tui::command_failed(describe_status(self.status), output);
+            command_failed(scope, describe_status(self.status), output);
         }
     }
 }
@@ -884,6 +845,20 @@ impl CommandLog {
         }
     }
 
+    /// Like [`CommandLog::start`], if `--verbose` is given `level` times.
+    pub(crate) fn start_by_level(
+        scope: &Scope,
+        level: u8,
+        host: Option<&str>,
+        command: impl FnOnce() -> String,
+    ) -> Self {
+        if terminal::verbose() < level {
+            return Self::default();
+        }
+
+        Self::start(scope, host, &command())
+    }
+
     /// Whether the command is shown, in which case so is what it prints.
     pub(crate) fn is_shown(&self) -> bool {
         self.inner.is_some()
@@ -901,6 +876,11 @@ impl CommandLog {
     /// Show how the command ended.
     pub(crate) fn finish(&self, status: ExitStatus) {
         self.end(&describe_status(status));
+    }
+
+    /// Show how the command ended, by its exit code.
+    pub(crate) fn finish_code(&self, code: i32) {
+        self.end(&format!("exit code {code}"));
     }
 
     /// Show that the command could not be started.
@@ -1067,17 +1047,46 @@ mod tests {
     #[cfg(unix)]
     use fanfare::testing::Outcome;
 
-    use super::{Command, read_tee};
+    use super::{Command, CommandLog, read_tee};
     #[cfg(unix)]
     use super::{MergedOutput, merged_pipe, read_merged};
     use crate::rstr::RString;
     use crate::shell::Shell;
-    #[cfg(unix)]
-    use crate::tui;
+    use crate::terminal;
 
     #[cfg(unix)]
     fn exit(code: i32) -> ExitStatus {
         ExitStatus::from_raw(code << 8)
+    }
+
+    #[test]
+    fn commands_are_shown_by_level() {
+        let ((), shown) = terminal::capture(1, |scope| {
+            let group = scope.group("build", 1);
+            let task = group.task("a");
+
+            let log = CommandLog::start(&task, Some("host"), "cargo build");
+            _ = std::io::Write::write_all(&mut log.output(), b"compiling\npartial");
+            log.end("exit code 0");
+
+            assert!(Command::new("cargo").log_in(&task, 1).is_shown());
+            assert!(!Command::new("git").lookup().log_in(&task, 1).is_shown());
+            assert!(
+                !Command::new("ssh")
+                    .shown_by_caller()
+                    .log_in(&task, 2)
+                    .is_shown()
+            );
+
+            task.ok();
+        });
+
+        let output = shown.group("build").task("a").output();
+
+        assert_eq!(
+            String::from_utf8_lossy(output),
+            "host$ cargo build\ncompiling\npartial\nended with exit code 0\n$ cargo\n"
+        );
     }
 
     #[test]
@@ -1222,11 +1231,15 @@ mod tests {
                 output: output.to_vec(),
             };
 
-            let ((), shown) = tui::capture(0, || {
-                _ = tui::task("install", || {
-                    merged.report_failure(shown);
-                    merged.status.success().then_some(()).ok_or(())
-                });
+            let ((), shown) = terminal::capture(0, |scope| {
+                let step = scope.step("install");
+                merged.report_failure(&step, shown);
+
+                if merged.status.success() {
+                    step.ok();
+                } else {
+                    step.fail();
+                }
             });
 
             let task = shown.group("install").task("install");
