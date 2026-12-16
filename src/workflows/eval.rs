@@ -8,7 +8,6 @@ use crate::rstr::{RStr, RString};
 use super::{Eval, Syntax};
 
 use syntree::{FlavorDefault, Node, Span, Tree};
-use thiserror::Error;
 
 use Syntax::*;
 
@@ -17,8 +16,8 @@ type UnaryFn = for<'eval> fn(&Span<u32>, Expr<'eval>) -> Result<Expr<'eval>, Eva
 type BinaryFn =
     for<'eval> fn(&Span<u32>, Expr<'eval>, Expr<'eval>) -> Result<Expr<'eval>, EvalError>;
 
-#[derive(Debug, Error, PartialEq, Eq)]
-#[error("{kind}")]
+#[derive(Debug, because::Message, PartialEq, Eq)]
+#[message("{kind}")]
 #[non_exhaustive]
 pub(crate) struct EvalError {
     pub(super) span: Span<u32>,
@@ -46,33 +45,33 @@ impl EvalError {
     }
 }
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, because::Message, PartialEq, Eq)]
 pub(super) enum EvalErrorKind {
-    #[error("Expected {0:?}")]
+    #[message("Expected {0:?}")]
     Missing(Syntax),
 
-    #[error("Bad number")]
+    #[message("Bad number")]
     BadNumber,
 
-    #[error("Bad string literal `{0}`")]
+    #[message("Bad string literal `{0}`")]
     BadString(Box<str>),
 
-    #[error("Token `{0:?}` is not a valid operator")]
+    #[message("Token `{0:?}` is not a valid operator")]
     UnexpectedOperator(Syntax),
 
-    #[error("Expected boolean")]
+    #[message("Expected boolean")]
     BadBoolean(Box<str>),
 
-    #[error("Expected an operator")]
+    #[message("Expected an operator")]
     ExpectedOperator,
 
-    #[error("Expected an expression")]
+    #[message("Expected an expression")]
     ExpectedExpression,
 
-    #[error("Missing function `{0}`")]
+    #[message("Missing function `{0}`")]
     MissingFunction(Box<str>),
 
-    #[error("{0}")]
+    #[message("{0}")]
     Custom(Box<str>),
 }
 

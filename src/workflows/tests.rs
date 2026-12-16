@@ -412,3 +412,28 @@ fn numbers_are_formatted_like_github_does() {
         assert_eq!(number_to_text(n), expected);
     }
 }
+
+#[test]
+fn evaluation_error_messages() {
+    use super::eval::EvalErrorKind::*;
+
+    let cases = [
+        (Missing(Syntax::Ident), "Expected Ident"),
+        (BadNumber, "Bad number"),
+        (BadString("x".into()), "Bad string literal `x`"),
+        (
+            UnexpectedOperator(Syntax::Dot),
+            "Token `Dot` is not a valid operator",
+        ),
+        (BadBoolean("x".into()), "Expected boolean"),
+        (ExpectedOperator, "Expected an operator"),
+        (ExpectedExpression, "Expected an expression"),
+        (MissingFunction("x".into()), "Missing function `x`"),
+        (Custom("x".into()), "x"),
+    ];
+
+    for (kind, expected) in cases {
+        assert_eq!(kind.to_string(), expected);
+        assert_eq!(EvalError::new(Span::new(0, 1), kind).to_string(), expected);
+    }
+}
