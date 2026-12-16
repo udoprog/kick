@@ -336,7 +336,9 @@ impl Git {
     }
 
     fn remote_update(&self, dir: &Path) -> Result<()> {
-        tui::timed_step("fetching", || {
+        // NB: Called by code which doesn't pass a scope along yet.
+        tui::scope().step("fetching").run(|step| {
+            let _bridge = tui::enter_scope(step);
             self.run_checked(dir, &["remote", "update"])?;
             Ok(())
         })

@@ -7,6 +7,7 @@ use std::process::{ExitStatus, Stdio};
 
 use crate::error::{Context, Message, Result};
 use clap::Parser;
+use fanfare::Scope;
 use musli::{Decode, Encode};
 
 use relative_path::{RelativePath, RelativePathBuf};
@@ -103,7 +104,7 @@ pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts)
         .run_async(
             "planning publish",
             format_args!("publish: {opts:?}"),
-            async |cx, repo| publish(cx, opts, repo, &index).await,
+            async |cx, repo| publish(&tui::scope(), cx, opts, repo, &index).await,
             |()| Ok(()),
         )
         .await?;
@@ -112,7 +113,13 @@ pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts)
 }
 
 #[tracing::instrument(skip_all)]
-async fn publish(cx: &Ctxt<'_>, opts: &Opts, repo: &Repo, index: &Index) -> Result<()> {
+async fn publish(
+    scope: &Scope,
+    cx: &Ctxt<'_>,
+    opts: &Opts,
+    repo: &Repo,
+    index: &Index,
+) -> Result<()> {
     let workspace = repo.workspace(cx)?;
     let no_verify = opts.no_verify.iter().cloned().collect::<HashSet<_>>();
     let allow_dirty = opts.allow_dirty.iter().cloned().collect::<HashSet<_>>();
@@ -143,10 +150,10 @@ async fn publish(cx: &Ctxt<'_>, opts: &Opts, repo: &Repo, index: &Index) -> Resu
 
     let planned = select(plan(workspace)?, &opts.crates, &skip, &groups);
 
-    tui::set_step("looking up published versions");
+    scope.activity("looking up published versions");
     let planned = unpublished(workspace, planned, index).await?;
 
-    tui::set_result(match planned.len() {
+    scope.result(match planned.len() {
         0 => String::from("nothing to publish"),
         1 => String::from("1 crate to publish"),
         n => format!("{n} crates to publish"),

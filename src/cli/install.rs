@@ -20,7 +20,7 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
     with_repos.run("install", format_args!("install: {opts:?}"), |cx, repo| {
         let planned = Planned::new(cx, &opts, repo, Section::Install)?;
         let mut buf = tui::stdout_buffer();
-        let result = deploy::deploy(&mut buf, cx, &opts, repo, &planned);
+        let result = deploy::deploy(&tui::scope(), &mut buf, cx, &opts, repo, &planned);
         tui::write_output(buf.as_slice(), &[]);
         result
     })?;

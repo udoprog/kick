@@ -16,9 +16,12 @@ use std::time::{Duration, Instant};
 
 use crate::error::{Context, Error, Message as ErrorMessage, Result};
 
+use fanfare::Scope;
+
 use crate::process::Command;
 use crate::tui::{self, CommandLog, CommandOutput};
 
+use super::command_failed;
 use super::events::{Decoder, Event, Marker};
 use super::steps::{Action, Step, Steps};
 
@@ -238,6 +241,8 @@ pub(super) struct Script<'a> {
     printed: Vec<u8>,
     /// What the command which runs the script has printed itself.
     complaints: Vec<u8>,
+    /// The step which is running.
+    running: Option<Scope>,
     /// What the script says it exited with.
     exit: Option<i32>,
     status: Option<ExitStatus>,
@@ -271,6 +276,7 @@ impl<'a> Script<'a> {
             interactive: false,
             printed: Vec::new(),
             complaints: Vec::new(),
+            running: None,
             exit: None,
             status: None,
             grace: GRACE,
@@ -280,37 +286,44 @@ impl<'a> Script<'a> {
 
     /// Wait for the script to get going with the terminal left alone, since
     /// `ssh` might ask for something to log in.
-    pub(super) fn login(&mut self) {
+    pub(super) fn login(&mut self, scope: &Scope) {
         self.interactive = true;
+        let terminal = scope.interactive();
 
-        tui::suspend(|| {
-            while self.events.is_empty()
-                && let Some(message) = self.receive()
-            {
-                self.message(message);
-            }
-        });
+        while self.events.is_empty()
+            && let Some(message) = self.receive()
+        {
+            self.message(message);
+        }
 
+        drop(terminal);
         self.interactive = false;
     }
 
     /// Follow the script to its end with the terminal left alone, since any
     /// command might ask for something.
-    pub(super) fn follow_interactive(mut self, steps: &Steps) -> Result<()> {
+    pub(super) fn follow_interactive(mut self, scope: &Scope, steps: &Steps) -> Result<()> {
         self.interactive = true;
-        tui::suspend(|| self.follow(steps))
+        let _terminal = scope.interactive();
+        self.follow(scope, steps)
     }
 
     /// Follow the script to its end, showing each of the steps it carries out.
     ///
     /// This fails unless every one of them has been.
-    pub(super) fn follow(mut self, steps: &Steps) -> Result<()> {
+    pub(super) fn follow(mut self, scope: &Scope, steps: &Steps) -> Result<()> {
         let total = steps.steps.len();
 
         for (index, step) in steps.steps.iter().enumerate() {
-            tui::timed_step(&step.action.to_string(), || {
-                tui::set_sub_progress(index.saturating_add(1), total);
-                self.step(index, step)
+            scope.step(&step.action).run(|running| {
+                // NB: How each command goes is shown through this.
+                let _bridge = tui::enter_scope(running);
+                running.progress(index.saturating_add(1), total);
+
+                self.running = Some(running.clone());
+                let result = self.step(running, index, step);
+                self.running = None;
+                result
             })?;
         }
 
@@ -322,7 +335,7 @@ impl<'a> Script<'a> {
 
         if let Some(status) = self.status.filter(|status| !status.success()) {
             let status = tui::describe_status(status);
-            tui::command_failed(&status, &self.complaints);
+            command_failed(scope, &status, &self.complaints);
             return Err(ErrorMessage::DeployFailedAtEnd {
                 host: self.host.to_owned(),
                 status,
@@ -333,16 +346,16 @@ impl<'a> Script<'a> {
         Ok(())
     }
 
-    fn step(&mut self, index: usize, step: &Step) -> Result<()> {
+    fn step(&mut self, scope: &Scope, index: usize, step: &Step) -> Result<()> {
         self.uploading = matches!(step.action, Action::Upload { .. });
 
         if self.uploading {
-            tui::set_byte_progress(self.sent, self.size);
+            scope.progress_bytes(self.sent, self.size);
         }
 
         if let Some(line) = step.action.line() {
-            tui::set_step(line);
-            tui::set_result(line);
+            scope.activity(line);
+            scope.result(line);
         }
 
         for (n, line) in step.commands.iter().enumerate() {
@@ -350,14 +363,14 @@ impl<'a> Script<'a> {
 
             match self.command(index, n, line) {
                 Ended::Code(0) => {}
-                ended => return Err(self.failed(index, step, ended)),
+                ended => return Err(self.failed(scope, index, step, ended)),
             }
         }
 
         if self.uploading {
-            tui::set_result(tui::format_bytes(self.size.unwrap_or(self.sent)));
+            scope.result(fanfare::bytes(self.size.unwrap_or(self.sent)));
         } else if let Some(result) = step.action.result() {
-            tui::set_result(result);
+            scope.result(result);
         }
 
         self.uploading = false;
@@ -412,8 +425,8 @@ impl<'a> Script<'a> {
         ended
     }
 
-    /// Have the current step show why it failed.
-    fn failed(&mut self, index: usize, step: &Step, ended: Ended) -> Error {
+    /// Have the step `scope` is show why it failed.
+    fn failed(&mut self, scope: &Scope, index: usize, step: &Step, ended: Ended) -> Error {
         // NB: The script is only still running after a failure if it is about
         // to tell more about it.
         if self.exit.is_none()
@@ -445,10 +458,10 @@ impl<'a> Script<'a> {
             false => &self.printed,
         };
 
-        tui::command_failed(&status, printed);
+        command_failed(scope, &status, printed);
 
         if let Some(hint) = &step.hint {
-            tui::set_hint(hint);
+            scope.hint(hint);
         }
 
         let message = ErrorMessage::DeployStepFailed {
@@ -526,8 +539,10 @@ impl<'a> Script<'a> {
             Message::Sent(sent) => {
                 self.sent = sent;
 
-                if self.uploading {
-                    tui::set_byte_progress(sent, self.size);
+                if self.uploading
+                    && let Some(running) = &self.running
+                {
+                    running.progress_bytes(sent, self.size);
                 }
             }
             Message::NotSent(error) => self.not_sent = Some(error),
@@ -688,13 +703,14 @@ mod tests {
     }
 
     fn follow_steps(steps: &Steps, messages: Receiver<Message>) -> Result<()> {
-        tui::task("deploy", || {
-            tui::timed_step("moore", || {
+        tui::scope().step("deploy").run(|deploy| {
+            deploy.step("moore").run(|moore| {
+                let _bridge = tui::enter_scope(moore);
                 let log = CommandLog::start(1, None, || String::from("ssh moore '...'"));
                 let mut script = Script::new("moore", true, &Marker::new(1), log, messages);
                 script.size = Some(4_000_000);
-                script.follow(steps)?;
-                tui::set_result(&steps.summary);
+                script.follow(moore, steps)?;
+                moore.result(&steps.summary);
                 Ok(())
             })
         })
@@ -944,7 +960,7 @@ ended with exit code 0
             let log = CommandLog::default();
             let mut script = Script::new("moore", true, &Marker::new(1), log, receiver);
             script.grace = Duration::ZERO;
-            script.follow(&steps())
+            script.follow(&tui::scope(), &steps())
         });
 
         result.unwrap();

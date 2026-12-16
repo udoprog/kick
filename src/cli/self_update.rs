@@ -3,6 +3,8 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use fanfare::Scope;
+
 use super::SharedOptions;
 use crate::ctxt::Ctxt;
 use crate::error::{Context, Error, Message, Result};
@@ -12,9 +14,13 @@ use crate::tui;
 
 pub(crate) async fn entry(cx: &mut Ctxt<'_>, _: &SharedOptions) -> Result<()> {
     let current = crate::VERSION;
-    let client = cx.octokit()?;
+    let client = &cx.octokit()?;
+    let task = tui::scope().step("self-update");
 
-    match tui::task_async("self-update", update(&client, current)).await? {
+    match task
+        .run_async(|scope| async move { update(&scope, client, current).await })
+        .await?
+    {
         Some(latest) => println!("kick updated from {current} to {latest}"),
         None => println!("kick {current} is up to date"),
     }
@@ -24,12 +30,14 @@ pub(crate) async fn entry(cx: &mut Ctxt<'_>, _: &SharedOptions) -> Result<()> {
 
 /// Update to the latest release, returning its version unless it is no newer
 /// than `current`.
-async fn update(client: &Client, current: &str) -> Result<Option<String>> {
-    let release = tui::timed_step_async("looking up the latest release", async {
-        let release = client.latest_release(crate::OWNER, crate::REPO).await?;
-        release.ok_or_else(|| Error::new(Message::SelfUpdateNoRelease))
-    })
-    .await?;
+async fn update(scope: &Scope, client: &Client, current: &str) -> Result<Option<String>> {
+    let release = scope
+        .step("looking up the latest release")
+        .run_async(|_| async {
+            let release = client.latest_release(crate::OWNER, crate::REPO).await?;
+            release.ok_or_else(|| Error::new(Message::SelfUpdateNoRelease))
+        })
+        .await?;
 
     let latest = release.tag_name.trim_start_matches('v');
 
@@ -52,26 +60,33 @@ async fn update(client: &Client, current: &str) -> Result<Option<String>> {
 
     let result = async {
         let archive = work.join(&asset.name);
+        let download = &archive;
 
-        tui::timed_step_async(&format!("downloading {}", asset.name), async {
-            let bytes = client
-                .download(&asset.browser_download_url, tui::set_byte_progress)
-                .await
-                .with_context(|| Message::DownloadingUrl {
-                    url: asset.browser_download_url.clone(),
-                })?;
+        scope
+            .step(format_args!("downloading {}", asset.name))
+            .run_async(|step| async move {
+                let bytes = client
+                    .download(&asset.browser_download_url, |done, total| {
+                        step.progress_bytes(done, total);
+                    })
+                    .await
+                    .with_context(|| Message::DownloadingUrl {
+                        url: asset.browser_download_url.clone(),
+                    })?;
 
-            fs::write(&archive, &bytes).with_context(|| Message::Path(archive.clone()))?;
-            tui::set_result(tui::format_bytes(bytes.len() as u64));
-            Ok::<_, Error>(())
-        })
-        .await?;
+                fs::write(download, &bytes).with_context(|| Message::Path(download.clone()))?;
+                step.result(fanfare::bytes(bytes.len() as u64));
+                Ok::<_, Error>(())
+            })
+            .await?;
 
         let new = work.join(format!("kick{EXE_SUFFIX}"));
-        tui::timed_step("unpacking", || extract_binary(&archive, &new))?;
-        tui::timed_step(&format!("replacing {}", exe.tilde()), || {
-            replace(&new, &exe)
-        })
+        scope
+            .step("unpacking")
+            .run(|_| extract_binary(&archive, &new))?;
+        scope
+            .step(format_args!("replacing {}", exe.tilde()))
+            .run(|_| replace(&new, &exe))
     }
     .await;
 

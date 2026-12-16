@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use clap::Parser;
+use fanfare::Scope;
 use relative_path::RelativePathBuf;
 
 use crate::cli::WithRepos;
@@ -129,7 +130,7 @@ async fn run_plan<'repo>(
             format_args!("sync: {opts:?}"),
             async |cx, repo| {
                 let started = Instant::now();
-                let result = sync_async(cx, repo, opts).await;
+                let result = sync_async(&tui::scope(), cx, repo, opts).await;
                 let duration_ms = started.elapsed().as_millis() as u64;
                 Ok((repo.path().to_owned(), duration_ms, result))
             },
@@ -273,7 +274,7 @@ fn find_kind(path: &Path) -> Result<Option<Kind>> {
     Ok(None)
 }
 
-async fn sync_async(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
+async fn sync_async(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
     let path = cx.to_path(repo.path());
     let git = Git::new(cx.require_git()?.path.clone());
     let branch = cx.config.branch(repo).map(str::to_owned);
@@ -281,10 +282,12 @@ async fn sync_async(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
     let push_url = repo.push_url();
     let repo_path = repo.path().to_owned();
     let init = opts.init;
+    let scope = scope.clone();
 
+    // NB: The commands run outside of a step report to the task through this.
     tokio::task::spawn_blocking(tui::inherit(move || {
-        let outcome = sync_blocking(path, git, branch, url, push_url, repo_path, init)?;
-        tui::set_result(outcome);
+        let outcome = sync_blocking(&scope, path, git, branch, url, push_url, repo_path, init)?;
+        scope.result(outcome);
         Ok(())
     }))
     .await
@@ -292,7 +295,9 @@ async fn sync_async(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
 }
 
 /// Returns what came out of it, in a few words.
+#[allow(clippy::too_many_arguments)]
 fn sync_blocking(
+    scope: &Scope,
     path: PathBuf,
     git: Git,
     branch: Option<String>,
@@ -326,7 +331,9 @@ fn sync_blocking(
 
                     let had_git = path.join(".git").symlink_metadata().is_ok();
 
-                    if let Err(error) = init_git(&git, &path, branch, url, push_url.as_deref()) {
+                    if let Err(error) =
+                        init_git(scope, &git, &path, branch, url, push_url.as_deref())
+                    {
                         // A half-initialized repository would be synced
                         // instead of initialized the next time.
                         if !had_git {
@@ -359,7 +366,7 @@ fn sync_blocking(
                 .as_deref()
                 .ok_or_else(|| Error::new(Message::SyncNoBranch))?;
 
-            tui::timed_step(&format!("fetching origin/{branch}"), || {
+            run_step(scope, format!("fetching origin/{branch}"), || {
                 git.fetch(&path, "origin", branch)
             })?;
 
@@ -374,11 +381,11 @@ fn sync_blocking(
             let mut outcome = change.to_string();
 
             if checked_out == Some(branch) {
-                tui::timed_step(&format!("fast-forwarding `{branch}`"), || {
+                run_step(scope, format!("fast-forwarding `{branch}`"), || {
                     git.merge_fast_forward(&path, &rev)
                 })?;
             } else {
-                update_branch(&git, &path, branch, &rev)?;
+                update_branch(scope, &git, &path, branch, &rev)?;
 
                 let checked_out = match checked_out {
                     Some(name) => format!("`{name}`"),
@@ -441,17 +448,24 @@ impl fmt::Display for Change {
 }
 
 /// Initialize a repository in `path` and check out `branch` from `url`.
-fn init_git(git: &Git, path: &Path, branch: &str, url: &str, push_url: Option<&str>) -> Result<()> {
-    tui::timed_step("initializing", || {
+fn init_git(
+    scope: &Scope,
+    git: &Git,
+    path: &Path,
+    branch: &str,
+    url: &str,
+    push_url: Option<&str>,
+) -> Result<()> {
+    run_step(scope, "initializing", || {
         git.init(path)?;
         git.remote_add(path, "origin", url)
     })?;
 
-    tui::timed_step(&format!("fetching origin/{branch}"), || {
+    run_step(scope, format!("fetching origin/{branch}"), || {
         git.fetch(path, "origin", branch)
     })?;
 
-    tui::timed_step(&format!("checking out `{branch}`"), || {
+    run_step(scope, format!("checking out `{branch}`"), || {
         git.force_checkout(path, branch)
     })?;
 
@@ -492,17 +506,25 @@ fn remove_init(path: &Path, created: bool) {
 }
 
 /// Fast-forward `branch` while something else is checked out.
-fn update_branch(git: &Git, path: &Path, branch: &str, rev: &str) -> Result<()> {
+fn update_branch(scope: &Scope, git: &Git, path: &Path, branch: &str, rev: &str) -> Result<()> {
     // Like a merge, a branch which is only ahead has nothing to do.
     if git.branch_contains(path, branch, rev)? {
         return Ok(());
     }
 
-    tui::timed_step(&format!("fast-forwarding `{branch}`"), || {
+    run_step(scope, format!("fast-forwarding `{branch}`"), || {
         git.fetch_branch(path, "origin", branch)
     })
     .with_context(|| Message::SyncFastForwardBranch {
         branch: branch.to_owned(),
+    })
+}
+
+/// Run git commands as a step, which they report to.
+fn run_step<T>(scope: &Scope, name: impl fmt::Display, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    scope.step(name).run(|step| {
+        let _bridge = tui::enter_scope(step);
+        f()
     })
 }
 
@@ -514,7 +536,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use clap::Parser;
-    use fanfare::testing::Outcome;
+    use fanfare::testing::{Outcome, Recorder};
     use relative_path::RelativePathBuf;
     use tempfile::TempDir;
 
@@ -562,6 +584,7 @@ mod tests {
 
         fn sync(&self) -> crate::error::Result<String> {
             sync_blocking(
+                &Recorder::new(),
                 self.local.clone(),
                 Git::new("git".into()),
                 Some(String::from("main")),
@@ -575,6 +598,7 @@ mod tests {
 
     fn sync_init(path: &Path, origin: &Path) -> crate::error::Result<String> {
         sync_blocking(
+            &Recorder::new(),
             path.to_owned(),
             Git::new("git".into()),
             Some(String::from("main")),
@@ -787,6 +811,7 @@ mod tests {
         let path = dir.path().join("new");
 
         let result = sync_blocking(
+            &Recorder::new(),
             path.clone(),
             Git::new("git".into()),
             Some(String::from("main")),

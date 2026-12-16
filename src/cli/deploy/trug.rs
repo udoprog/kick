@@ -6,20 +6,25 @@
 //!
 //! [trug]: https://github.com/udoprog/trug
 
+use std::fmt;
 use std::io::{self, BufRead, BufReader, Write as _};
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
 use crate::error::{Context, Error, Message as ErrorMessage, Result};
+use fanfare::{Scope, Step};
 use musli::Decode;
 use termcolor::WriteColor;
 
 use crate::cargo::runner::{parse_cargo_status, strip_ansi};
 use crate::config::Build;
 use crate::process::{Command, OsArg};
-use crate::tui::{self, CommandLog, TaskHandle};
+use crate::tui::{self, CommandLog};
+
+use super::show;
 
 /// The newest version of the message format which is understood.
 const FORMAT: u32 = 1;
@@ -45,6 +50,7 @@ pub(crate) fn command(build: &Build, cargo_profile: &str) -> Option<Command> {
 
 /// Build the frontend in the given directory.
 pub(super) fn build(
+    scope: &Scope,
     o: &mut dyn WriteColor,
     dry_run: bool,
     command: &mut Command,
@@ -72,10 +78,63 @@ pub(super) fn build(
         ])
         .current_dir(root);
 
-    run(command, &TaskHandle::current(), &repr)
+    run(command, &Parts::new(scope), &repr)
 }
 
-fn run(command: &mut Command, task: &TaskHandle, repr: &str) -> Result<()> {
+/// The steps trug tells about, as parts of the build.
+struct Parts {
+    build: Scope,
+    /// The part which is running, and its name.
+    running: Mutex<Option<(String, Step)>>,
+}
+
+impl Parts {
+    fn new(build: &Scope) -> Self {
+        Self {
+            build: build.clone(),
+            running: Mutex::new(None),
+        }
+    }
+
+    fn running(&self) -> MutexGuard<'_, Option<(String, Step)>> {
+        self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Say what the part which is running is on, or else the build.
+    fn activity(&self, activity: impl fmt::Display) {
+        match &*self.running() {
+            Some((_, step)) => step.activity(activity),
+            None => self.build.activity(activity),
+        }
+    }
+
+    /// Start a part, which takes the place of any other.
+    fn start(&self, name: &str) {
+        let step = self.build.step(name);
+        let previous = self.running().replace((name.to_owned(), step));
+        drop(previous);
+    }
+
+    /// End a part which took the given time.
+    fn finish(&self, name: &str, ok: bool, took: Duration) {
+        let running = self.running().take_if(|(n, _)| n == name);
+
+        let step = match running {
+            Some((_, step)) => step,
+            None => self.build.step(name),
+        };
+
+        let step = step.took(took);
+
+        if ok {
+            step.ok();
+        } else {
+            step.fail();
+        }
+    }
+}
+
+fn run(command: &mut Command, parts: &Parts, repr: &str) -> Result<()> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut child = command.spawn().map_err(missing)?;
@@ -83,7 +142,7 @@ fn run(command: &mut Command, task: &TaskHandle, repr: &str) -> Result<()> {
     let stderr = child.stderr()?;
     let log = child.log().clone();
 
-    read_output(stdout, stderr, || child.wait(), task, &log, repr)
+    read_output(stdout, stderr, || child.wait(), parts, &log, repr)
 }
 
 /// Follow a build through its output, calling `wait` for its status once both
@@ -92,7 +151,7 @@ fn read_output(
     stdout: impl io::Read,
     stderr: impl io::Read + Send,
     wait: impl FnOnce() -> Result<ExitStatus>,
-    task: &TaskHandle,
+    parts: &Parts,
     log: &CommandLog,
     repr: &str,
 ) -> Result<()> {
@@ -100,13 +159,11 @@ fn read_output(
 
     // NB: Both pipes are drained at once, since trug stalls if either fills up.
     let (stdout, stderr) = thread::scope(|scope| {
-        let stderr = scope.spawn(tui::inherit(|| {
-            each_line(stderr, |line| stderr_line(task, log, line))
-        }));
+        let stderr = scope.spawn(|| each_line(stderr, |line| stderr_line(parts, log, line)));
 
         let stdout = each_line(stdout, |line| {
             if let Some(event) = reader.line(line) {
-                apply(task, log, event);
+                apply(parts, log, event);
             }
         });
 
@@ -124,7 +181,7 @@ fn read_output(
     // NB: Held back until stderr is drained, so that it ends up below the
     // diagnostics which explain it.
     if let Some((step, took)) = reader.failed_step {
-        task.finish_sub_step(&step, false, took);
+        parts.finish(&step, false, took);
     }
 
     if let Some(message) = reader.error {
@@ -141,7 +198,7 @@ fn read_output(
     }
 
     if let Some(summary) = reader.summary {
-        tui::set_result(summary);
+        parts.build.result(summary);
     }
 
     Ok(())
@@ -178,43 +235,44 @@ fn each_line(read: impl io::Read, mut f: impl FnMut(&str)) -> io::Result<()> {
 
 /// Handle a line written by one of the programs trug runs, where what cargo is
 /// up to is only shown as it happens in the live display.
-fn stderr_line(task: &TaskHandle, log: &CommandLog, line: &str) {
+fn stderr_line(parts: &Parts, log: &CommandLog, line: &str) {
     if let Some(status) = parse_cargo_status(strip_ansi(line).trim()) {
-        task.set_step(status);
+        parts.activity(status);
 
         if tui::is_enabled() && !log.is_shown() {
             return;
         }
     }
 
-    print(log, line);
+    print(parts, log, line);
 }
 
-fn print(log: &CommandLog, line: &str) {
+fn print(parts: &Parts, log: &CommandLog, line: &str) {
     if log.is_shown() {
         _ = log.output().write_all(line.as_bytes());
     } else {
-        tui::show_output(line.as_bytes());
+        show(&parts.build, line.as_bytes());
     }
 }
 
-fn apply(task: &TaskHandle, log: &CommandLog, event: Event) {
+fn apply(parts: &Parts, log: &CommandLog, event: Event) {
     match event {
-        Event::Started(step) => task.start_sub_step(&step),
-        Event::Finished(step, took) => task.finish_sub_step(&step, true, took),
-        Event::Detail(detail) => task.set_step(detail),
-        Event::Idle => task.clear_step(),
-        Event::Line(line) => print(log, &line),
-        Event::Warning(message) => print_diagnostic(log, "warning", "\x1b[1;33m", &message),
-        Event::Error(message) => print_diagnostic(log, "error", "\x1b[1;31m", &message),
+        Event::Started(step) => parts.start(&step),
+        Event::Finished(step, took) => parts.finish(&step, true, took),
+        Event::Detail(detail) => parts.activity(detail),
+        // NB: What a part was on is shown until the next or until it ends.
+        Event::Idle => {}
+        Event::Line(line) => print(parts, log, &line),
+        Event::Warning(message) => print_diagnostic(parts, log, "warning", "\x1b[1;33m", &message),
+        Event::Error(message) => print_diagnostic(parts, log, "error", "\x1b[1;31m", &message),
     }
 }
 
-fn print_diagnostic(log: &CommandLog, level: &str, color: &str, message: &str) {
+fn print_diagnostic(parts: &Parts, log: &CommandLog, level: &str, color: &str, message: &str) {
     if tui::is_stderr_colored() {
-        print(log, &format!("{color}{level}\x1b[0m: {message}"));
+        print(parts, log, &format!("{color}{level}\x1b[0m: {message}"));
     } else {
-        print(log, &format!("{level}: {message}"));
+        print(parts, log, &format!("{level}: {message}"));
     }
 }
 
@@ -597,10 +655,12 @@ mod tests {
         use std::process::ExitStatus;
         use std::thread;
 
-        use crate::process::Command;
-        use crate::tui::{CommandLog, TaskHandle};
+        use fanfare::testing::Recorder;
 
-        use super::super::read_output;
+        use crate::process::Command;
+        use crate::tui::CommandLog;
+
+        use super::super::{Parts, read_output};
 
         fn read(
             stdout: impl Read,
@@ -609,13 +669,11 @@ mod tests {
         ) -> crate::error::Result<()> {
             let wait = || Ok(ExitStatus::from_raw(code << 8));
 
-            let task = TaskHandle::current();
-
             read_output(
                 stdout,
                 stderr,
                 wait,
-                &task,
+                &Parts::new(&Recorder::new()),
                 &CommandLog::default(),
                 "trug build",
             )
@@ -670,7 +728,8 @@ mod tests {
         fn missing_trug_says_what_to_install() {
             let mut command = Command::new("kick-test-no-such-trug");
             let error =
-                super::super::run(&mut command, &TaskHandle::current(), "trug build").unwrap_err();
+                super::super::run(&mut command, &Parts::new(&Recorder::new()), "trug build")
+                    .unwrap_err();
             let hints = error.hints().join("\n");
             assert!(
                 hints.contains("cargo install trug"),

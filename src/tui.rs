@@ -22,6 +22,9 @@
 //! [`Command`]: crate::process::Command
 //! [`WithRepos`]: crate::cli::WithRepos
 
+// NB: What is left of the bridge goes unused as commands take a `&Scope`.
+#![allow(dead_code)]
+
 use std::cell::RefCell;
 use std::env;
 use std::ffi::OsString;
@@ -224,6 +227,25 @@ pub(crate) fn is_active() -> bool {
 /// Whether the current thread takes part in a task.
 pub(crate) fn in_task() -> bool {
     current().node.is_some()
+}
+
+/// The innermost task or step of the current thread, else the application's
+/// scope, for code which is handed a `&Scope` from code which isn't yet.
+pub(crate) fn scope() -> Scope {
+    // NB: Only outside of the application is there neither, where nothing is
+    // shown.
+    node()
+        .or_else(root)
+        .unwrap_or_else(|| Scope::clone(&fanfare::testing::Recorder::new()))
+}
+
+/// Make `scope` the innermost task or step of the current thread until the
+/// guard is dropped, so that what still reports through this module, such as
+/// [`Command`], reports to it.
+///
+/// [`Command`]: crate::process::Command
+pub(crate) fn enter_scope(scope: &Scope) -> CurrentGuard {
+    enter_node(Some(scope.clone()))
 }
 
 fn verbose() -> u8 {

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::env::consts::EXE_EXTENSION;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::io::{self, IsTerminal as _, Read, Write as _};
 use std::ops::{ControlFlow, Deref};
 use std::path::{Path, PathBuf};
@@ -10,6 +10,7 @@ use std::sync::mpsc::Receiver;
 
 use crate::error::{Context, Error, Message as ErrorMessage, Result};
 use clap::{Args, Parser};
+use fanfare::Scope;
 use relative_path::RelativePath;
 use termcolor::WriteColor;
 
@@ -258,7 +259,7 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
             .ok_or_else(|| Error::new(ErrorMessage::MissingDeploymentPlan))??;
 
         let mut buf = tui::stdout_buffer();
-        let result = deploy(&mut buf, cx, opts, repo, &planned);
+        let result = deploy(&tui::scope(), &mut buf, cx, opts, repo, &planned);
         tui::write_output(buf.as_slice(), &[]);
         result
     })?;
@@ -571,19 +572,55 @@ impl Planned {
     }
 }
 
-/// Run a timed step, unless this is a dry run in which case there is nothing
-/// worth timing.
-fn step<T>(opts: &Opts, name: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+/// Run a step, unless this is a dry run in which case there is nothing worth
+/// showing.
+fn step<T>(
+    scope: &Scope,
+    opts: &Opts,
+    name: impl fmt::Display,
+    f: impl FnOnce(&Scope) -> Result<T>,
+) -> Result<T> {
     if opts.dry_run {
-        return f();
+        return f(scope);
     }
 
-    tui::timed_step(name, f)
+    scope.step(name).run(|step| {
+        // NB: The commands which are run report to the step through this.
+        let _bridge = tui::enter_scope(step);
+        f(step)
+    })
+}
+
+/// Show something which is worth it even if all went well, such as a warning
+/// a command printed.
+pub(super) fn show(scope: &Scope, output: &[u8]) {
+    let output = output.strip_suffix(b"\n").unwrap_or(output);
+
+    if output.is_empty() {
+        return;
+    }
+
+    let _logs = scope.span().entered();
+
+    for line in String::from_utf8_lossy(output).lines() {
+        tracing::info!(target: "kick", "{line}");
+    }
+}
+
+/// Show what a command printed with `scope`, since the command failed with
+/// `status`. Leave `output` empty if it was already shown.
+fn command_failed(scope: &Scope, status: &str, output: &[u8]) {
+    if !output.is_empty() {
+        scope.output(output);
+    }
+
+    scope.result(status);
 }
 
 /// Run a planned install or deployment.
 #[tracing::instrument(skip_all)]
 pub(crate) fn deploy(
+    scope: &Scope,
     o: &mut dyn WriteColor,
     cx: &Ctxt<'_>,
     opts: &Opts,
@@ -595,7 +632,7 @@ pub(crate) fn deploy(
     // NB: Closes any connections the access check leaves open when dropped,
     // whether the deployment succeeds or not.
     let mut ssh = Ssh::new(plan, opts)?;
-    let homes = check_access(o, opts, plan, targets, &mut ssh)?;
+    let homes = check_access(scope, o, opts, plan, targets, &mut ssh)?;
 
     let binary = match &plan.binary {
         Some(binary) => Some(binary.clone()),
@@ -607,7 +644,7 @@ pub(crate) fn deploy(
     let manifest_dir = manifest_dir(cx, repo);
 
     if !opts.no_build {
-        build_project(o, opts, plan, &root, &manifest_dir)?;
+        build_project(scope, o, opts, plan, &root, &manifest_dir)?;
     }
 
     // NB: The binary which is installed, if kick installs it rather than the
@@ -641,7 +678,7 @@ pub(crate) fn deploy(
 
     // NB: A dry run compares nothing, and the binary might not be built.
     if !opts.dry_run {
-        step(opts, "reading the files to install", || {
+        step(scope, opts, "reading the files to install", |_| {
             for (path, name) in &files.uploads {
                 let checksum = std::fs::File::open(path)
                     .and_then(Checksum::of)
@@ -763,8 +800,8 @@ pub(crate) fn deploy(
             continue;
         }
 
-        step(opts, &target.host, || {
-            session.deploy(o, index, binary.as_deref(), &host)
+        step(scope, opts, &target.host, |scope| {
+            session.deploy(scope, o, index, binary.as_deref(), &host)
         })?;
     }
 
@@ -915,6 +952,7 @@ fn check_systemd(plan: &Plan, opts: &Opts) -> Result<()> {
 /// The check also reports the home directory of the user being logged in as,
 /// which is what a leading `~` in a path expands to.
 fn check_access(
+    scope: &Scope,
     o: &mut dyn WriteColor,
     opts: &Opts,
     plan: &Plan,
@@ -941,8 +979,9 @@ fn check_access(
                 } else {
                     let name = format!("checking access to {}", target.host);
 
-                    homes.push(step(opts, &name, || {
+                    homes.push(step(scope, opts, &name, |scope| {
                         check(
+                            scope,
                             o,
                             opts,
                             &plan.config,
@@ -967,26 +1006,28 @@ fn check_access(
 /// Build the project, with trug if it is enabled, followed by cargo or the
 /// configured commands.
 fn build_project(
+    scope: &Scope,
     o: &mut dyn WriteColor,
     opts: &Opts,
     plan: &Plan,
     root: &Path,
     manifest_dir: &Path,
 ) -> Result<()> {
-    pre_build(o, opts, &plan.build, root)?;
+    pre_build(scope, o, opts, &plan.build, root)?;
 
-    step(opts, "building", || {
+    step(scope, opts, "building", |scope| {
         if let Some(mut command) = trug::command(&plan.build, &plan.cargo_profile) {
-            step(opts, "trug", || {
-                trug::build(o, opts.dry_run, &mut command, root)
+            step(scope, opts, "trug", |scope| {
+                trug::build(scope, o, opts.dry_run, &mut command, root)
             })?;
         }
 
         if plan.custom {
-            return run_configured(o, opts, &plan.config.commands, root);
+            return run_configured(scope, o, opts, &plan.config.commands, root);
         }
 
         cargo_build(
+            scope,
             o,
             opts,
             &plan.build,
@@ -997,15 +1038,16 @@ fn build_project(
         )?;
 
         if !opts.dry_run {
-            tui::set_result(format!("{} profile", plan.cargo_profile));
+            scope.result(format_args!("{} profile", plan.cargo_profile));
         }
 
         Ok(())
     })
 }
 
-/// Run configured commands as part of the current step.
+/// Run configured commands as part of the step `scope` is.
 fn run_configured(
+    scope: &Scope,
     o: &mut dyn WriteColor,
     opts: &Opts,
     commands: &[ConfigCommand],
@@ -1015,10 +1057,10 @@ fn run_configured(
         let mut command = command.to_command(root);
 
         if !opts.dry_run {
-            tui::set_step(command.display().abbreviated().to_string());
+            scope.activity(command.display().abbreviated());
 
             if commands.len() > 1 {
-                tui::set_sub_progress(index.saturating_add(1), commands.len());
+                scope.progress(index.saturating_add(1), commands.len());
             }
         }
 
@@ -1603,6 +1645,7 @@ impl Session<'_> {
     /// Bring a host up to date with what is being deployed.
     fn deploy(
         &self,
+        scope: &Scope,
         o: &mut dyn WriteColor,
         index: usize,
         binary: Option<&str>,
@@ -1613,7 +1656,7 @@ impl Session<'_> {
         let steps = if self.opts.dry_run {
             install.decide(&host.checksums, &State::nothing(&install))?
         } else {
-            self.compare(index, host, &install)?
+            self.compare(scope, index, host, &install)?
         };
 
         // NB: A local deployment installs files from where they are.
@@ -1638,48 +1681,54 @@ impl Session<'_> {
         if self.opts.verbose >= 1 {
             let mut out = Vec::new();
             describe(&mut out)?;
-            tui::show_output(&out);
+            show(scope, &out);
         }
 
-        self.apply(index, host.target, uploads, &steps)?;
-        tui::set_result(&steps.summary);
+        self.apply(scope, index, host.target, uploads, &steps)?;
+        scope.result(&steps.summary);
         Ok(())
     }
 
     /// Decide what to do by comparing what is deployed with what is installed.
     fn compare(
         &self,
+        scope: &Scope,
         index: usize,
         host: &HostDeployment<'_>,
         install: &Install<'_>,
     ) -> Result<Steps> {
-        tui::timed_step("comparing with what is installed", || {
-            let state = self.ask(index, host.target, install)?;
-            let steps = install.decide(&host.checksums, &state)?;
+        step(
+            scope,
+            self.opts,
+            "comparing with what is installed",
+            |scope| {
+                let state = self.ask(scope, index, host.target, install)?;
+                let steps = install.decide(&host.checksums, &state)?;
 
-            if self.opts.verbose >= 1 {
-                let mut out = String::new();
+                if self.opts.verbose >= 1 {
+                    let mut out = String::new();
 
-                for (dest, why) in &steps.files {
-                    match why {
-                        Some(why) => {
-                            let _ = writeln!(out, "{dest}: {why}");
-                        }
-                        None => {
-                            let _ = writeln!(out, "{dest}: unchanged");
+                    for (dest, why) in &steps.files {
+                        match why {
+                            Some(why) => {
+                                let _ = writeln!(out, "{dest}: {why}");
+                            }
+                            None => {
+                                let _ = writeln!(out, "{dest}: unchanged");
+                            }
                         }
                     }
+
+                    show(scope, out.as_bytes());
                 }
 
-                tui::show_output(out.as_bytes());
-            }
+                if let Some(compared) = steps.compared() {
+                    scope.result(compared);
+                }
 
-            if let Some(compared) = steps.compared() {
-                tui::set_result(compared);
-            }
-
-            Ok(steps)
-        })
+                Ok(steps)
+            },
+        )
     }
 
     /// The command which runs a script on a host.
@@ -1718,7 +1767,13 @@ impl Session<'_> {
     ///
     /// This is separate from the access check since that runs before the
     /// project is built, which leaves time for the state to change.
-    fn ask(&self, index: usize, target: &Target, install: &Install<'_>) -> Result<State> {
+    fn ask(
+        &self,
+        scope: &Scope,
+        index: usize,
+        target: &Target,
+        install: &Install<'_>,
+    ) -> Result<State> {
         let Some(question) = install.question() else {
             return Ok(State::default());
         };
@@ -1728,7 +1783,8 @@ impl Session<'_> {
 
         let output = if self.prompts(index) {
             command.stderr(Stdio::inherit());
-            tui::suspend(|| self.ssh.client.output(&mut command))?
+            let _terminal = scope.interactive();
+            self.ssh.client.output(&mut command)?
         } else {
             command.stderr(Stdio::piped());
             self.ssh.client.output(&mut command)?
@@ -1745,7 +1801,7 @@ impl Session<'_> {
                 _ => &[],
             };
 
-            tui::command_failed(&status, printed);
+            command_failed(scope, &status, printed);
             return Err(ErrorMessage::DeployProbeStatus {
                 host: host.to_owned(),
                 status,
@@ -1795,6 +1851,7 @@ impl Session<'_> {
     /// its stdout.
     fn apply(
         &self,
+        scope: &Scope,
         index: usize,
         target: &Target,
         uploads: Vec<(PathBuf, String)>,
@@ -1813,7 +1870,7 @@ impl Session<'_> {
         let prompts = self.prompts(index);
 
         if remote && prompts {
-            tell_login(target);
+            tell_login(scope, target);
         }
 
         // NB: The commands in the script are shown as they run, and how this
@@ -1832,11 +1889,11 @@ impl Session<'_> {
 
         match (prompts, remote) {
             (true, true) => {
-                script.login();
-                script.follow(steps)
+                script.login(scope);
+                script.follow(scope, steps)
             }
-            (true, false) => script.follow_interactive(steps),
-            (false, _) => script.follow(steps),
+            (true, false) => script.follow_interactive(scope, steps),
+            (false, _) => script.follow(scope, steps),
         }
     }
 }
@@ -1845,9 +1902,9 @@ impl Session<'_> {
 ///
 /// What is running isn't drawn in the meantime since ssh might ask for
 /// something, so it would otherwise look as if nothing happens.
-fn tell_login(target: &Target) {
+fn tell_login(scope: &Scope, target: &Target) {
     if tui::is_enabled() {
-        tui::show_output(format!("logging into {}", target.ssh).as_bytes());
+        show(scope, format!("logging into {}", target.ssh).as_bytes());
     }
 }
 
@@ -2128,7 +2185,13 @@ impl Target {
 }
 
 /// Run the `pre_build` commands, followed by any passed with `--pre-build`.
-fn pre_build(o: &mut dyn WriteColor, opts: &Opts, build: &Build, root: &Path) -> Result<()> {
+fn pre_build(
+    scope: &Scope,
+    o: &mut dyn WriteColor,
+    opts: &Opts,
+    build: &Build,
+    root: &Path,
+) -> Result<()> {
     let extra = opts
         .pre_build
         .iter()
@@ -2142,13 +2205,13 @@ fn pre_build(o: &mut dyn WriteColor, opts: &Opts, build: &Build, root: &Path) ->
         .collect::<Vec<_>>();
 
     for command in &commands {
-        step(opts, "running pre_build", || {
+        step(scope, opts, "running pre_build", |scope| {
             if !opts.dry_run {
                 let command = command.to_command(root);
-                tui::set_result(command.display().abbreviated().to_string());
+                scope.result(command.display().abbreviated());
             }
 
-            run_configured(o, opts, std::slice::from_ref(command), root)
+            run_configured(scope, o, opts, std::slice::from_ref(command), root)
         })?;
     }
 
@@ -2160,6 +2223,7 @@ fn pre_build(o: &mut dyn WriteColor, opts: &Opts, build: &Build, root: &Path) ->
 /// The build command is generated from the profile, the package and the
 /// features being enabled unless it has been replaced through `commands`.
 fn cargo_build(
+    scope: &Scope,
     o: &mut dyn WriteColor,
     opts: &Opts,
     build: &Build,
@@ -2184,7 +2248,7 @@ fn cargo_build(
             );
         }
 
-        return run_configured(o, opts, &build.commands, root);
+        return run_configured(scope, o, opts, &build.commands, root);
     }
 
     let mut command = Command::new("cargo");
@@ -2619,6 +2683,7 @@ fn read_chunks(
 /// determined.
 #[allow(clippy::too_many_arguments)]
 fn check(
+    scope: &Scope,
     o: &mut dyn WriteColor,
     opts: &Opts,
     config: &Deploy,
@@ -2667,17 +2732,19 @@ fn check(
         let repr = command.display().abbreviated_as("access check").to_string();
         writeln!(o, "{repr}").context(ErrorMessage::WritingOutput)?;
     } else {
-        tell_login(target);
+        tell_login(scope, target);
     }
 
     // NB: Only stdout is captured, since ssh reports failures to authenticate
     // and any prompts it needs to make over stderr.
     command.stdout(Stdio::piped()).stderr(Stdio::inherit());
-    let output = tui::suspend(|| ssh.client.output(&mut command))?;
+    let terminal = scope.interactive();
+    let output = ssh.client.output(&mut command)?;
+    drop(terminal);
 
     if !output.status.success() {
         let status = tui::describe_status(output.status);
-        tui::command_failed(&status, &[]);
+        command_failed(scope, &status, &[]);
         return Err(ErrorMessage::DeploySshAccessFailed {
             host: host.to_owned(),
             status,
@@ -2713,7 +2780,7 @@ fn check(
             tracing::warn!("Logged into `{host}` as `{user}`, but expected `{expected}`");
         }
         (_, Some(user)) if !opts.dry_run => {
-            tui::set_result(format!("logged in as {user}"));
+            scope.result(format_args!("logged in as {user}"));
         }
         (_, Some(..)) => {}
         (_, None) => {
@@ -3493,6 +3560,7 @@ systemd = { scope = "user", sysusers = {} }
         use crate::manifest::Table;
 
         use crate::error::Result;
+        use fanfare::Scope;
         use fanfare::testing::{DescribedNode, Outcome};
         use termcolor::NoColor;
 
@@ -3830,9 +3898,10 @@ systemd = { scope = "user", sysusers = {} }
                 let mut paths = Vec::new();
 
                 let (result, shown) = tui::capture(opts.verbose, || {
-                    tui::task("deploy", || {
+                    tui::scope().step("deploy").run(|scope| {
+                        let _bridge = tui::enter_scope(scope);
                         let mut ssh = Ssh::with_client(Box::new(client.clone()), multiplex)?;
-                        self.deploy_with(&mut o, &mut ssh, opts, &mut paths)
+                        self.deploy_with(scope, &mut o, &mut ssh, opts, &mut paths)
                     })
                 });
 
@@ -3848,6 +3917,7 @@ systemd = { scope = "user", sysusers = {} }
 
             fn deploy_with(
                 &self,
+                scope: &Scope,
                 o: &mut NoColor<Vec<u8>>,
                 ssh: &mut Ssh,
                 opts: &Opts,
@@ -3856,6 +3926,7 @@ systemd = { scope = "user", sysusers = {} }
                 if self.plan.kind == DeployKind::Ssh && !opts.no_check {
                     for (index, target) in self.targets.iter().enumerate() {
                         check(
+                            scope,
                             o,
                             opts,
                             &self.plan.config,
@@ -3878,8 +3949,8 @@ systemd = { scope = "user", sysusers = {} }
                 };
 
                 for (index, target) in self.targets.iter().enumerate() {
-                    super::super::step(opts, &target.host, || {
-                        session.deploy(o, index, Some("track"), &self.host(target))
+                    super::super::step(scope, opts, &target.host, |scope| {
+                        session.deploy(scope, o, index, Some("track"), &self.host(target))
                     })?;
                 }
 
