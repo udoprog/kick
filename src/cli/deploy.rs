@@ -4193,6 +4193,8 @@ systemd = { scope = "user", sysusers = {} }
             let running = moore.step("running post_install");
             assert_eq!(running.outcome(), Outcome::Failed);
             assert_eq!(running.result(), Some("exit code 7"));
+            assert_eq!(running.error(), None, "{}", out.shown);
+            assert_eq!(moore.error(), None, "{}", out.shown);
             assert_eq!(running.output(), b"no such table\n");
             assert_eq!(
                 running.hints(),
@@ -4273,6 +4275,7 @@ systemd = { scope = "user", sysusers = {} }
             let marking = moore.step("leaving a marker until everything is done");
             assert_eq!(marking.outcome(), Outcome::Failed);
             assert_eq!(marking.result(), Some("exit code 1"));
+            assert_eq!(marking.error(), None, "{}", out.shown);
             assert_eq!(marking.output(), b"Permission denied\n");
             assert_eq!(told(&moore).len(), 3, "{}", out.shown);
 

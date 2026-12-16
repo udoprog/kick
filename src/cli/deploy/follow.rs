@@ -844,6 +844,7 @@ mod tests {
         let checking = moore.step(CHECKING);
         assert_eq!(checking.outcome(), Outcome::Failed);
         assert_eq!(checking.result(), Some("not active, exit code 3"));
+        assert_eq!(checking.error(), None, "{shown}");
         assert_eq!(output(checking), "track[1]: out of cheese\n");
 
         // The output isn't repeated if it has been shown.
@@ -883,6 +884,10 @@ ended with exit code 0
         assert_eq!(running.outcome(), Outcome::Failed);
         assert_eq!(running.result(), Some("exit code 7"));
         assert_eq!(output(running), "no such table\n");
+
+        // The status is told once, with the step, and the host adds nothing.
+        assert_eq!(running.error(), None, "{shown}");
+        assert_eq!(moore.error(), None, "{shown}");
     }
 
     /// The hint is told with the step, with and without a terminal, and also if
@@ -932,6 +937,7 @@ ended with exit code 0
         let installing = moore(&shown).step(INSTALLING);
         assert_eq!(installing.outcome(), Outcome::Failed);
         assert_eq!(installing.result(), Some("cut short, exit code 255"));
+        assert_eq!(installing.error(), None, "{shown}");
         assert_eq!(output(installing), "Broken pipe\n");
 
         let (error, _) = lines(0, &[lost]);

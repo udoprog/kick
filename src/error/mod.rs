@@ -73,15 +73,28 @@ impl Error {
     /// callers should record the failure without logging a duplicate `ERROR`
     /// line.
     pub(crate) fn is_reported(&self) -> bool {
-        self.messages().any(|message| {
-            matches!(
-                message,
+        let mut next = Some(self);
+
+        while let Some(error) = next {
+            match error.message() {
                 Message::ReportedPublishSkipped { .. }
-                    | Message::ReportedStatus { .. }
-                    | Message::ReportedStepStatus { .. }
-                    | Message::ReportedCommandError { .. }
-            )
-        })
+                | Message::ReportedStatus { .. }
+                | Message::ReportedStepStatus { .. }
+                | Message::ReportedCommandError { .. } => return true,
+                // NB: The step which failed shows its status and what the
+                // command printed, so only a cause beyond that is news.
+                Message::DeployStepFailed { .. } | Message::DeployFailedAtEnd { .. }
+                    if error.source.is_none() =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+
+            next = next_error(error);
+        }
+
+        false
     }
 
     /// Iterate over every `std::error::Error` in the chain, starting with `self`.
