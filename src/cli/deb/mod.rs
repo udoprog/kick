@@ -16,7 +16,6 @@ use crate::ctxt::Ctxt;
 use crate::model::Repo;
 use crate::packaging::{self, Mode, Packager};
 use crate::release::ReleaseOpts;
-use crate::tui;
 
 use super::output::OutputOpts;
 
@@ -33,9 +32,11 @@ pub(crate) fn entry<'repo>(
     opts: &Opts,
     verbose: bool,
 ) -> Result<()> {
-    with_repos.run("build .deb", format_args!("deb: {opts:?}"), |cx, repo| {
-        deb(&tui::scope(), cx, repo, opts, verbose)
-    })?;
+    with_repos.run(
+        "build .deb",
+        format_args!("deb: {opts:?}"),
+        |scope, cx, repo| deb(scope, cx, repo, opts, verbose),
+    )?;
 
     Ok(())
 }

@@ -6,7 +6,6 @@ use crate::cli::WithRepos;
 use crate::ctxt::Ctxt;
 use crate::model::Repo;
 use crate::octokit;
-use crate::tui;
 
 #[derive(Debug, Default, Parser)]
 pub(super) struct Opts {
@@ -52,7 +51,7 @@ pub(super) async fn entry(
         .run_async(
             "gh workflows",
             format_args!("Github API (workflows): {opts:?}"),
-            async |cx, repo| run(&tui::scope(), cx, repo, opts, client).await,
+            async |scope, cx, repo| run(scope, cx, repo, opts, client).await,
             |_| Ok(()),
         )
         .await?;

@@ -8,7 +8,6 @@ use crate::cli::WithRepos;
 use crate::ctxt::Ctxt;
 use crate::model::Repo;
 use crate::octokit;
-use crate::tui;
 
 #[derive(Debug, Parser)]
 pub(super) struct Opts {
@@ -93,7 +92,7 @@ pub(super) async fn entry(
         .run_async(
             "gh trigger",
             format_args!("Github API (trigger): {opts:?}"),
-            async |cx, repo| run(&tui::scope(), cx, repo, opts, &workflow, &inputs, client).await,
+            async |scope, cx, repo| run(scope, cx, repo, opts, &workflow, &inputs, client).await,
             |_| Ok(()),
         )
         .await?;

@@ -32,9 +32,11 @@ pub(crate) struct Opts {
 }
 
 pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
-    with_repos.run("upgrade", format_args!("upgrade: {opts:?}"), |cx, repo| {
-        upgrade(&tui::scope(), cx, opts, repo)
-    })
+    with_repos.run(
+        "upgrade",
+        format_args!("upgrade: {opts:?}"),
+        |scope, cx, repo| upgrade(scope, cx, opts, repo),
+    )
 }
 
 #[tracing::instrument(skip_all)]

@@ -10,12 +10,11 @@ use crate::ctxt::Ctxt;
 use crate::error::{Context, Error, Message, Result};
 use crate::octokit::{Asset, Client};
 use crate::tilde::Tilde;
-use crate::tui;
 
-pub(crate) async fn entry(cx: &mut Ctxt<'_>, _: &SharedOptions) -> Result<()> {
+pub(crate) async fn entry(scope: &Scope, cx: &mut Ctxt<'_>, _: &SharedOptions) -> Result<()> {
     let current = crate::VERSION;
     let client = &cx.octokit()?;
-    let task = tui::scope().step("self-update");
+    let task = scope.step("self-update");
 
     match task
         .run_async(|scope| async move { update(&scope, client, current).await })

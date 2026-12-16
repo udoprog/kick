@@ -8,7 +8,6 @@ use crate::cli::WithRepos;
 use crate::ctxt::{Ctxt, DisplayPath};
 use crate::model::{Repo, RepoPath};
 use crate::octokit;
-use crate::tui;
 
 /// The number of jobs to request per page of a run's jobs.
 const JOBS_PER_PAGE: &str = "100";
@@ -71,7 +70,7 @@ pub(super) async fn entry(
         .run_async(
             "gh logs",
             format_args!("Github API (logs): {opts:?}"),
-            async |cx, repo| do_logs(&tui::scope(), cx, repo, opts, client).await,
+            async |scope, cx, repo| do_logs(scope, cx, repo, opts, client).await,
             |outcome| outcome.print(scope, opts.tail()),
         )
         .await?;

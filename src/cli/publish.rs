@@ -104,7 +104,7 @@ pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts)
         .run_async(
             "planning publish",
             format_args!("publish: {opts:?}"),
-            async |cx, repo| publish(&tui::scope(), cx, opts, repo, &index).await,
+            async |scope, cx, repo| publish(scope, cx, opts, repo, &index).await,
             |()| Ok(()),
         )
         .await?;

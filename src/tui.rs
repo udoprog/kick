@@ -3,24 +3,13 @@
 //! Transitional: a bridge from kick's implicit current task onto the explicit
 //! [`fanfare::Scope`] handles, until each command is given a `&Scope`.
 //!
-//! A command over repos has a *task* for each of them. A task is made up of
-//! *steps*, run with [`timed_step`] or [`timed_step_async`], and a step run
-//! inside of another is a *part* of it. While it runs, a task or step can say
-//! what it is on right now with [`set_step`], and how far it has come with
-//! [`set_sub_progress`] or [`set_byte_progress`]. What came out of a step is
-//! told with [`set_result`].
-//!
-//! None of these take a handle. They apply to the innermost step running on the
-//! current thread, or the task if there is none, and do nothing outside of a
-//! task. [`WithRepos`] enters the task of each repo, for async bodies too. A
+//! [`enter_scope`] makes a scope the current one of a thread, for what still
+//! reports through this module, such as [`Command`] showing itself with
+//! `--verbose` and what one printed if it fails through [`command_failed`]. A
 //! thread started by a step takes part in it if its body is wrapped with
-//! [`inherit`]. Commands which are not run over repos use [`task_async`].
-//!
-//! Commands are shown by [`Command`] itself with `--verbose`, and what one
-//! printed is shown if it fails through [`command_failed`].
+//! [`inherit`].
 //!
 //! [`Command`]: crate::process::Command
-//! [`WithRepos`]: crate::cli::WithRepos
 
 // NB: What is left of the bridge goes unused as commands take a `&Scope`.
 #![allow(dead_code)]
@@ -36,9 +25,8 @@ use std::pin::pin;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
 
-use fanfare::{AnyError, Group, Interactive, Scope, Step, Task};
+use fanfare::{Interactive, Scope, Step};
 use termcolor::{Buffer, ColorChoice};
 
 #[cfg(test)]
@@ -140,9 +128,6 @@ where
 
     enter_async(current, future).await
 }
-
-/// Without a counterpart in fanfare, which writes what is running to stderr.
-pub(crate) fn lines_to_stdout() {}
 
 fn env_color_mode(env: impl Fn(&str) -> Option<OsString>) -> ColorMode {
     let string = |name| env(name).and_then(|v| v.into_string().ok());
@@ -246,6 +231,14 @@ pub(crate) fn scope() -> Scope {
 /// [`Command`]: crate::process::Command
 pub(crate) fn enter_scope(scope: &Scope) -> CurrentGuard {
     enter_node(Some(scope.clone()))
+}
+
+/// Like [`enter_scope`], for a future, whenever it is polled.
+pub(crate) async fn enter_scope_async<F>(scope: &Scope, future: F) -> F::Output
+where
+    F: Future,
+{
+    enter_node_async(Some(scope.clone()), future).await
 }
 
 fn verbose() -> u8 {
@@ -482,29 +475,6 @@ pub(crate) fn timed_step<T, E>(name: &str, f: impl FnOnce() -> Result<T, E>) -> 
     end_step(step, result)
 }
 
-/// Like [`timed_step`], for a future.
-pub(crate) async fn timed_step_async<T, E>(
-    name: &str,
-    f: impl Future<Output = Result<T, E>>,
-) -> Result<T, E> {
-    let step = node().map(|node| node.step(name));
-
-    let result = match &step {
-        Some(step) => enter_node_async(Some(Scope::clone(step)), f).await,
-        None => f.await,
-    };
-
-    end_step(step, result)
-}
-
-/// Tell that a step or part is not run and why, such as `incompatible with
-/// distro`.
-pub(crate) fn skip_step(name: &str, reason: impl fmt::Display) {
-    if let Some(node) = node() {
-        node.step(name).skip(reason);
-    }
-}
-
 /// Show what the current step is on right now, such as the file it is at.
 pub(crate) fn set_step(detail: impl Into<String>) {
     if let Some(node) = node() {
@@ -512,63 +482,10 @@ pub(crate) fn set_step(detail: impl Into<String>) {
     }
 }
 
-/// Show how many items of the current step are done.
-pub(crate) fn set_sub_progress(done: usize, total: usize) {
-    if let Some(node) = node() {
-        node.progress(done, total);
-    }
-}
-
-/// Show how many bytes of the current step are done, such as of a download.
-pub(crate) fn set_byte_progress(done: u64, total: Option<u64>) {
-    if let Some(node) = node() {
-        node.progress_bytes(done, total);
-    }
-}
-
-/// Without a counterpart in fanfare: progress stays until the step ends.
-pub(crate) fn clear_sub_progress() {}
-
-/// Say what came out of the current step in a few words, such as `3 files
-/// changed`.
-pub(crate) fn set_result(result: impl Into<String>) {
-    if let Some(node) = node() {
-        node.result(result.into());
-    }
-}
-
-/// Say how the current task or step ended, such as `exit code 0`.
-pub(crate) fn set_completion(detail: Option<String>) {
-    if let Some(detail) = detail {
-        set_result(detail);
-    }
-}
-
-/// Show a command with the current task or step, if it fails or with
-/// `--verbose`.
-pub(crate) fn attach_command(host: Option<&str>, command: impl Into<String>) {
-    if let Some(node) = node() {
-        node.output(command_line(host, &command.into()));
-    }
-}
-
 fn command_line(host: Option<&str>, command: &str) -> String {
     match host {
         Some(host) => format!("{host}$ {command}\n"),
         None => format!("$ {command}\n"),
-    }
-}
-
-/// Show what a command printed with the current task or step if it fails, or
-/// with `--verbose`.
-pub(crate) fn attach_output(output: &[u8]) {
-    if output.is_empty() {
-        return;
-    }
-
-    match node() {
-        Some(node) => node.output(output),
-        None => write_stderr(output),
     }
 }
 
@@ -591,53 +508,12 @@ pub(crate) fn command_failed(status: impl fmt::Display, output: &[u8]) {
     }
 }
 
-/// Tell what to do about the current step.
-pub(crate) fn set_hint(hint: impl Into<String>) {
-    if let Some(node) = node() {
-        node.hint(hint.into());
-    }
-}
-
-/// Tell what to do about the current task, or the run outside of one.
-pub(crate) fn show_hint(hint: &str) {
-    match node().or_else(root) {
-        Some(scope) => scope.hint(hint),
-        None => write_stderr(format!("Hint: {hint}").as_bytes()),
-    }
-}
-
-/// Show something which is worth it even if all went well, such as a warning a
-/// command printed.
-pub(crate) fn show_output(output: &[u8]) {
-    let output = output.strip_suffix(b"\n").unwrap_or(output);
-
-    if output.is_empty() {
-        return;
-    }
-
-    let Some(scope) = node().or_else(root) else {
-        write_stderr(output);
-        return;
-    };
-
-    let _logs = scope.span().entered();
-
-    for line in String::from_utf8_lossy(output).lines() {
-        tracing::info!(target: "kick", "{line}");
-    }
-}
-
 /// How a status is told, which unlike its `Display` is the same everywhere.
 pub(crate) fn describe_status(status: ExitStatus) -> String {
     match status.code() {
         Some(code) => format!("exit code {code}"),
         None => status.to_string(),
     }
-}
-
-/// Show a size in bytes.
-pub(crate) fn format_bytes(bytes: u64) -> String {
-    fanfare::bytes(bytes).to_string()
 }
 
 /// A command as it is shown with `--verbose`: when it starts, what it prints
@@ -759,175 +635,8 @@ impl Drop for CommandOutput {
     }
 }
 
-/// A handle to what the current thread is on, for a reader of messages which
-/// say that parts start and end. Anything else is better off with
-/// [`timed_step`] and [`inherit`].
-#[derive(Clone)]
-pub(crate) struct TaskHandle {
-    node: Option<Scope>,
-    /// The part which is running, and its name.
-    part: Arc<Mutex<Option<(String, Step)>>>,
-}
-
-impl TaskHandle {
-    pub(crate) fn current() -> Self {
-        Self {
-            node: node(),
-            part: Arc::default(),
-        }
-    }
-
-    fn scope(&self) -> Option<Scope> {
-        let part = lock(&self.part)
-            .as_ref()
-            .map(|(_, step)| Scope::clone(step));
-
-        part.or_else(|| self.node.clone())
-    }
-
-    /// Like [`set_step`], for the part which is running.
-    pub(crate) fn set_step(&self, detail: impl Into<String>) {
-        if let Some(scope) = self.scope() {
-            scope.activity(detail.into());
-        }
-    }
-
-    /// Without a counterpart in fanfare: what a step is on stays until it ends.
-    pub(crate) fn clear_step(&self) {}
-
-    /// Start a part, which takes the place of any other.
-    pub(crate) fn start_sub_step(&self, name: &str) {
-        let next = self
-            .node
-            .as_ref()
-            .map(|node| (name.to_owned(), node.step(name)));
-
-        let previous = std::mem::replace(&mut *lock(&self.part), next);
-        drop(previous);
-    }
-
-    /// End a part which took the given time.
-    pub(crate) fn finish_sub_step(&self, name: &str, ok: bool, took: Duration) {
-        let part = lock(&self.part).take_if(|(n, _)| n == name);
-
-        let step = match part {
-            Some((_, step)) => Some(step),
-            None => self.node.as_ref().map(|node| node.step(name)),
-        };
-
-        if let Some(step) = step {
-            let step = step.took(took);
-
-            if ok {
-                step.ok();
-            } else {
-                step.fail();
-            }
-        }
-    }
-}
-
-/// Tasks which are part of the same command, shown until dropped.
-pub(crate) struct Progress {
-    /// What the thread it was started on took part in.
-    current: Current,
-    parent: Option<Scope>,
-    group: Option<Group>,
-}
-
-impl Progress {
-    /// Start showing a command called `label`, which has `total` tasks.
-    pub(crate) fn new(label: impl Into<String>, total: usize) -> Self {
-        let current = current();
-        let parent = node().or_else(root);
-
-        let group = parent
-            .as_ref()
-            .filter(|_| total > 0)
-            .map(|parent| parent.group(label.into(), total));
-
-        Self {
-            current,
-            parent,
-            group,
-        }
-    }
-
-    /// Without a counterpart in fanfare, which lines up the names by itself.
-    pub(crate) fn align<'a>(&self, _repos: impl IntoIterator<Item = &'a str>) {}
-
-    /// Start a task for `repo`.
-    pub(crate) fn start_task(&self, repo: impl AsRef<str>) -> TaskGuard {
-        TaskGuard {
-            current: self.current.clone(),
-            task: self.group.as_ref().map(|group| group.task(repo.as_ref())),
-        }
-    }
-
-    /// Leave the terminal to `f`, so that it can write straight to it.
-    pub(crate) fn suspend<T>(&self, f: impl FnOnce() -> T) -> T {
-        let _terminal = self.parent.as_ref().map(Scope::interactive);
-        f()
-    }
-
-    /// Stop showing the command.
-    pub(crate) fn finish(self) {}
-}
-
-/// A task which is running, cancelled unless it is finished.
-pub(crate) struct TaskGuard {
-    /// What the thread the task was started on took part in.
-    current: Current,
-    task: Option<Task>,
-}
-
-impl TaskGuard {
-    /// What the task takes part in, on any thread.
-    fn current(&self) -> Current {
-        let mut current = self.current.clone();
-
-        if let Some(task) = &self.task {
-            current.node = Some(Scope::clone(task));
-        }
-
-        current
-    }
-
-    /// What the current thread does is part of this task until the guard is
-    /// dropped. Use [`TaskGuard::scope`] in async code.
-    pub(crate) fn enter(&self) -> CurrentGuard {
-        enter(self.current())
-    }
-
-    /// Make a future part of this task.
-    pub(crate) async fn scope<F>(&self, future: F) -> F::Output
-    where
-        F: Future,
-    {
-        enter_async(self.current(), future).await
-    }
-
-    pub(crate) fn finish_ok(self) {
-        if let Some(task) = self.task {
-            task.ok();
-        }
-    }
-
-    pub(crate) fn finish_err(self) {
-        if let Some(task) = self.task {
-            task.fail();
-        }
-    }
-
-    /// Fail the task with `error`, which is told with it.
-    pub(crate) fn fail_with<M>(self, error: &impl AnyError<M>) {
-        if let Some(task) = self.task {
-            task.fail_with(error);
-        }
-    }
-}
-
-/// Like [`task_async`], for a closure.
+/// Run `f` as a step of the current task, or as a task of its own outside of
+/// one.
 #[cfg(test)]
 pub(crate) fn task<T, E>(label: &str, f: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
     if in_task() {
@@ -945,24 +654,5 @@ pub(crate) fn task<T, E>(label: &str, f: impl FnOnce() -> Result<T, E>) -> Resul
         f()
     };
 
-    end_step(Some(step), result)
-}
-
-/// Run something which isn't over repos as the only task of `label`, such as
-/// `self-update`. Inside of a task this is a step of it instead.
-pub(crate) async fn task_async<T, E>(
-    label: &str,
-    f: impl Future<Output = Result<T, E>>,
-) -> Result<T, E> {
-    if in_task() {
-        return timed_step_async(label, f).await;
-    }
-
-    let Some(root) = root() else {
-        return f.await;
-    };
-
-    let step = root.step(label);
-    let result = enter_node_async(Some(Scope::clone(&step)), f).await;
     end_step(Some(step), result)
 }

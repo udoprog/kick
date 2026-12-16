@@ -12,7 +12,6 @@ use crate::ctxt::Ctxt;
 use crate::error::Result;
 use crate::manifest::Table;
 use crate::model::Repo;
-use crate::tui;
 
 #[derive(Default, Debug, Parser)]
 pub(crate) struct Opts {}
@@ -20,8 +19,7 @@ pub(crate) struct Opts {}
 pub(crate) fn entry(with_repos: &mut WithRepos<'_>, _: &Opts) -> Result<()> {
     let first = AtomicBool::new(true);
 
-    with_repos.run("variables", "variables", |cx, repo| {
-        let scope = tui::scope();
+    with_repos.run("variables", "variables", |scope, cx, repo| {
         scope.activity("rendering variables");
         let variables = variables(cx, repo)?;
         let document = variables.to_document()?;

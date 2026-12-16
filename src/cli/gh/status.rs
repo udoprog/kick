@@ -11,7 +11,6 @@ use crate::cli::WithRepos;
 use crate::ctxt::Ctxt;
 use crate::model::{Repo, RepoPath};
 use crate::octokit;
-use crate::tui;
 
 #[derive(Debug, Default, Parser)]
 pub(super) struct Opts {
@@ -37,7 +36,7 @@ pub(super) async fn entry(
         .run_async(
             "gh status",
             format_args!("Github API (status): {opts:?}"),
-            async |cx, repo| do_status(&tui::scope(), cx, repo, opts, client).await,
+            async |scope, cx, repo| do_status(scope, cx, repo, opts, client).await,
             |outcome| outcome.print(scope, &today, verbose),
         )
         .await?;

@@ -13,7 +13,6 @@ use crate::ctxt::Ctxt;
 use crate::model::Repo;
 use crate::packaging::{self, Packager};
 use crate::release::ReleaseOpts;
-use crate::tui;
 
 use super::output::OutputOpts;
 
@@ -40,9 +39,11 @@ pub(crate) fn entry<'repo>(
     opts: &Opts,
     verbose: bool,
 ) -> Result<()> {
-    with_repos.run("build .msix", format_args!("msix: {opts:?}"), |cx, repo| {
-        msix(&tui::scope(), cx, repo, opts, verbose)
-    })?;
+    with_repos.run(
+        "build .msix",
+        format_args!("msix: {opts:?}"),
+        |scope, cx, repo| msix(scope, cx, repo, opts, verbose),
+    )?;
 
     Ok(())
 }

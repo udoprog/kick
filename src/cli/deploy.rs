@@ -251,18 +251,22 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
     let would_need = confirm(with_repos.cx(), &plans, opts)?;
     let plans = Mutex::new(plans);
 
-    with_repos.run("deploy", format_args!("deploy: {opts:?}"), |cx, repo| {
-        let planned = plans
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(repo.path())
-            .ok_or_else(|| Error::new(ErrorMessage::MissingDeploymentPlan))??;
+    with_repos.run(
+        "deploy",
+        format_args!("deploy: {opts:?}"),
+        |scope, cx, repo| {
+            let planned = plans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(repo.path())
+                .ok_or_else(|| Error::new(ErrorMessage::MissingDeploymentPlan))??;
 
-        let mut buf = tui::stdout_buffer();
-        let result = deploy(&tui::scope(), &mut buf, cx, opts, repo, &planned);
-        tui::write_output(buf.as_slice(), &[]);
-        result
-    })?;
+            let mut buf = tui::stdout_buffer();
+            let result = deploy(scope, &mut buf, cx, opts, repo, &planned);
+            tui::write_output(buf.as_slice(), &[]);
+            result
+        },
+    )?;
 
     if let Some(phrase) = would_need {
         tracing::info!("Deploying this for real needs `--allow-dangerous {phrase}`");
@@ -3362,7 +3366,7 @@ systemd = { scope = "user", sysusers = {} }
                 overlay: Overlay::new(),
             };
 
-            f(&mut WithRepos::new(cx, 1))
+            f(&mut WithRepos::new(&crate::tui::scope(), cx, 1))
         }
 
         fn deploy(repos: &[Repo], args: &[&str]) -> crate::error::Result<()> {

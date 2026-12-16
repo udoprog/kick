@@ -16,7 +16,6 @@ use crate::cli::WithRepos;
 use crate::cli::dangerous::{Affected, Dangerous};
 use crate::ctxt::Ctxt;
 use crate::model::{Repo, RepoPath};
-use crate::tui;
 
 #[derive(Debug, Parser)]
 pub(crate) struct Opts {
@@ -48,7 +47,7 @@ enum Command {
 }
 
 pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
-    let scope = tui::scope();
+    let scope = with_repos.scope().clone();
     let client = with_repos.cx().octokit()?;
 
     match &opts.command {

@@ -46,19 +46,23 @@ pub(crate) struct Opts {
 ///
 /// Returns the number of bad URLs found, which are left for the user to fix.
 pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<usize> {
-    let scope = tui::scope();
+    let scope = with_repos.scope().clone();
     let urls = std::sync::Mutex::new(Urls::default());
     let latest = latest_actions(&scope, &with_repos.cx);
     check_root_manifest(&with_repos.cx)?;
 
-    with_repos.run("check", format_args!("check: {opts:?}"), |cx, repo| {
-        let mut local_urls = Urls::default();
-        let result = check(&tui::scope(), cx, repo, &mut local_urls, latest.as_ref());
-        urls.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend(local_urls);
-        result
-    })?;
+    with_repos.run(
+        "check",
+        format_args!("check: {opts:?}"),
+        |scope, cx, repo| {
+            let mut local_urls = Urls::default();
+            let result = check(scope, cx, repo, &mut local_urls, latest.as_ref());
+            urls.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(local_urls);
+            result
+        },
+    )?;
 
     let urls = urls.into_inner().unwrap_or_else(|e| e.into_inner());
 

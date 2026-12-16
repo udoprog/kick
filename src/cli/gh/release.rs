@@ -13,7 +13,6 @@ use crate::glob::Glob;
 use crate::model::{Repo, RepoPath};
 use crate::octokit;
 use crate::release::ReleaseOpts;
-use crate::tui;
 
 #[derive(Default, Debug, Clone, Parser)]
 pub(super) struct Opts {
@@ -114,7 +113,7 @@ pub(super) async fn entry(
         .run_async(
             "gh release",
             format_args!("Github API (release): {opts:?}"),
-            async |cx, repo| run(&tui::scope(), cx, repo, opts, client, env_sha).await,
+            async |scope, cx, repo| run(scope, cx, repo, opts, client, env_sha).await,
             |_| Ok(()),
         )
         .await?;

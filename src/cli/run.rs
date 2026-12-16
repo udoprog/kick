@@ -212,12 +212,11 @@ async fn run_plan<'repo>(
 
     let alone = opts.batch_opts.is_interactive() || repo_count <= 1;
 
-    let run = async |cx: &Ctxt<'_>, repo: &Repo| {
+    let run = async |scope: &Scope, cx: &Ctxt<'_>, repo: &Repo| {
         let started = Instant::now();
         let mut record = Record::default();
 
-        let scope = tui::scope();
-        let result = run_with(&scope, &mut record, cx, repo, opts, version, alone).await;
+        let result = run_with(scope, &mut record, cx, repo, opts, version, alone).await;
 
         let duration_ms = started.elapsed().as_millis() as u64;
         (repo.path().to_owned(), record, duration_ms, result)
@@ -225,11 +224,18 @@ async fn run_plan<'repo>(
 
     if alone {
         with_repos
-            .run_direct_async(what, hint, async |cx, repo| report(run(cx, repo).await))
+            .run_direct_async(what, hint, async |scope, cx, repo| {
+                report(run(scope, cx, repo).await)
+            })
             .await?;
     } else {
         with_repos
-            .run_async(what, hint, async |cx, repo| Ok(run(cx, repo).await), report)
+            .run_async(
+                what,
+                hint,
+                async |scope, cx, repo| Ok(run(scope, cx, repo).await),
+                report,
+            )
             .await?;
     }
 

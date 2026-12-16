@@ -728,7 +728,11 @@ fn update_removed() -> Error {
     Error::new(Message::UpdateCommandRemoved)
 }
 
-pub(crate) async fn entry(opts: Opts, interrupt: fanfare::Interrupt) -> Result<ExitCode> {
+pub(crate) async fn entry(
+    scope: &fanfare::Scope,
+    opts: Opts,
+    interrupt: fanfare::Interrupt,
+) -> Result<ExitCode> {
     if let Command::Update(..) = opts.action {
         return Err(update_removed());
     }
@@ -1195,7 +1199,7 @@ pub(crate) async fn entry(opts: Opts, interrupt: fanfare::Interrupt) -> Result<E
         overlay: overlay::Overlay::new(),
     };
 
-    let mut with_repos = WithRepos::new(cx, shared.parallelism());
+    let mut with_repos = WithRepos::new(scope, cx, shared.parallelism());
     // Commands which only show changes neither save them nor touch an
     // existing changes.gz.
     let mut read_only = false;
@@ -1285,7 +1289,7 @@ pub(crate) async fn entry(opts: Opts, interrupt: fanfare::Interrupt) -> Result<E
             }
         }
         Command::SelfUpdate(shared) => {
-            self::self_update::entry(&mut with_repos.cx, shared).await?;
+            self::self_update::entry(scope, &mut with_repos.cx, shared).await?;
             return Ok(ExitCode::SUCCESS);
         }
         Command::Update(..) => {
@@ -1419,7 +1423,7 @@ pub(crate) async fn entry(opts: Opts, interrupt: fanfare::Interrupt) -> Result<E
     };
 
     let would_need = self::publish::confirm(&cx, save, allow_dangerous)?;
-    let failed = crate::changes::apply_changes(&tui::scope(), &mut o, &cx, save, shared.partial)?;
+    let failed = crate::changes::apply_changes(scope, &mut o, &cx, save, shared.partial)?;
 
     if let Some(phrase) = would_need {
         tracing::info!("Publishing this for real needs `--allow-dangerous {phrase}`");
@@ -2506,7 +2510,8 @@ mod tests {
             &["kick", "update", "--help"],
         ] {
             let opts = super::Opts::try_parse_from(args).unwrap();
-            let err = super::entry(opts, fanfare::Interrupt::new())
+            let recorder = fanfare::testing::Recorder::new();
+            let err = super::entry(&recorder, opts, fanfare::Interrupt::new())
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains("`kick update` has been removed"));

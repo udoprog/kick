@@ -77,11 +77,14 @@ pub(crate) struct Opts {
 }
 
 pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
-    with_repos.run("find msrv", format_args!("msrv: {opts:?}"), |cx, repo| {
-        let scope = tui::scope();
-        scope.activity("probing toolchains");
-        msrv(&scope, cx, repo, opts)
-    })?;
+    with_repos.run(
+        "find msrv",
+        format_args!("msrv: {opts:?}"),
+        |scope, cx, repo| {
+            scope.activity("probing toolchains");
+            msrv(scope, cx, repo, opts)
+        },
+    )?;
 
     Ok(())
 }

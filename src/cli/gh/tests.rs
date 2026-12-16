@@ -99,7 +99,7 @@ fn run(repos: &[Repo], args: &[&str], server: Option<&Server>) -> Result<()> {
         overlay: Overlay::new(),
     };
 
-    let mut with_repos = WithRepos::new(cx, 1);
+    let mut with_repos = WithRepos::new(&crate::tui::scope(), cx, 1);
     let client = match server {
         Some(server) => octokit::Client::with_url(&server.url).unwrap(),
         None => octokit::Client::new(octokit::Auth::None).unwrap(),

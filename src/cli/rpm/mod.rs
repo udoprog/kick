@@ -14,7 +14,6 @@ use crate::ctxt::Ctxt;
 use crate::model::Repo;
 use crate::packaging::{self, Mode, Packager};
 use crate::release::ReleaseOpts;
-use crate::tui;
 
 use super::output::OutputOpts;
 
@@ -36,9 +35,11 @@ pub(crate) fn entry<'repo>(
     opts: &Opts,
     verbose: bool,
 ) -> Result<()> {
-    with_repos.run("build .rpm", format_args!("rpm: {opts:?}"), |cx, repo| {
-        rpm(&tui::scope(), cx, repo, opts, verbose)
-    })?;
+    with_repos.run(
+        "build .rpm",
+        format_args!("rpm: {opts:?}"),
+        |scope, cx, repo| rpm(scope, cx, repo, opts, verbose),
+    )?;
 
     Ok(())
 }

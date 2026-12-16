@@ -135,8 +135,8 @@ pub(crate) async fn entry(with_repos: &mut WithRepos<'_>, opts: &Opts) -> Result
     with_repos.run(
         "find dependents",
         format_args!("deps: {spec:?}"),
-        |cx, repo| {
-            crate::tui::scope().activity("scanning manifests");
+        |scope, cx, repo| {
+            scope.activity("scanning manifests");
             let count = deps(cx, repo, &spec)?;
 
             if count > 0 {
@@ -208,8 +208,8 @@ fn patched_entry(with_repos: &mut WithRepos<'_>, opts: &Opts) -> Result<()> {
     with_repos.run(
         "find patched dependencies",
         format_args!("deps --patched: {spec:?}"),
-        |cx, repo| {
-            crate::tui::scope().activity("scanning patches");
+        |scope, cx, repo| {
+            scope.activity("scanning patches");
             let Some(crates) = workspace::open(cx, repo)? else {
                 return Ok(());
             };
@@ -256,7 +256,7 @@ async fn outdated_entry(with_repos: &mut WithRepos<'_>, opts: &Opts) -> Result<(
         .run_async(
             "find outdated dependencies",
             format_args!("deps --outdated: {spec:?}"),
-            async |cx, repo| {
+            async |_, cx, repo| {
                 let Some(crates) = workspace::open(cx, repo)? else {
                     return Ok(Vec::new());
                 };
@@ -317,7 +317,7 @@ async fn transitive_entry(with_repos: &mut WithRepos<'_>, opts: &Opts) -> Result
         .run_async(
             "find outdated dependencies",
             format_args!("deps --outdated --transitive: {spec:?}"),
-            async |cx, repo| {
+            async |_, cx, repo| {
                 let Some(crates) = workspace::open(cx, repo)? else {
                     return Ok(Report::default());
                 };

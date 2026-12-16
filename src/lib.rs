@@ -193,7 +193,7 @@ pub async fn main() -> ExitCode {
 
     app.run_async(async |scope| {
         let interrupt = scope.interrupt();
-        tui::run_app(scope, cli::entry(opts, interrupt)).await
+        tui::run_app(scope.clone(), cli::entry(&scope, opts, interrupt)).await
     })
     .await
 }

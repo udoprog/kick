@@ -6,8 +6,9 @@ use std::thread;
 use crate::ctxt::Ctxt;
 use crate::error::Result;
 use crate::model::Repo;
-use crate::tui::Progress;
+use crate::tui;
 
+use fanfare::{Group, Scope};
 use futures_util::stream::StreamExt;
 use relative_path::RelativePath;
 use tracing::Instrument;
@@ -22,23 +23,20 @@ pub(super) fn repo_label(cx: &Ctxt<'_>, path: &RelativePath) -> String {
     }
 }
 
-fn align(progress: &Progress, cx: &Ctxt<'_>) {
-    let labels = cx
-        .repos()
-        .map(|repo| repo_label(cx, repo.path()))
-        .collect::<Vec<_>>();
-
-    progress.align(labels.iter().map(String::as_str));
+/// The group of the tasks of a command over `total` repos, if there are any.
+fn group(scope: &Scope, what: impl fmt::Display, total: usize) -> Option<Group> {
+    (total > 0).then(|| scope.group(what, total))
 }
 
 /// Run over repos asynchronously in parallel with live TUI progress and a
 /// reporting callback invoked as each repo completes.
 async fn with_repos_async<'repo, T>(
+    scope: &Scope,
     cx: &mut Ctxt<'repo>,
     what: impl fmt::Display,
     hint: impl fmt::Display,
     parallelism: usize,
-    f: impl AsyncFn(&Ctxt<'repo>, &'repo Repo) -> Result<T>,
+    f: impl AsyncFn(&Scope, &Ctxt<'repo>, &'repo Repo) -> Result<T>,
     mut report_fn: impl FnMut(T) -> Result<()>,
 ) -> Result<()> {
     let mut good = crate::repo_sets::RepoSet::default();
@@ -46,11 +44,10 @@ async fn with_repos_async<'repo, T>(
 
     let total = cx.repos().count();
     let parallelism = parallelism.max(1);
-    let progress = Progress::new(what.to_string(), total);
-    align(&progress, cx);
+    let group = group(scope, &what, total);
 
-    {
-        let (cx, what, f, progress) = (&*cx, &what, &f, &progress);
+    if let Some(group) = &group {
+        let (cx, what, f) = (&*cx, &what, &f);
 
         let mut futures = futures_util::stream::FuturesUnordered::new();
         let mut count = 0;
@@ -72,11 +69,12 @@ async fn with_repos_async<'repo, T>(
                     path = label.as_str()
                 );
 
-                let task = progress.start_task(label);
+                let task = group.task(label);
 
                 futures.push(async move {
                     tracing::trace!("Running `{what}`");
-                    let result = task.scope(f(cx, repo).instrument(span.clone())).await;
+                    let body = f(&task, cx, repo).instrument(span.clone());
+                    let result = tui::enter_scope_async(&task, body).await;
                     (result, repo, span, task)
                 });
 
@@ -92,13 +90,16 @@ async fn with_repos_async<'repo, T>(
             let _span = span.enter();
 
             let result = match result {
-                Ok(report) => progress.suspend(|| report_fn(report)),
+                Ok(report) => {
+                    let _terminal = scope.interactive();
+                    report_fn(report)
+                }
                 Err(error) => Err(error),
             };
 
             match result {
                 Ok(()) => {
-                    task.finish_ok();
+                    task.ok();
                     repo.set_success();
                     good.insert(repo);
                 }
@@ -117,8 +118,6 @@ async fn with_repos_async<'repo, T>(
         }
     }
 
-    progress.finish();
-
     cx.sets.save_temporary("good", good, &hint);
     cx.sets.save_temporary("bad", bad, &hint);
     Ok(())
@@ -127,16 +126,16 @@ async fn with_repos_async<'repo, T>(
 /// Run over repos sequentially with an async body (used when interactive stdio
 /// or single-repo streaming is needed), each as a task of its own.
 async fn with_repos_direct_async<'repo, T>(
+    scope: &Scope,
     cx: &mut Ctxt<'repo>,
     what: impl fmt::Display,
     hint: impl fmt::Display,
-    mut f: impl AsyncFnMut(&Ctxt<'repo>, &'repo Repo) -> Result<T>,
+    mut f: impl AsyncFnMut(&Scope, &Ctxt<'repo>, &'repo Repo) -> Result<T>,
 ) -> Result<()> {
     let mut good = crate::repo_sets::RepoSet::default();
     let mut bad = crate::repo_sets::RepoSet::default();
 
-    let progress = Progress::new(what.to_string(), cx.repos().count());
-    align(&progress, cx);
+    let group = group(scope, &what, cx.repos().count());
 
     let mut it = cx.repos();
 
@@ -144,6 +143,10 @@ async fn with_repos_direct_async<'repo, T>(
         if cx.is_terminated() {
             break;
         }
+
+        let Some(group) = &group else {
+            break;
+        };
 
         let Some(repo) = it.next() else {
             break;
@@ -156,10 +159,11 @@ async fn with_repos_direct_async<'repo, T>(
             path = label.as_str()
         );
 
-        let task = progress.start_task(label);
+        let task = group.task(label);
 
         tracing::trace!("Running `{what}`");
-        let result = task.scope(f(cx, repo).instrument(span.clone())).await;
+        let body = f(&task, cx, repo).instrument(span.clone());
+        let result = tui::enter_scope_async(&task, body).await;
 
         let _span = span.enter();
 
@@ -169,7 +173,7 @@ async fn with_repos_direct_async<'repo, T>(
             repo.set_error();
             bad.insert(repo);
         } else {
-            task.finish_ok();
+            task.ok();
             repo.set_success();
             good.insert(repo);
         }
@@ -180,8 +184,6 @@ async fn with_repos_direct_async<'repo, T>(
         bad.insert(repo);
     }
 
-    progress.finish();
-
     cx.sets.save_temporary("good", good, &hint);
     cx.sets.save_temporary("bad", bad, &hint);
 
@@ -191,11 +193,12 @@ async fn with_repos_direct_async<'repo, T>(
 /// Run over repos in parallel across up to `parallelism` worker threads with
 /// live TUI progress.
 fn with_repos<'repo, T>(
+    scope: &Scope,
     cx: &mut Ctxt<'repo>,
     what: impl fmt::Display + Sync,
     hint: impl fmt::Display,
     parallelism: usize,
-    f: impl Fn(&Ctxt<'repo>, &'repo Repo) -> Result<T> + Sync,
+    f: impl Fn(&Scope, &Ctxt<'repo>, &'repo Repo) -> Result<T> + Sync,
 ) -> Result<()> {
     let repos: Vec<&'repo Repo> = cx.repos().collect();
     let total = repos.len();
@@ -209,8 +212,7 @@ fn with_repos<'repo, T>(
     }
 
     let workers = parallelism.max(1).min(total);
-    let progress = Progress::new(what.to_string(), total);
-    align(&progress, cx);
+    let group = scope.group(&what, total);
 
     let good = Mutex::new(crate::repo_sets::RepoSet::default());
     let bad = Mutex::new(crate::repo_sets::RepoSet::default());
@@ -220,56 +222,60 @@ fn with_repos<'repo, T>(
         let cx = &*cx;
         let what = &what;
         let f = &f;
-        let progress = &progress;
+        let group = &group;
         let repos = &repos;
         let good = &good;
         let bad = &bad;
         let next = &next;
 
-        thread::scope(|scope| {
+        thread::scope(|threads| {
             for _ in 0..workers {
-                scope.spawn(move || {
-                    loop {
-                        if cx.is_terminated() {
-                            break;
+                threads.spawn(fanfare::host::thread(
+                    scope,
+                    tui::inherit(move || {
+                        loop {
+                            if cx.is_terminated() {
+                                break;
+                            }
+
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&repo) = repos.get(idx) else {
+                                break;
+                            };
+
+                            let label = repo_label(cx, repo.path());
+                            let span = tracing::info_span!(
+                                "repo",
+                                sources = repo.sources().to_string(),
+                                path = label.as_str()
+                            );
+                            let _span = span.enter();
+
+                            let task = group.task(label);
+                            let _bridge = tui::enter_scope(&task);
+
+                            tracing::trace!("Running `{what}`");
+                            let result = f(&task, cx, repo);
+                            drop(_bridge);
+
+                            if let Err(error) = result {
+                                task.fail_with(&error);
+
+                                repo.set_error();
+                                bad.lock().unwrap_or_else(|e| e.into_inner()).insert(repo);
+                            } else {
+                                task.ok();
+                                repo.set_success();
+                                good.lock().unwrap_or_else(|e| e.into_inner()).insert(repo);
+                            }
                         }
-
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&repo) = repos.get(idx) else {
-                            break;
-                        };
-
-                        let label = repo_label(cx, repo.path());
-                        let span = tracing::info_span!(
-                            "repo",
-                            sources = repo.sources().to_string(),
-                            path = label.as_str()
-                        );
-                        let _span = span.enter();
-
-                        let task = progress.start_task(label);
-                        let _task_scope = task.enter();
-
-                        tracing::trace!("Running `{what}`");
-                        let result = f(cx, repo);
-
-                        if let Err(error) = result {
-                            task.fail_with(&error);
-
-                            repo.set_error();
-                            bad.lock().unwrap_or_else(|e| e.into_inner()).insert(repo);
-                        } else {
-                            task.finish_ok();
-                            repo.set_success();
-                            good.lock().unwrap_or_else(|e| e.into_inner()).insert(repo);
-                        }
-                    }
-                });
+                    }),
+                ));
             }
         });
     }
 
-    progress.finish();
+    drop(group);
 
     let mut good = good.into_inner().unwrap_or_else(|e| e.into_inner());
     let mut bad = bad.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -293,12 +299,24 @@ fn with_repos<'repo, T>(
 pub(crate) struct WithRepos<'repo> {
     pub(crate) cx: Ctxt<'repo>,
     parallelism: usize,
+    /// What the command is shown in, the application's.
+    scope: Scope,
 }
 
 impl<'repo> WithRepos<'repo> {
     #[inline]
-    pub(crate) fn new(cx: Ctxt<'repo>, parallelism: usize) -> Self {
-        Self { cx, parallelism }
+    pub(crate) fn new(scope: &Scope, cx: Ctxt<'repo>, parallelism: usize) -> Self {
+        Self {
+            cx,
+            parallelism,
+            scope: scope.clone(),
+        }
+    }
+
+    /// What the command is shown in, outside of the task of any repo.
+    #[inline]
+    pub(crate) fn scope(&self) -> &Scope {
+        &self.scope
     }
 }
 
@@ -318,9 +336,9 @@ impl<'repo> WithRepos<'repo> {
         &mut self,
         what: impl fmt::Display + Sync,
         hint: impl fmt::Display,
-        f: impl Fn(&Ctxt<'repo>, &'repo Repo) -> Result<()> + Sync,
+        f: impl Fn(&Scope, &Ctxt<'repo>, &'repo Repo) -> Result<()> + Sync,
     ) -> Result<()> {
-        with_repos(&mut self.cx, what, hint, self.parallelism, f)
+        with_repos(&self.scope, &mut self.cx, what, hint, self.parallelism, f)
     }
 
     #[inline]
@@ -328,9 +346,9 @@ impl<'repo> WithRepos<'repo> {
         &mut self,
         what: impl fmt::Display,
         hint: impl fmt::Display,
-        f: impl AsyncFnMut(&Ctxt<'repo>, &'repo Repo) -> Result<()>,
+        f: impl AsyncFnMut(&Scope, &Ctxt<'repo>, &'repo Repo) -> Result<()>,
     ) -> Result<()> {
-        with_repos_direct_async(&mut self.cx, what, hint, f).await
+        with_repos_direct_async(&self.scope, &mut self.cx, what, hint, f).await
     }
 
     #[inline]
@@ -338,9 +356,18 @@ impl<'repo> WithRepos<'repo> {
         &mut self,
         what: impl fmt::Display,
         hint: impl fmt::Display,
-        f: impl AsyncFn(&Ctxt<'repo>, &'repo Repo) -> Result<T>,
+        f: impl AsyncFn(&Scope, &Ctxt<'repo>, &'repo Repo) -> Result<T>,
         report: impl FnMut(T) -> Result<()>,
     ) -> Result<()> {
-        with_repos_async(&mut self.cx, what, hint, self.parallelism, f, report).await
+        with_repos_async(
+            &self.scope,
+            &mut self.cx,
+            what,
+            hint,
+            self.parallelism,
+            f,
+            report,
+        )
+        .await
     }
 }

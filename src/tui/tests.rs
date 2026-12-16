@@ -1,11 +1,9 @@
 use std::ffi::OsString;
 use std::fmt;
-use std::future;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex};
-use std::thread;
 
-use fanfare::testing::{Described, Outcome, Recorder};
+use fanfare::testing::{Described, Recorder};
 use termcolor::ColorChoice;
 use tracing::Subscriber;
 use tracing::instrument::WithSubscriber;
@@ -15,9 +13,8 @@ use tracing_subscriber::prelude::*;
 use tracing_subscriber::registry::LookupSpan;
 
 use super::{
-    ColorMode, CommandLog, Current, Progress, TaskHandle, enter, enter_async, env_color_mode,
-    inherit, is_env_truthy, select_color_mode, set_result, set_step, stream_color_choice,
-    timed_step, timed_step_async,
+    ColorMode, CommandLog, Current, enter, enter_async, env_color_mode, is_env_truthy,
+    select_color_mode, set_step, stream_color_choice, timed_step,
 };
 use crate::error::{Error, Message};
 
@@ -266,151 +263,13 @@ fn nothing_is_told_outside_of_a_task() {
 }
 
 #[test]
-fn parts_of_threads_belong_to_their_step() {
-    let ((), shown) = capture(0, || {
-        let progress = Progress::new("deploy", 1);
-        let task = progress.start_task(".");
-
-        let result = {
-            let _current = task.enter();
-
-            timed_step("copying", || {
-                thread::scope(|scope| {
-                    scope.spawn(inherit(|| {
-                        timed_step("one", || {
-                            set_step("not left behind");
-                            set_result("2 files");
-                            Ok::<_, Error>(())
-                        })
-                    }));
-                });
-
-                set_result("all of it");
-                Err::<(), _>(failed())
-            })
-        };
-
-        match result {
-            Ok(()) => task.finish_ok(),
-            Err(error) => task.fail_with(&error),
-        }
-    });
-
-    let copying = shown.group("deploy").task(".").step("copying");
-    assert_eq!(copying.outcome(), Outcome::Failed);
-    assert_eq!(copying.result(), Some("all of it"));
-
-    let one = copying.step("one");
-    assert_eq!(one.outcome(), Outcome::Ok);
-    assert_eq!(one.result(), Some("2 files"));
-}
-
-#[test]
-fn steps_belong_to_their_task() {
-    let (recorder, current) = recorder(false, 0);
-
-    {
-        let _current = enter(current);
-        let progress = Progress::new("deploy", 1);
-        let task = progress.start_task("a");
-
-        {
-            let _current = task.enter();
-            _ = timed_step("copying", || {
-                set_result("2 files");
-                Ok::<_, Error>(())
-            });
-        }
-
-        task.finish_ok();
-    }
-
-    let described = recorder.end();
-    let step = described.group("deploy").task("a").step("copying");
-    assert_eq!(step.outcome(), Outcome::Ok);
-    assert_eq!(step.result(), Some("2 files"));
-}
-
-#[tokio::test]
-async fn async_bodies_keep_to_their_task() {
-    let (recorder, current) = recorder(false, 0);
-
-    enter_async(current, async {
-        let progress = Progress::new("sync", 2);
-
-        let run = async |repo: &str| {
-            let task = progress.start_task(repo);
-
-            _ = task
-                .scope(timed_step_async("fetching", async {
-                    tokio::task::yield_now().await;
-                    set_result(format!("got {repo}"));
-                    Ok::<_, Error>(())
-                }))
-                .await;
-
-            task.finish_ok();
-        };
-
-        let (mut a, mut b) = (Box::pin(run("a")), Box::pin(run("b")));
-
-        // Both are polled in turn on the same thread.
-        future::poll_fn(|cx| {
-            _ = a.as_mut().poll(cx);
-            _ = b.as_mut().poll(cx);
-            std::task::Poll::Ready(())
-        })
-        .await;
-
-        a.await;
-        b.await;
-    })
-    .await;
-
-    let described = recorder.end();
-    let group = described.group("sync");
-
-    for repo in ["a", "b"] {
-        let step = group.task(repo).step("fetching");
-        assert_eq!(step.result(), Some(format!("got {repo}").as_str()));
-    }
-}
-
-#[test]
-fn parts_reported_by_a_reader() {
-    let (recorder, current) = recorder(false, 0);
-
-    {
-        let _current = enter(current);
-        let progress = Progress::new("deploy", 1);
-        let task = progress.start_task("a");
-
-        {
-            let _current = task.enter();
-            let handle = TaskHandle::current();
-            handle.start_sub_step("unpacking");
-            handle.set_step("bin/kick");
-            handle.finish_sub_step("unpacking", true, std::time::Duration::from_secs(1));
-            handle.finish_sub_step("restarting", false, std::time::Duration::from_secs(2));
-        }
-
-        task.finish_err();
-    }
-
-    let described = recorder.end();
-    let task = described.group("deploy").task("a");
-    assert_eq!(task.step("unpacking").outcome(), Outcome::Ok);
-    assert_eq!(task.step("restarting").outcome(), Outcome::Failed);
-}
-
-#[test]
 fn commands_are_shown_by_level() {
     let ((), shown) = capture(1, || {
-        let progress = Progress::new("build", 1);
-        let task = progress.start_task("a");
+        let group = super::scope().group("build", 1);
+        let task = group.task("a");
 
         {
-            let _current = task.enter();
+            let _current = super::enter_scope(&task);
 
             let log = CommandLog::start(1, Some("host"), || String::from("cargo build"));
             assert!(log.is_shown());
@@ -421,7 +280,7 @@ fn commands_are_shown_by_level() {
             assert!(!lookup.is_shown());
         }
 
-        task.finish_ok();
+        task.ok();
     });
 
     let output = shown.group("build").task("a").output();

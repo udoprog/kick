@@ -19,7 +19,6 @@ use crate::packaging::{self, Infer, Mode, Packager, infer};
 use crate::release::ReleaseOpts;
 
 use super::output::OutputOpts;
-use crate::tui;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Kind {
@@ -72,7 +71,7 @@ pub(crate) fn entry<'repo>(
     with_repos.run(
         format!("compress {}", ty.extension()),
         format_args!("compress: {opts:?}"),
-        |cx, repo| compress(&tui::scope(), cx, ty, opts, repo, verbose),
+        |scope, cx, repo| compress(scope, cx, ty, opts, repo, verbose),
     )?;
 
     Ok(())

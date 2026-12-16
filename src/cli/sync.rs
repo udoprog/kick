@@ -128,9 +128,9 @@ async fn run_plan<'repo>(
         .run_async(
             "sync",
             format_args!("sync: {opts:?}"),
-            async |cx, repo| {
+            async |scope, cx, repo| {
                 let started = Instant::now();
-                let result = sync_async(&tui::scope(), cx, repo, opts).await;
+                let result = sync_async(scope, cx, repo, opts).await;
                 let duration_ms = started.elapsed().as_millis() as u64;
                 Ok((repo.path().to_owned(), duration_ms, result))
             },
@@ -984,7 +984,7 @@ mod tests {
                 overlay: Overlay::new(),
             };
 
-            let mut with_repos = WithRepos::new(cx, 1);
+            let mut with_repos = WithRepos::new(&crate::tui::scope(), cx, 1);
 
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()

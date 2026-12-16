@@ -107,7 +107,7 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
     with_repos.run(
         "publish github release",
         format_args!("github-release: {opts:?}"),
-        |cx, repo| define(cx, repo, opts),
+        |_, cx, repo| define(cx, repo, opts),
     )?;
 
     Ok(())

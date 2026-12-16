@@ -451,10 +451,10 @@ async fn run_repos(
     };
 
     let alone = repos.len() == 1;
-    let mut with_repos = WithRepos::new(cx, parallelism);
+    let mut with_repos = WithRepos::new(&tui::scope(), cx, parallelism);
     let mut recorded = Vec::new();
 
-    let body = async |cx: &Ctxt<'_>, repo: &Repo| {
+    let body = async |scope: &Scope, cx: &Ctxt<'_>, repo: &Repo| {
         let mut c = SessionConfig::new(cx, cx.to_path(repo.path()), Shell::Bash);
         c.set_alone(alone);
         c.verbose = verbose;
@@ -465,10 +465,7 @@ async fn run_repos(
         session.runners = actions();
 
         let mut record = Record::default();
-        let scope = tui::scope();
-        let result = batch(&c)
-            .commit(&scope, &mut record, &c, &mut session)
-            .await;
+        let result = batch(&c).commit(scope, &mut record, &c, &mut session).await;
         (record, result)
     };
 
@@ -480,11 +477,18 @@ async fn run_repos(
 
     let result = if alone {
         with_repos
-            .run_direct_async("run", "", async |cx, repo| report(body(cx, repo).await))
+            .run_direct_async("run", "", async |scope, cx, repo| {
+                report(body(scope, cx, repo).await)
+            })
             .await
     } else {
         with_repos
-            .run_async("run", "", async |cx, repo| Ok(body(cx, repo).await), report)
+            .run_async(
+                "run",
+                "",
+                async |scope, cx, repo| Ok(body(scope, cx, repo).await),
+                report,
+            )
             .await
     };
 

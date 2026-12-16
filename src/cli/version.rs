@@ -228,10 +228,9 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
     with_repos.run(
         "bump version",
         format_args!("version: {opts:?}"),
-        |cx, repo| {
-            let scope = crate::tui::scope();
+        |scope, cx, repo| {
             scope.activity("processing versions");
-            version(&scope, cx, opts, repo, &version_set, &filter)
+            version(scope, cx, opts, repo, &version_set, &filter)
         },
     )?;
 

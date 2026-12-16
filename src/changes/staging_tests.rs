@@ -234,7 +234,7 @@ impl Project {
             overlay: Overlay::new(),
         };
 
-        let mut with_repos = WithRepos::new(cx, 1);
+        let mut with_repos = WithRepos::new(&tui::scope(), cx, 1);
         let output = f(&mut with_repos).unwrap();
         (output, with_repos.into_cx())
     }
