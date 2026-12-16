@@ -1,20 +1,14 @@
 //! How commands show what they are doing.
 //!
+//! Transitional: a bridge from kick's implicit current task onto the explicit
+//! [`fanfare::Scope`] handles, until each command is given a `&Scope`.
+//!
 //! A command over repos has a *task* for each of them. A task is made up of
 //! *steps*, run with [`timed_step`] or [`timed_step_async`], and a step run
 //! inside of another is a *part* of it. While it runs, a task or step can say
 //! what it is on right now with [`set_step`], and how far it has come with
-//! [`set_sub_progress`] or [`set_byte_progress`]. A step which is over leaves a
-//! line with its time, and with what came out of it if that was set with
-//! [`set_result`].
-//!
-//! ```text
-//! ✓   0.4s repos/a reading manifests
-//! ✗   3.2s repos/b cargo upgrade · exit code 101
-//! error: no such crate
-//! ▸   1.2s repos/a cargo upgrade · updating index
-//! ⠹   3.4s upgrade ──────────────────── 0/2 · 1 failed
-//! ```
+//! [`set_sub_progress`] or [`set_byte_progress`]. What came out of a step is
+//! told with [`set_result`].
 //!
 //! None of these take a handle. They apply to the innermost step running on the
 //! current thread, or the task if there is none, and do nothing outside of a
@@ -24,9 +18,6 @@
 //!
 //! Commands are shown by [`Command`] itself with `--verbose`, and what one
 //! printed is shown if it fails through [`command_failed`].
-//!
-//! When stdout or stderr is not a terminal, with `--no-tui`, `KICK_NO_TUI` or
-//! `TERM=dumb`, only the lines which are left behind are printed.
 //!
 //! [`Command`]: crate::process::Command
 //! [`WithRepos`]: crate::cli::WithRepos
@@ -41,55 +32,28 @@ use std::marker::PhantomData;
 use std::pin::pin;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
+use fanfare::{AnyError, Group, Interactive, Scope, Step, Task};
 use termcolor::{Buffer, ColorChoice};
 
-use self::display::{CommandEvent, Count, Node};
-pub(crate) use self::line::format_bytes;
-use self::screen::{Lines, Mode, Screen, Settings};
-
-mod display;
-mod line;
-mod screen;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-pub(crate) use self::tests::{capture, capture_live, on_terminal};
 #[cfg(all(test, unix))]
-pub(crate) use self::tests::{capture_async, capture_live_async};
+pub(crate) use self::tests::capture_async;
+#[cfg(test)]
+pub(crate) use self::tests::{capture, capture_live};
 
-/// How often what is running is drawn anew.
-const TICK_INTERVAL: Duration = Duration::from_millis(80);
+/// The scope of the application, for what is outside of any task.
+static ROOT: Mutex<Option<Scope>> = Mutex::new(None);
 
-static SCREEN: LazyLock<Arc<Screen>> = LazyLock::new(|| {
-    Screen::new(
-        Settings {
-            mode: Mode::Off,
-            colored: false,
-            stdout_colored: false,
-            stdout_is_terminal: false,
-            verbose: 0,
-            size: None,
-            now: None,
-        },
-        io::stderr(),
-        io::stdout(),
-    )
-});
+/// How many times `--verbose` was given.
+static VERBOSE: AtomicU8 = AtomicU8::new(0);
 
-/// The screen used by the current thread.
-fn screen() -> Arc<Screen> {
-    #[cfg(test)]
-    if let Some(captured) = self::tests::captured() {
-        return captured.screen;
-    }
-
-    current().map_or_else(|| SCREEN.clone(), |node| node.screen)
-}
+/// Whether what is running is drawn on the terminal.
+static LIVE: AtomicBool = AtomicBool::new(false);
 
 /// How colors are chosen for output streams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,41 +103,43 @@ pub(crate) fn configure_colors() {
     COLOR_MODE.store(mode as u8, Ordering::Relaxed);
 }
 
-/// Configure how progress is shown from CLI options, environment variables and
-/// what stdout and stderr are.
-pub(crate) fn configure(no_tui: bool, verbose: u8) {
-    let env_disabled = env::var("KICK_NO_TUI").is_ok_and(|v| is_env_truthy(&v));
+/// Configure how much is shown from CLI options and the environment, and give
+/// the flags which tell fanfare the same.
+pub(crate) fn configure(no_tui: bool, verbose: u8, debug: bool, trace: bool) -> fanfare::Flags {
+    let plain = no_tui || env::var("KICK_NO_TUI").is_ok_and(|v| is_env_truthy(&v));
+
+    let is_plain_env = env::var("KICK_PLAIN").is_ok_and(|v| is_env_truthy(&v));
     let dumb_term = env::var("TERM").is_ok_and(|v| v.eq_ignore_ascii_case("dumb"));
-    let is_tty = io::stderr().is_terminal() && io::stdout().is_terminal();
-    SCREEN.configure(Settings {
-        mode: select_mode(no_tui, env_disabled, dumb_term, is_tty),
-        colored: is_stderr_colored(),
-        stdout_colored: is_stdout_colored(),
-        stdout_is_terminal: io::stdout().is_terminal(),
-        verbose,
-        size: None,
-        now: None,
-    });
+    let live = !plain && !is_plain_env && !dumb_term && io::stderr().is_terminal();
+
+    VERBOSE.store(verbose, Ordering::Relaxed);
+    LIVE.store(live, Ordering::Relaxed);
+
+    let mut flags = fanfare::Flags::default();
+    flags.plain = plain;
+    flags.verbose = verbose > 0;
+    flags.debug = debug;
+    flags.trace = trace;
+    flags
 }
 
-/// Write the lines which tasks, steps and commands leave behind to stdout rather
-/// than stderr, for a command whose output they are part of. Call this before
-/// making any [`Progress`].
-///
-/// What is running is still drawn on stderr, and logs still go there. However
-/// much a command prints is written, and if stdout is not a terminal each of its
-/// lines is left exactly as it is.
-pub(crate) fn lines_to_stdout() {
-    screen().lines_to_stdout();
+/// Run `future` as the body of the application whose scope is `scope`.
+pub(crate) async fn run_app<F>(scope: Scope, future: F) -> F::Output
+where
+    F: Future,
+{
+    *lock(&ROOT) = Some(scope.clone());
+
+    let current = Current {
+        root: Some(scope),
+        ..Current::default()
+    };
+
+    enter_async(current, future).await
 }
 
-fn select_mode(no_tui: bool, env_disabled: bool, dumb_term: bool, is_tty: bool) -> Mode {
-    if !no_tui && !env_disabled && !dumb_term && is_tty {
-        Mode::Live
-    } else {
-        Mode::Lines
-    }
-}
+/// Without a counterpart in fanfare, which writes what is running to stderr.
+pub(crate) fn lines_to_stdout() {}
 
 fn env_color_mode(env: impl Fn(&str) -> Option<OsString>) -> ColorMode {
     let string = |name| env(name).and_then(|v| v.into_string().ok());
@@ -241,40 +207,42 @@ fn is_env_truthy(value: &str) -> bool {
 
 /// Whether what is running is drawn on the terminal.
 pub(crate) fn is_enabled() -> bool {
-    screen().mode() == Mode::Live
+    #[cfg(test)]
+    if let Some(captured) = &current().captured {
+        return captured.live;
+    }
+
+    LIVE.load(Ordering::Relaxed)
 }
 
 /// Whether anything is being drawn right now, in which case anything written
 /// straight to the terminal interleaves with it.
 pub(crate) fn is_active() -> bool {
-    screen().is_active()
+    is_enabled() && root().is_some()
 }
 
 /// Whether the current thread takes part in a task.
 pub(crate) fn in_task() -> bool {
-    current().is_some()
+    current().node.is_some()
 }
 
-/// Draw nothing while `f` runs, so that it can prompt and write straight to the
-/// terminal.
-pub(crate) fn suspend<T>(f: impl FnOnce() -> T) -> T {
-    suspend_screen(&screen(), f)
-}
-
-fn suspend_screen<T>(screen: &Screen, f: impl FnOnce() -> T) -> T {
-    struct Resume<'a>(&'a Screen);
-
-    impl Drop for Resume<'_> {
-        fn drop(&mut self) {
-            _ = io::stdout().flush();
-            _ = io::stderr().flush();
-            self.0.resume();
-        }
+fn verbose() -> u8 {
+    #[cfg(test)]
+    if let Some(captured) = &current().captured {
+        return captured.verbose;
     }
 
-    screen.suspend();
-    let _resume = Resume(screen);
+    VERBOSE.load(Ordering::Relaxed)
+}
+
+/// Leave the terminal to `f`, so that it can prompt and write straight to it.
+pub(crate) fn suspend<T>(f: impl FnOnce() -> T) -> T {
+    let _terminal = interactive();
     f()
+}
+
+fn interactive() -> Option<Interactive> {
+    Some(node().or_else(root)?.interactive())
 }
 
 /// Whether to write colors to stderr.
@@ -313,16 +281,35 @@ pub(crate) fn stdout_buffer() -> Buffer {
 /// Write to stdout and stderr without interleaving with what is drawn, ending
 /// both with a newline.
 pub(crate) fn write_output(stdout: &[u8], stderr: &[u8]) {
-    if !stdout.is_empty() || !stderr.is_empty() {
-        screen().write(&end_line(stdout), &end_line(stderr));
+    if stdout.is_empty() && stderr.is_empty() {
+        return;
+    }
+
+    #[cfg(test)]
+    if let Some(captured) = &current().captured {
+        captured.write(&end_line(stdout));
+        captured.write(&end_line(stderr));
+        return;
+    }
+
+    let _terminal = interactive();
+
+    if !stdout.is_empty() {
+        let mut out = io::stdout().lock();
+        _ = out.write_all(&end_line(stdout));
+        _ = out.flush();
+    }
+
+    if !stderr.is_empty() {
+        let mut out = io::stderr().lock();
+        _ = out.write_all(&end_line(stderr));
+        _ = out.flush();
     }
 }
 
 /// Write to stderr without interleaving with what is drawn.
 pub(crate) fn write_stderr(bytes: &[u8]) {
-    if !bytes.is_empty() {
-        screen().write(&[], bytes);
-    }
+    write_output(&[], bytes);
 }
 
 fn end_line(bytes: &[u8]) -> Vec<u8> {
@@ -335,121 +322,88 @@ fn end_line(bytes: &[u8]) -> Vec<u8> {
     bytes
 }
 
-/// `tracing_subscriber::fmt::MakeWriter` which does not interleave with what is
-/// drawn.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct LogWriter;
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogWriter {
-    type Writer = LogBuffer;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        LogBuffer(Vec::new())
-    }
-}
-
-pub(crate) struct LogBuffer(Vec<u8>);
-
-impl Write for LogBuffer {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Drop for LogBuffer {
-    fn drop(&mut self) {
-        write_stderr(&self.0);
-    }
-}
-
-/// A task or step which is running.
-#[derive(Clone)]
-struct NodeRef {
-    screen: Arc<Screen>,
-    display: u64,
-    node: u64,
-}
-
-impl NodeRef {
-    fn update(&self, f: impl FnOnce(&mut Node)) {
-        self.screen.update_node(self.display, self.node, f);
-    }
-
-    fn start_step(&self, name: &str) -> Option<NodeRef> {
-        let now = self.screen.now();
-
-        let node = self.screen.update(self.display, |display| {
-            display.start_step(self.node, name, now)
-        })?;
-
-        Some(NodeRef {
-            screen: self.screen.clone(),
-            display: self.display,
-            node,
-        })
-    }
-
-    fn finish_step(&self, ok: bool, took: Option<Duration>) {
-        let now = self.screen.now();
-
-        self.screen.finish(self.display, |display, _| {
-            display.finish_step(self.node, ok, took, now)
-        });
-    }
-
-    fn remove(&self) {
-        self.screen
-            .update(self.display, |display| display.remove(self.node));
-    }
+/// What the current thread takes part in.
+#[derive(Clone, Default)]
+struct Current {
+    /// Where what is outside of any task goes, if not the application.
+    root: Option<Scope>,
+    /// The innermost task or step.
+    node: Option<Scope>,
+    #[cfg(test)]
+    captured: Option<Arc<tests::Captured>>,
 }
 
 thread_local! {
-    static CURRENT: RefCell<Option<NodeRef>> = const { RefCell::new(None) };
+    static CURRENT: RefCell<Current> = RefCell::default();
 }
 
-fn current() -> Option<NodeRef> {
+fn current() -> Current {
     CURRENT.with(|cell| cell.borrow().clone())
+}
+
+fn node() -> Option<Scope> {
+    CURRENT.with(|cell| cell.borrow().node.clone())
+}
+
+fn root() -> Option<Scope> {
+    CURRENT
+        .with(|cell| cell.borrow().root.clone())
+        .or_else(|| lock(&ROOT).clone())
 }
 
 /// Restores what the current thread took part in before when dropped.
 pub(crate) struct CurrentGuard {
-    previous: Option<NodeRef>,
+    previous: Option<Current>,
     /// This belongs to the thread it was made on.
     _not_send: PhantomData<*const ()>,
 }
 
 impl Drop for CurrentGuard {
     fn drop(&mut self) {
-        CURRENT.with(|cell| *cell.borrow_mut() = self.previous.take());
+        if let Some(previous) = self.previous.take() {
+            CURRENT.with(|cell| *cell.borrow_mut() = previous);
+        }
     }
 }
 
-fn enter(node: Option<NodeRef>) -> CurrentGuard {
-    let previous = CURRENT.with(|cell| cell.replace(node));
+fn enter(current: Current) -> CurrentGuard {
+    let previous = CURRENT.with(|cell| cell.replace(current));
 
     CurrentGuard {
-        previous,
+        previous: Some(previous),
         _not_send: PhantomData,
     }
 }
 
-/// Run a future with `node` as the current one whenever it is polled.
-async fn enter_async<F>(node: Option<NodeRef>, future: F) -> F::Output
+/// Make `node` the innermost task or step of the current thread.
+fn enter_node(node: Option<Scope>) -> CurrentGuard {
+    let mut current = current();
+    current.node = node;
+    enter(current)
+}
+
+/// Run a future with `current` as what it takes part in whenever it is polled.
+async fn enter_async<F>(current: Current, future: F) -> F::Output
 where
     F: Future,
 {
     let mut future = pin!(future);
 
     future::poll_fn(move |cx| {
-        let _current = enter(node.clone());
+        let _current = enter(current.clone());
         future.as_mut().poll(cx)
     })
     .await
+}
+
+/// Run a future with `node` as the innermost task or step.
+async fn enter_node_async<F>(node: Option<Scope>, future: F) -> F::Output
+where
+    F: Future,
+{
+    let mut current = current();
+    current.node = node;
+    enter_async(current, future).await
 }
 
 /// Make a closure take part in the current task and step, wherever it is run.
@@ -464,64 +418,46 @@ where
 ///
 /// The same goes for `tokio::task::spawn_blocking`.
 pub(crate) fn inherit<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
-    let node = current();
+    let current = current();
     #[cfg(test)]
-    let captured = self::tests::captured();
+    let dispatch = tracing::dispatcher::get_default(|dispatch| dispatch.clone());
 
     move || {
-        let _current = enter(node);
+        let _current = enter(current);
         #[cfg(test)]
-        let _captured = self::tests::enter_captured(captured);
+        let _dispatch = tracing::dispatcher::set_default(&dispatch);
         f()
     }
 }
 
-/// A step which is discarded unless it is finished.
-struct StepGuard {
-    node: Option<NodeRef>,
-}
-
-impl StepGuard {
-    fn new(name: &str) -> Self {
-        Self {
-            node: current().and_then(|node| node.start_step(name)),
+/// End `step` by `result`. The error is told where it ends up, as it is of any
+/// type.
+fn end_step<T, E>(step: Option<Step>, result: Result<T, E>) -> Result<T, E> {
+    if let Some(step) = step {
+        if result.is_ok() {
+            step.ok();
+        } else {
+            step.fail();
         }
     }
 
-    fn current(&self) -> Option<NodeRef> {
-        self.node.clone().or_else(current)
-    }
-
-    fn finish(mut self, ok: bool) {
-        if let Some(node) = self.node.take() {
-            node.finish_step(ok, None);
-        }
-    }
+    result
 }
 
-impl Drop for StepGuard {
-    fn drop(&mut self) {
-        if let Some(node) = self.node.take() {
-            node.remove();
-        }
-    }
-}
-
-/// Run a step of the current task, or a part of the current step, which leaves
-/// a line once it completes or fails.
+/// Run a step of the current task, or a part of the current step.
 ///
-/// Name it by what it does, such as `reading manifests` or `cargo build`. Steps
-/// which complete in an instant leave no line unless they [`set_result`].
+/// Name it by what it does, such as `reading manifests` or `cargo build`.
 pub(crate) fn timed_step<T, E>(name: &str, f: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
-    let step = StepGuard::new(name);
+    let step = node().map(|node| node.step(name));
 
     let result = {
-        let _current = enter(step.current());
+        let _current = step
+            .as_ref()
+            .map(|step| enter_node(Some(Scope::clone(step))));
         f()
     };
 
-    step.finish(result.is_ok());
-    result
+    end_step(step, result)
 }
 
 /// Like [`timed_step`], for a future.
@@ -529,120 +465,127 @@ pub(crate) async fn timed_step_async<T, E>(
     name: &str,
     f: impl Future<Output = Result<T, E>>,
 ) -> Result<T, E> {
-    let step = StepGuard::new(name);
-    let result = enter_async(step.current(), f).await;
-    step.finish(result.is_ok());
-    result
+    let step = node().map(|node| node.step(name));
+
+    let result = match &step {
+        Some(step) => enter_node_async(Some(Scope::clone(step)), f).await,
+        None => f.await,
+    };
+
+    end_step(step, result)
 }
 
-/// Leave a line which says that a step or part is not run and why, such as
-/// `incompatible with distro`.
-///
-/// A task which has only skipped steps is told as skipped too, unless it
-/// [`set_result`].
+/// Tell that a step or part is not run and why, such as `incompatible with
+/// distro`.
 pub(crate) fn skip_step(name: &str, reason: impl fmt::Display) {
-    if let Some(node) = current() {
-        node.screen.finish(node.display, |display, _| {
-            display.skip_step(node.node, name, &reason.to_string())
-        });
+    if let Some(node) = node() {
+        node.step(name).skip(reason);
     }
 }
 
-fn update(f: impl FnOnce(&mut Node)) {
-    if let Some(node) = current() {
-        node.update(f);
-    }
-}
-
-/// Show what the current step is on right now, such as the file it is at. This
-/// leaves nothing behind.
+/// Show what the current step is on right now, such as the file it is at.
 pub(crate) fn set_step(detail: impl Into<String>) {
-    update(|node| node.detail = Some(detail.into()));
+    if let Some(node) = node() {
+        node.activity(detail.into());
+    }
 }
 
 /// Show how many items of the current step are done.
 pub(crate) fn set_sub_progress(done: usize, total: usize) {
-    update(|node| node.count = Some(Count::Items(done as u64, total as u64)));
+    if let Some(node) = node() {
+        node.progress(done, total);
+    }
 }
 
 /// Show how many bytes of the current step are done, such as of a download.
-///
-/// This is cheap enough to call for every chunk, since no more than some of
-/// them are drawn. See [`format_bytes`] to mention the total in a result.
 pub(crate) fn set_byte_progress(done: u64, total: Option<u64>) {
-    update(|node| node.count = Some(Count::Bytes(done, total)));
+    if let Some(node) = node() {
+        node.progress_bytes(done, total);
+    }
 }
 
-/// Stop showing how far the current step has come.
-pub(crate) fn clear_sub_progress() {
-    update(|node| node.count = None);
-}
+/// Without a counterpart in fanfare: progress stays until the step ends.
+pub(crate) fn clear_sub_progress() {}
 
 /// Say what came out of the current step in a few words, such as `3 files
-/// changed`, which is added to the line it leaves behind.
+/// changed`.
 pub(crate) fn set_result(result: impl Into<String>) {
-    update(|node| node.result = Some(result.into()));
+    if let Some(node) = node() {
+        node.result(result.into());
+    }
 }
 
-/// Use a compact completion header (`✓ 0.0s <repo> 1/3 · exit code 0`) for the
-/// current task or step instead of repeating the command label with column padding.
+/// Say how the current task or step ended, such as `exit code 0`.
 pub(crate) fn set_completion(detail: Option<String>) {
-    update(|node| node.set_completion(detail));
+    if let Some(detail) = detail {
+        set_result(detail);
+    }
 }
 
-/// Show a command below the current task or step once it finishes, together
-/// with whatever else it leaves behind.
+/// Show a command with the current task or step, if it fails or with
+/// `--verbose`.
 pub(crate) fn attach_command(host: Option<&str>, command: impl Into<String>) {
-    let command = command.into();
-    update(|node| node.attach_command(host, command));
+    if let Some(node) = node() {
+        node.output(command_line(host, &command.into()));
+    }
 }
 
-/// Show what a command printed on its own lines below the current task or step
-/// once it finishes, together with its completion line so output from parallel
-/// repos does not interleave.
+fn command_line(host: Option<&str>, command: &str) -> String {
+    match host {
+        Some(host) => format!("{host}$ {command}\n"),
+        None => format!("$ {command}\n"),
+    }
+}
+
+/// Show what a command printed with the current task or step if it fails, or
+/// with `--verbose`.
 pub(crate) fn attach_output(output: &[u8]) {
     if output.is_empty() {
         return;
     }
 
-    match current() {
-        Some(node) => node.update(|node| node.attach_output(output)),
-        None => write_stderr(&end_line(output)),
+    match node() {
+        Some(node) => node.output(output),
+        None => write_stderr(output),
     }
 }
 
-/// Show what a command printed below the current step once it ends, since the
-/// command failed with `status`. Leave `output` empty if it was already shown.
+/// Show what a command printed with the current step, since the command failed
+/// with `status`. Leave `output` empty if it was already shown.
 ///
 /// [`Command::status_in_tui`] does this by itself.
 ///
 /// [`Command::status_in_tui`]: crate::process::Command::status_in_tui
 pub(crate) fn command_failed(status: impl fmt::Display, output: &[u8]) {
-    match current() {
-        Some(node) => node.update(|node| node.fail(status.to_string(), output)),
-        None => write_stderr(&end_line(output)),
+    match node() {
+        Some(node) => {
+            if !output.is_empty() {
+                node.output(output);
+            }
+
+            node.result(status);
+        }
+        None => write_stderr(output),
     }
 }
 
-/// Tell what to do about the current step if it fails, below what its command
-/// printed.
+/// Tell what to do about the current step.
 pub(crate) fn set_hint(hint: impl Into<String>) {
-    update(|node| node.hint = Some(hint.into()));
+    if let Some(node) = node() {
+        node.hint(hint.into());
+    }
 }
 
-/// Print a standalone `Hint: <hint>` line to stderr (through the live TUI when
-/// active) using distinct blue hint styling when stderr is colored.
+/// Tell what to do about the current task, or the run outside of one.
 pub(crate) fn show_hint(hint: &str) {
-    let line = if is_stderr_colored() {
-        format!("\x1b[1;34mHint:\x1b[0m {hint}")
-    } else {
-        format!("Hint: {hint}")
-    };
-    show_output(line.as_bytes());
+    match node().or_else(root) {
+        Some(scope) => scope.hint(hint),
+        None => write_stderr(format!("Hint: {hint}").as_bytes()),
+    }
 }
 
-/// Show something a command printed, which is worth it even if the command went
-/// well, such as a warning.
+/// Show something which is worth it even if all went well, such as a warning a
+/// command printed.
 pub(crate) fn show_output(output: &[u8]) {
     let output = output.strip_suffix(b"\n").unwrap_or(output);
 
@@ -650,17 +593,15 @@ pub(crate) fn show_output(output: &[u8]) {
         return;
     }
 
-    match current() {
-        Some(node) => {
-            let events = output
-                .split(|&b| b == b'\n')
-                .map(CommandEvent::Output)
-                .collect::<Vec<_>>();
+    let Some(scope) = node().or_else(root) else {
+        write_stderr(output);
+        return;
+    };
 
-            node.screen
-                .command(Some((node.display, node.node)), None, &events);
-        }
-        None => write_stderr(&end_line(output)),
+    let _logs = scope.span().entered();
+
+    for line in String::from_utf8_lossy(output).lines() {
+        tracing::info!(target: "kick", "{line}");
     }
 }
 
@@ -670,6 +611,11 @@ pub(crate) fn describe_status(status: ExitStatus) -> String {
         Some(code) => format!("exit code {code}"),
         None => status.to_string(),
     }
+}
+
+/// Show a size in bytes.
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    fanfare::bytes(bytes).to_string()
 }
 
 /// A command as it is shown with `--verbose`: when it starts, what it prints
@@ -685,17 +631,8 @@ pub(crate) struct CommandLog {
 }
 
 struct CommandLogInner {
-    screen: Arc<Screen>,
-    node: Option<(u64, u64)>,
-    host: Option<String>,
-    started: Instant,
+    scope: Scope,
     ended: AtomicBool,
-}
-
-impl CommandLogInner {
-    fn show(&self, events: &[CommandEvent<'_>]) {
-        self.screen.command(self.node, self.host.as_deref(), events);
-    }
 }
 
 impl CommandLog {
@@ -707,27 +644,21 @@ impl CommandLog {
     /// [`output`]: Self::output
     /// [`finish`]: Self::finish
     pub(crate) fn start(level: u8, host: Option<&str>, command: impl FnOnce() -> String) -> Self {
-        let node = current();
-        let screen = node
-            .as_ref()
-            .map_or_else(screen, |node| node.screen.clone());
-
-        if screen.verbose() < level {
+        if verbose() < level {
             return Self::default();
         }
 
-        let inner = CommandLogInner {
-            started: screen.now(),
-            screen,
-            node: node.as_ref().map(|node| (node.display, node.node)),
-            host: host.map(str::to_owned),
-            ended: AtomicBool::new(false),
+        let Some(scope) = node().or_else(root) else {
+            return Self::default();
         };
 
-        inner.show(&[CommandEvent::Started(&command())]);
+        scope.output(command_line(host, &command()));
 
         Self {
-            inner: Some(Arc::new(inner)),
+            inner: Some(Arc::new(CommandLogInner {
+                scope,
+                ended: AtomicBool::new(false),
+            })),
         }
     }
 
@@ -741,35 +672,30 @@ impl CommandLog {
     pub(crate) fn output(&self) -> CommandOutput {
         CommandOutput {
             log: self.clone(),
-            lines: Lines::new(),
+            partial: Vec::new(),
         }
     }
 
     /// Show how the command ended.
     pub(crate) fn finish(&self, status: ExitStatus) {
-        self.end(&describe_status(status), status.success());
+        self.end(&describe_status(status));
     }
 
     /// Show how the command ended, by its exit code.
     pub(crate) fn finish_code(&self, code: i32) {
-        self.end(&format!("exit code {code}"), code == 0);
+        self.end(&format!("exit code {code}"));
     }
 
     /// Show that the command could not be started.
     pub(crate) fn not_started(&self, error: impl fmt::Display) {
-        if let Some(inner) = &self.inner
-            && !inner.ended.swap(true, Ordering::Relaxed)
-        {
-            inner.show(&[CommandEvent::NotStarted(&error.to_string())]);
-        }
+        self.end(&format!("not started: {error}"));
     }
 
-    fn end(&self, status: &str, ok: bool) {
+    fn end(&self, status: &str) {
         if let Some(inner) = &self.inner
             && !inner.ended.swap(true, Ordering::Relaxed)
         {
-            let took = inner.screen.now().saturating_duration_since(inner.started);
-            inner.show(&[CommandEvent::Ended(status, ok, took)]);
+            inner.scope.output(format!("ended with {status}\n"));
         }
     }
 }
@@ -778,13 +704,19 @@ impl CommandLog {
 /// [`CommandLog::output`].
 pub(crate) struct CommandOutput {
     log: CommandLog,
-    lines: Lines,
+    /// What is written after the last whole line.
+    partial: Vec<u8>,
 }
 
 impl Write for CommandOutput {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if let Some(log) = &self.log.inner {
-            self.lines.push(bytes, |events| log.show(events));
+            self.partial.extend_from_slice(bytes);
+
+            if let Some(end) = self.partial.iter().rposition(|&b| b == b'\n') {
+                let rest = self.partial.split_off(end.saturating_add(1));
+                log.scope.output(std::mem::replace(&mut self.partial, rest));
+            }
         }
 
         Ok(bytes.len())
@@ -797,8 +729,10 @@ impl Write for CommandOutput {
 
 impl Drop for CommandOutput {
     fn drop(&mut self) {
-        if let Some(log) = &self.log.inner {
-            self.lines.finish(|events| log.show(events));
+        if let Some(log) = &self.log.inner
+            && !self.partial.is_empty()
+        {
+            log.scope.output(end_line(&self.partial));
         }
     }
 }
@@ -808,180 +742,139 @@ impl Drop for CommandOutput {
 /// [`timed_step`] and [`inherit`].
 #[derive(Clone)]
 pub(crate) struct TaskHandle {
-    node: Option<NodeRef>,
+    node: Option<Scope>,
     /// The part which is running, and its name.
-    part: Arc<Mutex<Option<(String, NodeRef)>>>,
+    part: Arc<Mutex<Option<(String, Step)>>>,
 }
 
 impl TaskHandle {
     pub(crate) fn current() -> Self {
         Self {
-            node: current(),
+            node: node(),
             part: Arc::default(),
         }
     }
 
-    fn update(&self, f: impl FnOnce(&mut Node)) {
-        let part = lock(&self.part).as_ref().map(|(_, node)| node.clone());
+    fn scope(&self) -> Option<Scope> {
+        let part = lock(&self.part)
+            .as_ref()
+            .map(|(_, step)| Scope::clone(step));
 
-        if let Some(node) = part.or_else(|| self.node.clone()) {
-            node.update(f);
-        }
+        part.or_else(|| self.node.clone())
     }
 
     /// Like [`set_step`], for the part which is running.
     pub(crate) fn set_step(&self, detail: impl Into<String>) {
-        self.update(|node| node.detail = Some(detail.into()));
+        if let Some(scope) = self.scope() {
+            scope.activity(detail.into());
+        }
     }
 
-    pub(crate) fn clear_step(&self) {
-        self.update(|node| node.detail = None);
-    }
+    /// Without a counterpart in fanfare: what a step is on stays until it ends.
+    pub(crate) fn clear_step(&self) {}
 
     /// Start a part, which takes the place of any other.
     pub(crate) fn start_sub_step(&self, name: &str) {
         let next = self
             .node
             .as_ref()
-            .and_then(|node| Some((name.to_owned(), node.start_step(name)?)));
+            .map(|node| (name.to_owned(), node.step(name)));
 
         let previous = std::mem::replace(&mut *lock(&self.part), next);
-
-        if let Some((_, node)) = previous {
-            node.remove();
-        }
+        drop(previous);
     }
 
-    /// End a part which took the given time, leaving a line.
+    /// End a part which took the given time.
     pub(crate) fn finish_sub_step(&self, name: &str, ok: bool, took: Duration) {
         let part = lock(&self.part).take_if(|(n, _)| n == name);
 
-        let node = match part {
-            Some((_, node)) => Some(node),
-            None => self.node.as_ref().and_then(|node| node.start_step(name)),
+        let step = match part {
+            Some((_, step)) => Some(step),
+            None => self.node.as_ref().map(|node| node.step(name)),
         };
 
-        if let Some(node) = node {
-            node.finish_step(ok, Some(took));
+        if let Some(step) = step {
+            let step = step.took(took);
+
+            if ok {
+                step.ok();
+            } else {
+                step.fail();
+            }
         }
     }
 }
 
 /// Tasks which are part of the same command, shown until dropped.
 pub(crate) struct Progress {
-    open: Option<(Arc<Screen>, u64)>,
-    ticker: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
+    /// What the thread it was started on took part in.
+    current: Current,
+    parent: Option<Scope>,
+    group: Option<Group>,
 }
 
 impl Progress {
     /// Start showing a command called `label`, which has `total` tasks.
     pub(crate) fn new(label: impl Into<String>, total: usize) -> Self {
-        Self::with_screen(&screen(), label, total)
-    }
+        let current = current();
+        let parent = node().or_else(root);
 
-    fn with_screen(screen: &Arc<Screen>, label: impl Into<String>, total: usize) -> Self {
-        let mode = screen.mode();
-
-        if total == 0 || mode == Mode::Off {
-            return Self {
-                open: None,
-                ticker: None,
-            };
-        }
-
-        let id = screen.open(label.into(), total);
-
-        let ticker = screen.is_ticking().then(|| {
-            let stop = Arc::new(AtomicBool::new(false));
-
-            let handle = thread::spawn({
-                let screen = screen.clone();
-                let stop = stop.clone();
-
-                move || {
-                    while !stop.load(Ordering::Relaxed) {
-                        thread::park_timeout(TICK_INTERVAL);
-                        screen.tick();
-                    }
-                }
-            });
-
-            (stop, handle)
-        });
+        let group = parent
+            .as_ref()
+            .filter(|_| total > 0)
+            .map(|parent| parent.group(label.into(), total));
 
         Self {
-            open: Some((screen.clone(), id)),
-            ticker,
+            current,
+            parent,
+            group,
         }
     }
 
-    /// Line up what follows the names of the repos, even before all of them
-    /// have been started.
-    pub(crate) fn align<'a>(&self, repos: impl IntoIterator<Item = &'a str>) {
-        if let Some((screen, id)) = &self.open {
-            screen.update(*id, |display| {
-                for repo in repos {
-                    display.align(repo);
-                }
-            });
-        }
-    }
+    /// Without a counterpart in fanfare, which lines up the names by itself.
+    pub(crate) fn align<'a>(&self, _repos: impl IntoIterator<Item = &'a str>) {}
 
-    /// Start a task for `repo`, which is named unless it is `.` and the only
-    /// one.
+    /// Start a task for `repo`.
     pub(crate) fn start_task(&self, repo: impl AsRef<str>) -> TaskGuard {
-        let node = self.open.as_ref().and_then(|(screen, display)| {
-            let now = screen.now();
-
-            let node = screen.update(*display, |display| display.start_task(repo.as_ref(), now))?;
-
-            Some(NodeRef {
-                screen: screen.clone(),
-                display: *display,
-                node,
-            })
-        });
-
-        TaskGuard { node }
+        TaskGuard {
+            current: self.current.clone(),
+            task: self.group.as_ref().map(|group| group.task(repo.as_ref())),
+        }
     }
 
-    /// Draw nothing while `f` runs, so that it can write straight to the
-    /// terminal.
+    /// Leave the terminal to `f`, so that it can write straight to it.
     pub(crate) fn suspend<T>(&self, f: impl FnOnce() -> T) -> T {
-        match &self.open {
-            Some((screen, _)) => suspend_screen(screen, f),
-            None => f(),
-        }
+        let _terminal = self.parent.as_ref().map(Scope::interactive);
+        f()
     }
 
     /// Stop showing the command.
     pub(crate) fn finish(self) {}
 }
 
-impl Drop for Progress {
-    fn drop(&mut self) {
-        if let Some((stop, handle)) = self.ticker.take() {
-            stop.store(true, Ordering::Relaxed);
-            handle.thread().unpark();
-            _ = handle.join();
-        }
-
-        if let Some((screen, id)) = self.open.take() {
-            screen.close(id);
-        }
-    }
-}
-
-/// A task which is running, discarded unless it is finished.
+/// A task which is running, cancelled unless it is finished.
 pub(crate) struct TaskGuard {
-    node: Option<NodeRef>,
+    /// What the thread the task was started on took part in.
+    current: Current,
+    task: Option<Task>,
 }
 
 impl TaskGuard {
+    /// What the task takes part in, on any thread.
+    fn current(&self) -> Current {
+        let mut current = self.current.clone();
+
+        if let Some(task) = &self.task {
+            current.node = Some(Scope::clone(task));
+        }
+
+        current
+    }
+
     /// What the current thread does is part of this task until the guard is
     /// dropped. Use [`TaskGuard::scope`] in async code.
     pub(crate) fn enter(&self) -> CurrentGuard {
-        enter(self.node.clone().or_else(current))
+        enter(self.current())
     }
 
     /// Make a future part of this task.
@@ -989,32 +882,25 @@ impl TaskGuard {
     where
         F: Future,
     {
-        enter_async(self.node.clone().or_else(current), future).await
+        enter_async(self.current(), future).await
     }
 
     pub(crate) fn finish_ok(self) {
-        self.finish(true);
+        if let Some(task) = self.task {
+            task.ok();
+        }
     }
 
     pub(crate) fn finish_err(self) {
-        self.finish(false);
-    }
-
-    fn finish(mut self, ok: bool) {
-        if let Some(node) = self.node.take() {
-            let now = node.screen.now();
-
-            node.screen.finish(node.display, |display, mode| {
-                display.finish_task(node.node, ok, mode == Mode::Lines, now)
-            });
+        if let Some(task) = self.task {
+            task.fail();
         }
     }
-}
 
-impl Drop for TaskGuard {
-    fn drop(&mut self) {
-        if let Some(node) = self.node.take() {
-            node.remove();
+    /// Fail the task with `error`, which is told with it.
+    pub(crate) fn fail_with<M>(self, error: &impl AnyError<M>) {
+        if let Some(task) = self.task {
+            task.fail_with(error);
         }
     }
 }
@@ -1026,16 +912,18 @@ pub(crate) fn task<T, E>(label: &str, f: impl FnOnce() -> Result<T, E>) -> Resul
         return timed_step(label, f);
     }
 
-    let progress = Progress::new(label, 1);
-    let task = progress.start_task(".");
+    let Some(root) = root() else {
+        return f();
+    };
+
+    let step = root.step(label);
 
     let result = {
-        let _current = task.enter();
+        let _current = enter_node(Some(Scope::clone(&step)));
         f()
     };
 
-    task.finish(result.is_ok());
-    result
+    end_step(Some(step), result)
 }
 
 /// Run something which isn't over repos as the only task of `label`, such as
@@ -1048,9 +936,11 @@ pub(crate) async fn task_async<T, E>(
         return timed_step_async(label, f).await;
     }
 
-    let progress = Progress::new(label, 1);
-    let task = progress.start_task(".");
-    let result = task.scope(f).await;
-    task.finish(result.is_ok());
-    result
+    let Some(root) = root() else {
+        return f.await;
+    };
+
+    let step = root.step(label);
+    let result = enter_node_async(Some(Scope::clone(&step)), f).await;
+    end_step(Some(step), result)
 }

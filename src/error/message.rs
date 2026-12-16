@@ -1371,14 +1371,8 @@ pub(crate) enum Message {
         "expected a non-empty set name containing a-z, A-Z, 0-9, or _ but found {remaining:?}"
     )]
     SetNameExpected { remaining: String },
-    #[message("Invalid log filter `{filter}`")]
-    InvalidLogFilter { filter: String },
-    #[message("Failed to initialize logging: {detail}")]
-    InitLogging { detail: String },
     #[message("`kick update` has been removed")]
     UpdateCommandRemoved,
-    #[message("Installing Ctrl-C handler")]
-    InstallingCtrlcHandler,
     #[message("Could not determine the user configuration directory")]
     MissingConfigDir,
     #[message("Could not determine the home and user configuration directories")]

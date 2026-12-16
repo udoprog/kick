@@ -33,8 +33,6 @@ use super::{
     SessionConfig, StepEnv, build_steps,
 };
 
-mod live;
-
 /// Commands which end with the given exit codes after printing something, in
 /// the order they are run.
 #[derive(Default)]

@@ -184,19 +184,16 @@ static USER_AGENT: reqwest::header::HeaderValue =
 /// Entrypoint for the `kick` CLI.
 #[tokio::main]
 pub async fn main() -> ExitCode {
-    match cli::main().await {
-        Ok(code) => code,
-        Err(error) => {
-            if !error.is_reported() {
-                let mut stderr = std::io::stderr().lock();
-                let _ = error.write_report(&mut stderr, tui::is_stderr_colored());
-            } else {
-                for hint in error.hints() {
-                    tui::show_hint(&hint);
-                }
-            }
+    let opts = cli::parse();
 
-            ExitCode::FAILURE
-        }
-    }
+    let app = fanfare::App::builder("kick")
+        .flags(opts.flags())
+        .errors(error::errors())
+        .start();
+
+    app.run_async(async |scope| {
+        let interrupt = scope.interrupt();
+        tui::run_app(scope, cli::entry(opts, interrupt)).await
+    })
+    .await
 }

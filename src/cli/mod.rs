@@ -43,6 +43,7 @@ use std::process::ExitCode;
 use std::str::{Chars, FromStr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use directories::{BaseDirs, ProjectDirs};
@@ -265,17 +266,6 @@ impl Command {
         }
     }
 
-    #[inline]
-    fn needs_ctrlc_handler(&self) -> bool {
-        match self {
-            Command::Login(..) | Command::Config(..) | Command::Lint(..) | Command::Init(..) => {
-                false
-            }
-            Command::Set(c) => !c.action.is_edit(),
-            _ => true,
-        }
-    }
-
     /// Whether this command should evaluate in the global repo context when
     /// global repos are configured, even when invoked inside a project.
     #[inline]
@@ -366,18 +356,6 @@ impl SharedOptions {
         }
 
         PARALLELISM
-    }
-
-    fn directive(&self) -> &'static str {
-        if self.trace {
-            return "kick=trace";
-        }
-
-        if self.debug {
-            return "kick=debug";
-        }
-
-        "kick=info"
     }
 }
 
@@ -680,7 +658,7 @@ struct ExecutionAction {
 /// https://udoprog.github.io/kick/#/manual/
 #[derive(Default, Parser)]
 #[command(author, version = VERSION, max_term_width = 80)]
-struct Opts {
+pub(crate) struct Opts {
     /// Action to perform. Defaults to `check`.
     #[command(subcommand)]
     action: Command,
@@ -726,64 +704,31 @@ where
         })
 }
 
-pub(crate) async fn main() -> Result<ExitCode> {
+/// Parse the arguments, exiting with help or a usage error.
+pub(crate) fn parse() -> Opts {
     tui::configure_colors();
 
     let args = std::env::args_os();
 
-    let opts = match parse_args(args, tui::is_stdout_colored(), tui::is_stderr_colored()) {
+    match parse_args(args, tui::is_stdout_colored(), tui::is_stderr_colored()) {
         Ok(opts) => opts,
         Err((colored, error)) => error.with_cmd(&command(colored)).exit(),
-    };
+    }
+}
 
-    let shared = opts.action.shared();
-    tui::configure(shared.no_tui, shared.verbose);
-
-    let default_directive = opts.action.shared().directive();
-    let filter = tracing_subscriber::EnvFilter::builder();
-
-    let filter = if let Ok(var) = std::env::var("RUST_LOG") {
-        let var = format!("{var},{default_directive}");
-        filter.parse_lossy(var)
-    } else {
-        filter
-            .parse(default_directive)
-            .with_context(|| Message::InvalidLogFilter {
-                filter: default_directive.to_owned(),
-            })?
-    };
-
-    tracing_subscriber::fmt()
-        .with_writer(tui::LogWriter)
-        .with_ansi(tui::is_stderr_colored())
-        .with_env_filter(filter)
-        .try_init()
-        .map_err(|e| {
-            Error::new(Message::InitLogging {
-                detail: e.to_string(),
-            })
-        })?;
-
-    entry(opts).await
+impl Opts {
+    /// Configure how much is shown, giving the flags which say so to fanfare.
+    pub(crate) fn flags(&self) -> fanfare::Flags {
+        let shared = self.action.shared();
+        tui::configure(shared.no_tui, shared.verbose, shared.debug, shared.trace)
+    }
 }
 
 fn update_removed() -> Error {
     Error::new(Message::UpdateCommandRemoved)
 }
 
-/// Whether the Ctrl-C handler was installed.
-///
-/// A shell without job control starts background jobs with SIGINT ignored, which
-/// is reported as [`ctrlc::Error::MultipleHandlers`] and should stay that way.
-fn is_handler_installed(result: Result<(), ctrlc::Error>) -> Result<bool, ctrlc::Error> {
-    match result {
-        Ok(()) => Ok(true),
-        Err(ctrlc::Error::MultipleHandlers) => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-async fn entry(opts: Opts) -> Result<ExitCode> {
+pub(crate) async fn entry(opts: Opts, interrupt: fanfare::Interrupt) -> Result<ExitCode> {
     if let Command::Update(..) = opts.action {
         return Err(update_removed());
     }
@@ -792,19 +737,14 @@ async fn entry(opts: Opts) -> Result<ExitCode> {
 
     let shared = opts.action.shared();
 
-    if opts.action.needs_ctrlc_handler() {
-        let result = ctrlc::try_set_handler({
-            let term = term.clone();
+    thread::spawn({
+        let term = term.clone();
 
-            move || {
-                term.store(true, Ordering::SeqCst);
-            }
-        });
-
-        if !is_handler_installed(result).context(Message::InstallingCtrlcHandler)? {
-            tracing::debug!("Ctrl-C is already handled or ignored, leaving it as it is");
+        move || {
+            interrupt.wait();
+            term.store(true, Ordering::SeqCst);
         }
-    }
+    });
 
     let repo_opts = opts.action.repo();
 
@@ -2493,8 +2433,8 @@ mod tests {
     use relative_path::RelativePath;
 
     use super::{
-        PathFilter, RepoOptions, check_path_filters, collect_repos, command, is_handler_installed,
-        nested_worktree, parse_args, selects_global_repos, unregistered_git_checkout,
+        PathFilter, RepoOptions, check_path_filters, collect_repos, command, nested_worktree,
+        parse_args, selects_global_repos, unregistered_git_checkout,
     };
     use crate::config;
     use crate::ctxt::{Paths, Redirect};
@@ -2566,7 +2506,9 @@ mod tests {
             &["kick", "update", "--help"],
         ] {
             let opts = super::Opts::try_parse_from(args).unwrap();
-            let err = super::entry(opts).await.unwrap_err();
+            let err = super::entry(opts, fanfare::Interrupt::new())
+                .await
+                .unwrap_err();
             assert!(err.to_string().contains("`kick update` has been removed"));
             let hints = err.hints().join("\n");
             assert!(hints.contains("`kick self-update`"), "{args:?}: {hints}");
@@ -5187,17 +5129,5 @@ license = \"private\"\n",
             nested_worktree(paths, Some(&with_set), false, &repos, false).unwrap(),
             None
         );
-    }
-
-    #[test]
-    fn ignored_ctrlc_is_not_an_error() {
-        assert!(is_handler_installed(Ok(())).unwrap());
-        assert!(!is_handler_installed(Err(ctrlc::Error::MultipleHandlers)).unwrap());
-
-        let error = ctrlc::Error::System(std::io::Error::other("broken"));
-        assert!(matches!(
-            is_handler_installed(Err(error)),
-            Err(ctrlc::Error::System(..))
-        ));
     }
 }

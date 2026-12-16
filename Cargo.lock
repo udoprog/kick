@@ -831,6 +831,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "fanfare"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebfab6fae1cd4568948c2b93c298b32bd78af970a447de958d0c1abb1949a705"
+dependencies = [
+ "because 0.2.1",
+ "ctrlc",
+ "futures-channel",
+ "futures-util",
+ "rustix",
+ "similar",
+ "terminal_size",
+ "tracing",
+ "tracing-core",
+ "tracing-log",
+ "tracing-subscriber",
+ "unicode-width",
+ "winapi-util",
+]
+
+[[package]]
 name = "faster-hex"
 version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2639,9 +2660,9 @@ dependencies = [
  "bytes",
  "chrono",
  "clap",
- "ctrlc",
  "directories",
  "dylib",
+ "fanfare",
  "flate2",
  "futures-core",
  "futures-util",

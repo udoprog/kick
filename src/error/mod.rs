@@ -120,6 +120,7 @@ impl Error {
     }
 
     /// Write a formatted error report with causes and hints.
+    #[cfg(test)]
     pub(crate) fn write_report(&self, out: &mut impl io::Write, colored: bool) -> io::Result<()> {
         if colored {
             write!(out, "\x1b[1;31mError:\x1b[0m ")?;
@@ -165,6 +166,20 @@ impl Error {
 
         Ok(())
     }
+}
+
+/// How fanfare is to tell kick's errors: with their hints, and only those for
+/// failures which kick already showed.
+pub(crate) fn errors() -> fanfare::Errors {
+    fanfare::Errors::new().on(|error: &Error, report| {
+        for hint in error.hints() {
+            report.hint(hint);
+        }
+
+        if error.is_reported() {
+            report.already_shown();
+        }
+    })
 }
 
 /// Formats an [`Error`] and all its causes separated by `": "`.
@@ -271,8 +286,6 @@ pub(crate) enum Source {
     Zip(zip::result::ZipError),
     ZipDateTime(zip::result::DateTimeRangeError),
     RelativeFromPath(relative_path::FromPathError),
-    Ctrlc(ctrlc::Error),
-    TracingFilter(tracing_subscriber::filter::ParseError),
 }
 
 #[cfg(test)]

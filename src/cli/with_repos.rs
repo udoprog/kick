@@ -4,30 +4,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use crate::ctxt::Ctxt;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::model::Repo;
-use crate::tui::{self, Progress};
+use crate::tui::Progress;
 
 use futures_util::stream::StreamExt;
 use relative_path::RelativePath;
 use tracing::Instrument;
-
-fn log_repo_error(error: &Error) {
-    if error.is_reported() {
-        tracing::debug!("{error}");
-        return;
-    }
-
-    tracing::error!("{error}");
-
-    for cause in error.chain().skip(1) {
-        tracing::error!("Caused by: {cause}");
-    }
-
-    for hint in error.hints() {
-        tui::show_hint(&hint);
-    }
-}
 
 /// How the repo at `path` is named to the user.
 pub(super) fn repo_label(cx: &Ctxt<'_>, path: &RelativePath) -> String {
@@ -120,8 +103,7 @@ async fn with_repos_async<'repo, T>(
                     good.insert(repo);
                 }
                 Err(error) => {
-                    task.finish_err();
-                    log_repo_error(&error);
+                    task.fail_with(&error);
 
                     repo.set_error();
                     bad.insert(repo);
@@ -182,8 +164,7 @@ async fn with_repos_direct_async<'repo, T>(
         let _span = span.enter();
 
         if let Err(error) = result {
-            task.finish_err();
-            log_repo_error(&error);
+            task.fail_with(&error);
 
             repo.set_error();
             bad.insert(repo);
@@ -273,8 +254,7 @@ fn with_repos<'repo, T>(
                         let result = f(cx, repo);
 
                         if let Err(error) = result {
-                            task.finish_err();
-                            log_repo_error(&error);
+                            task.fail_with(&error);
 
                             repo.set_error();
                             bad.lock().unwrap_or_else(|e| e.into_inner()).insert(repo);

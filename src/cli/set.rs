@@ -28,6 +28,7 @@ impl Opts {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn is_edit(&self) -> bool {
         matches!(self.action, Action::Edit { .. })
     }

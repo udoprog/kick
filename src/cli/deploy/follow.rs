@@ -581,7 +581,6 @@ fn is_broken_pipe(error: &Error) -> bool {
 mod tests {
     use std::process::ExitStatus;
     use std::sync::mpsc::{self, Receiver};
-    use std::thread;
     use std::time::Duration;
 
     use crate::error::Result;
@@ -929,100 +928,6 @@ Hint: use `--force`
 
         result.unwrap();
         drop(sender);
-    }
-
-    /// What a terminal shows once each of the streams has been dealt with.
-    fn while_running(columns: u16, streams: &[&[&str]]) -> Vec<String> {
-        let (shown, _) = tui::capture_live(columns, 0, || {
-            // NB: Sending waits for the message to be received, so everything
-            // ahead of it has been dealt with.
-            let (sender, receiver) = mpsc::sync_channel(0);
-
-            thread::scope(|scope| {
-                scope.spawn(tui::inherit(|| follow(receiver)));
-
-                let shown = streams
-                    .iter()
-                    .map(|stream| {
-                        for message in messages(stream) {
-                            sender.send(message).unwrap();
-                        }
-
-                        sender.send(Message::Stdout(Vec::new())).unwrap();
-                        tui::on_terminal()
-                    })
-                    .collect();
-
-                drop(sender);
-                shown
-            })
-        });
-
-        shown
-    }
-
-    #[test]
-    fn terminal_shows_what_is_running() {
-        let shown = while_running(
-            80,
-            &[
-                &["@ start 0 0\n"],
-                &["*sent 1000000"],
-                &["@ end 0 0 0\n@ start 1 0\n"],
-                &["@ end 1 0 0\n@ start 1 1\n@ end 1 1 0\n@ start 2 0\nhello\n"],
-            ],
-        );
-
-        assert_eq!(
-            shown,
-            [
-                "\
-▸   0.0s moore › uploading 1 file 0 B/4.0 MB
-⠋   0.0s deploy
-",
-                "\
-▸   0.0s moore › uploading 1 file 1.0 MB/4.0 MB
-⠋   0.0s deploy
-",
-                "\
-✓   0.0s moore › uploading 1 file · 4.0 MB
-▸   0.0s moore › installing /etc/track.toml 2/4
-⠋   0.0s deploy
-",
-                "\
-✓   0.0s moore › uploading 1 file · 4.0 MB
-✓   0.0s moore › installing /etc/track.toml · changed
-▸   0.0s moore › running post_install 3/4 · track migrate
-⠋   0.0s deploy
-",
-            ]
-        );
-    }
-
-    /// How far along it is still fits next to a command which doesn't.
-    #[test]
-    fn narrow_terminal() {
-        let shown = while_running(44, &[UPLOADED, INSTALLED, &["@ start 2 0\n"]]);
-
-        let (_, running) = shown[2].split_once("· changed\n").unwrap();
-        assert_eq!(
-            running,
-            "\
-▸   0.0s moore › running post_install 3/4 …
-⠋   0.0s deploy
-"
-        );
-
-        for columns in [1, 10, 20, 30] {
-            let shown = while_running(columns, &[UPLOADED]);
-            let running = shown[0].lines().rev().take(2).collect::<Vec<_>>();
-            assert!(
-                running
-                    .iter()
-                    .all(|l| l.chars().count() < usize::from(columns).max(2)),
-                "{running:?}"
-            );
-        }
     }
 
     #[test]
