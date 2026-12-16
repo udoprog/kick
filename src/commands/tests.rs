@@ -996,7 +996,7 @@ fn builtin_action_runs_if_its_condition_holds() {
     assert_eq!(
         told(&ran_job(&shown)),
         [(
-            "rust toolchain (builtin) › set default rust version",
+            "rust toolchain (builtin) › install toolchain",
             Outcome::Skipped("if: false"),
             None
         )]
@@ -1625,6 +1625,51 @@ jobs:
 
     assert!(rustup.contains(" A=pre "), "{rustup}");
     assert!(rustup.contains(" B=pre "), "{rustup}");
+}
+
+#[test]
+fn toolchain_action_selects_the_toolchain_of_later_steps() {
+    const SOURCE: &str = "
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - run: before
+    - uses: dtolnay/rust-toolchain@stable
+      with: {toolchain: 1.77.0}
+    - run: after
+";
+
+    let (_, commands) = run_with_writes(SOURCE, &[], |_| {});
+    let [before, rustup, after] = &commands[..] else {
+        panic!("{commands:?}");
+    };
+
+    assert!(!before.contains("RUSTUP_TOOLCHAIN"), "{before}");
+    let install = " rustup toolchain install 1.77.0 --profile minimal --no-self-update)";
+    assert!(rustup.ends_with(install), "{rustup}");
+    assert!(!rustup.contains(" default "), "{rustup}");
+    assert!(after.contains(" RUSTUP_TOOLCHAIN=1.77.0 "), "{after}");
+}
+
+#[test]
+fn skipped_toolchain_action_selects_no_toolchain() {
+    const SOURCE: &str = "
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: dtolnay/rust-toolchain@stable
+      if: false
+    - run: after
+";
+
+    let (_, commands) = run_with_writes(SOURCE, &[], |_| {});
+    let [after] = &commands[..] else {
+        panic!("{commands:?}");
+    };
+
+    assert!(!after.contains("RUSTUP_TOOLCHAIN"), "{after}");
 }
 
 #[test]

@@ -229,6 +229,8 @@ impl Scheduler {
                         return Ok(Some(Next::Skipped { name, reason }));
                     }
 
+                    self.env.extend(group.written);
+
                     let e = self
                         .stack
                         .last_mut()

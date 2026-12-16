@@ -452,6 +452,7 @@ impl ScheduleUse {
                 pre,
                 post,
                 skipped: Some(Cow::Owned(reason)),
+                written: BTreeMap::new(),
             });
         }
 
@@ -464,7 +465,7 @@ impl ScheduleUse {
 
         with.extend(self.inputs);
 
-        if builtin_action(
+        if let Some(written) = builtin_action(
             &self.uses,
             id,
             &with,
@@ -477,6 +478,7 @@ impl ScheduleUse {
                 pre,
                 post,
                 skipped: None,
+                written,
             });
         }
 
@@ -502,6 +504,7 @@ impl ScheduleUse {
             pre,
             post,
             skipped: skipped_use.map(Cow::Borrowed),
+            written: BTreeMap::new(),
         })
     }
 }
@@ -513,6 +516,9 @@ pub(super) struct RunGroup {
     /// Why there is nothing to run, if kick never runs the action or doesn't
     /// know what it would have run.
     pub(super) skipped: Option<Cow<'static, str>>,
+    /// Environment variables for every later step of the job, as if they had
+    /// been written to `$GITHUB_ENV`.
+    pub(super) written: BTreeMap<String, RString>,
 }
 
 struct RustToolchain<'a> {
@@ -521,6 +527,9 @@ struct RustToolchain<'a> {
     targets: Option<&'a RStr>,
 }
 
+/// Schedule an action which kick runs itself, if `uses` is one.
+///
+/// Returns the environment variables it sets for the later steps of the job.
 fn builtin_action(
     uses: &RStr,
     id: Option<&Rc<RStr>>,
@@ -528,57 +537,45 @@ fn builtin_action(
     skipped: Option<&str>,
     env: &Rc<StepEnv>,
     main: &mut Vec<Schedule>,
-) -> Result<bool> {
+) -> Result<Option<BTreeMap<String, RString>>> {
     let Some((head, version)) = uses.split_once('@') else {
-        return Ok(false);
+        return Ok(None);
     };
 
     let Some((user, repo)) = head.split_once('/') else {
-        return Ok(false);
+        return Ok(None);
     };
 
     if let Some(rust_toolchain) = rust_toolchain(user, repo, version, with)? {
-        let mut group = Vec::new();
+        let mut args = vec![
+            RString::from("toolchain"),
+            RString::from("install"),
+            rust_toolchain.version.to_owned(),
+        ];
 
-        if rust_toolchain.components.is_some() || rust_toolchain.targets.is_some() {
-            let mut args = vec![
-                RString::from("toolchain"),
-                RString::from("install"),
-                RString::from(rust_toolchain.version),
-            ];
-
-            if let Some(c) = rust_toolchain.components.as_deref() {
-                args.push(RString::from("-c"));
-                args.push(RString::from(c));
-            }
-
-            if let Some(t) = rust_toolchain.targets {
-                args.push(RString::from("-t"));
-                args.push(RString::from(t));
-            }
-
-            args.extend([
-                RString::from("--profile"),
-                RString::from("minimal"),
-                RString::from("--no-self-update"),
-            ]);
-
-            group.push(Schedule::StaticSetup(ScheduleStaticSetup::new(
-                "rustup",
-                "install toolchain",
-                args.clone(),
-                skipped.map(str::to_owned),
-                env.clone(),
-            )));
+        if let Some(c) = rust_toolchain.components.as_deref() {
+            args.push(RString::from("-c"));
+            args.push(RString::from(c));
         }
 
-        group.push(Schedule::StaticSetup(ScheduleStaticSetup::new(
+        if let Some(t) = rust_toolchain.targets {
+            args.push(RString::from("-t"));
+            args.push(RString::from(t));
+        }
+
+        args.extend([
+            RString::from("--profile"),
+            RString::from("minimal"),
+            RString::from("--no-self-update"),
+        ]);
+
+        let group = [Schedule::StaticSetup(ScheduleStaticSetup::new(
             "rustup",
-            "set default rust version",
-            vec![RString::from("default"), rust_toolchain.version.to_owned()],
+            "install toolchain",
+            args,
             skipped.map(str::to_owned),
             env.clone(),
-        )));
+        ))];
 
         main.push(Schedule::Group(ScheduleGroup::new(
             Some(RStr::new("rust toolchain (builtin)").as_rc()),
@@ -586,10 +583,22 @@ fn builtin_action(
             Rc::from(group),
         )));
 
-        return Ok(true);
+        // NB: The toolchain is selected for the later steps of the job through
+        // their environment rather than with `rustup default`, which would
+        // change the default toolchain of the machine for good.
+        let mut written = BTreeMap::new();
+
+        if skipped.is_none() {
+            written.insert(
+                String::from("RUSTUP_TOOLCHAIN"),
+                rust_toolchain.version.to_owned(),
+            );
+        }
+
+        return Ok(Some(written));
     }
 
-    Ok(false)
+    Ok(None)
 }
 
 /// Extract a rust version from a `rust-toolchain` job.

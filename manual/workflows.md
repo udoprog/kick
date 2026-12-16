@@ -89,8 +89,13 @@ its environment and the script which contains the step. Secrets are shown as
 
 A few things to know about how jobs run:
 
-* `actions/checkout` and `rust-toolchain` steps are skipped: you are already in
-  the checkout, and kick uses the Rust toolchain you have.
+* `actions/checkout` steps are skipped: you are already in the checkout.
+* `dtolnay/rust-toolchain` and `actions-rs/toolchain` steps install the
+  toolchain they ask for with `rustup toolchain install`, with its components
+  and targets, and select it for the steps after them in the job by setting
+  `RUSTUP_TOOLCHAIN` in their environment, also when they run through WSL. Your
+  default toolchain is left as it is. Other `rust-toolchain` actions are
+  skipped, and the Rust toolchain you have is used.
 * Other `uses:` steps are real actions. kick downloads them, caches them and
   runs them with the `env:` of the step.
 * Every step gets the `env:` of the workflow and of the job, also those which are
