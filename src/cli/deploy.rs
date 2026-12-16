@@ -3493,12 +3493,13 @@ systemd = { scope = "user", sysusers = {} }
         use crate::manifest::Table;
 
         use crate::error::Result;
+        use fanfare::testing::{DescribedNode, Outcome};
         use termcolor::NoColor;
 
         use crate::config::{Build, CommandLine, ConfigCommand, Deploy, DeployKind, Section};
         use crate::packaging::Mode;
         use crate::process::Command;
-        use crate::tui;
+        use crate::tui::{self, Shown};
 
         use super::super::state::Checksum;
         use super::super::{
@@ -3889,10 +3890,25 @@ systemd = { scope = "user", sysusers = {} }
         struct Deployed {
             /// What a dry run prints.
             printed: String,
-            shown: String,
+            shown: Shown,
             result: Result<()>,
             /// The control paths used.
             paths: Vec<PathBuf>,
+        }
+
+        /// The deployment to `host`, which ends the same as all of them.
+        fn deployed<'a>(shown: &'a Shown, host: &str) -> DescribedNode<'a> {
+            let deploy = shown.group("deploy").task("deploy");
+            let host = deploy.step(host);
+            assert_eq!(deploy.outcome(), host.outcome(), "{shown}");
+            host
+        }
+
+        /// How each step of a deployment ended, and its result.
+        fn told<'a>(host: &DescribedNode<'a>) -> Vec<(&'a str, Outcome<'a>, Option<&'a str>)> {
+            let steps = host.steps();
+            let steps = steps.iter();
+            steps.map(|s| (s.name(), s.outcome(), s.result())).collect()
         }
 
         fn client(answer: String) -> FakeClient {
@@ -3968,19 +3984,39 @@ systemd = { scope = "user", sysusers = {} }
             out.result.unwrap();
 
             assert_eq!(out.printed, "");
+
+            let moore = deployed(&out.shown, "moore");
             assert_eq!(
-                out.shown,
-                "\
-✓   0.0s moore › comparing with what is installed · 1 of 3 files to install
-✓   0.0s moore › uploading 1 file · 12.3 MB
-✓   0.0s moore › stopping track · binary changed
-✓   0.0s moore › installing /usr/local/bin/track · changed
-✓   0.0s moore › running post_install · track migrate
-✓   0.0s moore › restarting track · binary changed
-✓   0.0s moore › checking that track is active · active
-✓   0.0s moore · changed 1 of 3 files, track restarted
-✓   0.0s deploy
-"
+                moore.result(),
+                Some("changed 1 of 3 files, track restarted")
+            );
+            assert_eq!(
+                told(&moore),
+                [
+                    (
+                        "comparing with what is installed",
+                        Outcome::Ok,
+                        Some("1 of 3 files to install")
+                    ),
+                    ("uploading 1 file", Outcome::Ok, Some("12.3 MB")),
+                    (
+                        "leaving a marker until everything is done",
+                        Outcome::Ok,
+                        None
+                    ),
+                    ("stopping track", Outcome::Ok, Some("binary changed")),
+                    (
+                        "installing /usr/local/bin/track",
+                        Outcome::Ok,
+                        Some("changed")
+                    ),
+                    ("running post_install", Outcome::Ok, Some("track migrate")),
+                    ("enabling track", Outcome::Ok, None),
+                    ("restarting track", Outcome::Ok, Some("binary changed")),
+                    ("checking that track is active", Outcome::Ok, Some("active")),
+                    ("removing the marker", Outcome::Ok, None),
+                    ("cleaning up the uploaded files", Outcome::Ok, None),
+                ]
             );
 
             let state = client.state.borrow();
@@ -4013,13 +4049,21 @@ systemd = { scope = "user", sysusers = {} }
             let out = f.deploy(&client, &Opts::default(), true);
             out.result.unwrap();
 
+            let moore = deployed(&out.shown, "moore");
             assert_eq!(
-                out.shown,
-                "\
-✓   0.0s moore › comparing with what is installed · 3 files unchanged
-✓   0.0s moore · up to date, 3 files unchanged, track not restarted
-✓   0.0s deploy
-"
+                moore.result(),
+                Some("up to date, 3 files unchanged, track not restarted")
+            );
+            assert_eq!(
+                told(&moore),
+                [
+                    (
+                        "comparing with what is installed",
+                        Outcome::Ok,
+                        Some("3 files unchanged")
+                    ),
+                    ("enabling track", Outcome::Ok, None),
+                ]
             );
 
             let state = client.state.borrow();
@@ -4040,18 +4084,18 @@ systemd = { scope = "user", sysusers = {} }
                 "Failed on `moore` while running post_install `track migrate`: exit code 7"
             );
 
-            assert!(
-                out.shown.ends_with(
-                    "\
-✗   0.0s moore › running post_install · track migrate · exit code 7
-no such table
-Hint: the next `kick deploy` reloads systemd, runs post_install and restarts track, even if no file has changed
-✗   0.0s moore · failed
-✗   0.0s deploy · failed
-"
-                ),
-                "{}",
-                out.shown
+            let moore = deployed(&out.shown, "moore");
+            assert_eq!(moore.outcome(), Outcome::Failed);
+
+            let running = moore.step("running post_install");
+            assert_eq!(running.outcome(), Outcome::Failed);
+            assert_eq!(running.result(), Some("exit code 7"));
+            assert_eq!(running.output(), b"no such table\n");
+            assert_eq!(
+                running.hints(),
+                [
+                    "the next `kick deploy` reloads systemd, runs post_install and restarts track, even if no file has changed"
+                ]
             );
 
             // Nothing is sent to the second host.
@@ -4068,17 +4112,28 @@ Hint: the next `kick deploy` reloads systemd, runs post_install and restarts tra
             let out = f.deploy(&client, &Opts::default(), true);
             out.result.unwrap();
 
+            let moore = deployed(&out.shown, "moore");
             assert_eq!(
-                out.shown,
-                "\
-✓   0.0s moore › comparing with what is installed · 3 files unchanged, didn't finish last time
-✓   0.0s moore › reloading systemd · didn't finish last time
-✓   0.0s moore › running post_install · track migrate
-✓   0.0s moore › restarting track · didn't finish last time
-✓   0.0s moore › checking that track is active · active
-✓   0.0s moore · finished what was left, 3 files unchanged, track restarted
-✓   0.0s deploy
-"
+                moore.result(),
+                Some("finished what was left, 3 files unchanged, track restarted")
+            );
+
+            let unfinished = Some("didn't finish last time");
+            assert_eq!(
+                told(&moore),
+                [
+                    (
+                        "comparing with what is installed",
+                        Outcome::Ok,
+                        Some("3 files unchanged, didn't finish last time")
+                    ),
+                    ("reloading systemd", Outcome::Ok, unfinished),
+                    ("running post_install", Outcome::Ok, Some("track migrate")),
+                    ("enabling track", Outcome::Ok, None),
+                    ("restarting track", Outcome::Ok, unfinished),
+                    ("checking that track is active", Outcome::Ok, Some("active")),
+                    ("removing the marker", Outcome::Ok, None),
+                ]
             );
 
             let state = client.state.borrow();
@@ -4109,18 +4164,14 @@ Hint: the next `kick deploy` reloads systemd, runs post_install and restarts tra
                 out.result.unwrap_err().to_string(),
                 "Failed on `moore` while leaving a marker until everything is done: exit code 1"
             );
-            assert!(
-                out.shown.ends_with(
-                    "\
-✗   0.0s moore › leaving a marker until everything is done · exit code 1
-Permission denied
-✗   0.0s moore · failed
-✗   0.0s deploy · failed
-"
-                ),
-                "{}",
-                out.shown
-            );
+            let moore = deployed(&out.shown, "moore");
+            assert_eq!(moore.outcome(), Outcome::Failed);
+
+            let marking = moore.step("leaving a marker until everything is done");
+            assert_eq!(marking.outcome(), Outcome::Failed);
+            assert_eq!(marking.result(), Some("exit code 1"));
+            assert_eq!(marking.output(), b"Permission denied\n");
+            assert_eq!(told(&moore).len(), 3, "{}", out.shown);
 
             let state = client.state.borrow();
             assert!(state.ran.last().unwrap().starts_with("touch "));
@@ -4153,7 +4204,9 @@ Permission denied
 
             let out = f.deploy(&client, &opts, false);
             out.result.unwrap();
-            assert_eq!(out.shown, "✓   0.0s deploy\n");
+            let deploy = out.shown.group("deploy").task("deploy");
+            assert_eq!(deploy.outcome(), Outcome::Ok);
+            assert!(deploy.steps().is_empty(), "{}", out.shown);
             assert_eq!(client.state.borrow().log, ["login moore "]);
             assert!(client.state.borrow().sent.is_empty());
 
@@ -4181,11 +4234,11 @@ Permission denied
             let out = f.deploy(&client, &Opts::default(), false);
             out.result.unwrap();
 
-            assert!(
-                out.shown
-                    .contains("✓   0.0s localhost · changed 1 of 3 files, track restarted\n"),
-                "{}",
-                out.shown
+            let localhost = deployed(&out.shown, "localhost");
+            assert_eq!(localhost.outcome(), Outcome::Ok);
+            assert_eq!(
+                localhost.result(),
+                Some("changed 1 of 3 files, track restarted")
             );
 
             let state = client.state.borrow();

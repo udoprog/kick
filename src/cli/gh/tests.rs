@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicBool;
 use std::thread::{self, JoinHandle};
 
 use clap::Parser;
+use fanfare::testing::Outcome;
 
 use crate::cli::WithRepos;
 use crate::config::{self, Distribution, Os};
@@ -193,14 +194,6 @@ fn respond(listener: &TcpListener, status: u16, body: &str) -> Request {
     }
 }
 
-/// What is shown without the times.
-fn untimed(shown: &str) -> Vec<&str> {
-    shown
-        .lines()
-        .map(|line| line.split_once("s ").map_or(line, |(_, rest)| rest))
-        .collect()
-}
-
 const RELEASE: &str = r#"{
     "id": 1, "tag_name": "0.1.0", "draft": false, "prerelease": false,
     "target_commitish": "abc", "assets": [{"name": "a.zip", "id": 2}]
@@ -223,15 +216,10 @@ fn release_shows_uploads() {
     let (result, shown) = tui::capture(0, || run(&repos, RELEASE_ARGS, Some(&server)));
     result.unwrap();
 
-    let shown = untimed(&shown);
-
-    for line in [
-        "~/alpha tagging 0.1.0 · created",
-        "~/alpha uploading a.zip · 20.0 kB",
-        "~/alpha gh release · released 0.1.0 with 1 asset uploaded",
-    ] {
-        assert!(shown.contains(&line), "{line}: {shown:#?}");
-    }
+    let task = shown.group("gh release").task("~/alpha");
+    assert_eq!(task.result(), Some("released 0.1.0 with 1 asset uploaded"));
+    assert_eq!(task.step("tagging 0.1.0").result(), Some("created"));
+    assert_eq!(task.step("uploading a.zip").result(), Some("20.0 kB"));
 
     let requests = server.requests();
     let repo = "/repos/example/alpha";
@@ -310,15 +298,12 @@ fn failed_upload_stands_out() {
 
     let repos = [github("alpha")];
     let (_, shown) = tui::capture(0, || run(&repos, RELEASE_ARGS, Some(&server)));
-    let shown = untimed(&shown);
 
-    for line in [
-        "~/alpha tagging 0.1.0 · up to date",
-        "~/alpha uploading a.zip · failed",
-        "~/alpha gh release · failed",
-    ] {
-        assert!(shown.contains(&line), "{line}: {shown:#?}");
-    }
+    let task = shown.group("gh release").task("~/alpha");
+    assert_eq!(task.outcome(), Outcome::Failed);
+    assert_eq!(task.step("tagging 0.1.0").result(), Some("up to date"));
+    assert_eq!(task.step("uploading a.zip").outcome(), Outcome::Failed);
+    assert_eq!(task.causes(), ["500 Internal Server Error: no room"]);
 
     server.requests();
 }

@@ -137,6 +137,7 @@ mod tests {
     use std::path::Path;
 
     use clap::Parser;
+    use fanfare::testing::Outcome;
     use relative_path::RelativePath;
 
     use crate::ctxt::Paths;
@@ -214,10 +215,10 @@ mod tests {
         result.unwrap();
         let path = root.path().join("repo/target/zip/a.zip");
         assert_eq!(std::fs::read(&path).unwrap().len(), 1500);
-        assert_eq!(
-            shown,
-            format!("✓   0.0s compress zip · {}, 1.5 kB\n", path.tilde())
-        );
+        let task = shown.group("compress zip").task("compress zip");
+        assert_eq!(task.outcome(), Outcome::Ok);
+        let told = format!("{}, 1.5 kB", path.tilde());
+        assert_eq!(task.result(), Some(told.as_str()));
 
         let (result, shown) = tui::capture(0, || {
             tui::task("compress zip", || {
@@ -229,9 +230,8 @@ mod tests {
 
         assert!(result.is_err());
         assert!(!path.with_file_name("b.zip").exists());
-        assert_eq!(
-            shown,
-            "✗   0.0s compressing · failed\n✗   0.0s compress zip · failed\n"
-        );
+        let task = shown.group("compress zip").task("compress zip");
+        assert_eq!(task.outcome(), Outcome::Failed);
+        assert_eq!(task.step("compressing").outcome(), Outcome::Failed);
     }
 }

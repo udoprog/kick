@@ -44,7 +44,7 @@ mod tests;
 #[cfg(all(test, unix))]
 pub(crate) use self::tests::capture_async;
 #[cfg(test)]
-pub(crate) use self::tests::{capture, capture_live};
+pub(crate) use self::tests::{Shown, capture, capture_live};
 
 /// The scope of the application, for what is outside of any task.
 static ROOT: Mutex<Option<Scope>> = Mutex::new(None);

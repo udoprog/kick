@@ -583,9 +583,11 @@ mod tests {
     use std::sync::mpsc::{self, Receiver};
     use std::time::Duration;
 
+    use fanfare::testing::{DescribedNode, Outcome};
+
     use crate::error::Result;
 
-    use crate::tui::{self, CommandLog};
+    use crate::tui::{self, CommandLog, Shown};
 
     use super::super::events::Marker;
     use super::super::steps::{Action, Step, Steps, Why};
@@ -709,29 +711,57 @@ mod tests {
     }
 
     /// The error, and what is shown without a terminal.
-    fn lines(verbose: u8, streams: &[&[&str]]) -> (Option<String>, String) {
+    fn lines(verbose: u8, streams: &[&[&str]]) -> (Option<String>, Shown) {
         let (result, shown) = tui::capture(verbose, || follow(receive(streams)));
         (result.err().map(|e| format!("{e:#}")), shown)
     }
 
+    /// The deployment to `moore`.
+    fn moore(shown: &Shown) -> DescribedNode<'_> {
+        let deploy = shown.group("deploy").task("deploy");
+        let moore = deploy.step("moore");
+        assert_eq!(deploy.outcome(), moore.outcome(), "{shown}");
+        moore
+    }
+
+    /// How each step of a deployment ended, and its result.
+    fn told<'a>(moore: &DescribedNode<'a>) -> Vec<(&'a str, Outcome<'a>, Option<&'a str>)> {
+        let steps = moore.steps();
+        let steps = steps.iter();
+        steps.map(|s| (s.name(), s.outcome(), s.result())).collect()
+    }
+
+    fn output(node: DescribedNode<'_>) -> String {
+        String::from_utf8_lossy(node.output()).into_owned()
+    }
+
+    const UPLOADING: &str = "uploading 1 file";
+    const INSTALLING: &str = "installing /etc/track.toml";
+    const RUNNING: &str = "running post_install";
+    const CHECKING: &str = "checking that track is active";
+
     #[test]
     fn success() {
-        let expected = "\
-✓   0.0s moore › uploading 1 file · 4.0 MB
-✓   0.0s moore › installing /etc/track.toml · changed
-✓   0.0s moore › running post_install · track migrate
-✓   0.0s moore › checking that track is active · active
-✓   0.0s moore · done
-✓   0.0s deploy
-";
+        let expected = [
+            (UPLOADING, Outcome::Ok, Some("4.0 MB")),
+            (INSTALLING, Outcome::Ok, Some("changed")),
+            (RUNNING, Outcome::Ok, Some("track migrate")),
+            (CHECKING, Outcome::Ok, Some("active")),
+        ];
 
         let streams = [UPLOADED, INSTALLED, MIGRATED, CHECKED];
-        assert_eq!(lines(0, &streams), (None, expected.to_owned()));
+        let (error, shown) = lines(0, &streams);
+        assert_eq!(error, None);
 
-        // The same is left behind on a terminal.
+        let moore = moore(&shown);
+        assert_eq!(moore.outcome(), Outcome::Ok);
+        assert_eq!(moore.result(), Some("done"));
+        assert_eq!(told(&moore), expected);
+
+        // The same on a terminal.
         let (result, shown) = tui::capture_live(80, 0, || follow(receive(&streams)));
         result.unwrap();
-        assert_eq!(shown, expected);
+        assert_eq!(told(&self::moore(&shown)), expected);
     }
 
     #[test]
@@ -749,32 +779,30 @@ mod tests {
         );
 
         assert_eq!(error, None);
+
+        let moore = moore(&shown);
+        assert_eq!(moore.outcome(), Outcome::Ok);
+
         assert_eq!(
-            shown,
-            "         $ ssh moore '...'
-Welcome!
-         moore $ tar -x -f - -C 'a b'
-         moore └ exit code 0 in 0.0s
-✓   0.0s moore › uploading 1 file · 4.0 MB
-         moore $ mkdir
-         moore └ exit code 0 in 0.0s
-         moore $ install
-         moore └ exit code 0 in 0.0s
-✓   0.0s moore › installing /etc/track.toml · changed
-debug1: hello
-         moore $ track migrate
-migrated
-         moore └ exit code 0 in 0.0s
-✓   0.0s moore › running post_install · track migrate
-         moore $ sleep 1
-         moore └ exit code 0 in 0.0s
-         moore $ systemctl is-active track
-         moore └ exit code 0 in 0.0s
-✓   0.0s moore › checking that track is active · active
-         └ exit code 0 in 0.0s
-✓   0.0s moore · done
-✓   0.0s deploy
-"
+            output(moore),
+            "$ ssh moore '...'\nWelcome!\ndebug1: hello\nended with exit code 0\n"
+        );
+        assert_eq!(
+            output(moore.step(UPLOADING)),
+            "moore$ tar -x -f - -C 'a b'\nended with exit code 0\n"
+        );
+        assert_eq!(
+            output(moore.step(INSTALLING)),
+            "moore$ mkdir\nended with exit code 0\nmoore$ install\nended with exit code 0\n"
+        );
+        assert_eq!(
+            output(moore.step(RUNNING)),
+            "moore$ track migrate\nmigrated\nended with exit code 0\n"
+        );
+        assert_eq!(
+            output(moore.step(CHECKING)),
+            "moore$ sleep 1\nended with exit code 0\n\
+             moore$ systemctl is-active track\nended with exit code 0\n"
         );
     }
 
@@ -789,32 +817,28 @@ migrated
             error.as_deref(),
             Some("Failed on `moore` while checking that track is active: not active, exit code 3")
         );
-        assert!(
-            shown.ends_with(
-                "\
-✗   0.0s moore › checking that track is active · not active, exit code 3
-track[1]: out of cheese
-✗   0.0s moore · failed
-✗   0.0s deploy · failed
-"
-            ),
-            "{shown}"
-        );
+
+        let moore = moore(&shown);
+        assert_eq!(moore.outcome(), Outcome::Failed);
+
+        let checking = moore.step(CHECKING);
+        assert_eq!(checking.outcome(), Outcome::Failed);
+        assert_eq!(checking.result(), Some("not active, exit code 3"));
+        assert_eq!(output(checking), "track[1]: out of cheese\n");
 
         // The output isn't repeated if it has been shown.
         let (_, shown) = lines(1, &streams);
+        let checking = self::moore(&shown).step(CHECKING);
+        assert_eq!(checking.result(), Some("not active, exit code 3"));
+
         assert!(
-            shown.ends_with(
+            output(checking).ends_with(
                 "\
-         moore $ systemctl is-active track
-         moore └ exit code 3 in 0.0s
-         moore $ journalctl -u track
+moore$ systemctl is-active track
+ended with exit code 3
+moore$ journalctl -u track
 track[1]: out of cheese
-         moore └ exit code 0 in 0.0s
-         └ exit code 3 in 0.0s
-✗   0.0s moore › checking that track is active · not active, exit code 3
-✗   0.0s moore · failed
-✗   0.0s deploy · failed
+ended with exit code 0
 "
             ),
             "{shown}"
@@ -831,21 +855,18 @@ track[1]: out of cheese
             error.as_deref(),
             Some("Failed on `moore` while running post_install `track migrate`: exit code 7")
         );
-        assert!(
-            shown.ends_with(
-                "\
-✗   0.0s moore › running post_install · track migrate · exit code 7
-no such table
-✗   0.0s moore · failed
-✗   0.0s deploy · failed
-"
-            ),
-            "{shown}"
-        );
+
+        let moore = moore(&shown);
+        assert_eq!(moore.outcome(), Outcome::Failed);
+
+        let running = moore.step(RUNNING);
+        assert_eq!(running.outcome(), Outcome::Failed);
+        assert_eq!(running.result(), Some("exit code 7"));
+        assert_eq!(output(running), "no such table\n");
     }
 
-    /// The hint comes last and apart from what the command printed, with and
-    /// without a terminal, and also if the output has already been shown.
+    /// The hint is told with the step, with and without a terminal, and also if
+    /// the output has already been shown.
     #[test]
     fn failed_command_with_a_hint() {
         let failed = &["@ start 2 0\nno such table@ exit 7\n", "*exit 7"];
@@ -854,23 +875,22 @@ no such table
         let mut steps = steps();
         steps.steps[2].hint = Some(String::from("use `--force`"));
 
-        let expected = "\
-✗   0.0s moore › running post_install · track migrate · exit code 7
-no such table
-Hint: use `--force`
-✗   0.0s moore · failed
-✗   0.0s deploy · failed
-";
+        let running = |shown: &Shown| {
+            let running = moore(shown).step(RUNNING);
+            assert_eq!(running.outcome(), Outcome::Failed, "{shown}");
+            assert_eq!(running.result(), Some("exit code 7"), "{shown}");
+            assert_eq!(running.hints(), ["use `--force`"], "{shown}");
+            output(running)
+        };
 
         let (_, shown) = tui::capture(0, || follow_steps(&steps, receive(&streams)));
-        assert!(shown.ends_with(expected), "{shown}");
+        assert_eq!(running(&shown), "no such table\n");
 
         let (_, shown) = tui::capture_live(80, 0, || follow_steps(&steps, receive(&streams)));
-        assert!(shown.ends_with(expected), "{shown}");
+        assert_eq!(running(&shown), "no such table\n");
 
         let (_, shown) = tui::capture(1, || follow_steps(&steps, receive(&streams)));
-        let expected = expected.replace("no such table\n", "");
-        assert!(shown.ends_with(&expected), "{shown}");
+        assert_eq!(running(&shown).matches("no such table").count(), 1);
     }
 
     /// The script doesn't get to say how it ended if the connection is lost,
@@ -884,10 +904,11 @@ Hint: use `--force`
             error.as_deref(),
             Some("Failed on `moore` while installing /etc/track.toml: cut short, exit code 255")
         );
-        assert!(
-            shown.contains("installing /etc/track.toml · cut short, exit code 255\nBroken pipe\n"),
-            "{shown}"
-        );
+
+        let installing = moore(&shown).step(INSTALLING);
+        assert_eq!(installing.outcome(), Outcome::Failed);
+        assert_eq!(installing.result(), Some("cut short, exit code 255"));
+        assert_eq!(output(installing), "Broken pipe\n");
 
         let (error, _) = lines(0, &[lost]);
         assert_eq!(

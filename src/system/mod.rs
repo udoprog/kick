@@ -675,15 +675,26 @@ mod tests {
     use super::{missing, probe, probe_with_out};
     use crate::tui;
 
+    /// Probe with `--verbose` given twice, returning what is shown of the
+    /// commands it runs.
+    fn probed<T>(f: impl FnOnce() -> T) -> (T, String) {
+        let (result, shown) = tui::capture(2, || tui::task("probing", || Ok::<_, ()>(f())));
+        let output = shown.group("probing").task("probing").output();
+        (
+            result.unwrap(),
+            String::from_utf8_lossy(output).into_owned(),
+        )
+    }
+
     #[test]
     fn probing_a_missing_program_shows_nothing() {
         let path = env::temp_dir().join("kick-test-no-such-program");
 
-        let (result, shown) = tui::capture(2, || probe(&path, "--version"));
+        let (result, shown) = probed(|| probe(&path, "--version"));
         assert!(result.is_err());
         assert_eq!(shown, "");
 
-        let (result, shown) = tui::capture(2, || probe_with_out(&path, "--version"));
+        let (result, shown) = probed(|| probe_with_out(&path, "--version"));
         assert!(result.is_err());
         assert_eq!(shown, "");
     }
@@ -692,26 +703,27 @@ mod tests {
     fn probing_a_program_shows_its_exit_code() {
         let path = env::current_exe().unwrap();
 
-        let (result, shown) = tui::capture(2, || probe(&path, "--help"));
+        let (result, shown) = probed(|| probe(&path, "--help"));
         assert!(result.unwrap());
-        assert!(shown.contains("└ exit code 0 in "), "{shown}");
+        assert!(shown.ends_with("\nended with exit code 0\n"), "{shown}");
 
-        let (result, shown) = tui::capture(2, || probe(&path, "--no-such-option"));
+        let (result, shown) = probed(|| probe(&path, "--no-such-option"));
         assert!(!result.unwrap());
-        assert!(shown.contains("└ exit code "), "{shown}");
+        assert!(shown.contains("\nended with exit code "), "{shown}");
+        assert!(!shown.contains("exit code 0\n"), "{shown}");
 
-        let (result, shown) = tui::capture(2, || probe_with_out(&path, "--help"));
+        let (result, shown) = probed(|| probe_with_out(&path, "--help"));
         assert!(result.unwrap().is_some());
-        assert!(shown.contains("└ exit code 0 in "), "{shown}");
+        assert!(shown.ends_with("\nended with exit code 0\n"), "{shown}");
     }
 
     #[test]
     fn probing_what_can_not_be_started_says_why() {
         let directory = env::temp_dir();
 
-        let (result, shown) = tui::capture(2, || probe(&directory, "--version"));
+        let (result, shown) = probed(|| probe(&directory, "--version"));
         assert!(result.is_err());
-        assert!(shown.contains("└ not started: "), "{shown}");
+        assert!(shown.contains("\nended with not started: "), "{shown}");
     }
 
     #[test]

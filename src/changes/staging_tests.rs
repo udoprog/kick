@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::error::Result;
 use clap::Parser;
+use fanfare::testing::{DescribedNode, Outcome};
 use relative_path::RelativePath;
 use termcolor::NoColor;
 
@@ -19,6 +20,7 @@ use crate::overlay::Overlay;
 use crate::repo_sets::RepoSets;
 use crate::system::{Git, System};
 use crate::templates::Templating;
+use crate::tui;
 use crate::worktree::tests::git;
 
 const LIB_RS: &str = "\
@@ -1736,42 +1738,34 @@ fn publish_change(dir: &str, depends_on: &[&str]) -> super::Change {
     }
 }
 
-/// What is shown for `f`, with paths relative to the home directory and
-/// without times.
-fn shown<T>(project: &Project, f: impl FnOnce() -> T) -> (T, String) {
-    let (output, text) = crate::tui::capture(0, f);
-    let home = format!("{}/", project.home.display());
+/// What a repo of `project` is called.
+fn repo(project: &Project, name: &str) -> String {
+    project.home.join(name).display().to_string()
+}
 
-    let text = text
-        .lines()
-        .map(|line| {
-            let mut columns = line.splitn(2, "s ");
-
-            match (line.starts_with(['✓', '✗']), columns.next(), columns.next()) {
-                (true, Some(start), Some(rest)) => {
-                    let symbol = start.chars().next().unwrap();
-                    format!("{symbol} {rest}\n")
-                }
-                _ => format!("{}\n", line.trim_start()),
-            }
-        })
-        .collect::<String>();
-
-    (output, text.replace(&home, ""))
+/// How each step of `node` ended, and its result.
+fn told<'a>(node: &DescribedNode<'a>) -> Vec<(&'a str, Outcome<'a>, Option<&'a str>)> {
+    let steps = node.steps();
+    let steps = steps.iter();
+    steps.map(|s| (s.name(), s.outcome(), s.result())).collect()
 }
 
 /// Publish with a fake cargo, returning what was shown and then written, and
 /// how many failed.
 #[cfg(unix)]
-fn apply_publish(project: &Project, cx: &Ctxt<'_>, cargo: FakeCargo) -> (String, String, usize) {
-    let ((output, failed), text) = shown(project, || {
+fn apply_publish(
+    project: &Project,
+    cx: &Ctxt<'_>,
+    cargo: FakeCargo,
+) -> (tui::Shown, String, usize) {
+    let ((output, failed), shown) = tui::capture(0, || {
         let mut o = NoColor::new(Vec::new());
         let failed = super::apply_changes_with(&mut o, cx, true, false, cargo).unwrap();
         (String::from_utf8(o.into_inner()).unwrap(), failed)
     });
 
     let home = format!("{}/", project.home.display());
-    (text, output.replace(&home, ""), failed)
+    (shown, output.replace(&home, ""), failed)
 }
 
 #[cfg(unix)]
@@ -1798,23 +1792,48 @@ fn publish_tells_what_went_out() {
     };
 
     let ran = cargo.ran.clone();
-    let (text, output, failed) = apply_publish(&project, &cx, cargo);
+    let (shown, output, failed) = apply_publish(&project, &cx, cargo);
 
     assert_eq!(failed, 3);
     assert_eq!(ran.lock().unwrap().len(), 4);
 
+    let publish = shown.group("publish");
+    let ws = publish.task(repo(&project, "ws"));
+    assert_eq!(ws.outcome(), Outcome::Failed);
     assert_eq!(
-        text,
-        "✓ ws    publishing a 0.3.0 · 1/5 · already published, skipped\n\
-         error: no\n\
-         ✗ ws    publishing b 0.3.0 · 2/5 · exit code 101\n\
-         error: no\n\
-         ✓ other publishing f 0.3.0 · published\n\
-         ✓ other publish 1/2 · 1 published\n\
-         ✗ ws    publishing c 0.3.0 · 3/5 · not published, since `b` was not\n\
-         ✗ ws    publishing d 0.3.0 · 4/5 · not published, since `c` was not\n\
-         ✓ ws    publishing e 0.3.0 · 5/5 · published\n\
-         ✗ ws    publish 2/2 · 1 published, 1 already published, 1 failed, 2 not published\n"
+        ws.result(),
+        Some("1 published, 1 already published, 1 failed, 2 not published")
+    );
+    assert_eq!(
+        told(&ws),
+        [
+            (
+                "publishing a 0.3.0",
+                Outcome::Ok,
+                Some("1/5 · already published, skipped")
+            ),
+            ("publishing b 0.3.0", Outcome::Failed, Some("exit code 101")),
+            (
+                "publishing c 0.3.0",
+                Outcome::Failed,
+                Some("not published, since `b` was not")
+            ),
+            (
+                "publishing d 0.3.0",
+                Outcome::Failed,
+                Some("not published, since `c` was not")
+            ),
+            ("publishing e 0.3.0", Outcome::Ok, Some("5/5 · published")),
+        ]
+    );
+    assert_eq!(ws.step("publishing b 0.3.0").output(), b"error: no\n");
+
+    let other = publish.task(repo(&project, "other"));
+    assert_eq!(other.outcome(), Outcome::Ok);
+    assert_eq!(other.result(), Some("1 published"));
+    assert_eq!(
+        told(&other),
+        [("publishing f 0.3.0", Outcome::Ok, Some("published"))]
     );
 
     assert_eq!(
@@ -1853,17 +1872,23 @@ fn interrupted_publish_stops_between_crates() {
     };
 
     let ran = cargo.ran.clone();
-    let (text, output, failed) = apply_publish(&project, &cx, cargo);
+    let (shown, output, failed) = apply_publish(&project, &cx, cargo);
 
     assert_eq!(failed, 2);
     assert_eq!(ran.lock().unwrap().len(), 1);
 
+    let ws = shown.group("publish").task(repo(&project, "ws"));
+    assert_eq!(ws.outcome(), Outcome::Failed);
+    assert_eq!(ws.result(), Some("1 published, 2 not published"));
+
+    let interrupted = Some("not published, since kick was interrupted");
     assert_eq!(
-        text,
-        "✓ ws publishing a 0.3.0 · 1/3 · published\n\
-         ✗ ws publishing b 0.3.0 · 2/3 · not published, since kick was interrupted\n\
-         ✗ ws publishing c 0.3.0 · 3/3 · not published, since kick was interrupted\n\
-         ✗ ws publish · 1 published, 2 not published\n"
+        told(&ws),
+        [
+            ("publishing a 0.3.0", Outcome::Ok, Some("1/3 · published")),
+            ("publishing b 0.3.0", Outcome::Failed, interrupted),
+            ("publishing c 0.3.0", Outcome::Failed, interrupted),
+        ]
     );
 
     assert_eq!(
@@ -1911,7 +1936,7 @@ fn publish_without_dev_dependencies_restores_manifest() {
     };
 
     let ran = cargo.ran.clone();
-    let (text, _, failed) = apply_publish(&project, &cx, cargo);
+    let (shown, _, failed) = apply_publish(&project, &cx, cargo);
     assert_eq!(failed, 1);
 
     let ran = ran.lock().unwrap();
@@ -1919,13 +1944,30 @@ fn publish_without_dev_dependencies_restores_manifest() {
     assert_eq!(ran[1].0, "cargo publish --allow-dirty --locked");
     assert!(!ran[1].1.contains("dev-dependencies"), "{}", ran[1].1);
     assert_eq!(fs::read_to_string(&path).unwrap(), manifest);
+
+    let ws = shown.group("publish").task(repo(&project, "ws"));
+    assert_eq!(ws.outcome(), Outcome::Failed);
+    assert_eq!(ws.result(), Some("1 failed"));
+
+    let publishing = ws.step("publishing a 0.3.0");
+    assert_eq!(publishing.outcome(), Outcome::Failed);
+    assert_eq!(publishing.result(), Some("exit code 101"));
+    assert_eq!(publishing.output(), b"error: no\n");
     assert_eq!(
-        text,
-        "✓ ws publishing a 0.3.0 › building trug module · trug/module.wasm\n\
-         ✓ ws publishing a 0.3.0 › removing dev-dependencies · all dev-dependencies due to `--remove-dev`\n\
-         ✗ ws publishing a 0.3.0 · exit code 101\n\
-         error: no\n\
-         ✗ ws publish · 1 failed\n"
+        told(&publishing),
+        [
+            (
+                "building trug module",
+                Outcome::Ok,
+                Some("trug/module.wasm")
+            ),
+            (
+                "removing dev-dependencies",
+                Outcome::Ok,
+                Some("all dev-dependencies due to `--remove-dev`")
+            ),
+            ("restoring Cargo.toml", Outcome::Ok, None),
+        ]
     );
 }
 
@@ -1935,14 +1977,21 @@ fn saving_and_releasing_are_shown_per_repo() {
     init_git(&project);
 
     let ((), cx) = project.with_cx(|r| crate::cli::version::entry(r, &version(RELEASE)));
-    let ((_, failed), text) = shown(&project, || apply(&cx, true, false));
+    let ((_, failed), shown) = tui::capture(0, || apply(&cx, true, false));
     assert_eq!(failed, 0);
+
+    let saving = shown.group("saving files").task(repo(&project, "proj"));
+    assert_eq!(saving.outcome(), Outcome::Ok);
+    assert_eq!(saving.result(), Some("2 files saved"));
+
+    let release = shown.group("release").task(repo(&project, "proj"));
+    assert_eq!(release.outcome(), Outcome::Ok);
     assert_eq!(
-        text,
-        "✓ proj saving files · 2 files saved\n\
-         ✓ proj committing · `Release 0.2.0`, 2 files\n\
-         ✓ proj tagging · `0.2.0`\n\
-         ✓ proj release\n"
+        told(&release),
+        [
+            ("committing", Outcome::Ok, Some("`Release 0.2.0`, 2 files")),
+            ("tagging", Outcome::Ok, Some("`0.2.0`")),
+        ]
     );
 }
 
@@ -1954,7 +2003,10 @@ fn files_which_are_not_saved_are_shown() {
         project.with_cx(|r| crate::cli::version::entry(r, &version(&["--minor", "--no-check"])));
     fs::write(project.path("src/lib.rs"), "// edited\n").unwrap();
 
-    let ((_, failed), text) = shown(&project, || apply(&cx, true, true));
+    let ((_, failed), shown) = tui::capture(0, || apply(&cx, true, true));
     assert_eq!(failed, 1);
-    assert_eq!(text, "✗ proj saving files · 1 of 2 files saved\n");
+
+    let saving = shown.group("saving files").task(repo(&project, "proj"));
+    assert_eq!(saving.outcome(), Outcome::Failed);
+    assert_eq!(saving.result(), Some("1 of 2 files saved"));
 }

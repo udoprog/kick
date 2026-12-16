@@ -879,6 +879,9 @@ mod tests {
     #[cfg(unix)]
     use std::process::ExitStatus;
 
+    #[cfg(unix)]
+    use fanfare::testing::Outcome;
+
     use super::{Command, read_tee};
     #[cfg(unix)]
     use super::{MergedOutput, merged_pipe, read_merged};
@@ -1028,38 +1031,35 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn captured_output_is_reported_only_on_failure() {
-        let report = |code, output: &[u8], shown| {
+        let report = |code, output: &[u8], shown, result: Option<&str>, told: &[u8]| {
             let merged = MergedOutput {
                 status: exit(code),
                 output: output.to_vec(),
             };
 
-            let ((), text) = tui::capture(0, || {
+            let ((), shown) = tui::capture(0, || {
                 _ = tui::task("install", || {
                     merged.report_failure(shown);
                     merged.status.success().then_some(()).ok_or(())
                 });
             });
 
-            text
+            let task = shown.group("install").task("install");
+            let outcome = if code == 0 {
+                Outcome::Ok
+            } else {
+                Outcome::Failed
+            };
+            assert_eq!(task.outcome(), outcome, "{shown}");
+            assert_eq!(task.result(), result, "{shown}");
+            assert_eq!(task.output(), told, "{shown}");
         };
 
-        assert_eq!(
-            report(0, b"   Compiling demo v0.1.0\ndone\n", false),
-            "✓   0.0s install\n"
-        );
-        assert_eq!(report(3, b"", false), "✗   0.0s install · exit code 3\n");
-        assert_eq!(
-            report(3, b"out\nerr\ntail", false),
-            "✗   0.0s install · exit code 3\n\
-             out\n\
-             err\n\
-             tail\n"
-        );
-        assert_eq!(
-            report(3, b"already\n", true),
-            "✗   0.0s install · exit code 3\n"
-        );
+        let failed = Some("exit code 3");
+        report(0, b"   Compiling demo v0.1.0\ndone\n", false, None, b"");
+        report(3, b"", false, failed, b"");
+        report(3, b"out\nerr\ntail", false, failed, b"out\nerr\ntail");
+        report(3, b"already\n", true, failed, b"");
     }
 
     #[cfg(unix)]

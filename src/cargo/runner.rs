@@ -965,10 +965,12 @@ mod tests {
         use std::io;
         use std::os::unix::process::ExitStatusExt;
 
-        let run = |code: i32, quiet| {
+        use fanfare::testing::Outcome;
+
+        let run = |code: i32, quiet, outcome, result: &str, output: &str| {
             let warning = r#"{"reason":"compiler-message","message":{"rendered":"warning: unused\n\n","level":"warning"}}"#;
 
-            let ((), text) = tui::capture(0, || {
+            let ((), shown) = tui::capture(0, || {
                 _ = tui::task("build", || {
                     tui::set_result("ran");
 
@@ -984,15 +986,21 @@ mod tests {
                 });
             });
 
-            text
+            let task = shown.group("build").task("build");
+            assert_eq!(task.outcome(), outcome, "{shown}");
+            assert_eq!(task.result(), Some(result), "{shown}");
+            assert_eq!(task.output(), output.as_bytes(), "{shown}");
         };
 
-        assert_eq!(run(0, false), "✓   0.0s build · ran\nwarning: unused\n");
-        assert_eq!(
-            run(101, false),
-            "✗   0.0s build · ran · exit code 101\nwarning: unused\n"
+        run(0, false, Outcome::Ok, "ran", "warning: unused");
+        run(
+            101,
+            false,
+            Outcome::Failed,
+            "exit code 101",
+            "warning: unused",
         );
-        assert_eq!(run(101, true), "✗   0.0s build · ran · failed\n");
+        run(101, true, Outcome::Failed, "ran", "");
     }
 
     fn write_temp_crate(dir: &Path, main_rs: &str, build_rs: Option<&str>) {

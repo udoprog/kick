@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use crate::error::{Context, Error, Message, Result};
+use fanfare::testing::{DescribedNode, Outcome};
 use relative_path::RelativePath;
 
 use crate::action::ActionKind;
@@ -24,7 +25,7 @@ use crate::rstr::{RStr, RString};
 use crate::shell::Shell;
 use crate::system::{Generic, Node, NodeVersion, System};
 use crate::templates::Templating;
-use crate::tui::{self, CommandOutput};
+use crate::tui::{self, CommandOutput, Shown};
 use crate::workflows::{Matrix, Step};
 
 use super::host::Host;
@@ -324,7 +325,7 @@ fn run(
     host: &Arc<Fake>,
     configure: impl Fn(&mut SessionConfig<'_, '_>),
     batch: impl Fn(&SessionConfig<'_, '_>) -> Batch,
-) -> (String, String) {
+) -> (Shown, String) {
     let reported = |result: &Result<()>| {
         if let Err(error) = result {
             host.errors
@@ -337,6 +338,42 @@ fn run(
     let run = run_repos(verbose, repos, 1, host.clone(), configure, batch, reported);
     let (recorded, shown) = block_on(tui::capture_async(verbose, run));
     (shown, recorded)
+}
+
+/// How each of the repos run over ended: its result, and what is shown with it
+/// if it fails or with `--verbose`.
+fn told_repos(shown: &Shown) -> Vec<(&str, Outcome<'_>, Option<&str>, String)> {
+    let tasks = shown.group("run").tasks();
+    let tasks = tasks.iter();
+    tasks
+        .map(|t| (t.name(), t.outcome(), t.result(), output(t)))
+        .collect()
+}
+
+/// How each step of `node` ended, and its result.
+fn told<'a>(node: &DescribedNode<'a>) -> Vec<(&'a str, Outcome<'a>, Option<&'a str>)> {
+    let steps = node.steps();
+    let steps = steps.iter();
+    steps.map(|s| (s.name(), s.outcome(), s.result())).collect()
+}
+
+/// What is shown with `node` if it fails or with `--verbose`, without the
+/// last line ending.
+fn output(node: &DescribedNode<'_>) -> String {
+    let output = String::from_utf8_lossy(node.output());
+    output.strip_suffix('\n').unwrap_or(&output).to_owned()
+}
+
+/// The repo run over, if only one.
+fn only(shown: &Shown) -> DescribedNode<'_> {
+    let tasks = shown.group("run").tasks();
+    assert_eq!(tasks.len(), 1, "{shown}");
+    tasks[0]
+}
+
+/// The job `ci / test` run over the only repo.
+fn ran_job(shown: &Shown) -> DescribedNode<'_> {
+    only(shown).step("ci / test")
 }
 
 fn block_on<T>(f: impl Future<Output = T>) -> T {
@@ -495,12 +532,13 @@ fn command_and_what_it_prints() {
     let (shown, recorded) = run(0, &["."], &host, |_| {}, command(&["status", "a b"]));
 
     assert_eq!(
-        shown,
-        "         $ git status 'a b'\n\
-         \x20M a\n\
-         \x20M b\n\
-         \x20        └ exit code 0 in 0.0s\n\
-         ✓   0.0s run\n"
+        told_repos(&shown),
+        [(
+            ".",
+            Outcome::Ok,
+            None,
+            String::from("$ git status 'a b'\n M a\n M b\nended with exit code 0")
+        )]
     );
 
     assert_eq!(recorded, "$ git status 'a b'\n M a\n M b\n└ exit code 0\n");
@@ -512,11 +550,16 @@ fn command_over_several_repos() {
     let (shown, recorded) = run(0, &["a", "long"], &host, |_| {}, command(&["status"]));
 
     assert_eq!(
-        shown,
-        "✓ 0.0s a 1/2 · exit code 0\n\
-         one\n\
-         ✗ 0.0s long 2/2 · exit code 2\n\
-         two\n"
+        told_repos(&shown),
+        [
+            ("a", Outcome::Ok, Some("exit code 0"), String::from("one")),
+            (
+                "long",
+                Outcome::Failed,
+                Some("exit code 2"),
+                String::from("two")
+            ),
+        ]
     );
 
     assert_eq!(
@@ -531,9 +574,11 @@ fn command_over_several_repos_with_empty_output() {
     let (shown, _) = run(0, &["a", "long"], &host, |_| {}, command(&["status"]));
 
     assert_eq!(
-        shown,
-        "✓ 0.0s a 1/2 · exit code 0\n\
-         ✗ 0.0s long 2/2 · exit code 1\n"
+        told_repos(&shown),
+        [
+            ("a", Outcome::Ok, Some("exit code 0"), String::new()),
+            ("long", Outcome::Failed, Some("exit code 1"), String::new()),
+        ]
     );
 }
 
@@ -543,14 +588,21 @@ fn verbose_command_over_several_repos() {
     let configure = |c: &mut SessionConfig<'_, '_>| c.set_env("KEY", "a b");
     let (shown, _) = run(1, &["a", "long"], &host, configure, command(&["status"]));
 
+    let ran = |repo: &str, output: &str| {
+        format!("$ (cd {repo} && KEY='a b' GIT_PAGER=cat PAGER=cat git status)\n{output}")
+    };
+
     assert_eq!(
-        shown,
-        "✓ 0.0s a 1/2 · exit code 0\n\
-         $ (cd a && KEY='a b' GIT_PAGER=cat PAGER=cat git status)\n\
-         one\n\
-         ✗ 0.0s long 2/2 · exit code 2\n\
-         $ (cd long && KEY='a b' GIT_PAGER=cat PAGER=cat git status)\n\
-         two\n"
+        told_repos(&shown),
+        [
+            ("a", Outcome::Ok, Some("exit code 0"), ran("a", "one")),
+            (
+                "long",
+                Outcome::Failed,
+                Some("exit code 2"),
+                ran("long", "two")
+            ),
+        ]
     );
 }
 
@@ -597,11 +649,14 @@ fn command_over_several_repos_not_started() {
         |_| {},
     );
     let (recorded, shown) = block_on(tui::capture_async(0, run));
+    let not_started = Some("not started: No such file or directory");
 
     assert_eq!(
-        shown,
-        "✗ 0.0s a 1/2 · not started: No such file or directory\n\
-         ✗ 0.0s b 2/2 · not started: No such file or directory\n"
+        told_repos(&shown),
+        [
+            ("a", Outcome::Failed, not_started, String::new()),
+            ("b", Outcome::Failed, not_started, String::new()),
+        ]
     );
     assert_eq!(
         recorded,
@@ -617,10 +672,15 @@ fn verbose_command_tells_directory_and_environment() {
     let (shown, _) = run(1, &["a"], &host, configure, command(&["status"]));
 
     assert_eq!(
-        shown,
-        "         a $ (cd a && KEY='a b' GIT_PAGER=cat PAGER=cat git status)\n\
-         \x20        a └ exit code 0 in 0.0s\n\
-         ✓   0.0s a run\n"
+        told_repos(&shown),
+        [(
+            "a",
+            Outcome::Ok,
+            None,
+            String::from(
+                "$ (cd a && KEY='a b' GIT_PAGER=cat PAGER=cat git status)\nended with exit code 0"
+            )
+        )]
     );
 }
 
@@ -629,13 +689,13 @@ fn long_lines_are_left_whole() {
     let line: &'static str = Box::leak("x".repeat(5000).into_boxed_str());
     let host = Fake::new(&[(0, line)]);
     let (shown, _) = run(0, &["a"], &host, |_| {}, command(&["show"]));
-    let expected = format!("\n{line}\n");
-    assert!(shown.contains(&expected), "{shown:?}");
+    let output = output(&shown.group("run").task("a"));
+    assert!(output.lines().any(|l| l == line), "{output:?}");
 
     let host = Fake::new(&[(0, line), (0, "")]);
     let (shown, _) = run(0, &["a", "b"], &host, |_| {}, command(&["show"]));
-    let expected = format!("\n{line}\n");
-    assert!(shown.contains(&expected), "{shown:?}");
+    let output = self::output(&shown.group("run").task("a"));
+    assert!(output.lines().any(|l| l == line), "{output:?}");
 }
 
 fn steps() -> Vec<Step> {
@@ -656,20 +716,31 @@ fn job_and_its_steps() {
     let host = Fake::new(&[(0, "built\n"), (101, "FAILED\n")]);
     let (shown, recorded) = run(0, &["."], &host, |_| {}, job(steps));
 
+    let job = ran_job(&shown);
+    assert_eq!(only(&shown).outcome(), Outcome::Failed);
+    assert_eq!(job.outcome(), Outcome::Failed);
+
     assert_eq!(
-        shown,
-        "         $ cargo build\n\
-         \x20        $ cargo doc\n\
-         \x20        └ exit code 0 in 0.0s\n\
-         ✓   0.0s ci / test › Build · exit code 0\n\
-         ○        ci / test › Publish · skipped: if: false\n\
-         ○        ci / test › apt install gcc · skipped: incompatible with distro\n\
-         \x20        $ cargo test\n\
-         FAILED\n\
-         \x20        └ exit code 101 in 0.0s\n\
-         ✗   0.0s ci / test › cargo test · exit code 101\n\
-         ✗   0.0s ci / test · failed\n\
-         ✗   0.0s run · failed\n"
+        told(&job),
+        [
+            ("Build", Outcome::Ok, Some("exit code 0")),
+            ("Publish", Outcome::Skipped("if: false"), None),
+            (
+                "apt install gcc",
+                Outcome::Skipped("incompatible with distro"),
+                None
+            ),
+            ("cargo test", Outcome::Failed, Some("exit code 101")),
+        ]
+    );
+
+    assert_eq!(
+        output(&job.step("Build")),
+        "$ cargo build\n$ cargo doc\nended with exit code 0"
+    );
+    assert_eq!(
+        output(&job.step("cargo test")),
+        "$ cargo test\nFAILED\nended with exit code 101"
     );
 
     assert_eq!(
@@ -696,14 +767,12 @@ fn verbose_job_shows_what_is_printed() {
     let steps = || vec![step(Some("Build"), "cargo build")];
     let (shown, _) = run(1, &["."], &host, |_| {}, job(steps));
 
+    let job = ran_job(&shown);
+    assert_eq!(job.result(), Some("1 step run"));
+    assert_eq!(told(&job), [("Build", Outcome::Ok, Some("exit code 0"))]);
     assert_eq!(
-        shown,
-        "         $ cargo build\n\
-         built\n\
-         \x20        └ exit code 0 in 0.0s\n\
-         ✓   0.0s ci / test › Build · exit code 0\n\
-         ✓   0.0s ci / test · 1 step run\n\
-         ✓   0.0s run\n"
+        output(&job.step("Build")),
+        "$ cargo build\nbuilt\nended with exit code 0"
     );
 }
 
@@ -713,16 +782,20 @@ fn more_verbose_job_shows_what_runs_the_script() {
     let steps = || vec![step(None, "cargo build")];
     let configure = |c: &mut SessionConfig<'_, '_>| c.id = String::from("1");
     let (shown, _) = run(2, &["."], &host, configure, job(steps));
+    let output = output(&ran_job(&shown).step("cargo build"));
 
-    let command = shown.lines().next().unwrap();
-    assert!(command.starts_with("         $ GITHUB_ENV="), "{shown}");
+    let command = output.lines().next().unwrap();
+    assert!(command.starts_with("$ GITHUB_ENV="), "{output}");
 
     assert!(
         command.ends_with("bash -i /nonexistent/cache/sessions/1/kick-0.bash"),
-        "{shown}"
+        "{output}"
     );
 
-    assert!(shown.contains("# bash script:\ncargo build\n"), "{shown}");
+    assert!(
+        output.contains("\n# bash script:\ncargo build\n"),
+        "{output}"
+    );
 }
 
 #[test]
@@ -732,21 +805,18 @@ fn dry_run_shows_commands_without_running_them() {
     let steps = || vec![step(Some("Build"), "cargo build")];
     let (shown, _) = run(0, &["."], &host, configure, job(steps));
 
-    assert_eq!(
-        shown,
-        "         $ cargo build\n\
-         ○        ci / test › Build · skipped: dry run\n\
-         ✓   0.0s ci / test · nothing run, 1 skipped\n\
-         ✓   0.0s run\n"
-    );
+    let job = ran_job(&shown);
+    assert_eq!(job.result(), Some("nothing run, 1 skipped"));
+    assert_eq!(output(&job), "$ cargo build");
+    assert_eq!(told(&job), [("Build", Outcome::Skipped("dry run"), None)]);
 
     let (shown, _) = run(0, &["."], &host, configure, command(&["push"]));
 
+    let only = only(&shown);
+    assert_eq!(output(&only), "$ git push");
     assert_eq!(
-        shown,
-        "         $ git push\n\
-         ○        git push · skipped: dry run\n\
-         ○   0.0s run · skipped\n"
+        told(&only),
+        [("git push", Outcome::Skipped("dry run"), None)]
     );
 
     assert!(host.ran.lock().unwrap().is_empty());
@@ -776,6 +846,7 @@ fn secrets_are_redacted_unless_exposed() {
             let host = Fake::new(&[(0, ""), (0, "")]);
             let (script, recorded) = run(verbose, &["."], &host, configure, job(steps));
             let (command, _) = run(verbose, &["."], &host, configure, with_secret);
+            let (script, command) = (script.to_string(), command.to_string());
 
             assert_eq!(script.contains("login hunter2"), exposed, "{script}");
             assert_eq!(script.contains("hunter2"), exposed, "{script}");
@@ -796,7 +867,7 @@ fn secrets_are_redacted_unless_exposed() {
 }
 
 /// Run a job which uses the given action under a condition.
-fn run_use(action: &str, condition: Option<&str>) -> (String, Vec<String>) {
+fn run_use(action: &str, condition: Option<&str>) -> (Shown, Vec<String>) {
     let host = Fake::new(&[(0, ""); 8]);
     let steps = || vec![uses(action, condition)];
     let (shown, _) = run(0, &["."], &host, |_| {}, job(steps));
@@ -809,13 +880,16 @@ fn node_action_runs_if_its_condition_holds() {
     for condition in [None, Some("true"), Some("${{ runner.os == 'Linux' }}")] {
         let (shown, ran) = run_use("me/node@v1", condition);
 
+        let job = ran_job(&shown);
+        assert_eq!(job.result(), Some("3 steps run"));
+
         assert_eq!(
-            shown,
-            "✓   0.0s ci / test › me/node@v1 (pre) · exit code 0\n\
-             ✓   0.0s ci / test › me/node@v1 · exit code 0\n\
-             ✓   0.0s ci / test › me/node@v1 (post) · exit code 0\n\
-             ✓   0.0s ci / test · 3 steps run\n\
-             ✓   0.0s run\n"
+            told(&job),
+            [
+                ("me/node@v1 (pre)", Outcome::Ok, Some("exit code 0")),
+                ("me/node@v1", Outcome::Ok, Some("exit code 0")),
+                ("me/node@v1 (post)", Outcome::Ok, Some("exit code 0")),
+            ]
         );
 
         assert_eq!(ran, ["node", "node", "node"]);
@@ -826,13 +900,17 @@ fn node_action_runs_if_its_condition_holds() {
 fn node_action_is_skipped_unless_its_condition_holds() {
     let (shown, ran) = run_use("me/node@v1", Some("runner.os == 'Windows'"));
 
+    let job = ran_job(&shown);
+    assert_eq!(job.result(), Some("nothing run, 3 skipped"));
+
+    let skipped = Outcome::Skipped("if: runner.os == 'Windows'");
     assert_eq!(
-        shown,
-        "○        ci / test › me/node@v1 (pre) · skipped: if: runner.os == 'Windows'\n\
-         ○        ci / test › me/node@v1 · skipped: if: runner.os == 'Windows'\n\
-         ○        ci / test › me/node@v1 (post) · skipped: if: runner.os == 'Windows'\n\
-         ✓   0.0s ci / test · nothing run, 3 skipped\n\
-         ✓   0.0s run\n"
+        told(&job),
+        [
+            ("me/node@v1 (pre)", skipped, None),
+            ("me/node@v1", skipped, None),
+            ("me/node@v1 (post)", skipped, None),
+        ]
     );
 
     assert!(ran.is_empty(), "{ran:?}");
@@ -842,13 +920,20 @@ fn node_action_is_skipped_unless_its_condition_holds() {
 fn pre_and_post_have_conditions_of_their_own() {
     let (shown, ran) = run_use("me/picky@v1", Some("true"));
 
+    let job = ran_job(&shown);
+    assert_eq!(job.result(), Some("1 step run, 2 skipped"));
+
     assert_eq!(
-        shown,
-        "○        ci / test › me/picky@v1 (pre) · skipped: if: false\n\
-         ✓   0.0s ci / test › me/picky@v1 · exit code 0\n\
-         ○        ci / test › me/picky@v1 (post) · skipped: if: failure()\n\
-         ✓   0.0s ci / test · 1 step run, 2 skipped\n\
-         ✓   0.0s run\n"
+        told(&job),
+        [
+            ("me/picky@v1 (pre)", Outcome::Skipped("if: false"), None),
+            ("me/picky@v1", Outcome::Ok, Some("exit code 0")),
+            (
+                "me/picky@v1 (post)",
+                Outcome::Skipped("if: failure()"),
+                None
+            ),
+        ]
     );
 
     assert_eq!(ran, ["node"]);
@@ -866,10 +951,16 @@ fn composite_action_runs_if_its_condition_holds() {
 fn every_step_of_a_skipped_composite_action_is_skipped() {
     for action in ["me/composite@v1", "me/outer@v1"] {
         let (shown, ran) = run_use(action, Some("failure()"));
-        let skipped = shown.matches(" · skipped: if: failure()\n").count();
 
-        assert_eq!(skipped, 5, "{shown}");
-        assert!(shown.contains("nothing run, 5 skipped"), "{shown}");
+        let job = ran_job(&shown);
+        assert_eq!(job.result(), Some("nothing run, 5 skipped"));
+
+        let told = told(&job);
+        let outcomes = told.iter().map(|&(_, outcome, _)| outcome);
+        assert!(
+            outcomes.eq([Outcome::Skipped("if: failure()"); 5]),
+            "{shown}"
+        );
         assert!(ran.is_empty(), "{ran:?}");
     }
 }
@@ -880,12 +971,20 @@ fn builtin_action_runs_if_its_condition_holds() {
     assert_eq!(ran, ["rustup"]);
 
     let (shown, ran) = run_use("dtolnay/rust-toolchain@stable", Some("false"));
-    assert!(shown.contains(" · skipped: if: false\n"), "{shown}");
+
+    assert_eq!(
+        told(&ran_job(&shown)),
+        [(
+            "rust toolchain (builtin) › set default rust version",
+            Outcome::Skipped("if: false"),
+            None
+        )]
+    );
     assert!(ran.is_empty(), "{ran:?}");
 }
 
 /// Run the given step followed by one which prints something.
-fn run_before_another(first: impl Fn() -> Step) -> (String, Arc<Fake>) {
+fn run_before_another(first: impl Fn() -> Step) -> (Shown, Arc<Fake>) {
     let host = Fake::new(&[(0, "")]);
     let steps = || vec![first(), step(None, "echo next")];
     let (shown, _) = run(0, &["."], &host, |_| {}, job(steps));
@@ -901,15 +1000,15 @@ fn skipped_step_needs_nothing() {
             ..step(None, "dir")
         });
 
-        let expected = "○        ci / test › dir · skipped: if: runner.os == 'Windows'\n";
-        assert!(shown.starts_with(expected), "{shown}");
+        let expected = ("dir", Outcome::Skipped("if: runner.os == 'Windows'"), None);
+        assert_eq!(told(&ran_job(&shown))[0], expected);
         assert_eq!(*host.ran.lock().unwrap(), ["echo next", "bash"]);
     }
 
     for action in ["me/old@v1", "me/docker@v1", "./path", "docker://alpine:3"] {
         let (shown, host) = run_before_another(|| uses(action, Some("false")));
-        let expected = format!("○        ci / test › {action} · skipped: if: false\n");
-        assert!(shown.starts_with(&expected), "{shown}");
+        let expected = (action, Outcome::Skipped("if: false"), None);
+        assert_eq!(told(&ran_job(&shown))[0], expected);
         assert_eq!(*host.ran.lock().unwrap(), ["echo next", "bash"]);
     }
 }
@@ -985,8 +1084,12 @@ fn skipped_step_is_shown_as_written_if_it_cannot_be_evaluated() {
             ..step.clone()
         });
 
-        let expected = format!("○        ci / test › {expected} · skipped: if: ");
-        assert!(shown.starts_with(&expected), "{shown}");
+        let (name, outcome, _) = told(&ran_job(&shown))[0];
+        assert_eq!(name, expected);
+        assert!(
+            matches!(outcome, Outcome::Skipped(reason) if reason.starts_with("if: ")),
+            "{shown}"
+        );
         assert!(host.errors.lock().unwrap().is_empty(), "{shown}");
         assert_eq!(*host.ran.lock().unwrap(), ["echo next", "bash"]);
     }
@@ -1041,11 +1144,18 @@ fn secrets_of_a_skipped_step_are_redacted() {
 
     let host = Fake::new(&[]);
     let (shown, recorded) = run(0, &["."], &host, configure, job(steps));
-    assert!(shown.contains("› login ***"), "{shown}");
+
+    let told = told(&ran_job(&shown));
+    let names = told.iter().map(|&(name, _, _)| name);
     assert!(
-        shown.contains("› login ${{ github.token }} ${{ hashFiles('a') }} · skipped"),
+        names.eq([
+            "login ***",
+            "login ${{ github.token }} ${{ hashFiles('a') }}"
+        ]),
         "{shown}"
     );
+
+    let shown = shown.to_string();
     assert!(!shown.contains("hunter2"), "{shown}");
     assert!(!recorded.contains("hunter2"), "{recorded}");
 }
@@ -1062,10 +1172,10 @@ fn steps_before_one_which_cannot_be_run_are_run() {
 #[test]
 fn skipped_step_of_a_composite_action_needs_nothing() {
     let (shown, ran) = run_use("me/unusable@v1", None);
-    assert!(
-        shown.contains("me/docker@v1 · skipped: if: inputs.who == 'you'\n"),
-        "{shown}"
-    );
+
+    let skipped = Outcome::Skipped("if: inputs.who == 'you'");
+    let expected = ("me/unusable@v1 › me/docker@v1", skipped, None);
+    assert_eq!(told(&ran_job(&shown))[0], expected);
     assert_eq!(ran, ["echo after", "bash"]);
 }
 
@@ -1084,7 +1194,7 @@ fn run_use_with_env(action: &str, env: &[(&str, &str)]) -> String {
     };
 
     let (shown, _) = run(1, &["."], &host, |_| {}, job(steps));
-    shown
+    shown.to_string()
 }
 
 #[test]
@@ -1127,6 +1237,7 @@ fn environment_of_a_step_is_only_for_that_step() {
     };
 
     let (shown, _) = run(0, &["."], &host, |_| {}, job(steps));
+    let shown = shown.to_string();
     assert!(shown.contains("$ echo ''\n"), "{shown}");
 }
 
@@ -1174,6 +1285,7 @@ fn environment_of_the_workflow_and_the_job_reaches_every_step() {
     let host = Fake::new(&[(0, ""); 10]);
     let batch = workflow(ENV_OF_EVERY_LEVEL);
     let (shown, _) = run(2, &["nonexistent"], &host, |_| {}, batch);
+    let shown = shown.to_string();
 
     let commands = shown.lines().filter(|line| line.contains(" $ "));
     let commands = commands.collect::<Vec<_>>();
@@ -1221,6 +1333,7 @@ jobs:
 
     let host = Fake::new(&[(0, "")]);
     let (shown, _) = run(2, &["nonexistent"], &host, configure, workflow(SOURCE));
+    let shown = shown.to_string();
 
     assert!(shown.contains(" A=asked "), "{shown}");
     assert!(shown.contains(" STEP=step "), "{shown}");
@@ -1237,6 +1350,7 @@ fn run_with_writes(
 ) -> (Vec<String>, Vec<String>) {
     let host = Fake::with_writes(&[(0, ""); 16], writes);
     let (shown, _) = run(2, &["nonexistent"], &host, configure, workflow(source));
+    let shown = shown.to_string();
     assert_eq!(*host.errors.lock().unwrap(), [""; 0], "{shown}");
 
     let commands = shown.lines().filter(|line| line.contains(" $ "));
@@ -1372,6 +1486,7 @@ jobs:
 
     let host = Fake::new(&[(0, ""); 3]);
     let (shown, recorded) = run(2, &["nonexistent"], &host, |_| {}, workflow(SOURCE));
+    let shown = shown.to_string();
     assert!(shown.contains("login nobody ***"), "{shown}");
     assert!(!shown.contains("hunter2"), "{shown}");
     assert!(!recorded.contains("hunter2"), "{recorded}");
@@ -1534,6 +1649,7 @@ jobs:
         let configure = |c: &mut SessionConfig<'_, '_>| c.exposed = exposed;
         let host = Fake::new(&[(0, ""); 4]);
         let (shown, recorded) = run(2, &["nonexistent"], &host, configure, workflow(SOURCE));
+        let shown = shown.to_string();
 
         let expected = if exposed {
             ["TOKEN='a hunter2'", "NESTED='a hunter2'", "SAME=hunter2"]
@@ -1578,6 +1694,7 @@ jobs:
             let host = Fake::with_writes(&[(0, ""); 5], &writes);
             let batch = workflow(SOURCE);
             let (shown, recorded) = run(verbose, &["nonexistent"], &host, configure, batch);
+            let shown = shown.to_string();
 
             assert_eq!(*host.errors.lock().unwrap(), [""; 0], "{shown}");
             assert_eq!(shown.contains("hunter2"), exposed, "{shown}");
@@ -1621,7 +1738,9 @@ jobs:
         let (shown, _) = run(0, &["nonexistent"], &host, |_| {}, workflow(SOURCE));
 
         assert_eq!(*host.errors.lock().unwrap(), [expected]);
-        assert!(shown.contains("ci / test › write it · failed\n"), "{shown}");
+
+        let job = shown.group("run").task("nonexistent").step("ci / test");
+        assert_eq!(job.step("write it").outcome(), Outcome::Failed);
         assert_eq!(*host.ran.lock().unwrap(), ["write it", "bash"]);
     }
 }
@@ -1653,21 +1772,31 @@ fn single_action_gets_its_inputs() {
     let batch = action("me/composite@v1", &[("who", "${{ you }}")]);
     let (shown, _) = run(0, &["."], &host, |_| {}, batch);
 
+    let only = only(&shown);
+    let ok = Some("exit code 0");
+
     assert_eq!(
-        shown,
-        "         $ echo ${{ you }}\n\
-         \x20        └ exit code 0 in 0.0s\n\
-         ✓   0.0s me/composite@v1 · exit code 0\n\
-         ○        me/composite@v1 · skipped: if: inputs.who == 'you'\n\
-         ✓   0.0s me/composite@v1 › me/node@v1 (pre) · exit code 0\n\
-         ✓   0.0s me/composite@v1 › me/node@v1 · exit code 0\n\
-         ✓   0.0s me/node@v1 (post) · exit code 0\n\
-         ✓   0.0s run\n"
+        told(&only),
+        [
+            ("me/composite@v1", Outcome::Ok, ok),
+            (
+                "me/composite@v1",
+                Outcome::Skipped("if: inputs.who == 'you'"),
+                None
+            ),
+            ("me/composite@v1 › me/node@v1 (pre)", Outcome::Ok, ok),
+            ("me/composite@v1 › me/node@v1", Outcome::Ok, ok),
+            ("me/node@v1 (post)", Outcome::Ok, ok),
+        ]
     );
+
+    let echo = only.steps()[0];
+    assert_eq!(output(&echo), "$ echo ${{ you }}\nended with exit code 0");
 
     let host = Fake::new(&[(0, ""); 3]);
     let batch = action("me/node@v1", &[("who", "you")]);
     let (shown, _) = run(1, &["."], &host, |_| {}, batch);
+    let shown = shown.to_string();
 
     assert_eq!(shown.matches("INPUT_WHO=you ").count(), 3, "{shown}");
     assert_eq!(*host.ran.lock().unwrap(), ["node", "node", "node"]);
@@ -1680,8 +1809,21 @@ fn single_action_can_be_dry_run() {
     let batch = action("me/node@v1", &[("who", "you")]);
     let (shown, _) = run(0, &["."], &host, configure, batch);
 
-    assert_eq!(shown.matches(" · skipped: dry run\n").count(), 3, "{shown}");
-    assert!(shown.ends_with("○   0.0s run · skipped\n"), "{shown}");
+    let only = only(&shown);
+    let skipped = Outcome::Skipped("dry run");
+
+    assert_eq!(
+        told(&only),
+        [
+            ("me/node@v1 (pre)", skipped, None),
+            ("me/node@v1", skipped, None),
+            ("me/node@v1 (post)", skipped, None),
+        ]
+    );
+    assert_eq!(
+        output(&only),
+        "$ node /nonexistent/pre.js\n$ node /nonexistent/main.js\n$ node /nonexistent/post.js"
+    );
     assert!(host.ran.lock().unwrap().is_empty());
 }
 

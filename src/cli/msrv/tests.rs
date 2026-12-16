@@ -1,5 +1,7 @@
 use std::fs;
 
+use fanfare::testing::Outcome;
+
 use super::{move_aside, replace_temporarily, try_version};
 use crate::cargo::RustVersion;
 use crate::error::{Error, Message};
@@ -74,11 +76,25 @@ fn every_package_is_tried() {
 
     assert_eq!(builds.unwrap(), (false, true));
     assert_eq!(tried, [0, 1, 2]);
+
+    let task = shown.group("find msrv").task("find msrv");
+    assert_eq!(task.outcome(), Outcome::Ok);
+
+    let tries = task.steps();
+    let tries = tries
+        .iter()
+        .map(|step| (step.name(), step.outcome(), step.result()));
+
     assert_eq!(
-        shown,
-        "✗   0.0s Rust 1.70 · does not build b (exit code 101)\n\
-         ✓   0.0s Rust 1.70 · builds\n\
-         ✓   0.0s find msrv\n"
+        tries.collect::<Vec<_>>(),
+        [
+            (
+                "Rust 1.70",
+                Outcome::Failed,
+                Some("does not build b (exit code 101)")
+            ),
+            ("Rust 1.70", Outcome::Ok, Some("builds")),
+        ]
     );
 
     let error = try_version(version, 1, |_| Err(Error::new(Message::MsrvRustupRun))).unwrap_err();

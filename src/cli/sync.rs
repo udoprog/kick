@@ -514,6 +514,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use clap::Parser;
+    use fanfare::testing::Outcome;
     use relative_path::RelativePathBuf;
     use tempfile::TempDir;
 
@@ -529,7 +530,7 @@ mod tests {
     use crate::repo_sets::RepoSets;
     use crate::system::{Git, System};
     use crate::templates::Templating;
-    use crate::tui;
+    use crate::tui::{self, Shown};
     use crate::worktree::tests::{git, init};
 
     /// An `origin` which is one commit ahead of the `main` branch of a clone.
@@ -830,25 +831,30 @@ mod tests {
         let repos = [root.repo("a"), root.repo("b"), root.broken("c")];
 
         let shown = root.shown(0, &repos, &["--init"]);
-        assert!(shown.contains("~/a sync 1/3 · cloned `main`\n"), "{shown}");
-        assert!(
-            shown.contains("~/c fetching origin/main · failed\n"),
-            "{shown}"
-        );
-        assert!(shown.contains("~/c sync 3/3 · failed\n"), "{shown}");
+        let group = shown.group("sync");
+        assert_eq!(group.task("~/a").result(), Some("cloned `main`"));
+
+        let c = group.task("~/c");
+        assert_eq!(c.outcome(), Outcome::Failed);
+        assert_eq!(c.step("fetching origin/main").outcome(), Outcome::Failed);
 
         let repos = [root.repo("a"), root.repo("b")];
         commit(&root.origin, "upstream");
         fs::write(root.root.join("b/README"), "mine").unwrap();
 
         let shown = root.shown(1, &repos, &[]);
+        let group = shown.group("sync");
+        let a = group.task("~/a");
+        assert_eq!(a.result(), Some("updated by 1 commit"));
+        assert_eq!(group.task("~/b").outcome(), Outcome::Failed);
+
+        let fetched = String::from_utf8_lossy(a.step("fetching origin/main").output());
+        assert!(fetched.starts_with("$ (cd "), "{fetched}");
         assert!(
-            shown.contains("~/a sync 1/2 · updated by 1 commit\n"),
-            "{shown}"
+            fetched.contains(" && git fetch origin main)\n"),
+            "{fetched}"
         );
-        assert!(shown.contains("~/b sync 2/2 · failed\n"), "{shown}");
-        assert!(shown.contains("git fetch origin main"), "{shown}");
-        assert!(shown.contains("└ exit code 0 in "), "{shown}");
+        assert!(fetched.ends_with("ended with exit code 0\n"), "{fetched}");
         assert_eq!(root.readme("b"), "mine");
     }
 
@@ -970,7 +976,7 @@ mod tests {
         }
 
         /// Sync and return what is shown.
-        fn shown(&self, verbose: u8, repos: &[Repo], args: &[&str]) -> String {
+        fn shown(&self, verbose: u8, repos: &[Repo], args: &[&str]) -> Shown {
             let (result, shown) = tui::capture(verbose, || self.sync(repos, args));
             result.unwrap();
             shown

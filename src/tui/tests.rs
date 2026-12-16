@@ -1,12 +1,18 @@
 use std::ffi::OsString;
+use std::fmt;
 use std::future;
+use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use fanfare::testing::{Outcome, Recorder};
+use fanfare::testing::{Described, Outcome, Recorder};
 use termcolor::ColorChoice;
+use tracing::Subscriber;
 use tracing::instrument::WithSubscriber;
+use tracing_subscriber::Layer;
+use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::prelude::*;
+use tracing_subscriber::registry::LookupSpan;
 
 use super::{
     ColorMode, CommandLog, Current, Progress, TaskHandle, enter, enter_async, env_color_mode,
@@ -48,9 +54,43 @@ fn recorder(live: bool, verbose: u8) -> (Recorder, Current) {
     (recorder, current)
 }
 
-fn finish(recorder: Recorder, current: Current) -> String {
-    let described = recorder.end();
+/// What a test described, followed by what it wrote straight to stdout and
+/// stderr with [`write_output`] and [`write_stderr`].
+///
+/// [`write_output`]: super::write_output
+/// [`write_stderr`]: super::write_stderr
+pub(crate) struct Shown {
+    described: Described,
+    written: String,
+}
 
+impl Deref for Shown {
+    type Target = Described;
+
+    fn deref(&self) -> &Described {
+        &self.described
+    }
+}
+
+impl fmt::Display for Shown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.described)?;
+
+        if !self.written.is_empty() {
+            write!(f, "written\n{}", self.written)?;
+        }
+
+        Ok(())
+    }
+}
+
+impl fmt::Debug for Shown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+fn finish(recorder: Recorder, current: Current) -> Shown {
     let written = current
         .captured
         .map(|captured| {
@@ -59,16 +99,23 @@ fn finish(recorder: Recorder, current: Current) -> String {
         })
         .unwrap_or_default();
 
-    if written.is_empty() {
-        described.to_string()
-    } else {
-        format!("{described}written\n{written}")
+    Shown {
+        described: recorder.end(),
+        written,
     }
 }
 
-fn capture_with<T>(live: bool, verbose: u8, f: impl FnOnce() -> T) -> (T, String) {
+/// What is logged at the levels shown without `--debug`.
+fn log_layer<S>(recorder: &Recorder) -> impl Layer<S>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    recorder.log_layer().with_filter(LevelFilter::INFO)
+}
+
+fn capture_with<T>(live: bool, verbose: u8, f: impl FnOnce() -> T) -> (T, Shown) {
     let (recorder, current) = recorder(live, verbose);
-    let subscriber = tracing_subscriber::registry().with(recorder.log_layer());
+    let subscriber = tracing_subscriber::registry().with(log_layer(&recorder));
 
     let result = tracing::subscriber::with_default(subscriber, || {
         let _current = enter(current.clone());
@@ -78,9 +125,9 @@ fn capture_with<T>(live: bool, verbose: u8, f: impl FnOnce() -> T) -> (T, String
     (result, finish(recorder, current))
 }
 
-async fn capture_async_with<T>(live: bool, verbose: u8, f: impl Future<Output = T>) -> (T, String) {
+async fn capture_async_with<T>(live: bool, verbose: u8, f: impl Future<Output = T>) -> (T, Shown) {
     let (recorder, current) = recorder(live, verbose);
-    let subscriber = tracing_subscriber::registry().with(recorder.log_layer());
+    let subscriber = tracing_subscriber::registry().with(log_layer(&recorder));
 
     let result = enter_async(current.clone(), f)
         .with_subscriber(subscriber)
@@ -90,25 +137,21 @@ async fn capture_async_with<T>(live: bool, verbose: u8, f: impl Future<Output = 
 }
 
 /// Run `f` as if without a terminal and with `--verbose` given `verbose` times,
-/// returning what it described, followed by anything written with
-/// [`write_output`] and [`write_stderr`].
+/// returning what it described.
 ///
 /// This goes for the current thread, for those which enter a task started while
 /// `f` runs, and for what is wrapped with [`inherit`].
-///
-/// [`write_output`]: super::write_output
-/// [`write_stderr`]: super::write_stderr
-pub(crate) fn capture<T>(verbose: u8, f: impl FnOnce() -> T) -> (T, String) {
+pub(crate) fn capture<T>(verbose: u8, f: impl FnOnce() -> T) -> (T, Shown) {
     capture_with(false, verbose, f)
 }
 
 /// Like [`capture`], but as if on a terminal.
-pub(crate) fn capture_live<T>(_columns: u16, verbose: u8, f: impl FnOnce() -> T) -> (T, String) {
+pub(crate) fn capture_live<T>(_columns: u16, verbose: u8, f: impl FnOnce() -> T) -> (T, Shown) {
     capture_with(true, verbose, f)
 }
 
 /// Like [`capture`], for a future.
-pub(crate) async fn capture_async<T>(verbose: u8, f: impl Future<Output = T>) -> (T, String) {
+pub(crate) async fn capture_async<T>(verbose: u8, f: impl Future<Output = T>) -> (T, Shown) {
     capture_async_with(false, verbose, f).await
 }
 
@@ -219,7 +262,7 @@ fn nothing_is_told_outside_of_a_task() {
     });
 
     assert_eq!(result.unwrap(), 1);
-    assert_eq!(shown, "nothing\n");
+    assert_eq!(shown.to_string(), "nothing\n");
 }
 
 #[test]
@@ -253,10 +296,13 @@ fn parts_of_threads_belong_to_their_step() {
         }
     });
 
-    assert!(shown.contains("copying: failed"), "{shown}");
-    assert!(shown.contains("one: ok"), "{shown}");
-    assert!(shown.contains("result: 2 files"), "{shown}");
-    assert!(shown.contains("result: all of it"), "{shown}");
+    let copying = shown.group("deploy").task(".").step("copying");
+    assert_eq!(copying.outcome(), Outcome::Failed);
+    assert_eq!(copying.result(), Some("all of it"));
+
+    let one = copying.step("one");
+    assert_eq!(one.outcome(), Outcome::Ok);
+    assert_eq!(one.result(), Some("2 files"));
 }
 
 #[test]
@@ -378,9 +424,10 @@ fn commands_are_shown_by_level() {
         task.finish_ok();
     });
 
-    assert!(shown.contains("host$ cargo build"), "{shown}");
-    assert!(shown.contains("compiling\n"), "{shown}");
-    assert!(shown.contains("partial\n"), "{shown}");
-    assert!(shown.contains("ended with exit code 0"), "{shown}");
-    assert!(!shown.contains("git rev-parse"), "{shown}");
+    let output = shown.group("build").task("a").output();
+
+    assert_eq!(
+        String::from_utf8_lossy(output),
+        "host$ cargo build\ncompiling\npartial\nended with exit code 0\n"
+    );
 }

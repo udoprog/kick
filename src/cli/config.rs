@@ -1777,6 +1777,7 @@ mod tests {
 
         let (result, shown) = crate::tui::capture(1, || s.sync());
         result.unwrap();
+        let shown = shown.to_string();
 
         for command in ["fetch --quiet origin", "rebase --quiet", "push --quiet"] {
             assert!(shown.contains(&format!("git {command}")), "{shown}");
