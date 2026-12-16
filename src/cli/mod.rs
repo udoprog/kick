@@ -308,9 +308,10 @@ struct SharedOptions {
     debug: bool,
     /// Print the commands which are run, repeated for more.
     ///
-    /// Prints each command as it starts, quoted so that it can be pasted into a
-    /// shell, what it prints as it comes, and its exit code and time. Small
-    /// lookups such as `git rev-parse` are only printed with `-VV`.
+    /// Prints each command, quoted so that it can be pasted into a shell, with
+    /// what it printed and how it ended. These may only appear once the step
+    /// which ran the command is over. Small lookups such as `git rev-parse` are
+    /// only printed with `-VV`.
     ///
     /// Also prints each configuration file which is loaded to stderr, in load
     /// order, marking missing ones and the `[repo."<path>"]` sections which
@@ -336,9 +337,9 @@ struct SharedOptions {
     parallelism: Option<usize>,
     /// Don't draw what is running, only print lines as steps complete.
     ///
-    /// Can also be set through the `KICK_NO_TUI` environment variable, and is
-    /// the default when stdout or stderr is not a terminal, or `TERM` is
-    /// `dumb`. Colors are not affected, see the `KICK_COLOR` and `NO_COLOR`
+    /// Can also be set through the `KICK_NO_TUI` or `KICK_PLAIN` environment
+    /// variables, and is the default when stderr is not a terminal, or `TERM`
+    /// is `dumb`. Colors are not affected, see the `KICK_COLOR` and `NO_COLOR`
     /// environment variables.
     #[arg(long, global = true)]
     no_tui: bool,
