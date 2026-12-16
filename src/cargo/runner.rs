@@ -9,11 +9,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
+use fanfare::Scope;
 use musli::Decode;
 
 use crate::error::{Context, Error, Message as ErrorMessage, Result};
 use crate::process::{Command, OsArg};
-use crate::tui::{self, CommandLog, TaskHandle};
+use crate::tui::{self, CommandLog};
 
 const JSON_SUBCOMMANDS: &[&str] = &[
     "build", "b", "check", "c", "test", "t", "bench", "doc", "d", "clippy", "fix", "install",
@@ -187,21 +188,23 @@ pub(crate) fn is_cargo_command(command: &Command) -> bool {
     cargo_args_start(command).is_some()
 }
 
-pub(crate) fn run(command: &mut Command) -> Result<RunOutput> {
-    run_with(command, RunOptions::default())
+pub(crate) fn run(scope: &Scope, command: &mut Command) -> Result<RunOutput> {
+    run_with(scope, command, RunOptions::default())
 }
 
 /// Takes care of what a command prints: shown as it comes with `--verbose`,
 /// and otherwise held back until it is known whether the command failed.
 struct Printed {
+    scope: Scope,
     log: CommandLog,
     quiet: bool,
     held: Mutex<Vec<u8>>,
 }
 
 impl Printed {
-    fn new(log: CommandLog, quiet: bool) -> Self {
+    fn new(scope: &Scope, log: CommandLog, quiet: bool) -> Self {
         Self {
+            scope: scope.clone(),
             log,
             quiet,
             held: Mutex::new(Vec::new()),
@@ -226,7 +229,16 @@ impl Printed {
         if self.log.is_shown() {
             self.print(bytes);
         } else if !self.quiet && !tui::is_enabled() {
-            tui::show_output(bytes);
+            self.show(bytes);
+        }
+    }
+
+    /// Show what is worth it even if all goes well, as logs of the scope.
+    fn show(&self, bytes: &[u8]) {
+        let _logs = self.scope.span().entered();
+
+        for line in String::from_utf8_lossy(bytes).lines() {
+            tracing::info!(target: "kick", "{line}");
         }
     }
 
@@ -235,17 +247,23 @@ impl Printed {
         // NB: Every diagnostic ends with an empty line, to separate them.
         let held = held.trim_ascii_end();
 
-        if status.success() {
-            tui::attach_output(held);
-        } else if !self.quiet {
-            tui::command_failed(tui::describe_status(status), held);
+        if !held.is_empty() && (status.success() || !self.quiet) {
+            self.scope.output(held);
+        }
+
+        if !status.success() && !self.quiet {
+            self.scope.result(tui::describe_status(status));
         }
     }
 }
 
 /// Run a `cargo` command with stdout and stderr piped so output never
 /// interleaves with kick's TUI, decoding Cargo's JSON messages via `musli::json`.
-pub(crate) fn run_with(command: &mut Command, opts: RunOptions<'_>) -> Result<RunOutput> {
+pub(crate) fn run_with(
+    scope: &Scope,
+    command: &mut Command,
+    opts: RunOptions<'_>,
+) -> Result<RunOutput> {
     let colored = tui::is_stderr_colored();
     let (mut cmd, json_mode) = prepare_command(command, colored);
 
@@ -255,11 +273,16 @@ pub(crate) fn run_with(command: &mut Command, opts: RunOptions<'_>) -> Result<Ru
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    let mut child = cmd.spawn()?;
+    let mut child = {
+        // NB: The command is shown with `--verbose` in the scope.
+        let _bridge = tui::enter_scope(scope);
+        cmd.spawn()?
+    };
+
     let stdout = child.stdout()?;
     let stderr = child.stderr()?;
 
-    let printed = Printed::new(child.log().clone(), opts.quiet);
+    let printed = Printed::new(scope, child.log().clone(), opts.quiet);
     let messages = read_output(stdout, stderr, json_mode, opts, &printed);
     let status = child.wait()?;
     printed.finish(status);
@@ -277,18 +300,19 @@ fn read_output(
     mut opts: RunOptions<'_>,
     printed: &Printed,
 ) -> Result<Vec<Message>> {
-    let task = TaskHandle::current();
+    let scope = &printed.scope;
     let step_prefix = opts.step_prefix;
+    let dispatch = tracing::dispatcher::get_default(|dispatch| dispatch.clone());
     let warnings = AtomicUsize::new(0);
     let errors = AtomicUsize::new(0);
 
-    let (stdout_res, stderr_res) = thread::scope(|scope| {
-        let stderr_task = task.clone();
+    let (stdout_res, stderr_res) = thread::scope(|threads| {
         let on_stderr_line = &mut opts.on_stderr_line;
         let warnings_ref = &warnings;
         let errors_ref = &errors;
 
-        let stderr_handle = scope.spawn(tui::inherit(move || -> Result<()> {
+        let stderr_handle = threads.spawn(move || -> Result<()> {
+            let _dispatch = tracing::dispatcher::set_default(&dispatch);
             let mut reader = BufReader::new(stderr);
             let mut buf = Vec::new();
 
@@ -315,7 +339,7 @@ fn read_output(
                 if let Some(status) = parse_cargo_status(trimmed) {
                     let w = warnings_ref.load(Ordering::Relaxed);
                     let e = errors_ref.load(Ordering::Relaxed);
-                    stderr_task.set_step(format_step(step_prefix, &status, w, e));
+                    scope.activity(format_step(step_prefix, &status, w, e));
                     printed.print_status(&buf);
                 } else {
                     printed.print(&buf);
@@ -323,7 +347,7 @@ fn read_output(
             }
 
             Ok(())
-        }));
+        });
 
         let stdout_res = (|| -> Result<Vec<Message>> {
             let mut reader = BufReader::new(stdout);
@@ -371,7 +395,7 @@ fn read_output(
                                 let w = warnings.load(Ordering::Relaxed);
                                 let e = errors.load(Ordering::Relaxed);
                                 let label = format_artifact_step(&artifact.target);
-                                task.set_step(format_step(step_prefix, &label, w, e));
+                                scope.activity(format_step(step_prefix, &label, w, e));
                             }
 
                             messages.push(Message::CompilerArtifact(artifact));
@@ -381,7 +405,7 @@ fn read_output(
                             {
                                 let w = warnings.load(Ordering::Relaxed);
                                 let e = errors.load(Ordering::Relaxed);
-                                task.set_step(format_step(
+                                scope.activity(format_step(
                                     step_prefix,
                                     &format!("ran build script ({pkg})"),
                                     w,
@@ -735,6 +759,8 @@ pub(crate) fn find_wasm_artifact(messages: &[Message], manifest: &Path) -> Optio
 
 #[cfg(test)]
 mod tests {
+    use fanfare::testing::Recorder;
+
     use super::*;
 
     #[test]
@@ -948,7 +974,7 @@ mod tests {
                 on_stderr_line: Some(&mut on_line),
                 ..Default::default()
             },
-            &Printed::new(CommandLog::default(), true),
+            &Printed::new(&Recorder::new(), CommandLog::default(), true),
         )
         .unwrap();
 
@@ -970,20 +996,20 @@ mod tests {
         let run = |code: i32, quiet, outcome, result: &str, output: &str| {
             let warning = r#"{"reason":"compiler-message","message":{"rendered":"warning: unused\n\n","level":"warning"}}"#;
 
-            let ((), shown) = tui::capture(0, || {
-                _ = tui::task("build", || {
-                    tui::set_result("ran");
+            let ((), shown) = fanfare::testing::record(|scope| {
+                let step = scope.step("build");
+                step.result("ran");
 
-                    let printed = Printed::new(CommandLog::default(), quiet);
-                    let opts = RunOptions {
-                        quiet,
-                        ..Default::default()
-                    };
+                let printed = Printed::new(&step, CommandLog::default(), quiet);
+                let opts = RunOptions {
+                    quiet,
+                    ..Default::default()
+                };
 
-                    read_output(warning.as_bytes(), io::empty(), true, opts, &printed).unwrap();
-                    printed.finish(ExitStatus::from_raw(code << 8));
-                    (code == 0).then_some(()).ok_or(())
-                });
+                read_output(warning.as_bytes(), io::empty(), true, opts, &printed).unwrap();
+                printed.finish(ExitStatus::from_raw(code << 8));
+
+                if code == 0 { step.ok() } else { step.fail() }
             });
 
             let task = shown.group("build").task("build");
@@ -1037,6 +1063,7 @@ mod tests {
         };
 
         let out = run_with(
+            &Recorder::new(),
             &mut cmd,
             RunOptions {
                 quiet: true,
@@ -1110,6 +1137,7 @@ mod tests {
         plain_cmd.args(["build", "--message-format=json"]);
 
         let plain_out = run_with(
+            &Recorder::new(),
             &mut plain_cmd,
             RunOptions {
                 quiet: true,
@@ -1143,6 +1171,7 @@ mod tests {
         ansi_cmd.args(["build", "--message-format=json-diagnostic-rendered-ansi"]);
 
         let ansi_out = run_with(
+            &Recorder::new(),
             &mut ansi_cmd,
             RunOptions {
                 quiet: true,
@@ -1192,6 +1221,7 @@ mod tests {
         };
 
         let out = run_with(
+            &Recorder::new(),
             &mut cmd,
             RunOptions {
                 quiet: true,

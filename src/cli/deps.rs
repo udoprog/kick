@@ -136,7 +136,7 @@ pub(crate) async fn entry(with_repos: &mut WithRepos<'_>, opts: &Opts) -> Result
         "find dependents",
         format_args!("deps: {spec:?}"),
         |cx, repo| {
-            crate::tui::set_step("scanning manifests");
+            crate::tui::scope().activity("scanning manifests");
             let count = deps(cx, repo, &spec)?;
 
             if count > 0 {
@@ -209,7 +209,7 @@ fn patched_entry(with_repos: &mut WithRepos<'_>, opts: &Opts) -> Result<()> {
         "find patched dependencies",
         format_args!("deps --patched: {spec:?}"),
         |cx, repo| {
-            crate::tui::set_step("scanning patches");
+            crate::tui::scope().activity("scanning patches");
             let Some(crates) = workspace::open(cx, repo)? else {
                 return Ok(());
             };

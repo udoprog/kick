@@ -23,6 +23,7 @@ use std::thread;
 
 use bstr::{BStr, ByteSlice};
 use chrono::{DateTime, TimeDelta, Utc};
+use fanfare::Scope;
 use nondestructive::yaml;
 use serde::{Deserialize, Serialize};
 
@@ -30,7 +31,6 @@ use crate::ctxt::Ctxt;
 use crate::error::{Context, Message, Result};
 use crate::model::Repo;
 use crate::tilde::Tilde;
-use crate::tui;
 use crate::workflows::WorkflowManifests;
 
 /// Where action repos are looked up.
@@ -340,6 +340,7 @@ pub(crate) fn deprecation_warning(path: &Path) -> String {
 /// A failed lookup is reported in [`LatestVersions::failed`] and never fails
 /// the call; whatever was cached for the action before is kept.
 pub(crate) fn latest_versions<'a>(
+    scope: &Scope,
     cx: &Ctxt<'_>,
     repos: impl IntoIterator<Item = &'a Repo>,
     force: bool,
@@ -355,7 +356,7 @@ pub(crate) fn latest_versions<'a>(
         force,
     };
 
-    refresh(&options, tally)
+    refresh(scope, &options, tally)
 }
 
 struct Options<'a> {
@@ -368,7 +369,7 @@ struct Options<'a> {
 }
 
 /// Refresh the cache for every action in `tally`.
-fn refresh(options: &Options<'_>, tally: Tally) -> Result<LatestVersions> {
+fn refresh(scope: &Scope, options: &Options<'_>, tally: Tally) -> Result<LatestVersions> {
     let path = options.dir.join(CACHE_FILE);
     let mut cache = read_cache(&path);
 
@@ -387,7 +388,7 @@ fn refresh(options: &Options<'_>, tally: Tally) -> Result<LatestVersions> {
     let mut out = LatestVersions::default();
 
     if !stale.is_empty() {
-        let results = lookup_all(options, &stale)?;
+        let results = lookup_all(scope, options, &stale)?;
 
         for (name, result) in stale.into_iter().zip(results) {
             match result {
@@ -507,14 +508,18 @@ fn open_ls_refs_repo(dir: &Path) -> Result<gix::ThreadSafeRepository> {
 
 /// Look up every action in `names`, at most [`MAX_CONCURRENT_LOOKUPS`] at
 /// once, returning one result per name in order.
-fn lookup_all(options: &Options<'_>, names: &[String]) -> Result<Vec<Result<Latest>>> {
+fn lookup_all(
+    scope: &Scope,
+    options: &Options<'_>,
+    names: &[String],
+) -> Result<Vec<Result<Latest>>> {
     let repo = open_ls_refs_repo(&options.dir)?;
 
     let next = Mutex::new(names.iter().enumerate());
     let workers = MAX_CONCURRENT_LOOKUPS.min(names.len());
     let parent = tracing::Span::current();
 
-    let progress = tui::Progress::new("looking up actions", names.len());
+    let progress = scope.group("looking up actions", names.len());
 
     let done = thread::scope(|s| {
         let handles = (0..workers)
@@ -534,22 +539,19 @@ fn lookup_all(options: &Options<'_>, names: &[String]) -> Result<Vec<Result<Late
                         };
 
                         let url = format!("{}/{name}", options.base);
-                        let task = progress.start_task(name);
-                        let current = task.enter();
+                        let task = progress.task(name);
 
                         let result = crate::gix::ls_refs(&repo, &url)
                             .map(|refs| Latest::from_refs(refs.iter().map(|r| r.as_ref())));
 
-                        tui::set_result(match &result {
+                        task.result(match &result {
                             Ok(latest) => latest.describe(),
                             Err(error) => error.display_chain().to_string(),
                         });
 
-                        drop(current);
-
                         match &result {
-                            Ok(..) => task.finish_ok(),
-                            Err(..) => task.finish_err(),
+                            Ok(..) => task.ok(),
+                            Err(..) => task.fail(),
                         }
 
                         done.push((index, result));

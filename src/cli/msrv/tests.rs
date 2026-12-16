@@ -6,7 +6,6 @@ use super::{move_aside, replace_temporarily, try_version};
 use crate::cargo::RustVersion;
 use crate::error::{Error, Message};
 use crate::restore::Restore;
-use crate::tui;
 
 #[test]
 fn temporary_manifest_is_restored() {
@@ -63,14 +62,14 @@ fn every_package_is_tried() {
     let version = RustVersion::new(1, 70);
     let mut tried = Vec::new();
 
-    let (builds, shown) = tui::capture(0, || {
-        tui::task("find msrv", || {
-            let failed = try_version(version, 3, |index| {
+    let (builds, shown) = fanfare::testing::record(|scope| {
+        scope.step("find msrv").run(|step| {
+            let failed = try_version(step, version, 3, |_, index| {
                 tried.push(index);
                 Ok((index == 1).then(|| "b (exit code 101)".to_owned()))
             })?;
 
-            Ok::<_, Error>((failed, try_version(version, 1, |_| Ok(None))?))
+            Ok::<_, Error>((failed, try_version(step, version, 1, |_, _| Ok(None))?))
         })
     });
 
@@ -97,6 +96,11 @@ fn every_package_is_tried() {
         ]
     );
 
-    let error = try_version(version, 1, |_| Err(Error::new(Message::MsrvRustupRun))).unwrap_err();
+    let (error, _) = fanfare::testing::record(|scope| {
+        try_version(scope, version, 1, |_, _| {
+            Err(Error::new(Message::MsrvRustupRun))
+        })
+        .unwrap_err()
+    });
     assert_eq!(error.to_string(), "Command through `rustup run`");
 }

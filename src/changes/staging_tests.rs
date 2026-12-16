@@ -246,7 +246,7 @@ fn version(args: &[&str]) -> crate::cli::version::Opts {
 
 fn apply(cx: &Ctxt<'_>, save: bool, partial: bool) -> (String, usize) {
     let mut o = NoColor::new(Vec::new());
-    let failed = super::apply_changes(&mut o, cx, save, partial).unwrap();
+    let failed = super::apply_changes(&tui::scope(), &mut o, cx, save, partial).unwrap();
     (String::from_utf8(o.into_inner()).unwrap(), failed)
 }
 
@@ -1760,7 +1760,8 @@ fn apply_publish(
 ) -> (tui::Shown, String, usize) {
     let ((output, failed), shown) = tui::capture(0, || {
         let mut o = NoColor::new(Vec::new());
-        let failed = super::apply_changes_with(&mut o, cx, true, false, cargo).unwrap();
+        let failed =
+            super::apply_changes_with(&tui::scope(), &mut o, cx, true, false, cargo).unwrap();
         (String::from_utf8(o.into_inner()).unwrap(), failed)
     });
 

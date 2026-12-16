@@ -9,6 +9,7 @@ use std::sync::{Arc, OnceLock};
 use std::thread::{self, Thread};
 use std::time::Duration;
 
+use fanfare::{Group, Scope};
 use gix::odb::pack::bundle::write::ProgressId as BundleProgressId;
 use gix::odb::pack::index::write::ProgressId as IndexProgressId;
 use gix::progress::prodash::progress::Step;
@@ -21,34 +22,30 @@ use crate::tui;
 /// How often the counters of a fetch are shown anew.
 const INTERVAL: Duration = Duration::from_millis(100);
 
-/// Run `f` as the task of fetching `label`, showing what it reports.
+/// Run `f` as the task of fetching `label` in `group`, showing what it
+/// reports.
 pub(crate) fn fetch<T>(
-    progress: &tui::Progress,
+    group: &Group,
     label: &str,
     f: impl FnOnce(&mut Fetch) -> Result<T>,
 ) -> Result<T> {
-    let task = progress.start_task(label);
+    let task = group.task(label);
     let received = Arc::new(Received::default());
     let mut fetch = Fetch::new(received.clone(), String::new(), UNKNOWN);
 
-    let result = {
-        let _current = task.enter();
-        let result = show_while(&received, || f(&mut fetch));
+    let result = show_while(&task, &received, || f(&mut fetch));
 
-        if result.is_ok()
-            && let Some(summary) = received.summary()
-        {
-            tui::set_result(summary);
-        }
-
-        result
-    };
+    if result.is_ok()
+        && let Some(summary) = received.summary()
+    {
+        task.result(summary);
+    }
 
     match &result {
-        Err(..) => task.finish_err(),
+        Err(..) => task.fail(),
         // NB: Without a terminal, every task which is finished leaves a line.
         Ok(..) if received.summary().is_none() && !tui::is_enabled() => drop(task),
-        Ok(..) => task.finish_ok(),
+        Ok(..) => task.ok(),
     }
 
     result
@@ -58,7 +55,7 @@ pub(crate) fn fetch<T>(
 ///
 /// The counters are polled, since gix increments them directly, from threads of
 /// its own and far more often than is worth showing.
-fn show_while<T>(received: &Received, f: impl FnOnce() -> T) -> T {
+fn show_while<T>(scope: &Scope, received: &Received, f: impl FnOnce() -> T) -> T {
     struct Stop<'a>(&'a AtomicBool, Thread);
 
     impl Drop for Stop<'_> {
@@ -74,13 +71,13 @@ fn show_while<T>(received: &Received, f: impl FnOnce() -> T) -> T {
 
     let stopped = AtomicBool::new(false);
 
-    thread::scope(|scope| {
-        let handle = scope.spawn(tui::inherit(|| {
+    thread::scope(|threads| {
+        let handle = threads.spawn(|| {
             while !stopped.load(Ordering::Acquire) {
-                received.show();
+                received.show(scope);
                 thread::park_timeout(INTERVAL);
             }
-        }));
+        });
 
         let _stop = Stop(&stopped, handle.thread().clone());
         f()
@@ -111,10 +108,10 @@ impl Received {
             .map_or(0, |objects| objects.load(Ordering::Relaxed))
     }
 
-    fn show(&self) {
+    fn show(&self, scope: &Scope) {
         if let Some(total) = self.total.get() {
-            tui::set_byte_progress(self.bytes(), None);
-            tui::set_step(format!("{}/{total} objects", self.objects()));
+            scope.progress_bytes(self.bytes(), None);
+            scope.activity(format!("{}/{total} objects", self.objects()));
         }
     }
 
@@ -124,7 +121,7 @@ impl Received {
         let s = if *total == 1 { "" } else { "s" };
         Some(format!(
             "{total} object{s}, {}",
-            tui::format_bytes(self.bytes())
+            fanfare::bytes(self.bytes())
         ))
     }
 }

@@ -3,6 +3,7 @@ use std::process::Command;
 
 use bstr::BStr;
 use chrono::{TimeDelta, TimeZone, Utc};
+use fanfare::testing::Recorder;
 use nondestructive::yaml;
 
 use super::{
@@ -234,6 +235,7 @@ fn refresh_from_fixture_repos() {
     };
 
     let out = refresh(
+        &Recorder::new(),
         &options,
         names(&["acme/setup", "acme/plain", "acme/missing"]),
     )
@@ -273,7 +275,7 @@ fn refresh_from_fixture_repos() {
         ..options
     };
 
-    let out = refresh(&options, names(&["acme/setup"])).unwrap();
+    let out = refresh(&Recorder::new(), &options, names(&["acme/setup"])).unwrap();
     assert!(out.refreshed.is_empty());
     assert_eq!(get(&out, "acme/setup").unwrap().major, some("v2"));
 
@@ -283,7 +285,7 @@ fn refresh_from_fixture_repos() {
         ..options
     };
 
-    let out = refresh(&options, names(&["acme/setup"])).unwrap();
+    let out = refresh(&Recorder::new(), &options, names(&["acme/setup"])).unwrap();
     assert_eq!(out.refreshed.len(), 1);
     assert_eq!(get(&out, "acme/setup").unwrap().major, some("v3"));
 
@@ -293,7 +295,7 @@ fn refresh_from_fixture_repos() {
         ..options
     };
 
-    let out = refresh(&options, names(&["acme/setup"])).unwrap();
+    let out = refresh(&Recorder::new(), &options, names(&["acme/setup"])).unwrap();
     assert_eq!(out.refreshed.len(), 1);
 
     // Entries for other actions are kept.
@@ -333,7 +335,7 @@ fn refresh_keeps_cached_entry_on_failure() {
         force: false,
     };
 
-    let out = refresh(&options, names(&["acme/gone"])).unwrap();
+    let out = refresh(&Recorder::new(), &options, names(&["acme/gone"])).unwrap();
     assert!(out.failed.contains_key("acme/gone"));
     assert_eq!(out.entries.get("acme/gone"), Some(&old));
     assert_eq!(read_cache(&dir.join(CACHE_FILE)).actions["acme/gone"], old);
@@ -376,7 +378,12 @@ fn offline_falls_back_to_cache() {
         force: false,
     };
 
-    let out = refresh(&options, names(&["acme/cached", "acme/never"])).unwrap();
+    let out = refresh(
+        &Recorder::new(),
+        &options,
+        names(&["acme/cached", "acme/never"]),
+    )
+    .unwrap();
     assert_eq!(out.failed.len(), 2);
 
     let warnings = failure_warnings(&out);

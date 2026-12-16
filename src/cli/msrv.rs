@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::Stdio;
 
 use clap::Parser;
+use fanfare::Scope;
 
 use crate::cargo::rust_version::NO_PUBLISH_VERSION_OMIT;
 use crate::cargo::{self, RustVersion};
@@ -77,15 +78,16 @@ pub(crate) struct Opts {
 
 pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
     with_repos.run("find msrv", format_args!("msrv: {opts:?}"), |cx, repo| {
-        tui::set_step("probing toolchains");
-        msrv(cx, repo, opts)
+        let scope = tui::scope();
+        scope.activity("probing toolchains");
+        msrv(&scope, cx, repo, opts)
     })?;
 
     Ok(())
 }
 
 #[tracing::instrument(skip_all)]
-fn msrv(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
+fn msrv(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
     let crates = repo.workspace(cx)?;
     let manifest = crates.primary_package()?;
     let primary = manifest.ensure_package()?;
@@ -136,26 +138,30 @@ fn msrv(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
             .output()?;
 
         if !output.status.success() {
-            tui::timed_step(&format!("installing Rust {version}"), || {
-                let status = Command::new("rustup")
-                    .args([
-                        "toolchain",
-                        "install",
-                        "--profile",
-                        "minimal",
-                        &version_string,
-                    ])
-                    .stdin(Stdio::null())
-                    .status_in_tui()?;
+            scope
+                .step(format!("installing Rust {version}"))
+                .run(|step| {
+                    let _bridge = tui::enter_scope(step);
 
-                if !status.success() {
-                    return Err(Error::new(Message::MsrvInstallFailed {
-                        version: version.to_string(),
-                    }));
-                }
+                    let status = Command::new("rustup")
+                        .args([
+                            "toolchain",
+                            "install",
+                            "--profile",
+                            "minimal",
+                            &version_string,
+                        ])
+                        .stdin(Stdio::null())
+                        .status_in_tui()?;
 
-                Ok(())
-            })?;
+                    if !status.success() {
+                        return Err(Error::new(Message::MsrvInstallFailed {
+                            version: version.to_string(),
+                        }));
+                    }
+
+                    Ok(())
+                })?;
         }
 
         for manifest in crates.manifests() {
@@ -207,7 +213,7 @@ fn msrv(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
             move_aside(&mut restore, &cargo_lock, &cargo_lock_original)?;
         }
 
-        let builds = try_version(version, packages.len(), |index| {
+        let builds = try_version(scope, version, packages.len(), |step, index| {
             let Some((manifest, package)) = packages.get(index) else {
                 return Ok(None);
             };
@@ -230,6 +236,7 @@ fn msrv(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
             // What is printed is only shown with `--verbose`, since it is
             // expected for some versions to fail.
             let status = crate::cargo::runner::run_with(
+                step,
                 &mut rustup,
                 crate::cargo::runner::RunOptions {
                     step_prefix: Some(name),
@@ -256,7 +263,7 @@ fn msrv(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
         return Err(Error::new(Message::MsrvNotFound));
     };
 
-    tui::set_result(format!("Rust {version}"));
+    scope.result(format!("Rust {version}"));
 
     if version >= RUST_VERSION_SUPPORTED {
         cx.change(Change::SetRustVersion {
@@ -276,36 +283,37 @@ fn msrv(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
 /// Run `build` for each of `total` packages as a step which tells whether
 /// `version` builds them. It returns a description of those which don't.
 fn try_version(
+    scope: &Scope,
     version: RustVersion,
     total: usize,
-    mut build: impl FnMut(usize) -> Result<Option<String>>,
+    mut build: impl FnMut(&Scope, usize) -> Result<Option<String>>,
 ) -> Result<bool> {
-    let result = tui::timed_step(&format!("Rust {version}"), || {
-        let mut failed = Vec::new();
+    let step = scope.step(format!("Rust {version}"));
+    let mut failed = Vec::new();
 
-        for index in 0..total {
-            if total > 1 {
-                tui::set_sub_progress(index, total);
+    for index in 0..total {
+        if total > 1 {
+            step.progress(index, total);
+        }
+
+        match build(&step, index) {
+            Ok(description) => failed.extend(description),
+            Err(error) => {
+                step.fail_with(&error);
+                return Err(error);
             }
-
-            failed.extend(build(index).map_err(Some)?);
         }
-
-        if !failed.is_empty() {
-            let failed = failed.join(", ");
-            tui::command_failed(format_args!("does not build {failed}"), &[]);
-            return Err(None);
-        }
-
-        tui::set_result("builds");
-        Ok(())
-    });
-
-    match result {
-        Ok(()) => Ok(true),
-        Err(None) => Ok(false),
-        Err(Some(error)) => Err(error),
     }
+
+    if !failed.is_empty() {
+        step.result(format!("does not build {}", failed.join(", ")));
+        step.fail();
+        return Ok(false);
+    }
+
+    step.result("builds");
+    step.ok();
+    Ok(true)
 }
 
 /// Move `path` aside to `original`, to be moved back by `restore`.

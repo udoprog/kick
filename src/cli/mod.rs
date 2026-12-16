@@ -1419,7 +1419,7 @@ pub(crate) async fn entry(opts: Opts, interrupt: fanfare::Interrupt) -> Result<E
     };
 
     let would_need = self::publish::confirm(&cx, save, allow_dangerous)?;
-    let failed = crate::changes::apply_changes(&mut o, &cx, save, shared.partial)?;
+    let failed = crate::changes::apply_changes(&tui::scope(), &mut o, &cx, save, shared.partial)?;
 
     if let Some(phrase) = would_need {
         tracing::info!("Publishing this for real needs `--allow-dangerous {phrase}`");

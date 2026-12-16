@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use clap::Parser;
+use fanfare::Scope;
 use nondestructive::toml::{TableMut, Value};
 use semver::{Comparator, Op, Prerelease, Version, VersionReq};
 
@@ -228,8 +229,9 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
         "bump version",
         format_args!("version: {opts:?}"),
         |cx, repo| {
-            crate::tui::set_step("processing versions");
-            version(cx, opts, repo, &version_set, &filter)
+            let scope = crate::tui::scope();
+            scope.activity("processing versions");
+            version(&scope, cx, opts, repo, &version_set, &filter)
         },
     )?;
 
@@ -670,6 +672,7 @@ fn plan<'a>(
 
 #[tracing::instrument(skip_all)]
 fn version(
+    scope: &Scope,
     cx: &Ctxt<'_>,
     opts: &Opts,
     repo: &Repo,
@@ -839,9 +842,9 @@ fn version(
         }));
     }
 
-    crate::tui::timed_step("updating Cargo.lock", || {
-        update_locks(cx, workspace, &versions)
-    })?;
+    scope
+        .step("updating Cargo.lock")
+        .run(|_| update_locks(cx, workspace, &versions))?;
 
     if opts.commit {
         let per_crate = is_per_crate_release(&candidates, &groups, filter, version_set, &versions);
@@ -882,7 +885,7 @@ fn version(
 
         // Actions are only upgraded by `kick check`, which looks up their
         // latest versions.
-        check::check_crates(cx, repo, &crates, &mut urls, None)
+        check::check_crates(scope, cx, repo, &crates, &mut urls, None)
             .context(Message::VersionCheckWithChanged)?;
     }
 

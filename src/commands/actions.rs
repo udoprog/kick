@@ -334,7 +334,11 @@ fn fetch_all(
 
     let mut results = (0..groups.len()).map(|_| None).collect::<Vec<Fetched>>();
 
-    let progress = crate::tui::Progress::new("fetching actions", jobs.len());
+    if jobs.is_empty() {
+        return results;
+    }
+
+    let progress = crate::tui::scope().group("fetching actions", jobs.len());
     let next = Mutex::new(jobs.into_iter());
     let workers = MAX_CONCURRENT_FETCHES.min(groups.len());
 
@@ -387,7 +391,7 @@ fn fetch_all(
 ///
 /// Returns `None` if the fetch failed.
 fn fetch(
-    progress: &crate::tui::Progress,
+    progress: &fanfare::Group,
     group: &RepoGroup<'_>,
     r: &gix::ThreadSafeRepository,
     open: bool,

@@ -7,6 +7,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use fanfare::{Scope, Task};
 use musli::storage::Encoding;
 use musli::{Decode, Encode};
 use nondestructive::yaml;
@@ -31,7 +32,6 @@ use crate::model::RepoRef;
 use crate::overlay::{self, Expected, PendingWrite};
 use crate::system::Git;
 use crate::tilde::Tilde;
-use crate::tui::{self, Progress, TaskGuard};
 
 use self::actions::{Actions, Cargo, SystemCargo};
 
@@ -956,6 +956,7 @@ where
 ///
 /// Returns the number of actions which failed to apply.
 pub(crate) fn apply_all(
+    scope: &Scope,
     changes: &mut [ChangeWrapper],
     save: bool,
     mut apply: impl FnMut(&Change, Option<&str>) -> Result<()>,
@@ -989,7 +990,7 @@ pub(crate) fn apply_all(
                     failed_crates.push(name);
                 }
 
-                actions::log_action_error(&error);
+                actions::log_action_error(scope, &error);
             }
         }
     }
@@ -997,7 +998,7 @@ pub(crate) fn apply_all(
     failed
 }
 
-fn log_error(what: impl fmt::Display, error: &Error) {
+fn log_error(scope: &Scope, what: impl fmt::Display, error: &Error) {
     tracing::error!("{what}: {error}");
 
     for cause in error.chain().skip(1) {
@@ -1005,7 +1006,7 @@ fn log_error(what: impl fmt::Display, error: &Error) {
     }
 
     for hint in error.hints() {
-        tui::show_hint(&hint);
+        scope.hint(hint);
     }
 }
 
@@ -1017,14 +1018,21 @@ fn log_error(what: impl fmt::Display, error: &Error) {
 /// action is applied if any file fails to be saved.
 ///
 /// Returns the number of changes which failed to apply.
-pub(crate) fn apply_changes<W>(o: &mut W, cx: &Ctxt<'_>, save: bool, partial: bool) -> Result<usize>
+pub(crate) fn apply_changes<W>(
+    scope: &Scope,
+    o: &mut W,
+    cx: &Ctxt<'_>,
+    save: bool,
+    partial: bool,
+) -> Result<usize>
 where
     W: ?Sized + WriteColor,
 {
-    apply_changes_with(o, cx, save, partial, SystemCargo)
+    apply_changes_with(scope, o, cx, save, partial, SystemCargo)
 }
 
 fn apply_changes_with<W>(
+    scope: &Scope,
     o: &mut W,
     cx: &Ctxt<'_>,
     save: bool,
@@ -1105,18 +1113,23 @@ where
     let mut files_saved = true;
 
     if save {
-        let commit = save_files(cx, &matcher, &writes, partial);
+        let commit = save_files(scope, cx, &matcher, &writes, partial);
 
         for conflict in &commit.conflicts {
             tracing::error!("{conflict}");
         }
 
         for (path, error) in &commit.errors {
-            log_error(format_args!("{}: Failed to save", path.tilde()), error);
+            log_error(
+                scope,
+                format_args!("{}: Failed to save", path.tilde()),
+                error,
+            );
         }
 
         for (path, error) in &commit.rollback_errors {
             log_error(
+                scope,
                 format_args!("{}: Failed to restore after a failed save", path.tilde()),
                 error,
             );
@@ -1176,18 +1189,18 @@ where
             .collect::<Vec<_>>();
 
         if save {
-            let mut actions = Actions::new(cx, cargo, &matcher, &changes, files);
+            let mut actions = Actions::new(scope, cx, cargo, &matcher, &changes, files);
 
-            failed += apply_all(&mut changes, save, |change, blocked| {
+            failed += apply_all(scope, &mut changes, save, |change, blocked| {
                 actions.apply(change, blocked)
             });
 
             // NB: What was applied still has to be recorded after this.
             if let Err(error) = actions.finish().write(o).context(Message::WritingOutput) {
-                log_error("Failed to tell what was published", &error);
+                log_error(scope, "Failed to tell what was published", &error);
             }
         } else {
-            failed += apply_all(&mut changes, save, |change, _| {
+            failed += apply_all(scope, &mut changes, save, |change, _| {
                 let repo = matcher.match_path(&change.repo_path(cx));
 
                 let files = files
@@ -1208,6 +1221,7 @@ where
 ///
 /// They are saved all at once, since none are if any of them can't be.
 fn save_files(
+    scope: &Scope,
     cx: &Ctxt<'_>,
     matcher: &RepoMatcher,
     writes: &[PendingWrite],
@@ -1222,13 +1236,13 @@ fn save_files(
             .push(&write.path);
     }
 
-    let progress = Progress::new("saving files", repos.len());
+    let group = (!repos.is_empty()).then(|| scope.group("saving files", repos.len()));
 
     let tasks = repos
         .into_iter()
-        .map(|(index, paths)| {
+        .filter_map(|(index, paths)| {
             let repo = index.and_then(|index| matcher.repo_label(cx, index));
-            (progress.start_task(repo.unwrap_or_default()), paths)
+            Some((group.as_ref()?.task(repo.unwrap_or_default()), paths))
         })
         .collect::<Vec<_>>();
 
@@ -1251,27 +1265,19 @@ fn save_files(
         finish_task(task, complete, Some(text));
     }
 
-    progress.finish();
     commit
 }
 
 /// End a task, saying what came out of it.
-fn finish_task(task: TaskGuard, ok: bool, text: Option<String>) {
+fn finish_task(task: Task, ok: bool, text: Option<String>) {
     if let Some(text) = text {
-        let _current = task.enter();
-
-        // NB: Set as a result, a task which failed would say so twice.
-        if ok {
-            tui::set_result(text);
-        } else {
-            tui::command_failed(text, &[]);
-        }
+        task.result(text);
     }
 
     if ok {
-        task.finish_ok();
+        task.ok();
     } else {
-        task.finish_err();
+        task.fail();
     }
 }
 
@@ -2476,6 +2482,7 @@ mod tests {
     use std::path::Path;
 
     use crate::error::Message;
+    use fanfare::testing::Recorder;
     use relative_path::RelativePathBuf;
     use semver::Version;
 
@@ -2618,7 +2625,7 @@ mod tests {
 
         let mut seen = Vec::new();
 
-        let failed = apply_all(&mut changes, true, |change, _| {
+        let failed = apply_all(&Recorder::new(), &mut changes, true, |change, _| {
             let path = path(change);
             seen.push(path.to_owned());
 
@@ -2669,7 +2676,7 @@ mod tests {
         let mut seen = Vec::new();
         let mut skipped = Vec::new();
 
-        let failed = apply_all(&mut changes, true, |change, blocked| {
+        let failed = apply_all(&Recorder::new(), &mut changes, true, |change, blocked| {
             let Change::Publish { name, .. } = change else {
                 unreachable!();
             };
@@ -2722,7 +2729,7 @@ mod tests {
 
         let mut seen = 0;
 
-        let failed = apply_all(&mut changes, true, |_, _| {
+        let failed = apply_all(&Recorder::new(), &mut changes, true, |_, _| {
             seen += 1;
             Ok(())
         });
@@ -2735,7 +2742,7 @@ mod tests {
     #[test]
     fn apply_all_without_save_writes_nothing() {
         let mut changes = [change("a", false), change("b", false)];
-        let failed = apply_all(&mut changes, false, |_, _| Ok(()));
+        let failed = apply_all(&Recorder::new(), &mut changes, false, |_, _| Ok(()));
         assert_eq!(failed, 0);
         assert!(changes.iter().all(|c| !c.written));
     }

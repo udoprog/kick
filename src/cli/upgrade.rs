@@ -3,6 +3,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
+use fanfare::Scope;
 use relative_path::RelativePathBuf;
 
 use crate::changes::{Change, UpgradedFile};
@@ -13,7 +14,7 @@ use crate::model::Repo;
 use crate::overlay::{self, Overlay};
 use crate::process::Command;
 use crate::tilde::Tilde;
-use crate::tui::{self, timed_step};
+use crate::tui;
 use crate::workspace::CARGO_TOML;
 
 const CARGO_LOCK: &str = "Cargo.lock";
@@ -32,16 +33,16 @@ pub(crate) struct Opts {
 
 pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
     with_repos.run("upgrade", format_args!("upgrade: {opts:?}"), |cx, repo| {
-        upgrade(cx, opts, repo)
+        upgrade(&tui::scope(), cx, opts, repo)
     })
 }
 
 #[tracing::instrument(skip_all)]
-fn upgrade(cx: &Ctxt<'_>, opts: &Opts, repo: &Repo) -> Result<()> {
+fn upgrade(scope: &Scope, cx: &Ctxt<'_>, opts: &Opts, repo: &Repo) -> Result<()> {
     let current_dir = cx.to_path(repo.path());
     let upgrade = cx.config.upgrade(repo);
 
-    let files = timed_step("reading manifests", || {
+    let files = scope.step("reading manifests").run(|_| {
         let mut files = Vec::<RelativePathBuf>::new();
 
         for manifest in repo.workspace(cx)?.manifests() {
@@ -77,9 +78,9 @@ fn upgrade(cx: &Ctxt<'_>, opts: &Opts, repo: &Repo) -> Result<()> {
 
     command.current_dir(&current_dir);
 
-    let upgraded = timed_step("cargo upgrade", || {
+    let upgraded = scope.step("cargo upgrade").run(|step| {
         let upgraded = run_staged(&cx.overlay, &paths, || {
-            let status = crate::cargo::runner::run(&mut command)?.status;
+            let status = crate::cargo::runner::run(step, &mut command)?.status;
 
             // The step shows what cargo printed.
             if !status.success() {
@@ -91,7 +92,7 @@ fn upgrade(cx: &Ctxt<'_>, opts: &Opts, repo: &Repo) -> Result<()> {
             Ok(())
         })?;
 
-        tui::set_result(match upgraded.len() {
+        step.result(match upgraded.len() {
             0 => String::from("nothing to upgrade"),
             1 => String::from("1 file changed"),
             n => format!("{n} files changed"),

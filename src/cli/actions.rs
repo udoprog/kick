@@ -37,7 +37,7 @@ pub(crate) fn entry(with_repos: &mut WithRepos<'_>, opts: &Opts) -> Result<()> {
 
 fn latest(with_repos: &mut WithRepos<'_>, opts: &LatestOpts) -> Result<()> {
     let cx = &with_repos.cx;
-    let versions = latest::latest_versions(cx, cx.repos(), opts.refresh)?;
+    let versions = latest::latest_versions(&crate::tui::scope(), cx, cx.repos(), opts.refresh)?;
 
     let mut o = io::stdout().lock();
 

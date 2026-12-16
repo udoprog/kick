@@ -2634,7 +2634,7 @@ fn run_as(o: &mut dyn WriteColor, opts: &Opts, command: &mut Command, repr: &str
     // NB: Neither cargo nor any other command may write to the terminal
     // while the TUI is drawing, see `Command::status_in_tui`.
     let status = if crate::cargo::runner::is_cargo_command(command) {
-        crate::cargo::runner::run(command)?.status
+        crate::cargo::runner::run(&crate::tui::scope(), command)?.status
     } else {
         command.status_in_tui()?
     };

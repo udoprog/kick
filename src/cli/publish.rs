@@ -1057,7 +1057,7 @@ pub(crate) fn build_trug_module(dir: &Path, name: &str, wasm: &RelativePathBuf) 
         .stdin(Stdio::null())
         .current_dir(dir);
 
-    let output = crate::cargo::runner::run(&mut command)?;
+    let output = crate::cargo::runner::run(&crate::tui::scope(), &mut command)?;
 
     if !output.status.success() {
         return Err(Message::TrugBuildFailed {
@@ -1172,6 +1172,7 @@ pub(crate) fn run_cargo_publish(command: &mut Command, name: &str) -> Result<Car
     };
 
     let output = crate::cargo::runner::run_with(
+        &crate::tui::scope(),
         command,
         crate::cargo::runner::RunOptions {
             on_stderr_line: Some(&mut check_line),

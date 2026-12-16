@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use fanfare::{Group, Scope, Task};
 use relative_path::{RelativePath, RelativePathBuf};
 use semver::Version;
 
@@ -19,7 +20,7 @@ use crate::ctxt::Ctxt;
 use crate::error::{Context, Error, Message, Result};
 use crate::overlay;
 use crate::process::Command;
-use crate::tui::{self, Progress, TaskGuard};
+use crate::tui;
 
 /// What cargo is needed for to publish a crate.
 pub(super) trait Cargo {
@@ -162,7 +163,7 @@ impl Summary {
 /// The actions left in a repo.
 struct RepoActions {
     /// Started along with the first of them.
-    task: Option<TaskGuard>,
+    task: Option<Task>,
     remaining: usize,
     failed: bool,
     /// How many crates are dealt with, and how many there are.
@@ -176,18 +177,44 @@ impl RepoActions {
     }
 }
 
+/// Run a step of `scope`, in which commands are shown.
+///
+/// Unlike [`Step::run`](fanfare::Step::run) it doesn't tell the error, since
+/// [`apply_all`](super::apply_all) logs what an action failed with.
+fn step<T>(scope: &Scope, name: &str, f: impl FnOnce(&Scope) -> Result<T>) -> Result<T> {
+    let step = scope.step(name);
+
+    let result = {
+        let _bridge = tui::enter_scope(&step);
+        f(&step)
+    };
+
+    if result.is_ok() {
+        step.ok();
+    } else {
+        step.fail();
+    }
+
+    result
+}
+
 /// Run a part of publishing a crate, which goes on showing how many crates are
 /// done.
-fn part<T>(name: &str, count: Option<(usize, usize)>, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    tui::timed_step(name, || {
-        show_count(count);
-        f()
+fn part<T>(
+    scope: &Scope,
+    name: &str,
+    count: Option<(usize, usize)>,
+    f: impl FnOnce(&Scope) -> Result<T>,
+) -> Result<T> {
+    step(scope, name, |part| {
+        show_count(part, count);
+        f(part)
     })
 }
 
-fn show_count(count: Option<(usize, usize)>) {
+fn show_count(scope: &Scope, count: Option<(usize, usize)>) {
     if let Some((done, total)) = count {
-        tui::set_sub_progress(done, total);
+        scope.progress(done, total);
     }
 }
 
@@ -199,7 +226,8 @@ pub(super) struct Actions<'a, 'cx, C> {
     /// The files written by changes, and the repo they are in.
     files: Vec<(Option<usize>, PathBuf)>,
     matcher: &'a RepoMatcher,
-    progress: Progress,
+    /// Not started if there is nothing to apply.
+    group: Option<Group>,
     repos: BTreeMap<String, RepoActions>,
     summary: Summary,
 }
@@ -209,6 +237,7 @@ where
     C: Cargo,
 {
     pub(super) fn new(
+        scope: &Scope,
         cx: &'a Ctxt<'cx>,
         cargo: C,
         matcher: &'a RepoMatcher,
@@ -251,15 +280,14 @@ where
             (false, false) => "publish",
         };
 
-        let progress = Progress::new(label, repos.len());
-        progress.align(repos.keys().map(String::as_str));
+        let group = (!repos.is_empty()).then(|| scope.group(label, repos.len()));
 
         Self {
             cx,
             cargo,
             files,
             matcher,
-            progress,
+            group,
             repos,
             summary: Summary::default(),
         }
@@ -270,27 +298,32 @@ where
     pub(super) fn apply(&mut self, change: &Change, blocked: Option<&str>) -> Result<()> {
         let label = self.matcher.label(self.cx, change);
 
-        let Some(mut repo) = self.repos.remove(&label) else {
-            return Err(Message::ChangeNotToApply {
+        let not_to_apply = || -> Error {
+            Message::ChangeNotToApply {
                 change: change.to_string(),
             }
-            .into());
+            .into()
         };
 
-        let task = repo
-            .task
-            .take()
-            .unwrap_or_else(|| self.progress.start_task(&label));
+        let Some(mut repo) = self.repos.remove(&label) else {
+            return Err(not_to_apply());
+        };
+
+        let task = match (repo.task.take(), &self.group) {
+            (Some(task), _) => task,
+            (None, Some(group)) => group.task(&label),
+            (None, None) => return Err(not_to_apply()),
+        };
 
         let result = {
-            let _current = task.enter();
+            let _bridge = tui::enter_scope(&task);
 
             match change {
                 Change::ReleaseCommit {
                     path,
                     version,
                     packages,
-                } => self.release(path, version, packages),
+                } => self.release(&task, path, version, packages),
                 Change::Publish {
                     name, manifest_dir, ..
                 } => {
@@ -298,7 +331,7 @@ where
                     repo.done = repo.done.saturating_add(1);
                     let done = repo.count(repo.done);
                     let name = publish::crate_label(self.cx, self.matcher, name, manifest_dir);
-                    self.publish(&label, &name, change, blocked, count, done)
+                    self.publish(&task, &label, &name, change, blocked, count, done)
                 }
                 _ => Err(Message::ChangeNotAnAction {
                     change: change.to_string(),
@@ -322,12 +355,12 @@ where
 
     /// Stop showing progress, returning what became of the crates.
     pub(super) fn finish(self) -> Summary {
-        self.progress.finish();
         self.summary
     }
 
     fn release(
         &self,
+        scope: &Scope,
         path: &RelativePath,
         version: &Version,
         packages: &[ReleasePackage],
@@ -338,8 +371,8 @@ where
         let git = self.cx.require_git()?;
         let repo = self.matcher.match_path(&overlay::key(&path));
 
-        tui::timed_step("committing", || {
-            tui::set_result(format!("`{message}`"));
+        step(scope, "committing", |step| {
+            step.result(format!("`{message}`"));
 
             let files = self
                 .files
@@ -363,13 +396,13 @@ where
             git.commit_only(&path, &message, &release.commit)?;
 
             let count = release.commit.len();
-            tui::set_result(format!("`{message}`, {}", super::files(count)));
-            Ok::<_, Error>(())
+            step.result(format!("`{message}`, {}", super::files(count)));
+            Ok(())
         })?;
 
         for tag in release_tags(version, packages) {
-            tui::timed_step("tagging", || {
-                tui::set_result(format!("`{tag}`"));
+            step(scope, "tagging", |step| {
+                step.result(format!("`{tag}`"));
                 git.tag(&path, &tag)
             })?;
         }
@@ -377,8 +410,10 @@ where
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn publish(
         &mut self,
+        scope: &Scope,
         repo: &str,
         name: &str,
         change: &Change,
@@ -387,21 +422,21 @@ where
         done: Option<(usize, usize)>,
     ) -> Result<()> {
         // What is left behind says how many are done including this one.
-        let tell = |what: Option<&str>| {
+        let tell = |step: &Scope, what: Option<&str>| {
             let mut parts = Vec::new();
             parts.extend(done.map(|(done, total)| format!("{done}/{total}")));
             parts.extend(what.map(str::to_owned));
 
             if !parts.is_empty() {
-                tui::set_result(parts.join(" · "));
+                step.result(parts.join(" · "));
             }
         };
 
         let mut outcome = None;
 
-        let result = tui::timed_step(&format!("publishing {name}"), || {
-            show_count(count);
-            tell(None);
+        let result = step(scope, &format!("publishing {name}"), |step| {
+            show_count(step, count);
+            tell(step, None);
 
             let skipped = if self.cx.is_terminated() {
                 Some((
@@ -418,7 +453,7 @@ where
             };
 
             if let Some((skipped, reason)) = skipped {
-                tui::command_failed(&reason, &[]);
+                step.result(&reason);
                 outcome = Some(skipped);
                 return Err(Message::ReportedPublishSkipped {
                     name: name.to_owned(),
@@ -427,16 +462,19 @@ where
                 .into());
             }
 
-            let published = publish_crate(self.cx, &mut self.cargo, change, count)?;
+            let published = publish_crate(step, self.cx, &mut self.cargo, change, count)?;
 
-            tell(Some(match &published {
-                Outcome::DryRun => "dry run succeeded",
-                Outcome::AlreadyPublished => "already published, skipped",
-                _ => "published",
-            }));
+            tell(
+                step,
+                Some(match &published {
+                    Outcome::DryRun => "dry run succeeded",
+                    Outcome::AlreadyPublished => "already published, skipped",
+                    _ => "published",
+                }),
+            );
 
             outcome = Some(published);
-            Ok::<_, Error>(())
+            Ok(())
         });
 
         let outcome = match (&result, outcome) {
@@ -450,8 +488,9 @@ where
     }
 }
 
-/// Publish a crate, as the current step.
+/// Publish a crate, as the step `scope`.
 fn publish_crate(
+    scope: &Scope,
     cx: &Ctxt<'_>,
     cargo: &mut impl Cargo,
     change: &Change,
@@ -484,13 +523,13 @@ fn publish_crate(
     let mut allow_dirty = allow_dirty.clone();
 
     if let Some(wasm) = trug_wasm {
-        part("building trug module", count, || {
+        part(scope, "building trug module", count, |part| {
             if allow_dirty.is_none() {
                 publish::check_clean_except(cx.require_git()?, &path, name, wasm)?;
             }
 
             cargo.build_trug_module(&path, name, wasm)?;
-            tui::set_result(wasm.as_str());
+            part.result(wasm.as_str());
             Ok(())
         })
         .with_context(|| Message::PublishNotPublishing {
@@ -508,8 +547,8 @@ fn publish_crate(
     command.stdin(Stdio::null()).current_dir(&path);
 
     let backup = if *remove_dev || !circular_dev.is_empty() {
-        part("removing dev-dependencies", count, || {
-            remove_dev_dependencies(cx, manifest_dir, &path, *remove_dev, circular_dev)
+        part(scope, "removing dev-dependencies", count, |part| {
+            remove_dev_dependencies(part, cx, manifest_dir, &path, *remove_dev, circular_dev)
         })?
     } else {
         None
@@ -518,7 +557,7 @@ fn publish_crate(
     let result = cargo.publish(&mut command, name);
 
     if let Some(mut backup) = backup {
-        part("restoring Cargo.toml", count, || backup.restore()).with_context(|| {
+        part(scope, "restoring Cargo.toml", count, |_| backup.restore()).with_context(|| {
             Message::PublishRestoreManifestFailed {
                 dir: dir.to_string(),
             }
@@ -579,6 +618,7 @@ fn publish_command(
 
 /// Returns `None` if there was nothing to remove.
 fn remove_dev_dependencies(
+    scope: &Scope,
     cx: &Ctxt<'_>,
     manifest_dir: &RelativePath,
     path: &Path,
@@ -597,15 +637,15 @@ fn remove_dev_dependencies(
     }
 
     let backup = ManifestBackup::replace(path, &manifest)?;
-    tui::set_result(removed.join(", "));
+    scope.result(removed.join(", "));
     Ok(Some(backup))
 }
 
 /// Log a failure, unless the step it happened in already tells.
-pub(super) fn log_action_error(error: &Error) {
+pub(super) fn log_action_error(scope: &Scope, error: &Error) {
     if error.is_reported() {
         tracing::debug!("{error}");
     } else {
-        log_error("Failed to apply change", error);
+        log_error(scope, "Failed to apply change", error);
     }
 }

@@ -3,11 +3,11 @@ pub(crate) mod ci;
 mod readme;
 
 use std::collections::{BTreeSet, HashMap};
-use std::io::Write;
 use std::path::Path;
 
 use crate::error::{Context, Error, Message, Result};
 use clap::Parser;
+use fanfare::{Diagnostic, Scope};
 use relative_path::RelativePath;
 use semver::Version;
 
@@ -19,7 +19,7 @@ use crate::manifest;
 use crate::model::{Repo, UpdateParams};
 use crate::overlay;
 use crate::tui;
-use crate::urls::{UrlError, Urls};
+use crate::urls::{Test as UrlTest, UrlError, Urls};
 use crate::version_groups::{self, ResolvedGroups};
 use crate::workspace::Crates;
 
@@ -46,13 +46,14 @@ pub(crate) struct Opts {
 ///
 /// Returns the number of bad URLs found, which are left for the user to fix.
 pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<usize> {
+    let scope = tui::scope();
     let urls = std::sync::Mutex::new(Urls::default());
-    let latest = latest_actions(&with_repos.cx);
+    let latest = latest_actions(&scope, &with_repos.cx);
     check_root_manifest(&with_repos.cx)?;
 
     with_repos.run("check", format_args!("check: {opts:?}"), |cx, repo| {
         let mut local_urls = Urls::default();
-        let result = check(cx, repo, &mut local_urls, latest.as_ref());
+        let result = check(&tui::scope(), cx, repo, &mut local_urls, latest.as_ref());
         urls.lock()
             .unwrap_or_else(|e| e.into_inner())
             .extend(local_urls);
@@ -62,30 +63,24 @@ pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts)
     let urls = urls.into_inner().unwrap_or_else(|e| e.into_inner());
 
     let paths = with_repos.cx.paths;
-    let mut o = Vec::new();
     let mut problems = 0;
 
     for (url, test) in urls.bad_urls() {
         problems += 1;
-        let path = paths.display(&test.path);
-        let (line, column, string) =
-            changes::temporary_line_fix(&test.file, test.range.start, test.line_offset)?;
 
-        if let Some(error) = &test.error {
-            writeln!(o, "{path}:{line}:{column}: bad url: `{url}`: {error}")
-                .context(Message::WritingOutput)?;
-        } else {
-            writeln!(o, "{path}:{line}:{column}: bad url: `{url}`")
-                .context(Message::WritingOutput)?;
-        }
+        let message = match &test.error {
+            Some(error) => format!("bad url `{url}`: {error}"),
+            None => format!("bad url `{url}`"),
+        };
 
-        writeln!(o, "{string}").context(Message::WritingOutput)?;
+        scope.emit(bad_url(paths, test, message)?);
     }
 
-    tui::write_output(&o, &[]);
-
     if opts.url_checks && urls.check_urls() > 0 {
-        problems += tui::task_async("checking urls", url_checks(paths, urls)).await?;
+        problems += scope
+            .step("checking urls")
+            .run_async(|step| async move { url_checks(&step, paths, urls).await })
+            .await?;
     }
 
     Ok(problems)
@@ -108,7 +103,7 @@ pub(crate) fn leaves_work(cx: &Ctxt<'_>, problems: usize) -> bool {
 ///
 /// Failing to get them never fails the check, actions are then not upgraded
 /// beyond what `[actions.latest]` says.
-fn latest_actions(cx: &Ctxt<'_>) -> Option<LatestVersions> {
+fn latest_actions(scope: &Scope, cx: &Ctxt<'_>) -> Option<LatestVersions> {
     let repos = cx
         .repos()
         .filter(|repo| {
@@ -131,7 +126,7 @@ fn latest_actions(cx: &Ctxt<'_>) -> Option<LatestVersions> {
         tracing::warn!("{}", latest::deprecation_warning(path));
     }
 
-    match latest::latest_versions(cx, repos, false) {
+    match latest::latest_versions(scope, cx, repos, false) {
         Ok(versions) => {
             for warning in latest::failure_warnings(&versions) {
                 tracing::warn!("{warning}");
@@ -191,8 +186,21 @@ fn check_manifest(cx: &Ctxt<'_>, path: &RelativePath) -> Result<()> {
     Ok(())
 }
 
+/// A URL which is bad where `test` found it.
+fn bad_url(paths: Paths<'_>, test: &UrlTest, message: String) -> Result<Diagnostic> {
+    let (line, column, string) =
+        changes::temporary_line_fix(&test.file, test.range.start, test.line_offset)?;
+
+    Ok(Diagnostic::error(message)
+        .file(paths.display(&test.path))
+        .line(line)
+        .column(column)
+        .note(string.trim()))
+}
+
 #[tracing::instrument(skip_all)]
 fn check(
+    scope: &Scope,
     cx: &Ctxt<'_>,
     repo: &Repo,
     urls: &mut Urls,
@@ -202,8 +210,10 @@ fn check(
         check_manifest(cx, &repo.path().join(KICK_TOML))?;
     }
 
-    let crates = tui::timed_step("opening workspace", || repo.workspace(cx))?;
-    check_crates(cx, repo, crates, urls, latest)
+    let crates = scope
+        .step("opening workspace")
+        .run(|_| repo.workspace(cx))?;
+    check_crates(scope, cx, repo, crates, urls, latest)
 }
 
 /// Check a repo with the given workspace, staging changes for what needs
@@ -211,6 +221,7 @@ fn check(
 ///
 /// Actions are upgraded to the versions in `latest`, see [`ci::build`].
 pub(crate) fn check_crates(
+    scope: &Scope,
     cx: &Ctxt<'_>,
     repo: &Repo,
     crates: &Crates,
@@ -253,10 +264,10 @@ pub(crate) fn check_crates(
     let packages: Vec<_> = crates.packages().collect();
     let pkg_total = packages.len();
 
-    tui::timed_step("checking Cargo.toml", || {
+    scope.step("checking Cargo.toml").run(|step| {
         for (idx, manifest) in packages.iter().enumerate() {
             if pkg_total > 1 {
-                tui::set_sub_progress(idx + 1, pkg_total);
+                step.progress(idx + 1, pkg_total);
             }
 
             let rust_version = primary_package.rust_version();
@@ -280,13 +291,16 @@ pub(crate) fn check_crates(
     })?;
 
     if cx.config.is_enabled(repo, crate::lints::CI) {
-        tui::timed_step("checking CI workflows", || {
+        scope.step("checking CI workflows").run(|_| {
             ci::build(cx, primary_manifest, repo, crates, latest).context(Message::CiChange)
         })?;
     }
 
     if cx.config.is_enabled(repo, crate::lints::README) {
-        tui::timed_step("checking README.md", || {
+        scope.step("checking README.md").run(|step| {
+            // NB: The rustc it may run is shown with `--verbose` in the step.
+            let _bridge = tui::enter_scope(step);
+
             readme::build(
                 cx,
                 repo.path(),
@@ -310,7 +324,7 @@ pub(crate) fn check_crates(
                 }
 
                 if pkg_total > 1 {
-                    tui::set_sub_progress(idx + 1, pkg_total);
+                    step.progress(idx + 1, pkg_total);
                 }
 
                 let params = cx.repo_params(crates, package, repo)?;
@@ -382,7 +396,7 @@ fn version_group_mismatches(
 }
 
 /// Perform url checks, returning the number of URLs which failed.
-async fn url_checks(paths: Paths<'_>, urls: Urls) -> Result<usize> {
+async fn url_checks(scope: &Scope, paths: Paths<'_>, urls: Urls) -> Result<usize> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
 
     let total = urls.check_urls();
@@ -392,7 +406,7 @@ async fn url_checks(paths: Paths<'_>, urls: Urls) -> Result<usize> {
     let mut completed = false;
     let mut failed = 0;
 
-    tui::set_sub_progress(0, total);
+    scope.progress(0, total);
 
     loop {
         tokio::select! {
@@ -410,29 +424,21 @@ async fn url_checks(paths: Paths<'_>, urls: Urls) -> Result<usize> {
                     Ok(_) => {}
                     Err(UrlError { url, status, tests }) => {
                         failed += 1;
-                        let mut o = Vec::new();
-                        writeln!(o, "{count:>3}/{total} {url}: {status}")
-                            .context(Message::WritingOutput)?;
 
-                        for test in tests {
-                            let path = paths.display(&test.path);
-                            let (line, column, string) = crate::changes::temporary_line_fix(&test.file, test.range.start, test.line_offset)?;
-                            writeln!(o, "  {path}:{line}:{column}: {string}")
-                                .context(Message::WritingOutput)?;
+                        for test in &tests {
+                            scope.emit(bad_url(paths, test, format!("bad url `{url}`: {status}"))?);
                         }
-
-                        tui::write_output(&o, &[]);
                     }
                 }
 
-                tui::set_sub_progress(count, total);
+                scope.progress(count, total);
                 count += 1;
             }
         }
     }
 
     if failed > 0 {
-        tui::set_result(format!("{failed} bad"));
+        scope.result(format!("{failed} bad"));
     }
 
     Ok(failed)
@@ -440,6 +446,7 @@ async fn url_checks(paths: Paths<'_>, urls: Urls) -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
+    use fanfare::testing::Recorder;
     use std::fs;
     use std::path::Path;
     use std::sync::Arc;
@@ -487,7 +494,7 @@ mod tests {
             let primary = crates.primary_package().unwrap();
             assert_eq!(primary.ensure_package().unwrap().name().unwrap(), "beta");
 
-            super::check(cx, repo, &mut Urls::default(), None).unwrap();
+            super::check(&Recorder::new(), cx, repo, &mut Urls::default(), None).unwrap();
         });
     }
 
@@ -656,7 +663,7 @@ mod tests {
             let mut found = Vec::new();
 
             with_repo(&root, |cx, repo| {
-                super::check(cx, repo, &mut Urls::default(), None).unwrap();
+                super::check(&Recorder::new(), cx, repo, &mut Urls::default(), None).unwrap();
 
                 for change in cx.changes.lock().unwrap().iter() {
                     if let Change::UpdateLib { lib: file, .. }
@@ -696,7 +703,7 @@ mod tests {
         let mut fixed = None;
 
         with_repo(root, |cx, repo| {
-            super::check(cx, repo, &mut Urls::default(), None).unwrap();
+            super::check(&Recorder::new(), cx, repo, &mut Urls::default(), None).unwrap();
 
             for change in cx.changes.lock().unwrap().iter() {
                 if let Change::CargoTomlIssues {
