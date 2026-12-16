@@ -4,7 +4,8 @@ use std::fmt;
 use crate::error::{Context, Message, Result};
 use chrono::{DateTime, Local, TimeZone};
 use clap::Parser;
-use termcolor::{Color, ColorSpec, StandardStream, WriteColor};
+use fanfare::{List, Scope};
+use termcolor::{Buffer, Color, ColorSpec, WriteColor};
 
 use crate::cli::WithRepos;
 use crate::ctxt::Ctxt;
@@ -23,6 +24,7 @@ pub(super) struct Opts {
 }
 
 pub(super) async fn entry(
+    scope: &Scope,
     opts: &Opts,
     with_repos: &mut WithRepos<'_>,
     client: &octokit::Client,
@@ -35,11 +37,8 @@ pub(super) async fn entry(
         .run_async(
             "gh status",
             format_args!("Github API (status): {opts:?}"),
-            async |cx, repo| do_status(cx, repo, opts, client).await,
-            |outcome| {
-                let mut o = StandardStream::stdout(tui::color_choice());
-                outcome.display(&mut o, &today, verbose)
-            },
+            async |cx, repo| do_status(&tui::scope(), cx, repo, opts, client).await,
+            |outcome| outcome.print(scope, &today, verbose),
         )
         .await?;
 
@@ -47,6 +46,7 @@ pub(super) async fn entry(
 }
 
 async fn do_status(
+    scope: &Scope,
     cx: &Ctxt<'_>,
     repo: &Repo,
     opts: &Opts,
@@ -66,9 +66,9 @@ async fn do_status(
 
     if let Some(repo_path) = repo.repo() {
         for (id, file) in super::workflow_files(cx, repo)? {
-            tui::set_step(format!("fetching the latest run of {file}"));
+            scope.activity(format!("fetching the latest run of {file}"));
 
-            let run = status(&file, opts, repo_path, client)
+            let run = status(scope, &file, opts, repo_path, client)
                 .await
                 .with_context(|| Message::GhWorkflow { id: id.clone() })?;
 
@@ -86,6 +86,7 @@ async fn do_status(
 
 #[tracing::instrument(skip_all)]
 async fn status(
+    scope: &Scope,
     file: &str,
     opts: &Opts,
     path: RepoPath<'_>,
@@ -120,7 +121,7 @@ async fn status(
             break 'jobs Vec::new();
         };
 
-        tui::set_step(format!("fetching the jobs of {file}"));
+        scope.activity(format!("fetching the jobs of {file}"));
 
         let Some(jobs) = client.get::<octokit::Jobs>(jobs_url).await? else {
             break 'jobs Vec::new();
@@ -195,12 +196,13 @@ struct Outcome {
 }
 
 impl Outcome {
-    #[inline]
-    fn display<W>(self, o: &mut W, today: &OnceCell<DateTime<Local>>, verbose: bool) -> Result<()>
-    where
-        W: ?Sized + WriteColor,
-    {
-        if !write_outcome(o, self, today, verbose).context(Message::WritingOutput)? {
+    /// Print the outcome as lines of a list, failing if any workflow failed.
+    fn print(self, scope: &Scope, today: &OnceCell<DateTime<Local>>, verbose: bool) -> Result<()> {
+        let mut o = Buffer::no_color();
+        let ok = write_outcome(&mut o, self, today, verbose).context(Message::WritingOutput)?;
+        scope.print(List::new(String::from_utf8_lossy(o.as_slice()).lines()));
+
+        if !ok {
             return Err(Message::GhStatusNotOk.into());
         }
 
@@ -433,7 +435,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use termcolor::Buffer;
 
     fn run(conclusion: Option<&str>, status: &str, jobs: Vec<octokit::Job>) -> Option<Run> {
         let run = serde_json::from_value(serde_json::json!({

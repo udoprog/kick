@@ -3,6 +3,7 @@ use std::path::Path;
 
 use crate::error::{Context, Message, Result};
 use clap::Parser;
+use fanfare::Scope;
 use kolli::msix;
 use relative_path::RelativePath;
 
@@ -12,6 +13,7 @@ use crate::ctxt::Ctxt;
 use crate::model::Repo;
 use crate::packaging::{self, Packager};
 use crate::release::ReleaseOpts;
+use crate::tui;
 
 use super::output::OutputOpts;
 
@@ -39,14 +41,14 @@ pub(crate) fn entry<'repo>(
     verbose: bool,
 ) -> Result<()> {
     with_repos.run("build .msix", format_args!("msix: {opts:?}"), |cx, repo| {
-        msix(cx, repo, opts, verbose)
+        msix(&tui::scope(), cx, repo, opts, verbose)
     })?;
 
     Ok(())
 }
 
 #[tracing::instrument(skip_all)]
-fn msix(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) -> Result<()> {
+fn msix(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) -> Result<()> {
     let release = opts.release.version(cx, repo)?;
     let workspace = repo.workspace(cx)?;
 
@@ -86,12 +88,13 @@ fn msix(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) -> Result<()> {
         builder: &mut builder,
     };
 
-    packaging::install_files(&mut packager, cx, repo, verbose)?;
+    packaging::install_files(scope, &mut packager, cx, repo, verbose)?;
 
     let output = opts.output.make_directory(cx, repo, "msix");
     output.write_package(
+        scope,
         format_args!("{name}-{release}-{os}-{arch}.msix", os = consts::OS,),
-        |out| builder.write_to(out).context(Message::MsixBuild),
+        |_, out| builder.write_to(out).context(Message::MsixBuild),
     )
 }
 

@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::Parser;
+use fanfare::List;
 
 use crate::cli::WithRepos;
 use crate::ctxt::Ctxt;
@@ -20,7 +21,8 @@ pub(crate) fn entry(with_repos: &mut WithRepos<'_>, _: &Opts) -> Result<()> {
     let first = AtomicBool::new(true);
 
     with_repos.run("variables", "variables", |cx, repo| {
-        tui::set_step("rendering variables");
+        let scope = tui::scope();
+        scope.activity("rendering variables");
         let variables = variables(cx, repo)?;
         let document = variables.to_document()?;
 
@@ -32,7 +34,7 @@ pub(crate) fn entry(with_repos: &mut WithRepos<'_>, _: &Opts) -> Result<()> {
 
         let _ = writeln!(out, "# {}", cx.display(repo.path()));
         out.push_str(&document);
-        tui::write_output(out.as_bytes(), &[]);
+        scope.print(List::new(out.lines()));
         Ok(())
     })
 }

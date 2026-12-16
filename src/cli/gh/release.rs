@@ -3,6 +3,7 @@ use std::env;
 
 use crate::error::{Context, Error, Message, Result};
 use clap::Parser;
+use fanfare::Scope;
 use relative_path::RelativePathBuf;
 use tokio::fs::File;
 
@@ -113,7 +114,7 @@ pub(super) async fn entry(
         .run_async(
             "gh release",
             format_args!("Github API (release): {opts:?}"),
-            async |cx, repo| run(cx, repo, opts, client, env_sha).await,
+            async |cx, repo| run(&tui::scope(), cx, repo, opts, client, env_sha).await,
             |_| Ok(()),
         )
         .await?;
@@ -123,6 +124,7 @@ pub(super) async fn entry(
 
 #[tracing::instrument(skip_all)]
 async fn run(
+    scope: &Scope,
     cx: &Ctxt<'_>,
     repo: &Repo,
     opts: &Opts,
@@ -163,69 +165,74 @@ async fn run(
         "Creating release"
     };
 
-    tui::timed_step_async(&format!("tagging {name}"), async {
-        let result = if cx.env.github_tag() == Some(name.as_str()) {
-            "left alone since it is being built"
-        } else {
-            tag(client, path, &name, sha).await?
-        };
+    scope
+        .step(format_args!("tagging {name}"))
+        .run_async(async |scope| {
+            let result = if cx.env.github_tag() == Some(name.as_str()) {
+                "left alone since it is being built"
+            } else {
+                tag(client, path, &name, sha).await?
+            };
 
-        tui::set_result(result);
-        Ok::<_, Error>(())
-    })
-    .await?;
+            scope.result(result);
+            Ok::<_, Error>(())
+        })
+        .await?;
 
-    let mut release = tui::timed_step_async(
-        "looking for an existing release",
-        find_release(client, path, &name),
-    )
-    .await?;
+    let mut release = scope
+        .step("looking for an existing release")
+        .run_async(|_| find_release(client, path, &name))
+        .await?;
 
     if opts.delete
         && let Some(release) = release.take()
     {
-        tui::timed_step_async("deleting the existing release", async {
-            client
-                .delete_release(path.owner, path.name, release.id)
-                .await
-                .with_context(|| Message::GhDeletingRelease { name: name.clone() })
-        })
-        .await?;
+        scope
+            .step("deleting the existing release")
+            .run_async(async |_| {
+                client
+                    .delete_release(path.owner, path.name, release.id)
+                    .await
+                    .with_context(|| Message::GhDeletingRelease { name: name.clone() })
+            })
+            .await?;
     }
 
     let release = if let Some(release) = release {
         if release.draft != opts.draft || release.prerelease != prerelease {
-            tui::timed_step_async(
-                "updating the release",
-                client.update_release(
+            scope
+                .step("updating the release")
+                .run_async(|_| {
+                    client.update_release(
+                        path.owner,
+                        path.name,
+                        release.id,
+                        &name,
+                        &name,
+                        opts.body.as_deref(),
+                        prerelease,
+                        opts.draft,
+                    )
+                })
+                .await?
+        } else {
+            release
+        }
+    } else {
+        scope
+            .step("creating the release")
+            .run_async(|_| {
+                client.create_release(
                     path.owner,
                     path.name,
-                    release.id,
                     &name,
                     &name,
                     opts.body.as_deref(),
                     prerelease,
                     opts.draft,
-                ),
-            )
+                )
+            })
             .await?
-        } else {
-            release
-        }
-    } else {
-        tui::timed_step_async(
-            "creating the release",
-            client.create_release(
-                path.owner,
-                path.name,
-                &name,
-                &name,
-                opts.body.as_deref(),
-                prerelease,
-                opts.draft,
-            ),
-        )
-        .await?
     };
 
     let mut existing = HashMap::new();
@@ -235,25 +242,27 @@ async fn run(
             existing.insert(asset.name.clone(), asset.id);
         }
     } else if !release.assets.is_empty() {
-        tui::timed_step_async("deleting existing assets", async {
-            let total = release.assets.len();
+        scope
+            .step("deleting existing assets")
+            .run_async(async |scope| {
+                let total = release.assets.len();
 
-            for (n, asset) in release.assets.iter().enumerate() {
-                tui::set_sub_progress(n, total);
-                tui::set_step(asset.name.as_str());
+                for (n, asset) in release.assets.iter().enumerate() {
+                    scope.progress(n, total);
+                    scope.activity(&asset.name);
 
-                client
-                    .delete_release_asset(path.owner, path.name, asset.id)
-                    .await
-                    .with_context(|| Message::GhDeletingAsset {
-                        name: asset.name.clone(),
-                    })?;
-            }
+                    client
+                        .delete_release_asset(path.owner, path.name, asset.id)
+                        .await
+                        .with_context(|| Message::GhDeletingAsset {
+                            name: asset.name.clone(),
+                        })?;
+                }
 
-            tui::set_result(assets(total));
-            Ok::<_, Error>(())
-        })
-        .await?;
+                scope.result(assets(total));
+                Ok::<_, Error>(())
+            })
+            .await?;
     }
 
     let mut uploaded = 0usize;
@@ -282,33 +291,40 @@ async fn run(
                 .with_context(|| Message::OpeningFile(m.clone()))?;
 
             if let Some(&asset_id) = existing.get(name) {
-                tui::timed_step_async(
-                    &format!("deleting existing {name}"),
-                    client.delete_release_asset(path.owner, path.name, asset_id),
-                )
-                .await?;
+                scope
+                    .step(format_args!("deleting existing {name}"))
+                    .run_async(|_| client.delete_release_asset(path.owner, path.name, asset_id))
+                    .await?;
             }
 
             let len = meta.len();
 
-            tui::timed_step_async(&format!("uploading {name}"), async {
-                client
-                    .upload_release_asset(path.owner, path.name, release.id, name, f, len, |sent| {
-                        tui::set_byte_progress(sent, Some(len))
-                    })
-                    .await
-                    .with_context(|| Message::GhUploadingAsset(m.clone()))?;
+            scope
+                .step(format_args!("uploading {name}"))
+                .run_async(async |scope| {
+                    client
+                        .upload_release_asset(
+                            path.owner,
+                            path.name,
+                            release.id,
+                            name,
+                            f,
+                            len,
+                            |sent| scope.progress_bytes(sent, len),
+                        )
+                        .await
+                        .with_context(|| Message::GhUploadingAsset(m.clone()))?;
 
-                tui::set_result(tui::format_bytes(len));
-                Ok::<_, Error>(())
-            })
-            .await?;
+                    scope.result(fanfare::bytes(len));
+                    Ok::<_, Error>(())
+                })
+                .await?;
 
             uploaded = uploaded.saturating_add(1);
         }
     }
 
-    tui::set_result(if opts.upload.is_empty() {
+    scope.result(if opts.upload.is_empty() {
         format!("released {name}")
     } else {
         format!("released {name} with {} uploaded", assets(uploaded))

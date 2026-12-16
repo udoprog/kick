@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::error::{Context, Message, Result};
 use clap::Parser;
+use fanfare::{List, Scope};
 
 use crate::cli::WithRepos;
 use crate::ctxt::Ctxt;
@@ -92,7 +93,7 @@ pub(super) async fn entry(
         .run_async(
             "gh trigger",
             format_args!("Github API (trigger): {opts:?}"),
-            async |cx, repo| run(cx, repo, opts, &workflow, &inputs, client).await,
+            async |cx, repo| run(&tui::scope(), cx, repo, opts, &workflow, &inputs, client).await,
             |_| Ok(()),
         )
         .await?;
@@ -101,6 +102,7 @@ pub(super) async fn entry(
 }
 
 async fn run(
+    scope: &Scope,
     cx: &Ctxt<'_>,
     repo: &Repo,
     opts: &Opts,
@@ -117,7 +119,7 @@ async fn run(
     let git_ref = match &opts.r#ref {
         Some(git_ref) => git_ref.clone(),
         None => {
-            tui::set_step("fetching the default branch");
+            scope.activity("fetching the default branch");
 
             let repository = client.repository(r.owner, r.name).await.with_context(|| {
                 Message::GhGettingDefaultBranch {
@@ -138,7 +140,7 @@ async fn run(
         }
     };
 
-    tui::set_step(format!("triggering {workflow} on {git_ref}"));
+    scope.activity(format!("triggering {workflow} on {git_ref}"));
 
     client
         .workflow_dispatch(r.owner, r.name, workflow, &git_ref, inputs)
@@ -161,7 +163,7 @@ async fn run(
         line.push_str(&format!(" with {inputs}"));
     }
 
-    tui::write_output(line.as_bytes(), &[]);
+    scope.print(List::new([line]));
     Ok(())
 }
 

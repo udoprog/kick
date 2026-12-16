@@ -2392,15 +2392,6 @@ impl fmt::Display for Change {
     }
 }
 
-/// Write the diff of updating the file at `path` from `source`.
-pub(crate) fn write_update<W>(o: &mut W, path: &Path, source: &str, content: &str) -> io::Result<()>
-where
-    W: ?Sized + WriteColor,
-{
-    writeln!(o, "{}:", path.tilde())?;
-    diff(o, source, content, &Colors::new())
-}
-
 /// Write the diff of a pending file write.
 fn write_diff<W>(o: &mut W, col: &Colors, write: &PendingWrite) -> io::Result<()>
 where

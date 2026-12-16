@@ -1,7 +1,6 @@
-use std::io::Write;
-
 use crate::error::{Context, Message, Result};
 use clap::Parser;
+use fanfare::{List, Scope};
 
 use crate::cli::WithRepos;
 use crate::ctxt::Ctxt;
@@ -53,7 +52,7 @@ pub(super) async fn entry(
         .run_async(
             "gh workflows",
             format_args!("Github API (workflows): {opts:?}"),
-            async |cx, repo| run(cx, repo, opts, client).await,
+            async |cx, repo| run(&tui::scope(), cx, repo, opts, client).await,
             |_| Ok(()),
         )
         .await?;
@@ -61,27 +60,32 @@ pub(super) async fn entry(
     Ok(())
 }
 
-async fn run(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, client: &octokit::Client) -> Result<()> {
+async fn run(
+    scope: &Scope,
+    cx: &Ctxt<'_>,
+    repo: &Repo,
+    opts: &Opts,
+    client: &octokit::Client,
+) -> Result<()> {
     let Some(r) = repo.repo() else {
         return Ok(());
     };
 
-    tui::set_step("fetching workflows");
+    scope.activity("fetching workflows");
 
     let Some(workflows) = client.workflows_list(r.owner, r.name).await? else {
         return Err(Message::GhNoWorkflowsFound.into());
     };
 
     if opts.list {
-        let mut o = Vec::new();
-        writeln!(o, "{}:", cx.display(repo.path())).context(Message::WritingOutput)?;
+        let mut o = format!("{}:", cx.display(repo.path()));
 
         for w in &workflows.workflows {
-            serde_json::to_writer_pretty(&mut o, &w).context(Message::WritingOutput)?;
-            writeln!(o).context(Message::WritingOutput)?;
+            o.push('\n');
+            o.push_str(&serde_json::to_string_pretty(&w).context(Message::WritingOutput)?);
         }
 
-        tui::write_output(&o, &[]);
+        scope.print(List::new([o]));
     }
 
     if opts.enable {
@@ -93,17 +97,15 @@ async fn run(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, client: &octokit::Client) 
         }
 
         for w in &workflows.workflows {
-            tui::set_step(format!("enabling `{}`", w.name));
+            scope.activity(format!("enabling `{}`", w.name));
 
             let (status, body) = client.workflows_enable(r.owner, r.name, w.id).await?;
 
-            let line = format!(
-                "{}: Enabling workflow `{}`: {status}: {body}\n",
+            scope.print(List::new([format!(
+                "{}: Enabling workflow `{}`: {status}: {body}",
                 cx.display(repo.path()),
                 w.name
-            );
-
-            tui::write_output(line.as_bytes(), &[]);
+            )]));
         }
     }
 
@@ -116,17 +118,15 @@ async fn run(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, client: &octokit::Client) 
         }
 
         for w in &workflows.workflows {
-            tui::set_step(format!("disabling `{}`", w.name));
+            scope.activity(format!("disabling `{}`", w.name));
 
             let (status, body) = client.workflows_disable(r.owner, r.name, w.id).await?;
 
-            let line = format!(
-                "{}: Disabling workflow `{}`: {status}: {body}\n",
+            scope.print(List::new([format!(
+                "{}: Disabling workflow `{}`: {status}: {body}",
                 cx.display(repo.path()),
                 w.name
-            );
-
-            tui::write_output(line.as_bytes(), &[]);
+            )]));
         }
     }
 

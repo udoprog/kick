@@ -3,6 +3,7 @@ use std::path::Path;
 
 use crate::error::{Context, Message, Result};
 use clap::Parser;
+use fanfare::Scope;
 use kolli::deb;
 use relative_path::RelativePath;
 
@@ -15,6 +16,7 @@ use crate::ctxt::Ctxt;
 use crate::model::Repo;
 use crate::packaging::{self, Mode, Packager};
 use crate::release::ReleaseOpts;
+use crate::tui;
 
 use super::output::OutputOpts;
 
@@ -32,14 +34,14 @@ pub(crate) fn entry<'repo>(
     verbose: bool,
 ) -> Result<()> {
     with_repos.run("build .deb", format_args!("deb: {opts:?}"), |cx, repo| {
-        deb(cx, repo, opts, verbose)
+        deb(&tui::scope(), cx, repo, opts, verbose)
     })?;
 
     Ok(())
 }
 
 #[tracing::instrument(skip_all)]
-fn deb(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) -> Result<()> {
+fn deb(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) -> Result<()> {
     let release = opts.release.version(cx, repo)?;
     let workspace = repo.workspace(cx)?;
 
@@ -60,7 +62,7 @@ fn deb(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) -> Result<()> {
         builder: &mut builder,
     };
 
-    packaging::install_files(&mut packager, cx, repo, verbose)?;
+    packaging::install_files(scope, &mut packager, cx, repo, verbose)?;
 
     for dep in cx.config.get_all(repo, deb_depends) {
         let builder = builder.insert_depends(&dep.package);
@@ -75,9 +77,11 @@ fn deb(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) -> Result<()> {
     }
 
     let output = opts.output.make_directory(cx, repo, "deb");
-    output.write_package(format_args!("{name}-{debian_version}-{arch}.deb"), |out| {
-        builder.write_to(out).context(Message::DebBuild)
-    })
+    output.write_package(
+        scope,
+        format_args!("{name}-{debian_version}-{arch}.deb"),
+        |_, out| builder.write_to(out).context(Message::DebBuild),
+    )
 }
 
 /// Debian spells the strict relations `<<` and `>>`.

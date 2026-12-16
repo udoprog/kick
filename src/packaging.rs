@@ -7,6 +7,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use crate::error::{Context, Error, Message, Result};
+use fanfare::Scope;
 use relative_path::{RelativePath, RelativePathBuf};
 
 use crate::config::PackageFile;
@@ -14,7 +15,6 @@ use crate::ctxt::Ctxt;
 use crate::glob::Glob;
 use crate::model::Repo;
 use crate::tilde::Tilde;
-use crate::tui;
 
 /// Filesystem mode for regular files.
 const REGULAR_FILE: u16 = 0o100000;
@@ -33,39 +33,42 @@ pub(crate) trait Packager {
 /// Collect the files to install based on the repo configuration, listing them
 /// if `verbose` is set.
 pub(crate) fn install_files(
+    scope: &Scope,
     packager: &mut dyn Packager,
     cx: &Ctxt<'_>,
     repo: &Repo,
     verbose: bool,
 ) -> Result<()> {
-    tui::timed_step("collecting files", || {
-        let (files, missing) = collect_files(packager, cx, repo, verbose)?;
+    scope.step("collecting files").run(|scope| {
+        let (files, missing) = collect_files(scope, packager, cx, repo, verbose)?;
 
         if missing > 0 {
             return Err(Message::PackagingErrors { missing }.into());
         }
 
-        tui::set_result(match files {
+        scope.result(match files {
             1 => "1 file".to_owned(),
             files => format!("{files} files"),
         });
 
-        Ok(())
+        Ok::<_, Error>(())
     })
 }
 
 /// Returns how many files were added, and how many binaries are missing.
 fn collect_files(
+    scope: &Scope,
     packager: &mut dyn Packager,
     cx: &Ctxt<'_>,
     repo: &Repo,
     verbose: bool,
 ) -> Result<(usize, usize)> {
     let add = |path: &Path, dest: &dyn fmt::Display| {
-        tui::set_step(path.tilde().to_string());
+        scope.activity(path.tilde());
 
         if verbose {
-            tui::show_output(format!("{} -> {dest}", path.tilde()).as_bytes());
+            let _logs = scope.span().entered();
+            tracing::info!(target: "kick", "{} -> {dest}", path.tilde());
         }
     };
 

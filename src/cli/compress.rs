@@ -7,6 +7,7 @@ use std::time::SystemTime;
 
 use crate::error::{Context, Message, Result};
 use clap::Parser;
+use fanfare::Scope;
 use relative_path::RelativePath;
 use time::{OffsetDateTime, PrimitiveDateTime};
 
@@ -71,14 +72,21 @@ pub(crate) fn entry<'repo>(
     with_repos.run(
         format!("compress {}", ty.extension()),
         format_args!("compress: {opts:?}"),
-        |cx, repo| compress(cx, ty, opts, repo, verbose),
+        |cx, repo| compress(&tui::scope(), cx, ty, opts, repo, verbose),
     )?;
 
     Ok(())
 }
 
 #[tracing::instrument(skip_all)]
-fn compress(cx: &Ctxt<'_>, ty: Kind, opts: &Opts, repo: &Repo, verbose: bool) -> Result<()> {
+fn compress(
+    scope: &Scope,
+    cx: &Ctxt<'_>,
+    ty: Kind,
+    opts: &Opts,
+    repo: &Repo,
+    verbose: bool,
+) -> Result<()> {
     let workspace = repo.workspace(cx)?;
 
     let release = opts.release.version(cx, repo)?;
@@ -106,12 +114,14 @@ fn compress(cx: &Ctxt<'_>, ty: Kind, opts: &Opts, repo: &Repo, verbose: bool) ->
     };
 
     let mut packager = CompressPackager::default();
-    packaging::install_files(&mut packager, cx, repo, verbose)?;
+    packaging::install_files(scope, &mut packager, cx, repo, verbose)?;
 
     let output = opts.output.make_directory(cx, repo, ty.extension());
 
-    output.write_package(format_args!("{archive_name}.{}", ty.extension()), |out| {
-        packager.write_to(archive)?;
+    let name = format!("{archive_name}.{}", ty.extension());
+
+    output.write_package(scope, name, |scope, out| {
+        packager.write_to(scope, archive)?;
         *out = archive.finish()?;
         Ok(())
     })
@@ -131,10 +141,10 @@ struct CompressPackager {
 
 impl CompressPackager {
     /// Files are compressed as they are appended.
-    fn write_to(&self, archive: &mut dyn Archive) -> Result<()> {
+    fn write_to(&self, scope: &Scope, archive: &mut dyn Archive) -> Result<()> {
         for (n, file) in self.files.iter().enumerate() {
-            tui::set_sub_progress(n, self.files.len());
-            tui::set_step(&file.name);
+            scope.progress(n, self.files.len());
+            scope.activity(&file.name);
 
             File::open(&file.path)
                 .with_context(|| Message::OpeningFile(file.path.clone()))
@@ -150,8 +160,7 @@ impl CompressPackager {
                 .with_context(|| Message::Path(file.path.clone()))?;
         }
 
-        tui::clear_sub_progress();
-        tui::set_step("finishing");
+        scope.activity("finishing");
         Ok(())
     }
 }

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use termcolor::StandardStream;
+use fanfare::{Diff, Scope};
 
 use crate::config;
 use crate::ctxt::Paths;
@@ -12,11 +12,11 @@ use crate::error::{Context, Error, Message, Result};
 use crate::global::{self, Global, Location};
 use crate::manifest::{self, ManifestVersion};
 use crate::templates::Templating;
-use crate::tui;
 
 use super::Cx;
 
 pub(super) fn entry(
+    ui: &Scope,
     cx: &Cx<'_>,
     global: &Global,
     scope: Option<Location<'_>>,
@@ -33,7 +33,7 @@ pub(super) fn entry(
     let mut fixed = 0;
 
     for path in &files {
-        match fix(cx, global, path, dry_run) {
+        match fix(ui, cx, global, path, dry_run) {
             Ok(true) => fixed += 1,
             Ok(false) => {}
             Err(error) => {
@@ -98,7 +98,7 @@ fn outdated(cx: &Cx<'_>, global: &Global) -> Result<(BTreeSet<PathBuf>, usize)> 
 }
 
 /// Update the configuration file at `path`, returning whether it changed.
-fn fix(cx: &Cx<'_>, global: &Global, path: &Path, dry_run: bool) -> Result<bool> {
+fn fix(ui: &Scope, cx: &Cx<'_>, global: &Global, path: &Path, dry_run: bool) -> Result<bool> {
     let files = manifest::fix::update(path, Some(cx.home))?;
 
     if files.is_empty() {
@@ -106,14 +106,12 @@ fn fix(cx: &Cx<'_>, global: &Global, path: &Path, dry_run: bool) -> Result<bool>
     }
 
     if dry_run {
-        let mut o = StandardStream::stdout(tui::color_choice());
-
         for file in &files {
             let source = fs::read_to_string(&file.path)
                 .with_context(|| Message::ReadingFile(file.path.clone()))?;
 
-            crate::changes::write_update(&mut o, &file.path, &source, &file.content)
-                .context(Message::WritingOutput)?;
+            let path = global::display(cx.home, &file.path);
+            ui.print(Diff::changed(path, source, file.content.as_str()));
         }
 
         return Ok(true);

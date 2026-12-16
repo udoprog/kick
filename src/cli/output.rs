@@ -6,12 +6,12 @@ use std::path::PathBuf;
 use crate::error::{Context, Error, Message, Result};
 use clap::Parser;
 use clap::builder::{OsStringValueParser, TypedValueParser};
+use fanfare::Scope;
 use relative_path::{RelativePath, RelativePathBuf};
 
 use crate::ctxt::{Ctxt, Paths};
 use crate::model::RepoRef;
 use crate::tilde::Tilde;
-use crate::tui;
 
 #[derive(Debug, Default, Parser)]
 pub(super) struct OutputOpts {
@@ -100,32 +100,33 @@ impl OutputDirectory<'_> {
     }
 
     /// Write a package made by `build` to the output directory, and say where
-    /// it is and how large it is as what came out of the current task.
+    /// it is and how large it is as what came out of `scope`.
     pub(super) fn write_package(
         &self,
+        scope: &Scope,
         name: impl fmt::Display,
-        build: impl FnOnce(&mut Vec<u8>) -> Result<()>,
+        build: impl FnOnce(&Scope, &mut Vec<u8>) -> Result<()>,
     ) -> Result<()> {
         let name = name.to_string();
 
-        let contents = tui::timed_step("compressing", || {
+        let contents = scope.step("compressing").run(|scope| {
             let mut contents = Vec::new();
-            build(&mut contents)
+            build(scope, &mut contents)
                 .with_context(|| Message::BuildingPackage { name: name.clone() })?;
             Ok::<_, Error>(contents)
         })?;
 
-        let path = tui::timed_step("writing", || {
+        let path = scope.step("writing").run(|scope| {
             let path = self.make_path(&name)?;
-            tui::set_step(path.tilde().to_string());
+            scope.activity(path.tilde());
             fs::write(&path, &contents).with_context(|| Message::WritingFile(path.clone()))?;
             Ok::<_, Error>(path)
         })?;
 
-        tui::set_result(format!(
+        scope.result(format_args!(
             "{}, {}",
             path.tilde(),
-            tui::format_bytes(contents.len() as u64)
+            fanfare::bytes(contents.len() as u64)
         ));
 
         Ok(())
@@ -137,12 +138,11 @@ mod tests {
     use std::path::Path;
 
     use clap::Parser;
-    use fanfare::testing::Outcome;
+    use fanfare::testing::{Outcome, Recorder};
     use relative_path::RelativePath;
 
     use crate::ctxt::Paths;
     use crate::tilde::Tilde;
-    use crate::tui;
 
     use super::OutputOpts;
 
@@ -203,9 +203,9 @@ mod tests {
 
         let output = OutputOpts::default().directory(paths, RelativePath::new("repo"), "zip");
 
-        let (result, shown) = tui::capture(0, || {
-            tui::task("compress zip", || {
-                output.write_package("a.zip", |out| {
+        let (result, shown) = Recorder::new().record(|scope| {
+            scope.step("compress zip").run(|scope| {
+                output.write_package(scope, "a.zip", |_, out| {
                     out.resize(1500, 0);
                     Ok(())
                 })
@@ -215,14 +215,14 @@ mod tests {
         result.unwrap();
         let path = root.path().join("repo/target/zip/a.zip");
         assert_eq!(std::fs::read(&path).unwrap().len(), 1500);
-        let task = shown.group("compress zip").task("compress zip");
+        let task = shown.task("compress zip");
         assert_eq!(task.outcome(), Outcome::Ok);
         let told = format!("{}, 1.5 kB", path.tilde());
         assert_eq!(task.result(), Some(told.as_str()));
 
-        let (result, shown) = tui::capture(0, || {
-            tui::task("compress zip", || {
-                output.write_package("b.zip", |_| {
+        let (result, shown) = Recorder::new().record(|scope| {
+            scope.step("compress zip").run(|scope| {
+                output.write_package(scope, "b.zip", |_, _| {
                     Err(crate::error::Message::FinishingArchive.into())
                 })
             })
@@ -230,7 +230,7 @@ mod tests {
 
         assert!(result.is_err());
         assert!(!path.with_file_name("b.zip").exists());
-        let task = shown.group("compress zip").task("compress zip");
+        let task = shown.task("compress zip");
         assert_eq!(task.outcome(), Outcome::Failed);
         assert_eq!(task.step("compressing").outcome(), Outcome::Failed);
     }

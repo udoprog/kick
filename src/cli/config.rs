@@ -11,13 +11,14 @@
 //! committed, and `kick config sync` synchronizes it with its upstream.
 
 use std::ffi::OsString;
+use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
 
 use clap::{Parser, Subcommand};
-use termcolor::{Color, ColorSpec, WriteColor};
+use fanfare::{List, Scope};
 
 use crate::config;
 use crate::error::{Context, Error, Message, Result};
@@ -226,6 +227,8 @@ pub(crate) struct Cx<'a> {
 }
 
 pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
+    let ui = tui::scope();
+
     if let Action::Repos(action) = &opts.action {
         if opts.id.is_some() {
             return Err(Error::new(Message::ConfigIdNotApplicable {
@@ -274,10 +277,12 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
 
     match &opts.action {
         Action::Fix { dry_run } => {
-            fix::entry(cx, &global, scope, *dry_run)?;
+            fix::entry(&ui, cx, &global, scope, *dry_run)?;
         }
         Action::Ls => {
-            ls(cx, &global, scope, &files, &mut io::stdout().lock())?;
+            let mut out = Vec::new();
+            ls(cx, &global, scope, &files, &mut out)?;
+            ui.print(List::new(String::from_utf8_lossy(&out).lines()));
         }
         Action::Add { path, url, config } => {
             let dir = match path {
@@ -389,7 +394,7 @@ pub(crate) fn entry(cx: &Cx<'_>, opts: &Opts) -> Result<()> {
             edit(cx, &global, projects, project)?;
         }
         Action::Sync => {
-            sync_locations(cx, &global, scope)?;
+            sync_locations(&ui, cx, &global, scope)?;
         }
         Action::Transfer {
             old_id,
@@ -895,7 +900,12 @@ enum SyncOutcome {
 ///
 /// A repo under `repos.d/` is only synchronized on its own if it is a
 /// checkout of its own, otherwise it is part of the top-level checkout.
-fn sync_locations(cx: &Cx<'_>, global: &Global, scope: Option<Location<'_>>) -> Result<()> {
+fn sync_locations(
+    ui: &Scope,
+    cx: &Cx<'_>,
+    global: &Global,
+    scope: Option<Location<'_>>,
+) -> Result<()> {
     let git = cx
         .git
         .ok_or_else(|| Error::new(Message::ConfigSyncMissingGit))?;
@@ -930,23 +940,37 @@ fn sync_locations(cx: &Cx<'_>, global: &Global, scope: Option<Location<'_>>) -> 
     };
 
     let single = targets.len() == 1;
-    let progress = tui::Progress::new("config sync", targets.len());
+    let group = ui.group("config sync", targets.len());
 
-    let results: Vec<(String, PathBuf, Result<SyncOutcome>)> = thread::scope(|s| {
+    let results: Vec<Result<()>> = thread::scope(|s| {
         let handles: Vec<_> = targets
             .into_iter()
             .map(|(id, dir)| {
-                let progress = &progress;
-                s.spawn(move || {
-                    let task = progress.start_task(id.clone());
-                    let _current = task.enter();
-                    let result = sync_checkout(git, &dir);
-                    match &result {
-                        Ok(..) => task.finish_ok(),
-                        Err(..) => task.finish_err(),
+                let task = group.task(&id);
+                s.spawn(tui::inherit(move || {
+                    let result = {
+                        let _bridge = tui::enter_scope(&task);
+                        sync_checkout(&task, git, &dir)
+                    };
+
+                    match result {
+                        Ok(outcome) => {
+                            let path = global::display(cx.home, &dir);
+                            task.result(format_args!("{outcome} ({path})"));
+                            task.ok();
+                            Ok(())
+                        }
+                        // A single error is returned as it is, and told there.
+                        Err(error) if single => {
+                            task.fail();
+                            Err(error)
+                        }
+                        Err(error) => {
+                            task.fail_with(&error);
+                            Err(error)
+                        }
                     }
-                    (id, dir, result)
-                })
+                }))
             })
             .collect();
 
@@ -956,20 +980,11 @@ fn sync_locations(cx: &Cx<'_>, global: &Global, scope: Option<Location<'_>>) -> 
             .collect()
     });
 
-    progress.finish();
-
     if single {
-        let mut results = results;
-        let (id, dir, result) = results.pop().expect("single target");
-        let outcome = result?;
-        let rendered = [(id, dir, Ok(outcome))];
-        render_sync_results(cx.home, &rendered)?;
-        return Ok(());
+        return results.into_iter().next().unwrap_or(Ok(()));
     }
 
-    render_sync_results(cx.home, &results)?;
-
-    let failed = results.iter().filter(|(_, _, r)| r.is_err()).count();
+    let failed = results.iter().filter(|r| r.is_err()).count();
 
     if failed > 0 {
         return Err(Error::new(Message::ConfigSyncPartialFailure {
@@ -981,137 +996,36 @@ fn sync_locations(cx: &Cx<'_>, global: &Global, scope: Option<Location<'_>>) -> 
     Ok(())
 }
 
-/// Write a formatted, colorized summary of configuration sync outcomes.
-fn render_sync_results(
-    home: &Path,
-    results: &[(String, PathBuf, Result<SyncOutcome>)],
-) -> Result<()> {
-    let mut buf = tui::stdout_buffer();
-    let id_width = results.iter().map(|(id, ..)| id.len()).max().unwrap_or(0);
-
-    let mut bold = ColorSpec::new();
-    bold.set_bold(true);
-
-    let mut dim = ColorSpec::new();
-    dim.set_dimmed(true);
-
-    let mut green = ColorSpec::new();
-    green.set_fg(Some(Color::Green));
-
-    let mut green_bold = ColorSpec::new();
-    green_bold.set_fg(Some(Color::Green)).set_bold(true);
-
-    let mut cyan = ColorSpec::new();
-    cyan.set_fg(Some(Color::Cyan));
-
-    let mut cyan_bold = ColorSpec::new();
-    cyan_bold.set_fg(Some(Color::Cyan)).set_bold(true);
-
-    let mut yellow_bold = ColorSpec::new();
-    yellow_bold.set_fg(Some(Color::Yellow)).set_bold(true);
-
-    let mut red = ColorSpec::new();
-    red.set_fg(Some(Color::Red));
-
-    let mut red_bold = ColorSpec::new();
-    red_bold.set_fg(Some(Color::Red)).set_bold(true);
-
-    let mut blue_bold = ColorSpec::new();
-    blue_bold.set_fg(Some(Color::Blue)).set_bold(true);
-
-    let write = |buf: &mut termcolor::Buffer| -> io::Result<()> {
-        for (id, dir, result) in results {
-            let path = global::display(home, dir);
-
-            match result {
-                Ok(outcome) => {
-                    let (icon, icon_color, message) = match outcome {
-                        SyncOutcome::UpToDate { upstream } => {
-                            ("✓", &green, format!("up to date with {upstream}"))
-                        }
-                        SyncOutcome::Empty { upstream } => (
-                            "·",
-                            &cyan,
-                            format!("up to date with {upstream} (no commits yet)"),
-                        ),
-                        SyncOutcome::FastForwarded { upstream, behind } => (
-                            "↓",
-                            &green_bold,
-                            format!("fast-forwarded {} from {upstream}", commits(*behind)),
-                        ),
-                        SyncOutcome::Pushed { upstream, ahead } => (
-                            "↑",
-                            &cyan_bold,
-                            format!("pushed {} to {upstream}", commits(*ahead)),
-                        ),
-                        SyncOutcome::Rebased {
-                            upstream,
-                            ahead,
-                            behind,
-                        } => (
-                            "⇅",
-                            &yellow_bold,
-                            format!(
-                                "rebased {} onto {} from {upstream} and pushed",
-                                commits(*ahead),
-                                commits(*behind),
-                            ),
-                        ),
-                    };
-
-                    write!(buf, "  ")?;
-                    buf.set_color(icon_color)?;
-                    write!(buf, "{icon}")?;
-                    buf.reset()?;
-                    write!(buf, "  ")?;
-                    buf.set_color(&bold)?;
-                    write!(buf, "{id:<id_width$}")?;
-                    buf.reset()?;
-                    write!(buf, "  {message}  ")?;
-                    buf.set_color(&dim)?;
-                    writeln!(buf, "({path})")?;
-                    buf.reset()?;
-                }
-                Err(error) => {
-                    write!(buf, "  ")?;
-                    buf.set_color(&red_bold)?;
-                    write!(buf, "✗")?;
-                    buf.reset()?;
-                    write!(buf, "  ")?;
-                    buf.set_color(&bold)?;
-                    write!(buf, "{id:<id_width$}")?;
-                    buf.reset()?;
-                    write!(buf, "  ")?;
-                    buf.set_color(&red)?;
-                    write!(buf, "{}", error.display_chain())?;
-                    buf.reset()?;
-                    write!(buf, "  ")?;
-                    buf.set_color(&dim)?;
-                    writeln!(buf, "({path})")?;
-                    buf.reset()?;
-
-                    for hint in error.hints() {
-                        write!(buf, "     ")?;
-                        buf.set_color(&blue_bold)?;
-                        write!(buf, "Hint:")?;
-                        buf.reset()?;
-                        writeln!(buf, " {hint}")?;
-                    }
-                }
+impl fmt::Display for SyncOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SyncOutcome::UpToDate { upstream } => write!(f, "up to date with {upstream}"),
+            SyncOutcome::Empty { upstream } => {
+                write!(f, "up to date with {upstream} (no commits yet)")
             }
+            SyncOutcome::FastForwarded { upstream, behind } => {
+                write!(f, "fast-forwarded {} from {upstream}", commits(*behind))
+            }
+            SyncOutcome::Pushed { upstream, ahead } => {
+                write!(f, "pushed {} to {upstream}", commits(*ahead))
+            }
+            SyncOutcome::Rebased {
+                upstream,
+                ahead,
+                behind,
+            } => write!(
+                f,
+                "rebased {} onto {} from {upstream} and pushed",
+                commits(*ahead),
+                commits(*behind),
+            ),
         }
-
-        Ok(())
-    };
-
-    write(&mut buf).context(Message::WritingOutput)?;
-    tui::write_output(buf.as_slice(), &[]);
-    Ok(())
+    }
 }
 
 /// Synchronize the git checkout `dir` holding global configuration with its
 /// upstream branch.
-fn sync_checkout(git: &Git, dir: &Path) -> Result<SyncOutcome> {
+fn sync_checkout(scope: &Scope, git: &Git, dir: &Path) -> Result<SyncOutcome> {
     if !dir.is_dir() || !git.is_work_tree(dir)? {
         return Err(Error::new(Message::ConfigNotGitCheckout(dir.to_owned())));
     }
@@ -1143,7 +1057,7 @@ fn sync_checkout(git: &Git, dir: &Path) -> Result<SyncOutcome> {
                 }));
             };
 
-            tui::timed_step(&format!("fetching {remote}"), || {
+            step(scope, format_args!("fetching {remote}"), || {
                 git.fetch_remote(dir, remote)
             })
             .with_context(|| Message::GitFetching {
@@ -1172,7 +1086,7 @@ fn sync_checkout(git: &Git, dir: &Path) -> Result<SyncOutcome> {
     );
 
     if !already_fetched {
-        tui::timed_step(&format!("fetching {upstream}"), || {
+        step(scope, format_args!("fetching {upstream}"), || {
             git.fetch_remote(dir, &remote)
         })
         .with_context(|| Message::GitFetching {
@@ -1184,7 +1098,7 @@ fn sync_checkout(git: &Git, dir: &Path) -> Result<SyncOutcome> {
     let has_upstream = !set_upstream && git.rev_exists(dir, "@{upstream}")?;
 
     let fast_forward = || {
-        tui::timed_step(&format!("fast-forwarding to {upstream}"), || {
+        step(scope, format_args!("fast-forwarding to {upstream}"), || {
             git.fast_forward_upstream(dir)
         })
         .with_context(|| Message::GitFastForwarding {
@@ -1200,9 +1114,11 @@ fn sync_checkout(git: &Git, dir: &Path) -> Result<SyncOutcome> {
                     .with_context(|| Message::GitCountingCommits {
                         ref_name: tracking.branch.clone(),
                     })?;
-            tui::timed_step(&format!("pushing {} to {upstream}", commits(ahead)), || {
-                git.push_head_set_upstream(dir, &remote, &merge)
-            })
+            step(
+                scope,
+                format_args!("pushing {} to {upstream}", commits(ahead)),
+                || git.push_head_set_upstream(dir, &remote, &merge),
+            )
             .with_context(|| Message::GitPushing {
                 branch: tracking.branch.clone(),
                 upstream: upstream.clone(),
@@ -1227,9 +1143,11 @@ fn sync_checkout(git: &Git, dir: &Path) -> Result<SyncOutcome> {
                 })?;
 
             let push = || {
-                tui::timed_step(&format!("pushing {} to {upstream}", commits(ahead)), || {
-                    git.push_head(dir, &remote, &merge)
-                })
+                step(
+                    scope,
+                    format_args!("pushing {} to {upstream}", commits(ahead)),
+                    || git.push_head(dir, &remote, &merge),
+                )
                 .with_context(|| Message::GitPushing {
                     branch: tracking.branch.clone(),
                     upstream: upstream.clone(),
@@ -1247,7 +1165,7 @@ fn sync_checkout(git: &Git, dir: &Path) -> Result<SyncOutcome> {
                     Ok(SyncOutcome::Pushed { upstream, ahead })
                 }
                 (ahead, behind) => {
-                    tui::timed_step(&format!("rebasing onto {upstream}"), || {
+                    step(scope, format_args!("rebasing onto {upstream}"), || {
                         if let Some(output) = git.rebase_upstream(dir)? {
                             return Err(Error::new(Message::ConfigRebaseConflict {
                                 commits: commits(ahead),
@@ -1270,6 +1188,15 @@ fn sync_checkout(git: &Git, dir: &Path) -> Result<SyncOutcome> {
             }
         }
     }
+}
+
+/// Run `f` as the step `name` of `scope`, which what `f` runs through the bridge
+/// reports to.
+fn step<T>(scope: &Scope, name: impl fmt::Display, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    scope.step(name).run(|step| {
+        let _bridge = tui::enter_scope(step);
+        f()
+    })
 }
 
 /// Describe a number of commits.
@@ -2617,7 +2544,8 @@ mod tests {
         configure(&repo_b);
 
         // Both repos have unborn HEAD and empty remote; sync_checkout reports Empty.
-        let outcome = super::sync_checkout(&g, &repo_a).unwrap();
+        let outcome =
+            super::sync_checkout(&fanfare::testing::Recorder::new(), &g, &repo_a).unwrap();
         assert!(matches!(outcome, super::SyncOutcome::Empty { .. }));
 
         // Commit Kick.toml in repo_a and sync: pushes initial commit to empty remote.
@@ -2626,11 +2554,13 @@ mod tests {
         f.run_id(Some(&g), "a", Action::Sync).unwrap();
 
         // Subsequent sync is up to date.
-        let outcome = super::sync_checkout(&g, &repo_a).unwrap();
+        let outcome =
+            super::sync_checkout(&fanfare::testing::Recorder::new(), &g, &repo_a).unwrap();
         assert!(matches!(outcome, super::SyncOutcome::UpToDate { .. }));
 
         // repo_b still has unborn HEAD while remote now has commits: fast-forwards.
-        let outcome = super::sync_checkout(&g, &repo_b).unwrap();
+        let outcome =
+            super::sync_checkout(&fanfare::testing::Recorder::new(), &g, &repo_b).unwrap();
         assert!(matches!(
             outcome,
             super::SyncOutcome::FastForwarded { behind: 1, .. }
@@ -2655,7 +2585,7 @@ mod tests {
         assert!(g.tracking(repo_c).unwrap().unwrap().upstream.is_some());
 
         // Subsequent sync works normally.
-        let outcome = super::sync_checkout(&g, repo_c).unwrap();
+        let outcome = super::sync_checkout(&fanfare::testing::Recorder::new(), &g, repo_c).unwrap();
         assert!(matches!(outcome, super::SyncOutcome::UpToDate { .. }));
     }
 
@@ -2738,6 +2668,37 @@ mod tests {
         entry(&cx, &opts).unwrap();
         assert_eq!(read(&kick), "kick = \"1.0\"\nlicense = \"MIT\"\n");
         assert_eq!(output(&project, &["status", "--porcelain"]), "?? Kick.toml");
+    }
+
+    #[test]
+    fn fix_dry_run_prints_a_diff() {
+        let f = Fixture::new();
+        let project = f.home.join("a");
+        let kick = project.join("Kick.toml");
+
+        fs::create_dir_all(&project).unwrap();
+        fs::write(&kick, "license = \"MIT\"\n").unwrap();
+
+        let cx = Cx {
+            config: &f.config,
+            home: &f.home,
+            current_dir: &project,
+            git: None,
+        };
+
+        let opts = Opts {
+            id: None,
+            action: Action::Fix { dry_run: true },
+        };
+
+        let (result, shown) = crate::tui::capture(0, || entry(&cx, &opts));
+        result.unwrap();
+
+        let diff = shown.diff();
+        assert_eq!(diff.path(), "~/a/Kick.toml");
+        assert_eq!(diff.old_text(), Some("license = \"MIT\"\n"));
+        assert_eq!(diff.new_text(), Some("kick = \"1.0\"\nlicense = \"MIT\"\n"));
+        assert_eq!(read(&kick), "license = \"MIT\"\n");
     }
 
     #[test]

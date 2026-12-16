@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::Parser;
+use fanfare::List;
 
 use crate::cli::WithRepos;
 use crate::cli::variables::variables;
@@ -22,7 +23,8 @@ pub(crate) fn entry(with_repos: &mut WithRepos<'_>, _: &Opts) -> Result<()> {
     let first = AtomicBool::new(true);
 
     with_repos.run("cat", "cat", |cx, repo| {
-        tui::set_step("rendering config");
+        let scope = tui::scope();
+        scope.activity("rendering config");
         let variables = variables(cx, repo)?;
         let document = document(cx.config, cx.paths.root, repo, variables);
         let document = document.to_document()?;
@@ -35,7 +37,7 @@ pub(crate) fn entry(with_repos: &mut WithRepos<'_>, _: &Opts) -> Result<()> {
 
         let _ = writeln!(out, "# {}", cx.display(repo.path()));
         out.push_str(&document);
-        tui::write_output(out.as_bytes(), &[]);
+        scope.print(List::new(out.lines()));
         Ok(())
     })
 }

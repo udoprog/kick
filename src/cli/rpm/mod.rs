@@ -4,6 +4,7 @@ use std::path::Path;
 
 use crate::error::{Context, Message, Result};
 use clap::Parser;
+use fanfare::Scope;
 use kolli::rpm;
 use relative_path::RelativePath;
 
@@ -13,6 +14,7 @@ use crate::ctxt::Ctxt;
 use crate::model::Repo;
 use crate::packaging::{self, Mode, Packager};
 use crate::release::ReleaseOpts;
+use crate::tui;
 
 use super::output::OutputOpts;
 
@@ -35,14 +37,14 @@ pub(crate) fn entry<'repo>(
     verbose: bool,
 ) -> Result<()> {
     with_repos.run("build .rpm", format_args!("rpm: {opts:?}"), |cx, repo| {
-        rpm(cx, repo, opts, verbose)
+        rpm(&tui::scope(), cx, repo, opts, verbose)
     })?;
 
     Ok(())
 }
 
 #[tracing::instrument(skip_all)]
-fn rpm(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) -> Result<()> {
+fn rpm(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) -> Result<()> {
     let release = opts.release.version(cx, repo)?;
     let workspace = repo.workspace(cx)?;
 
@@ -82,7 +84,7 @@ fn rpm(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) -> Result<()> {
         requires: &mut requires,
     };
 
-    packaging::install_files(&mut packager, cx, repo, verbose)?;
+    packaging::install_files(scope, &mut packager, cx, repo, verbose)?;
 
     for require in cx.config.get_all(repo, rpm_requires) {
         let dep = builder.insert_depends(&require.package);
@@ -114,9 +116,11 @@ fn rpm(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) -> Result<()> {
     }
 
     let output = opts.output.make_directory(cx, repo, "rpm");
-    output.write_package(format_args!("{name}-{release}-{ARCH}.rpm"), |out| {
-        builder.write_to(out).context(Message::RpmBuild)
-    })
+    output.write_package(
+        scope,
+        format_args!("{name}-{release}-{ARCH}.rpm"),
+        |_, out| builder.write_to(out).context(Message::RpmBuild),
+    )
 }
 
 struct RpmPackager<'a> {

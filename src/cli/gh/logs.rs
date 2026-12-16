@@ -2,7 +2,7 @@ use std::io::Write;
 
 use crate::error::{Context, Message, Result};
 use clap::Parser;
-use termcolor::{ColorChoice, StandardStream};
+use fanfare::{List, Scope};
 
 use crate::cli::WithRepos;
 use crate::ctxt::{Ctxt, DisplayPath};
@@ -62,6 +62,7 @@ impl Opts {
 }
 
 pub(super) async fn entry(
+    scope: &Scope,
     opts: &Opts,
     with_repos: &mut WithRepos<'_>,
     client: &octokit::Client,
@@ -70,11 +71,8 @@ pub(super) async fn entry(
         .run_async(
             "gh logs",
             format_args!("Github API (logs): {opts:?}"),
-            async |cx, repo| do_logs(cx, repo, opts, client).await,
-            |outcome| {
-                let mut o = StandardStream::stdout(ColorChoice::Never);
-                outcome.display(&mut o, opts.tail())
-            },
+            async |cx, repo| do_logs(&tui::scope(), cx, repo, opts, client).await,
+            |outcome| outcome.print(scope, opts.tail()),
         )
         .await?;
 
@@ -82,6 +80,7 @@ pub(super) async fn entry(
 }
 
 async fn do_logs(
+    scope: &Scope,
     cx: &Ctxt<'_>,
     repo: &Repo,
     opts: &Opts,
@@ -95,7 +94,7 @@ async fn do_logs(
                 continue;
             }
 
-            if let Some(workflow) = workflow_logs(&id, &file, opts, repo_path, client)
+            if let Some(workflow) = workflow_logs(scope, &id, &file, opts, repo_path, client)
                 .await
                 .with_context(|| Message::GhWorkflow { id: id.clone() })?
             {
@@ -112,13 +111,14 @@ async fn do_logs(
 
 #[tracing::instrument(skip_all)]
 async fn workflow_logs(
+    scope: &Scope,
     id: &str,
     file: &str,
     opts: &Opts,
     path: RepoPath<'_>,
     client: &octokit::Client,
 ) -> Result<Option<WorkflowLogs>> {
-    tui::set_step(format!("fetching the latest run of {file}"));
+    scope.activity(format!("fetching the latest run of {file}"));
 
     let Some(mut res) = client
         .workflow_runs(path.owner, path.name, file, true, Some(1))
@@ -142,7 +142,7 @@ async fn workflow_logs(
 
     let jobs = match &run.jobs_url {
         Some(jobs_url) => {
-            tui::set_step(format!("fetching the jobs of {file}"));
+            scope.activity(format!("fetching the jobs of {file}"));
 
             let mut jobs_url = jobs_url.clone();
             jobs_url
@@ -165,7 +165,7 @@ async fn workflow_logs(
             continue;
         }
 
-        tui::set_step(format!("fetching the log of `{}` in {file}", job.name));
+        scope.activity(format!("fetching the log of `{}` in {file}", job.name));
 
         let log = client
             .job_logs(path.owner, path.name, job.id)
@@ -259,11 +259,15 @@ struct Outcome {
 }
 
 impl Outcome {
-    fn display(self, o: &mut StandardStream, n: Option<usize>) -> Result<()> {
-        self.write(o, n).context(Message::WritingOutput)
+    /// Print the logs as lines of a list.
+    fn print(self, scope: &Scope, n: Option<usize>) -> Result<()> {
+        let mut o = Vec::new();
+        self.write(&mut o, n).context(Message::WritingOutput)?;
+        scope.print(List::new(String::from_utf8_lossy(&o).lines()));
+        Ok(())
     }
 
-    fn write(self, o: &mut StandardStream, n: Option<usize>) -> std::io::Result<()> {
+    fn write(self, o: &mut impl Write, n: Option<usize>) -> std::io::Result<()> {
         for WorkflowLogs { id, status, logs } in self.workflows {
             if logs.is_empty() {
                 writeln!(

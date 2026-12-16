@@ -9,7 +9,7 @@ use crate::ctxt::Paths;
 use crate::error::{Context, Error, Message, Result};
 use crate::model::Repo;
 use crate::system::{Git, System};
-use crate::tui::Progress;
+use crate::tui;
 
 /// Git cache for repository states.
 pub(crate) struct GitCache<'repo, 'a> {
@@ -70,7 +70,7 @@ impl<'repo, 'a> GitCache<'repo, 'a> {
             return Ok(Vec::new());
         }
 
-        let progress = Progress::new(label, repo_paths.len());
+        let group = tui::scope().group(label, repo_paths.len());
         let next = AtomicUsize::new(0);
         let failed = AtomicBool::new(false);
         let first_error: Mutex<Option<Error>> = Mutex::new(None);
@@ -82,14 +82,14 @@ impl<'repo, 'a> GitCache<'repo, 'a> {
         thread::scope(|scope| {
             for _ in 0..workers {
                 let repo_paths = &repo_paths;
-                let progress = &progress;
+                let group = &group;
                 let next = &next;
                 let failed = &failed;
                 let first_error = &first_error;
                 let matches = &matches;
                 let check = &check;
 
-                scope.spawn(move || {
+                scope.spawn(tui::inherit(move || {
                     loop {
                         if failed.load(Ordering::Relaxed) {
                             break;
@@ -101,11 +101,11 @@ impl<'repo, 'a> GitCache<'repo, 'a> {
                         };
 
                         let display = display_label(paths, repo_path);
-                        let task = progress.start_task(display);
+                        let task = group.task(display);
                         let path = paths.to_path(repo_path);
 
                         let result = {
-                            let _current = task.enter();
+                            let _bridge = tui::enter_scope(&task);
                             check(git, &path).with_context(|| Message::GitCacheChecking {
                                 repo: display_label(paths, repo_path),
                                 what: what.to_owned(),
@@ -122,10 +122,10 @@ impl<'repo, 'a> GitCache<'repo, 'a> {
                                         *entry = true;
                                     }
                                 }
-                                task.finish_ok();
+                                task.ok();
                             }
                             Err(err) => {
-                                task.finish_err();
+                                task.fail();
                                 failed.store(true, Ordering::Relaxed);
                                 let mut guard =
                                     first_error.lock().unwrap_or_else(|e| e.into_inner());
@@ -136,11 +136,11 @@ impl<'repo, 'a> GitCache<'repo, 'a> {
                             }
                         }
                     }
-                });
+                }));
             }
         });
 
-        progress.finish();
+        drop(group);
 
         if let Some(err) = first_error.into_inner().unwrap_or_else(|e| e.into_inner()) {
             return Err(err);

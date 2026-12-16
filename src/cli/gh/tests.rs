@@ -257,6 +257,31 @@ const RELEASES: &str = r#"[{
 }]"#;
 
 #[test]
+fn trigger_prints_what_was_triggered() {
+    let server = Server::new(&[(204, "")]);
+
+    let repos = [github("alpha")];
+    let args = ["trigger", "ci", "--ref", "main", "-f", "who=you"];
+    let (result, shown) = tui::capture(0, || run(&repos, &args, Some(&server)));
+    result.unwrap();
+
+    let task = shown.group("gh trigger").task("~/alpha");
+    assert_eq!(task.outcome(), Outcome::Ok);
+    assert_eq!(
+        shown.list().items(),
+        ["~/alpha: Triggered workflow `ci.yml` on `main` with who=you"]
+    );
+
+    let requests = server.requests();
+    let expected = "POST /repos/example/alpha/actions/workflows/ci.yml/dispatches ";
+    assert!(
+        requests[0].line.starts_with(expected),
+        "{}",
+        requests[0].line
+    );
+}
+
+#[test]
 fn unchanged_release_is_not_updated() {
     let server = Server::new(&[(200, r#"{"object": {"sha": "abc"}}"#), (200, RELEASES)]);
 

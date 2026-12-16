@@ -3,6 +3,7 @@ use std::path::Path;
 
 use crate::error::{Context, Message, Result};
 use clap::Parser;
+use fanfare::Scope;
 use kolli::msi;
 use relative_path::RelativePath;
 
@@ -12,6 +13,7 @@ use crate::ctxt::Ctxt;
 use crate::model::Repo;
 use crate::packaging::{self, Packager};
 use crate::release::ReleaseOpts;
+use crate::tui;
 
 use super::output::OutputOpts;
 
@@ -29,14 +31,14 @@ pub(crate) fn entry<'repo>(
     verbose: bool,
 ) -> Result<()> {
     with_repos.run("build .msi", format_args!("msi: {opts:?}"), |cx, repo| {
-        msi(cx, repo, opts, verbose)
+        msi(&tui::scope(), cx, repo, opts, verbose)
     })?;
 
     Ok(())
 }
 
 #[tracing::instrument(skip_all)]
-fn msi(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) -> Result<()> {
+fn msi(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) -> Result<()> {
     let release = opts.release.version(cx, repo)?;
     let workspace = repo.workspace(cx)?;
 
@@ -68,12 +70,13 @@ fn msi(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) -> Result<()> {
         builder: &mut builder,
     };
 
-    packaging::install_files(&mut packager, cx, repo, verbose)?;
+    packaging::install_files(scope, &mut packager, cx, repo, verbose)?;
 
     let output = opts.output.make_directory(cx, repo, "msi");
     output.write_package(
+        scope,
         format_args!("{name}-{release}-{os}-{arch}.msi", os = consts::OS,),
-        |out| builder.write_to(out).context(Message::MsiBuild),
+        |_, out| builder.write_to(out).context(Message::MsiBuild),
     )
 }
 
