@@ -34,7 +34,7 @@ kick changes --save
 ```text
 ./Cargo.toml:
 ...
-✓   0.0s saving files · 2 files saved
+✓   0.0s kick saving files . · 2 files saved
 ```
 
 `git status` now shows the changed `Cargo.toml` and a new `README.md`. Look the
@@ -54,8 +54,11 @@ you edited `README.md` after the check, saving refuses rather than overwriting
 your edit, and saves nothing at all:
 
 ```text
-ERROR kick::changes: README.md: was modified after changes to it were staged
-ERROR kick::changes: Not saving any changes since not every file could be saved, use `--partial` to save what can be saved
+✗   0.0s kick saving files . · 0 of 1 file saved
+✗  error README.md: was modified after changes to it were staged
+✗  error Not saving any changes since not every file could be saved, use `--partial` to save what can be saved
+...
+✗  error Failed to apply 1 change(s)
 ```
 
 Either run `kick check` again so the changes are made from the current files,

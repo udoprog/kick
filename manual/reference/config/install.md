@@ -148,8 +148,8 @@ following options which work the same as they do for
 * `--dry-run` prints what would be built, installed and run instead of doing
   it, as if nothing was installed yet. The command which runs the install refers
   to what it runs by size, as in `sh -c <local script, 1446 bytes>`.
-* `--verbose` / `-V` prints the same while doing it, along with the output, exit
-  code and time of each command.
+* `--verbose` / `-V` prints the same while doing it, along with each command,
+  its output and how it ended.
 
 As with other actions, which repositories are installed is controlled by the
 usual repository selection options.

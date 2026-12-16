@@ -92,8 +92,8 @@ A few sets are computed when you use them:
 Commit everywhere you have work in progress, or see what's unreleased:
 
 ```sh
-kick run --set @dirty git status --short
-kick run --set @unreleased git log --oneline -3
+kick run -V --set @dirty git status --short
+kick run -V --set @unreleased git log --oneline -3
 ```
 
 ### Groups

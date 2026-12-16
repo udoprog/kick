@@ -41,7 +41,7 @@ with one which is not. An outdated file still works, since it is converted while
 it is loaded, but every command warns about it:
 
 ```text
-WARN Kick.toml uses an outdated configuration format, run `kick config fix` to update to version 1.0
+!   warn Kick.toml uses an outdated configuration format, run `kick config fix` to update to version 1.0
 ```
 
 There are two ways to update it, both of which add the version to the top of the
@@ -50,8 +50,8 @@ formatting are kept.
 
 * `kick config fix` updates every outdated file which is loaded from the current
   directory, including the global configuration. Use `--dry-run` to see what it
-  would change, and `--id <name>` to only update the configuration repo
-  `repos.d/<name>/`.
+  would change, shown as a diff of each file, and `--id <name>` to only update
+  the configuration repo `repos.d/<name>/`.
 * `kick check` proposes to update the `Kick.toml` files of the project, like any
   other change it finds. This is the [`config` lint](./config/toplevel.md#lints-and-lintid),
   and does not include the global configuration.
@@ -71,7 +71,7 @@ ignores that setting as if it was not set, and loads the rest of the
 configuration as usual:
 
 ```text
-WARN ~/hello/Kick.toml: .build: got unsupported key: binray (ignored)
+!   warn ~/hello/Kick.toml: .build: got unsupported key: binray (ignored)
 ```
 
 Only the offending setting is ignored: one bad element of a list (such as one

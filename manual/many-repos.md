@@ -309,9 +309,7 @@ Without it, kick lists the directories with some of what is in them and the
 option to pass, and neither clones nor fetches anything:
 
 ```text
-Error: Refusing to overwrite files in 1 directory which is not a repository:
-  repos/alpha: `README.md`, `notes.txt`, `src`
-
+✗  error Refusing to overwrite files in 1 directory which is not a repository:   repos/alpha: `README.md`, `notes.txt`, `src`
 Hint: pass `--allow-dangerous overwrite-1-directories` to go ahead
 ```
 
@@ -348,8 +346,11 @@ From the root, every kick command runs over every repo. `kick check` reports
 each file by its path from the root:
 
 ```text
-repos/alpha/README.md: Missing README
-repos/beta/README.md: Missing README
+warning: missing README
+  --> repos/alpha/README.md
+...
+warning: missing README
+  --> repos/beta/README.md
 ...
 ```
 
@@ -359,20 +360,26 @@ applies them across every repository at once.
 Your own commands run the same way with `kick run`:
 
 ```sh
-kick run git status --short
+kick run -V git status --short
 ```
 
 ```text
-✓ 0.0s repos/alpha 1/2 · exit code 0
-✓ 0.0s repos/beta 2/2 · exit code 0
+...
+✓   0.0s repos/alpha git status --short 1/2 · exit code 0
+$ (cd repos/alpha && GIT_PAGER=cat PAGER=cat git status --short)
+✓   0.0s repos/beta  git status --short 2/2 · exit code 0
+$ (cd repos/beta && GIT_PAGER=cat PAGER=cat git status --short)
 ?? notes.txt
+✓   0.0s kick git status --short · 2 ok
 ```
 
 The command runs in several repos at once. While repos are running they appear
-in the live progress view; as each repo finishes, its completion line and merged
-output are printed together on their own lines so output from parallel repos
-never interleaves. In a single repo output is streamed as it comes. All of this
-is written to stdout, so it can be piped to `less` or `grep`.
+in the live progress view. What a command prints is only shown if it fails, so
+pass `--verbose` (`-V`) when the output is what you are after, as above. Each
+repo's command and output are printed together once it is done, so output from
+parallel repos never interleaves. All of this is written to stderr, so use
+`2>&1` to pipe it to `less` or `grep`. With `--interactive` a command writes
+straight to your terminal, on the streams it chooses.
 
 Commands run with stdin closed, so a tool that prompts for input gets end of
 input instead of stalling the run, and with `PAGER` and `GIT_PAGER` set to
@@ -390,7 +397,7 @@ error: the crate `serde-jsn` could not be found in registry index.
 ✗   1.1s repos/beta  upgrade 1/3 · failed
 ▸   1.2s repos/alpha cargo upgrade · checking alpha's dependencies
 ▸   1.2s repos/gamma cargo upgrade · checking gamma's dependencies
-⠴   1.2s upgrade ━━━━━━────────────── 1/3 · 1 failed
+⠴   1.2s kick upgrade ━━━━━━────────────── 1/3 · 1 failed
 ```
 
 Every line starts with what came of it and how long it took, followed by the
@@ -400,27 +407,36 @@ repo, unless there is only one:
   far it has come if that is known, such as `3/12`. These lines are gone once
   kick is done.
 * `✓` is done, followed by what came out of it if there is something to tell. A
-  step which takes no time leaves no line.
+  step which takes no time and has nothing to tell leaves no line.
 * `✗` failed. What the command printed is shown below it.
 * `○` was skipped, followed by why.
+* `■` was cancelled, such as by Ctrl-C.
+* `!` is a warning.
 
 A step can have parts, which are named after it, as in `building › trug`.
+
+When there are several repos, a step which went well has no line of its own in
+the live view, only the repo's line does. It has one without a terminal, and with
+`--verbose`. This is how everything built with
+[fanfare](https://udoprog.github.io/fanfare/#/manual/) looks, see [reading the
+output](https://udoprog.github.io/fanfare/#/manual/look).
 
 ### See the commands
 
 kick runs other programs to do its work, such as `cargo` and `git`. Pass
-`--verbose` (`-V`) to print each of them as it starts, what it prints as it
-comes, and its exit code and time:
+`--verbose` (`-V`) to print each of them, with what it printed and how it ended,
+as the step which ran it is over:
 
 ```sh
 kick upgrade -V
 ```
 
 ```text
-         repos/alpha $ (cd repos/alpha && cargo upgrade)
-    Updating 'https://github.com/rust-lang/crates.io-index' index
-         repos/alpha └ exit code 0 in 1.6s
 ✓   1.6s repos/alpha cargo upgrade · 1 file changed
+$ (cd repos/alpha && cargo upgrade)
+    Updating 'https://github.com/rust-lang/crates.io-index' index
+ended with exit code 0
+✓   1.6s repos/alpha upgrade 1/2
 ```
 
 What comes after the `$` is the command as it was run, quoted so that you can
@@ -433,19 +449,42 @@ Small things kick looks up for itself, such as `git rev-parse` or `rustc
 
 `--verbose` also prints which configuration files are loaded.
 
+### Logs
+
+To look into a problem, `--debug` adds kick's debug logs and `--trace` its trace
+logs, and both show what programs print even if they succeed. Add `--verbose` for
+the commands themselves. Give the flags after the command, as in `kick upgrade
+--debug`. `RUST_LOG` picks what is logged in finer detail, such as
+`RUST_LOG=kick=trace`. See fanfare's [logs](https://udoprog.github.io/fanfare/#/manual/logs).
+
 ### Without a terminal
 
-When stdout or stderr is not a terminal, as on CI or when either is redirected,
-kick draws nothing that is running. Only the lines which are left behind are
-printed, in order. The same goes if `TERM` is `dumb`. To get that on a terminal,
-pass `--no-tui` or set `KICK_NO_TUI=1`:
+What kick does is shown on stderr. Results, such as the findings and diffs of
+`kick check` or what `kick deps` lists, go to stdout.
+
+When stderr is not a terminal, as on CI or when it is redirected, kick draws
+nothing that is running. Only the lines which are left behind are printed, in
+order. The same goes if `TERM` is `dumb`. To get that on a terminal, pass
+`--no-tui`, or set `KICK_NO_TUI=1` or `KICK_PLAIN=1`:
 
 ```sh
 kick upgrade --no-tui
 ```
 
-Any value of `KICK_NO_TUI` other than an empty one, `0` or `false` counts.
-`--no-tui` leaves the colors as they are.
+Any value of either variable other than an empty one, `0` or `false` counts.
+`--no-tui` leaves the colors as they are. `KICK_PLAIN` and `KICK_COLOR`, below,
+are kick's names for variables which every fanfare application has, see its
+[settings](https://udoprog.github.io/fanfare/#/manual/settings).
+
+### Stop a run
+
+The first Ctrl-C asks kick to stop: it starts on no more repos, and `kick
+publish` publishes no more crates. A command which is running gets the Ctrl-C
+from your terminal too, and kick waits for one which carries on. A second Ctrl-C
+ends kick right away. At a prompt which reads what you type, such as the token of
+`kick login` or the profile of `kick deploy`, it takes two. [`--set
+bad`](sets.md#retry-what-failed) picks the repos which failed or were never
+reached.
 
 ### Colors
 
@@ -490,7 +529,7 @@ all of them. To narrow the selection:
 matches:
 
 ```sh
-kick run -p repos/alpha -n beta git log --oneline -1
+kick run -V -p repos/alpha -n beta git log --oneline -1
 ```
 
 The options are the same for every kick command, so `kick check -n alpha` or
@@ -516,7 +555,8 @@ repos/beta: https://github.com/example/beta
   Workflow `release` (no runs)
 ```
 
-A workflow which has never run is listed as `no runs`.
+A workflow which has never run is listed as `no runs`. The list goes to stdout,
+without colors, and the command fails if a latest run did.
 
 When one fails, `kick gh logs` prints the logs of the failed jobs of the latest
 run. Only the last 100 lines of each are shown: `--tail <N>` shows the last

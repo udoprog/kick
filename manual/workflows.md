@@ -43,10 +43,11 @@ kick run --list-jobs
 ```
 
 ```text
-Workflow: ci
-  Job: test {os=ubuntu-latest}
-  Job: test {os=windows-latest}
-  Job: fmt
+▸ .
+  ci
+    ├─ test {os=ubuntu-latest}
+    ├─ test {os=windows-latest}
+    └─ fmt
 ```
 
 Run one with `--job`. Add `--dry-run` first to see what would run without
@@ -57,11 +58,12 @@ kick run --job fmt --dry-run
 ```
 
 ```text
-         $ cargo fmt --check
 ○        ci / fmt › cargo fmt --check · skipped: dry run
 ✓   0.3s ci / fmt · nothing run, 1 skipped
-✓   0.3s job fmt
+✓   0.3s kick job fmt .
 ```
+
+With `--verbose` (`-V`) each step's command is printed too.
 
 Drop `--dry-run` and the steps run, in the repository, with your own toolchain.
 `kick run --workflow ci` runs every job of a workflow.
@@ -70,13 +72,12 @@ Every step leaves a line with its result and time, or why it was skipped. What a
 step prints is only shown if it fails:
 
 ```text
-○        ci / test › actions/checkout@v4 · skipped: already in the checkout
-         $ cargo test
+○        ci / test {os=ubuntu-latest} › actions/checkout@v4 · skipped: already in the checkout
+✗   3.2s ci / test {os=ubuntu-latest} › cargo test · exit code 101
+$ cargo test
 error: test failed, to rerun pass `--lib`
-         └ exit code 101 in 3.2s
-✗   3.2s ci / test › cargo test · exit code 101
-✗   3.5s ci / test · failed
-✗   3.5s job test · failed
+ended with exit code 101
+✗   3.5s kick job test . · failed
 ```
 
 With `--verbose` (`-V`) it is always shown, along with the commands run by
@@ -124,6 +125,10 @@ A few things to know about how jobs run:
 * `--same-os` ignores `runs-on` and runs every job on the current system.
 * `--matrix-filter os=ubuntu-latest` only runs the matrix combinations with
   that value, and `--matrix-ignore <key>` drops a matrix variable.
+* If your machine lacks something a job needs, such as a C compiler, the OpenSSL
+  headers or the Node version an action asks for, kick warns with the command
+  which installs it as a `Hint: run: …`. `--fix` runs those commands for you,
+  most of them with `sudo`.
 * `-E KEY=value` sets an environment variable for the steps, and `-E KEY` passes
   one through from your environment. It replaces what the workflow or the job
   sets, but not the `env:` of a step or what has been written to `$GITHUB_ENV`.
@@ -143,7 +148,8 @@ through every repository by hand. For the workflow above, once
 `actions/checkout` `v5` is out:
 
 ```text
-./.github/workflows/ci.yml: Outdated action: got `v4` but the latest is `v5`
+./.github/workflows/ci.yml: [ci-action-versions] Outdated action: got `v4` but the latest is `v5`
+note: lint `ci-action-versions` — run `kick lint show ci-action-versions` to configure or disable
 ./.github/workflows/ci.yml:
 13         matrix:
 14           os: [ubuntu-latest, windows-latest]
@@ -193,7 +199,7 @@ crate with `rust-version = "1.85"` and an `msrv` job using
 `dtolnay/rust-toolchain@1.80`, it proposes `@1.85`:
 
 ```text
-./.github/workflows/ci.yml: Outdated rust version in rust-toolchain action: got `1.80` but expected `1.85`
+./.github/workflows/ci.yml: [ci] Outdated rust version in rust-toolchain action: got `1.80` but expected `1.85`
 ```
 
 ## Trigger a workflow on GitHub
@@ -220,10 +226,7 @@ be allowed. Without that, kick lists the repos and the option to pass, and
 triggers nothing:
 
 ```text
-Error: Refusing to trigger a workflow in 2 repos on GitHub:
-  repos/alpha: example/alpha, `release.yml` on its default branch
-  repos/beta: example/beta, `release.yml` on its default branch
-
+✗  error Refusing to trigger a workflow in 2 repos on GitHub:   repos/alpha: example/alpha, `release.yml` on its default branch   repos/beta: example/beta, `release.yml` on its default branch
 Hint: pass `--allow-dangerous trigger-2-repos` to go ahead
 ```
 

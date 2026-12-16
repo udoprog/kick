@@ -45,7 +45,9 @@
 //!
 //! ```text
 //! > kick check
-//! ./README.md: Missing README
+//! warning: missing README
+//!   --> ./README.md
+//! note: lint `readme` — run `kick lint show readme` to configure or disable
 //! ./Cargo.toml:
 //!   package.description: missing
 //!   ...
@@ -58,9 +60,11 @@
 //!     +repository = "https://github.com/example/hello"
 //! ./README.md: New file
 //!     +# hello
+//!     +
 //!     +Say hello to the world.
 //!     ...
-//! INFO kick: Writing to /home/me/.local/state/kick/projects/%2Fhome%2Fme%2Fhello.gz, use `kick changes` to review it later
+//! ✓   0.0s kick check .
+//!     info Writing to /home/me/.local/state/kick/projects/%2Fhome%2Fme%2Fhello.gz, use `kick changes` to review it later
 //! ```
 //!
 //! Nothing has been changed yet. Review what kick proposed with `kick changes`,

@@ -45,7 +45,9 @@ kick check
 kick looks the repository over and prints what it finds:
 
 ```text
-./README.md: Missing README
+warning: missing README
+  --> ./README.md
+note: lint `readme` — run `kick lint show readme` to configure or disable
 ./Cargo.toml:
   package.license: missing
   package.readme: missing
@@ -69,19 +71,23 @@ kick looks the repository over and prints what it finds:
     +license = "MIT/Apache-2.0"
 ./README.md: New file
     +# hello
+    +
     +Say hello to the world.
     +
     +```rust
     +assert_eq!(hello::greet(), "hello");
     +```
-INFO kick: Writing to /home/me/.local/state/kick/projects/%2Fhome%2Fme%2Fhello.gz, use `kick changes` to review it later
+✓   0.0s kick check .
+    info Writing to /home/me/.local/state/kick/projects/%2Fhome%2Fme%2Fhello.gz, use `kick changes` to review it later
 ```
 
 There are two kinds of output here:
 
 * **Findings**, such as `package.description: missing`. These are things kick
-  noticed but can't decide for you. You fix them by hand, here by adding a
-  `description`, `keywords` and `categories` to `Cargo.toml`.
+  noticed. It proposes a change for those it can fix, and leaves the rest to
+  you, here adding a `description`, `keywords` and `categories` to
+  `Cargo.toml`. The `note:` line names the [lint](reference/config/toplevel.md#lints-and-lintid)
+  which found them.
 * **Proposed changes**, shown as diffs. Lines starting with `-` would be
   removed and lines with `+` added. Here kick proposes the missing `readme`,
   `repository` and `license` keys, puts the `[package]` keys in order, drops
@@ -127,8 +133,15 @@ project:
 * **Badges** and an optional wordmark (logo or banner image) above the crate
   documentation and README, once you [configure them](reference/config/badges.md).
 
-`kick check --url-checks` also fetches every URL the documentation links to and
-reports the ones that are broken.
+`kick check --url-checks` also fetches every URL the documentation links to.
+Each broken one is reported on stderr with the file, line and column which link
+to it:
+
+```text
+✗  error bad url `https://example.com/missing`: 404 Not Found
+      at ./src/lib.rs:1:10
+    note //! See [the guide](https://example.com/missing).
+```
 
 ## Next
 

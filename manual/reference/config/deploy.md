@@ -724,7 +724,7 @@ section cannot reject a misspelled option outright. Instead `kick deploy`
 template never refers to, so writing `enabel = true` is reported as:
 
 ```text
-WARN `enabel` in `[deploy.systemd]` is not used by the built-in template
+!   warn `enabel` in `[deploy.systemd]` is not used by the built-in template
 ```
 
 A variable which kick provides to the template, such as `binary` or `host`, is
@@ -1460,13 +1460,13 @@ by `kick install`:
   them by size, as in `ssh moore <remote script, 3275 bytes>`. Logs and errors
   abbreviate long arguments the same way.
 * `--verbose` / `-V` prints what is deployed, the unit being installed and how
-  each file compares to what is installed. It also prints every command just
-  before it runs, followed by its output, exit code and time, both on this
-  machine and on the host. Those run on a host are told apart by its name:
+  each file compares to what is installed. It also prints every command which is
+  run, followed by its output and how it ended, both on this machine and on the
+  host. Those run on a host are told apart by its name:
 
   ```text
-            moore $ sudo -n systemctl restart track
-            moore └ exit code 0 in 0.1s
+  moore$ sudo -n systemctl restart track
+  ended with exit code 0
   ```
 
   The `ssh` commands are printed with the whole script they run. Passing it

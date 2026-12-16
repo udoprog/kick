@@ -39,6 +39,7 @@ kick version --minor --commit --dry-run
 
 ```text
 .: hello 0.1.0 -> 0.2.0
+✓   0.0s kick bump version .
 ./Cargo.toml:
 1    [package]
 2    name = "hello"
@@ -46,8 +47,8 @@ kick version --minor --commit --dry-run
     +version = "0.2.0"
 4    authors = ["Jane Doe <jane@example.com>"]
 5    edition = "2024"
-INFO kick::changes: Would make commit `Release 0.2.0`
-INFO kick::changes: Would make tag `0.2.0`
+    info Would make commit `Release 0.2.0`
+    info Would make tag `0.2.0`
 ```
 
 Without `--dry-run`, the new versions are [staged](fixing.md#staged-changes)
@@ -60,11 +61,13 @@ kick version --minor --commit --save
 ```
 
 ```text
-✓   0.0s bump version
-✓   0.0s saving files · 1 file saved
+.: hello 0.1.0 -> 0.2.0
+✓   0.0s kick bump version .
+...
+✓   0.0s kick saving files . · 1 file saved
 ✓   0.0s committing · `Release 0.2.0`, 1 file
 ✓   0.0s tagging · `0.2.0`
-✓   0.0s release
+✓   0.0s kick release .
 ```
 
 Nothing is pushed. Look the commit over and push it, and the tag, yourself.
@@ -76,7 +79,7 @@ already staged, kick lists them in a warning, also with `--dry-run`, and leaves
 them as they are:
 
 ```text
-WARN kick::changes: .: Leaving modified files which kick did not write out of the commit: notes.txt
+!   warn .: Leaving modified files which kick did not write out of the commit: notes.txt
 ```
 
 A file kick wrote which git ignores is not committed either, and is listed in a
@@ -99,6 +102,7 @@ kick version --patch hello hello-cli --commit --save
 ```
 
 ```text
+...
 ✓   0.0s committing · `Release hello-0.1.1, hello-cli-0.3.2`, 2 files
 ✓   0.0s tagging · `hello-0.1.1`
 ✓   0.0s tagging · `hello-cli-0.3.2`
@@ -119,6 +123,7 @@ kick version --patch hello-macros --commit --save
 ```
 
 ```text
+...
 ✓   0.0s committing · `Release hello-0.1.1`, 2 files
 ✓   0.0s tagging · `hello-0.1.1`
 ```
@@ -174,7 +179,7 @@ kick version --fix hello --feature hello-cli hello-test --commit --dry-run
 .: hello 0.1.0 -> 0.1.1
 .: hello-cli 1.3.0 -> 1.4.0
 .: hello-test 1.0.2 -> 1.1.0
-INFO kick::changes: Would make commit `Release hello-0.1.1, hello-cli-1.4.0, hello-test-1.1.0`
+    info Would make commit `Release hello-0.1.1, hello-cli-1.4.0, hello-test-1.1.0`
 ```
 
 One level flag may be given without crates. It then applies to the crates
@@ -245,12 +250,18 @@ depends on:
 kick publish --dry-run
 ```
 
-`--dry-run` passes `--dry-run` to `cargo publish`, so you see the order and
-that each crate packages without publishing anything. Name crates to only
-publish those, `--skip <crate>` to leave one out, and pass anything else to
+This lists what would be published. `--dry-run` makes it `cargo publish
+--dry-run`, which `--save` runs, so you see the order and that each crate packages
+without publishing anything:
+
+```sh
+kick publish --dry-run --save
+```
+
+Name crates to only publish those, `--skip <crate>` to leave one out, and pass anything else to
 `cargo publish` with `--option`, such as `--option=--locked`.
 
-Without `--dry-run` the publishes are [staged](fixing.md#staged-changes), and
+Either way the publishes are [staged](fixing.md#staged-changes), and
 made with `kick changes --save`, or straight away with `--save`.
 
 While publishing, kick shows which crate it is at and what cargo is doing, and
@@ -259,11 +270,11 @@ not published, the others still are:
 
 ```text
 ✓  21.4s publishing hello-core 0.2.0 · 1/4 · published
-✗   3.2s publishing hello-macros 0.2.0 · 2/4 · exit code 101
+✗   3.2s publishing hello-macros 0.2.0 · exit code 101
 error: failed to verify package tarball
-✗   0.0s publishing hello 0.2.0 · 3/4 · not published, since `hello-macros` was not
+✗   0.0s publishing hello 0.2.0 · not published, since `hello-macros` was not
 ✓  19.8s publishing hello-cli 0.2.0 · 4/4 · published
-✗  44.4s publish · 2 published, 1 failed, 1 not published
+✗  44.4s kick publish . · 2 published, 1 failed, 1 not published
 Published (2 crates):
   hello-core 0.2.0
   hello-cli 0.2.0
@@ -287,10 +298,7 @@ kick publish --all --save
 ```
 
 ```text
-Error: Refusing to publish crates from 2 repos, which can't be undone:
-  repos/hello: hello 0.2.0, hello-macros 0.2.0
-  repos/world: world 1.0.3
-
+✗  error Refusing to publish crates from 2 repos, which can't be undone:   repos/hello: hello 0.2.0, hello-macros 0.2.0   repos/world: world 1.0.3
 Hint: pass `--allow-dangerous publish-2-repos` to go ahead
 ```
 

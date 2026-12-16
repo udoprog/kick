@@ -48,11 +48,13 @@ Run it for real and you see what kick is on. Each step leaves a line with how
 long it took as it completes, followed by the total:
 
 ```text
+    info    Compiling tool v0.1.0 (/home/me/src/tool)
+    info     Finished `release` profile [optimized] target(s) in 48.03s
 ✓  48.1s building · release profile
 ✓   0.0s localhost › comparing with what is installed · 1 of 1 file to install
-✓   0.0s localhost › installing /home/me/.local/bin/tool · changed
+✓   0.0s localhost › installing /home/me/.local/bin/tool · new
 ✓   0.1s localhost · changed 1 of 1 file
-✓  48.2s install
+✓  48.2s kick install .
 ```
 
 See [follow what kick is doing](many-repos.md#follow-what-kick-is-doing) for how
@@ -168,7 +170,7 @@ that it's running:
 ✓   0.1s moore › restarting tool · binary changed
 ✓   1.1s moore › checking that tool is active · active
 ✓   2.9s moore · changed 1 of 2 files, tool restarted
-✓  51.4s deploy
+✓  51.4s kick deploy .
 ```
 
 Deploy again without changing anything, and nothing is installed or restarted.
@@ -188,10 +190,7 @@ kick deploy --all
 ```
 
 ```text
-Error: Refusing to deploy 2 repos over ssh:
-  repos/tool: integration@moore
-  repos/web: profile `server`, moore, dahl
-
+✗  error Refusing to deploy 2 repos over ssh:   repos/tool: integration@moore   repos/web: profile `server`, moore, dahl
 Hint: pass `--allow-dangerous deploy-2-repos` to go ahead
 ```
 
