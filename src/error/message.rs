@@ -904,6 +904,12 @@ pub(crate) enum Message {
     DeployMissingHost,
     #[message("Cannot determine the binary to install")]
     DeployCannotDetermineBinary,
+    #[message("Package `{package}` has no bin targets to install")]
+    DeployNoBinTargets { package: String },
+    #[message(
+        "Cannot tell which binary of package `{package}` to install, it has several: {candidates}"
+    )]
+    DeployAmbiguousBinary { package: String, candidates: String },
     #[message("Creating directory for ssh control sockets")]
     DeployCreatingControlDir,
     #[message("Command failed with {status}: {command}")]

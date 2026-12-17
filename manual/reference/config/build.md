@@ -15,8 +15,8 @@ A Cargo project builds without any configuration with:
 cargo build --release
 ```
 
-After which `target/release/<binary>` is installed, where the binary is named
-after the primary crate of the project. If `cargo_toml` points to a manifest in
+After which `target/release/<binary>` is installed, where the binary is the
+only bin target of the primary crate of the project. If `cargo_toml` points to a manifest in
 a subdirectory, cargo is run in that directory instead. The target directory is
 the one cargo reports, so a workspace, `CARGO_TARGET_DIR` and the
 `build.target-dir` setting are all taken into account.
@@ -25,10 +25,14 @@ the one cargo reports, so a workspace, `CARGO_TARGET_DIR` and the
 
 ### `[build]` section
 
-* `binary` the name of the binary which is installed. Defaults to `package` if
-  that is set, and otherwise to the name of the primary crate of the project,
-  which is the crate named after the project or else the package at the root of
-  the repo. Set it for a workspace whose binary is in a member crate.
+* `binary` the name of the binary which is installed. Defaults to the only bin
+  target of the crate being built: `package` if that is set, and otherwise the
+  primary crate of the project, which is the crate named after the project or
+  else the package at the root of the repo. Bin targets are found as Cargo finds
+  them: the `[[bin]]` entries of the manifest, and unless `autobins = false`,
+  `src/main.rs` (named after the package), `src/bin/<name>.rs` and
+  `src/bin/<name>/main.rs`. Set it when the crate has several bin targets, or
+  for a workspace whose binary is in a member crate.
 * `package` the cargo package to build, passed as `--package <package>`. By
   default cargo builds whatever it builds from the root, which for a workspace
   are its `default-members`.

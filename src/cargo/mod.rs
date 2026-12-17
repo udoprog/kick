@@ -21,8 +21,10 @@ pub(crate) mod rust_version;
 
 pub(crate) mod runner;
 
+pub(crate) use self::bins::default_binary;
+mod bins;
+
 use std::collections::HashSet;
-use std::{fs, io};
 
 use musli::{Decode, Encode};
 use nondestructive::toml::{Document, Table, TableMut, Value};
@@ -62,72 +64,6 @@ pub(crate) fn open(cx: &Ctxt<'_>, manifest_path: &RelativePath) -> Result<Option
     }))
 }
 
-/// A binary defined in a cargo manifest.
-pub(crate) enum ManifestBinary {
-    /// An autobin directory which should be listed.
-    AutoBin(RelativePathBuf),
-    /// An automatic main binary.
-    AutoMain(String, RelativePathBuf),
-}
-
-impl ManifestBinary {
-    pub(crate) fn list(&self, cx: &Ctxt<'_>, names: &mut Vec<String>) -> Result<()> {
-        match self {
-            ManifestBinary::AutoBin(dir) => {
-                let dir = cx.to_path(dir);
-
-                let entries = match fs::read_dir(&dir) {
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                    Err(e) => {
-                        return Err(e).with_context(|| Message::Path(dir.clone()));
-                    }
-                    Ok(entries) => Some(entries),
-                };
-
-                let mut paths = Vec::new();
-
-                for entry in entries.into_iter().flatten() {
-                    let entry = entry.with_context(|| Message::ListingDir(dir.clone()))?;
-                    paths.push(entry.path());
-                }
-
-                for path in cx.overlay.pending_in(&dir) {
-                    if !paths.iter().any(|p| p.file_name() == path.file_name()) {
-                        paths.push(path);
-                    }
-                }
-
-                for path in paths {
-                    if !cx.is_file(&path) {
-                        continue;
-                    }
-
-                    if !matches!(path.extension().and_then(|s| s.to_str()), Some("rs")) {
-                        continue;
-                    }
-
-                    let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
-                        continue;
-                    };
-
-                    names.push(name.to_owned());
-                }
-            }
-            ManifestBinary::AutoMain(name, path) => {
-                let path = cx.to_path(path);
-
-                if !cx.is_file(&path) {
-                    return Ok(());
-                }
-
-                names.push(name.to_owned());
-            }
-        }
-
-        Ok(())
-    }
-}
-
 /// A parsed `Cargo.toml`.
 #[derive(Debug, Clone, Encode, Decode)]
 pub(crate) struct Manifest {
@@ -145,22 +81,6 @@ impl Manifest {
     /// Directory of manifest.
     pub(crate) fn dir(&self) -> &RelativePath {
         self.path.parent().unwrap_or(RelativePath::new("."))
-    }
-
-    /// List of binary candidates.
-    pub(crate) fn binaries(&self, binaries: &mut Vec<ManifestBinary>) -> Result<()> {
-        if let Some(package) = self.as_package()
-            && package.is_autobin()
-        {
-            binaries.push(ManifestBinary::AutoBin(self.dir().join("src").join("bin")));
-
-            binaries.push(ManifestBinary::AutoMain(
-                package.name()?.to_owned(),
-                self.dir().join("src").join("main.rs"),
-            ));
-        }
-
-        Ok(())
     }
 
     /// Find the location of the entrypoint `lib.rs`.

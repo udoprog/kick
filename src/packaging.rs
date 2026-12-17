@@ -76,47 +76,41 @@ fn collect_files(
 
     let config = cx.config.package_binaries(repo);
 
-    let mut binaries = Vec::new();
-    let mut names = Vec::new();
     let mut files = 0usize;
     let mut missing = 0usize;
 
     if config.enabled.unwrap_or(false) {
         for manifest in workspace.packages() {
-            manifest.binaries(&mut binaries)?;
+            for target in manifest.bin_targets(cx)? {
+                let name = target.name;
 
-            for binary in binaries.drain(..) {
-                binary.list(cx, &mut names)?;
-
-                for name in names.drain(..) {
-                    if config.exclude.contains(&name) {
-                        tracing::debug!(?name, "Skipping excluded binary");
-                        continue;
-                    }
-
-                    let mut b = RelativePathBuf::from(repo.path());
-
-                    b.push("target");
-                    b.push("release");
-                    b.push(&name);
-                    b.set_extension(EXE_EXTENSION);
-
-                    let path = cx.to_path(b);
-
-                    if !path.is_file() {
-                        tracing::error!("Binary not found: {}", path.tilde());
-                        missing = missing.saturating_add(1);
-                        continue;
-                    }
-
-                    add(&path, &format_args!("binary `{name}`"));
-
-                    packager
-                        .add_binary(&name, &path)
-                        .with_context(|| Message::Path(path.clone()))?;
-
-                    files = files.saturating_add(1);
+                if config.exclude.contains(&name) {
+                    tracing::debug!(?name, "Skipping excluded binary");
+                    continue;
                 }
+
+                let mut b = RelativePathBuf::from(repo.path());
+
+                b.push("target");
+                b.push("release");
+                b.push(&name);
+                b.set_extension(EXE_EXTENSION);
+
+                let path = cx.to_path(b);
+
+                if !path.is_file() {
+                    tracing::error!("Binary not found: {}", path.tilde());
+                    missing = missing.saturating_add(1);
+                    continue;
+                }
+
+                add(&path, &format_args!("binary `{name}`"));
+
+                packager
+                    .add_binary(&name, &path)
+                    .with_context(|| Message::Path(path.clone()))?;
+
+                files = files.saturating_add(1);
             }
         }
     }

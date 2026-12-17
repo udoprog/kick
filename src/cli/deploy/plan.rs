@@ -129,11 +129,7 @@ impl Plan {
 
         let package = opts.package.clone().or_else(|| build.package.clone());
 
-        let binary = opts
-            .binary
-            .clone()
-            .or_else(|| build.binary.clone())
-            .or_else(|| package.clone());
+        let binary = opts.binary.clone().or_else(|| build.binary.clone());
 
         let dirs = Dirs {
             bin_dir: trim_dir(

@@ -896,7 +896,7 @@ fn section(
             |kind: UnitKind, name: Option<&String>, note: &'static str, peer: Option<Provided>| {
                 Builtins {
                     name: known(name, note),
-                    binary: known(binary, "from the package in Cargo.toml"),
+                    binary: known(binary, "the only bin target in Cargo.toml"),
                     exec: known(exec.as_ref(), "<bin_dir>/<binary>"),
                     bin_dir: Provided::Value(string(bin_dir)),
                     unit_dir: Provided::Value(string(unit_dir)),
@@ -1506,7 +1506,7 @@ fn write_build(o: &mut impl Write, b: &BuildReport, indent: &str) -> io::Result<
     let binary = b
         .binary
         .as_deref()
-        .unwrap_or("(the package name in Cargo.toml)");
+        .unwrap_or("(the only bin target in Cargo.toml)");
     writeln!(o, "{indent}binary: {binary}")?;
 
     if let Some(package) = &b.package {

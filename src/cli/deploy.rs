@@ -14,6 +14,7 @@ use fanfare::Scope;
 use relative_path::RelativePath;
 use termcolor::WriteColor;
 
+use crate::cargo;
 use crate::cli::WithRepos;
 use crate::cli::dangerous::{Affected, Dangerous};
 use crate::cli::with_repos::repo_label;
@@ -642,7 +643,7 @@ pub(crate) fn deploy(
 
     let binary = match &plan.binary {
         Some(binary) => Some(binary.clone()),
-        None if plan.needs_binary() => Some(default_binary(cx, repo)?),
+        None if plan.needs_binary() => Some(default_binary(cx, repo, plan.package.as_deref())?),
         None => None,
     };
 
@@ -2296,22 +2297,31 @@ fn cargo_build(
     run(scope, o, opts, &mut command)
 }
 
-/// The binary installed when none is configured, which is the name of the
-/// primary crate of the project, or else the package at its root.
-fn default_binary(cx: &Ctxt<'_>, repo: &Repo) -> Result<String> {
+/// The binary installed when none is configured, which is the only bin target
+/// of the package being built: the configured package, else the primary
+/// package of the project, else the package at its root.
+fn default_binary(cx: &Ctxt<'_>, repo: &Repo, package: Option<&str>) -> Result<String> {
     let workspace = repo.workspace(cx)?;
 
-    let manifest = match workspace.primary_package() {
-        Ok(manifest) => manifest,
-        Err(error) => match workspace.manifests().next() {
-            Some(manifest) if manifest.is_package() => manifest,
-            _ => {
-                return Err(error).context(ErrorMessage::DeployCannotDetermineBinary);
-            }
+    let manifest = match package {
+        Some(name) => workspace
+            .packages()
+            .find(|m| m.as_package().and_then(|p| p.name().ok()) == Some(name))
+            .context(ErrorMessage::DeployCannotDetermineBinary)?,
+        None => match workspace.primary_package() {
+            Ok(manifest) => manifest,
+            Err(error) => match workspace.manifests().next() {
+                Some(manifest) if manifest.is_package() => manifest,
+                _ => {
+                    return Err(error).context(ErrorMessage::DeployCannotDetermineBinary);
+                }
+            },
         },
     };
 
-    Ok(manifest.ensure_package()?.name()?.to_owned())
+    let name = manifest.ensure_package()?.name()?;
+    let targets = manifest.bin_targets(cx)?;
+    cargo::default_binary(name, &targets)
 }
 
 /// The directory cargo is run in, which is where `cargo_toml` points to if it

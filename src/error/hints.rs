@@ -279,7 +279,9 @@ pub(super) fn collect_hints(error: &Error) -> Vec<String> {
                     ),
                 );
             }
-            Message::DeployCannotDetermineBinary => {
+            Message::DeployCannotDetermineBinary
+            | Message::DeployNoBinTargets { .. }
+            | Message::DeployAmbiguousBinary { .. } => {
                 push_unique(
                     &mut hints,
                     String::from("set `binary` in the `[build]` section"),
@@ -868,6 +870,14 @@ mod tests {
             ),
             (DeployMissingHost, "`kick deploy --host <host>`"),
             (DeployCannotDetermineBinary, "set `binary`"),
+            (DeployNoBinTargets { package: s("a") }, "set `binary`"),
+            (
+                DeployAmbiguousBinary {
+                    package: s("a"),
+                    candidates: s("`b`, `c`"),
+                },
+                "set `binary`",
+            ),
             (
                 DeploySshAccessFailed {
                     host: s("a"),

@@ -157,10 +157,11 @@ impl<'a> Package<'a> {
         RustVersion::parse(self.string("rust-version")?)
     }
 
-    /// Test if package is an autobin enabled.
+    /// Test if Cargo discovers the bin targets of the package, which it does
+    /// unless `autobins = false`.
     #[inline]
-    pub(crate) fn is_autobin(&self) -> bool {
-        self.bool("autobin").unwrap_or(true)
+    pub(crate) fn is_autobins(&self) -> bool {
+        self.bool("autobins").unwrap_or(true)
     }
 
     /// Get a field, or the value in `[workspace.package]` if it is inherited
