@@ -19,7 +19,16 @@ config = { name = "kick", repo = "udoprog/kick", platforms = ["x86_64-linux", "a
 # images it embeds, and compiled in through build.rs.
 [[module]]
 package = "trug-manual"
-version = "0.3"
+version = "0.4"
 root = ".."
 read = ["manual/**/*.md", "images/**"]
 config = { source = "manual", blob = "https://github.com/udoprog/kick/blob/main/" }
+
+# GitHub's logo for the links to the repository, from sockel's `github` set
+# (shipped under GitHub's terms) and shown with sockel's `BrandLogo`. The
+# site has no icons of its own, but trug-icons lists `icons/` all the same.
+[[module]]
+package = "trug-icons"
+version = "0.2.0"
+read = ["icons/*.svg", "pkg:sockel/brands/github/*.svg"]
+config = { sets = { "sockel:github" = ["GitHub_Invertocat_Black", "GitHub_Invertocat_White"] } }
