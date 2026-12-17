@@ -27,7 +27,7 @@ chrono = { version = "0.4.24", features = ["serde"] }
 clap = { version = "4.2.2", features = ["derive", "wrap_help", "unicode"] }
 directories = "6.0.0"
 dylib = { path = "crates/dylib" }
-fanfare = "0.2.0"
+fanfare = "0.3.3"
 flate2 = "1.0.25"
 futures-core = "0.3.31"
 futures-util = { version = "0.3.31", default-features = false }

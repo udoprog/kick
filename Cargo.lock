@@ -205,11 +205,11 @@ dependencies = [
 
 [[package]]
 name = "because"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13c7830d97a00ca4a33f92895e60127ed5f1dd5539a5d667cc563f9ecd4cf28b"
+checksum = "104aa4b903ce082df137539106aa314cf060750bbd43ba5d862d3b43d13b58e2"
 dependencies = [
- "because-macros 0.2.2",
+ "because-macros 0.2.3",
 ]
 
 [[package]]
@@ -225,9 +225,9 @@ dependencies = [
 
 [[package]]
 name = "because-macros"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39e52f1ede889d13369a5e96d4145d3ab332382e3d1555394c76c1356c46e12d"
+checksum = "2171fc03ce87f2cc20d630cf2e0658e28440adbaf0d862d24b05cae80dab6d28"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -801,7 +801,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 name = "dylib"
 version = "0.0.0"
 dependencies = [
- "because 0.2.2",
+ "because 0.2.3",
  "bstr",
  "elf",
  "tracing",
@@ -851,11 +851,11 @@ dependencies = [
 
 [[package]]
 name = "fanfare"
-version = "0.2.0"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ebfab6fae1cd4568948c2b93c298b32bd78af970a447de958d0c1abb1949a705"
+checksum = "00058c8c45f9ae69a2e300df11f3b86dc484736aa183b1af451e9e20dda1af85"
 dependencies = [
- "because 0.2.2",
+ "because 0.2.3",
  "ctrlc",
  "futures-channel",
  "futures-util",
@@ -2907,7 +2907,7 @@ version = "0.4.10"
 dependencies = [
  "async-stream",
  "base64",
- "because 0.2.2",
+ "because 0.2.3",
  "bstr",
  "bytes",
  "chrono",
@@ -2963,9 +2963,9 @@ dependencies = [
 
 [[package]]
 name = "kolli"
-version = "0.2.3"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9805022ca7f8f6f93fef22b286bb186c05060baa6c9bee15dcf506c57d398e69"
+checksum = "e954da0f973c059a5bda53493739aa1bc6cd3e6458bd504a1cb16ca1bbb10904"
 dependencies = [
  "ar",
  "base64",

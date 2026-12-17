@@ -51,7 +51,8 @@ formatting are kept.
 * `kick config fix` updates every outdated file which is loaded from the current
   directory, including the global configuration. Use `--dry-run` to see what it
   would change, shown as a diff of each file, and `--id <name>` to only update
-  the configuration repo `repos.d/<name>/`.
+  the configuration repo `repos.d/<name>/`. A long diff is cut short in a
+  terminal, add `--verbose` to see all of it.
 * `kick check` proposes to update the `Kick.toml` files of the project, like any
   other change it finds. This is the [`config` lint](./config/toplevel.md#lints-and-lintid),
   and does not include the global configuration.
