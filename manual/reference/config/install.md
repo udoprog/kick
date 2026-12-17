@@ -4,8 +4,8 @@ The `[install]` section configures the `kick install` action, which installs a
 project on the machine `kick` is running on.
 
 An install is the simple case of a [deployment](./deploy.md): the project is
-[built](./build.md) as described by the `[build]` section, and the binary is
-installed into `~/.local/bin`. It runs the same commands as a [local
+[built](./build.md) as described by the `[build]` section, and its binaries
+are installed into `~/.local/bin`. It runs the same commands as a [local
 deployment](./deploy.md#local-deployments) through the local shell, and takes
 the same options, so anything a deployment can install, an install can too.
 Only the defaults differ.
@@ -28,8 +28,11 @@ mkdir -p ~/.local/bin
 install -m 0755 target/release/<binary> ~/.local/bin/<binary>
 ```
 
-The binary is named after the primary crate of the project, see
-[`[build]`](./build.md#build-section). `~/.local/bin` follows `$XDG_BIN_HOME`
+The last command is repeated for every bin target of the primary crate of the
+project, like `cargo install` does, unless `binary` names one, see
+[`[build]`](./build.md#build-section). An install with a `systemd` unit installs
+only the binary the unit runs, so it needs `binary` when the crate has several.
+`~/.local/bin` follows `$XDG_BIN_HOME`
 (or the XDG executable directory) if set.
 
 A project which builds its binary in some other way says so in the `[build]`

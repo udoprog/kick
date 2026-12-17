@@ -263,6 +263,9 @@ struct EffectiveReport {
 #[derive(Debug, Serialize)]
 struct BuildReport {
     binary: Option<String>,
+    /// What is installed when `binary` is not set.
+    #[serde(skip)]
+    default_binary: &'static str,
     package: Option<String>,
     profile: Option<String>,
     features: Vec<String>,
@@ -795,7 +798,7 @@ fn effective(
         cargo_toml: config.cargo_toml(repo).map(|p| p.to_string()),
         branch: config.branch(repo).map(str::to_owned),
         os: config.os(repo).iter().map(|os| os.to_string()).collect(),
-        build: build_report(&base_build),
+        build: build_report(&base_build, DefaultBinary::Either),
         install,
         deploy,
     }
@@ -1004,7 +1007,13 @@ fn section(
         bin_dir: config.bin_dir.clone(),
         unit_dir: config.unit_dir.clone(),
         staging_dir: config.staging_dir.clone(),
-        build: build_report(&plan.build),
+        build: build_report(
+            &plan.build,
+            match plan.installs_every_binary() {
+                true => DefaultBinary::Every,
+                false => DefaultBinary::Only,
+            },
+        ),
         commands: commands(&config.commands),
         files: config
             .files
@@ -1099,9 +1108,28 @@ fn unit_report(
     }
 }
 
-fn build_report(build: &Build) -> BuildReport {
+/// Which binaries are installed when `binary` is not set.
+enum DefaultBinary {
+    /// Every bin target, which is what an install without a unit does.
+    Every,
+    /// The only bin target.
+    Only,
+    /// Either, depending on what is installed.
+    Either,
+}
+
+fn build_report(build: &Build, default: DefaultBinary) -> BuildReport {
+    let default_binary = match default {
+        DefaultBinary::Every => "(every bin target in Cargo.toml)",
+        DefaultBinary::Only => "(the only bin target in Cargo.toml)",
+        DefaultBinary::Either => {
+            "(every bin target in Cargo.toml for an install without a unit, else the only one)"
+        }
+    };
+
     BuildReport {
         binary: build.binary.clone(),
+        default_binary,
         package: build.package.clone(),
         profile: build.profile.clone(),
         features: build.features.clone(),
@@ -1503,10 +1531,7 @@ fn write_text(o: &mut impl Write, r: &Report) -> io::Result<()> {
 }
 
 fn write_build(o: &mut impl Write, b: &BuildReport, indent: &str) -> io::Result<()> {
-    let binary = b
-        .binary
-        .as_deref()
-        .unwrap_or("(the only bin target in Cargo.toml)");
+    let binary = b.binary.as_deref().unwrap_or(b.default_binary);
     writeln!(o, "{indent}binary: {binary}")?;
 
     if let Some(package) = &b.package {
@@ -1726,7 +1751,7 @@ mod tests {
     use relative_path::{RelativePath, RelativePathBuf};
 
     use super::super::{Exclusion, PathFilter, RepoOptions, collect_repos, filter_repos};
-    use super::{Collected, Inspect, Opts, Report, build};
+    use super::{Collected, Inspect, Opts, Report, build, write_build};
     use crate::config::{self, Os, SourceState};
     use crate::ctxt::Paths;
     use crate::glob::Fragment;
@@ -2455,6 +2480,68 @@ mod tests {
                 "`enabel` in `[deploy.systemd]` is not used by the unit template",
                 "Directives are configured for `[deploy.systemd]`, but the unit template never refers to `directives`",
             ]
+        );
+    }
+
+    /// An install without a unit installs every bin target unless `binary`
+    /// names one, while a deployment and an install with a unit install the
+    /// only one.
+    #[test]
+    fn default_binaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        fs::write(
+            root.join("Kick.toml"),
+            "[repo.\"repos/app\"]\nurl = \"https://example.com/app\"\n",
+        )
+        .unwrap();
+
+        let app = root.join("repos/app");
+        fs::create_dir_all(&app).unwrap();
+
+        let build = |kick: &str| {
+            fs::write(app.join("Kick.toml"), kick).unwrap();
+            let report = report(root, &Opts::default());
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            let app = report.repos.iter().find(|r| r.path == "repos/app").unwrap();
+            let effective = app.effective.as_ref().unwrap();
+
+            let mut out = Vec::new();
+
+            for b in [
+                &effective.build,
+                &effective.install.build,
+                &effective.deploy.build,
+            ] {
+                write_build(&mut out, b, "").unwrap();
+            }
+
+            String::from_utf8(out)
+                .unwrap()
+                .lines()
+                .filter(|line| line.starts_with("binary: "))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            build("[install]\n"),
+            [
+                "binary: (every bin target in Cargo.toml for an install without a unit, else the only one)",
+                "binary: (every bin target in Cargo.toml)",
+                "binary: (the only bin target in Cargo.toml)",
+            ]
+        );
+
+        assert_eq!(
+            build("[install.systemd]\n")[1],
+            "binary: (the only bin target in Cargo.toml)"
+        );
+
+        assert_eq!(
+            build("[build]\nbinary = \"tool\"\n"),
+            ["binary: tool", "binary: tool", "binary: tool"]
         );
     }
 

@@ -15,9 +15,10 @@ A Cargo project builds without any configuration with:
 cargo build --release
 ```
 
-After which `target/release/<binary>` is installed, where the binary is the
-only bin target of the primary crate of the project. If `cargo_toml` points to a manifest in
-a subdirectory, cargo is run in that directory instead. The target directory is
+After which `target/release/<binary>` is installed for the bin targets of the
+primary crate of the project: every one of them by `kick install`, like
+`cargo install`, and the only one by `kick deploy`. If `cargo_toml` points to a
+manifest in a subdirectory, cargo is run in that directory instead. The target directory is
 the one cargo reports, so a workspace, `CARGO_TARGET_DIR` and the
 `build.target-dir` setting are all taken into account.
 
@@ -25,14 +26,18 @@ the one cargo reports, so a workspace, `CARGO_TARGET_DIR` and the
 
 ### `[build]` section
 
-* `binary` the name of the binary which is installed. Defaults to the only bin
-  target of the crate being built: `package` if that is set, and otherwise the
-  primary crate of the project, which is the crate named after the project or
-  else the package at the root of the repo. Bin targets are found as Cargo finds
-  them: the `[[bin]]` entries of the manifest, and unless `autobins = false`,
-  `src/main.rs` (named after the package), `src/bin/<name>.rs` and
-  `src/bin/<name>/main.rs`. Set it when the crate has several bin targets, or
-  for a workspace whose binary is in a member crate.
+* `binary` the name of the binary which is installed. Without it, the bin
+  targets of the crate being built are used: `package` if that is set, and
+  otherwise the primary crate of the project, which is the crate named after the
+  project or else the package at the root of the repo. `kick install` installs
+  every one of them, like `cargo install`, while `kick deploy`, and an install
+  with a [systemd unit](./install.md), install the only one, since a unit runs
+  a single binary. Bin targets are found as Cargo finds them: the `[[bin]]`
+  entries of the manifest, and unless `autobins = false`, `src/main.rs` (named
+  after the package), `src/bin/<name>.rs` and `src/bin/<name>/main.rs`. Set it
+  to install only one bin target, to say which one a deployment or a unit runs
+  when the crate has several, or for a workspace whose binary is in a member
+  crate.
 * `package` the cargo package to build, passed as `--package <package>`. By
   default cargo builds whatever it builds from the root, which for a workspace
   are its `default-members`.

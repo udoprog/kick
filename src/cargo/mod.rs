@@ -21,7 +21,7 @@ pub(crate) mod rust_version;
 
 pub(crate) mod runner;
 
-pub(crate) use self::bins::default_binary;
+pub(crate) use self::bins::{BinTarget, default_binary, every_binary};
 mod bins;
 
 use std::collections::HashSet;

@@ -56,8 +56,9 @@ pub(super) struct Install<'a> {
     /// The prefix of privileged commands.
     pub(super) sudo: &'a str,
     pub(super) scope: SystemdScope,
-    /// The binary being installed, unless it is installed by `commands`.
-    pub(super) binary: Option<&'a str>,
+    /// The binaries being installed, none if they are installed by
+    /// `commands`.
+    pub(super) binaries: &'a [&'a str],
     pub(super) bin_dir: &'a str,
     /// Extra files, as `(staged file name, destination, mode)`.
     pub(super) files: &'a [(String, String, Mode)],
@@ -426,7 +427,7 @@ impl<'a> Install<'a> {
         let unit_sudo = self.unit_sudo();
         let mut items = Vec::new();
 
-        if let Some(name) = self.binary {
+        for &name in self.binaries {
             items.push(Item {
                 kind: ItemKind::Binary,
                 name,
@@ -533,11 +534,13 @@ impl<'a> Install<'a> {
             items.push((item, why));
         }
 
+        // NB: There can be several binaries, any one of which changing is
+        // reason enough.
         let why = |kind: ItemKind| {
             items
                 .iter()
-                .find(|(item, _)| item.kind == kind)
-                .and_then(|(_, why)| why.clone())
+                .filter(|(item, _)| item.kind == kind)
+                .find_map(|(_, why)| why.clone())
         };
 
         let changed = items
@@ -620,7 +623,14 @@ impl<'a> Install<'a> {
 
         steps.extend(self.enable(&systemctl));
 
-        let reasons = changed.iter().map(|item| item.reason()).collect::<Vec<_>>();
+        let mut reasons = Vec::new();
+
+        for reason in changed.iter().map(|item| item.reason()) {
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
+        }
+
         let started = self.start(&mut steps, &systemctl, reasons, unfinished, state.active);
 
         // NB: Without a unit there is nothing to start, so the commands run
@@ -1179,7 +1189,7 @@ mod tests {
             config,
             sudo: "sudo -n ",
             scope: SystemdScope::System,
-            binary: Some("track"),
+            binaries: &["track"],
             bin_dir: "/usr/local/bin",
             files: &[],
             unit_dir: "/etc/systemd/system",
@@ -1210,7 +1220,7 @@ mod tests {
         f(&Install {
             sudo: "",
             scope: SystemdScope::User,
-            binary: Some("kanban"),
+            binaries: &["kanban"],
             bin_dir: "bin",
             files: &files,
             unit_dir: "units",
@@ -1356,6 +1366,79 @@ up to date, 3 files unchanged, kanban not restarted
             assert_eq!(commands(&steps), ["systemctl --user enable kanban"]);
             assert!(steps.installed.is_empty());
         });
+    }
+
+    /// Several binaries are each installed and compared on their own.
+    #[test]
+    fn several_binaries() {
+        let (opts, config) = (Common::default(), Deploy::default());
+
+        let uploads =
+            ["app", "tool"].map(|name| (PathBuf::from("src").join(name), name.to_owned()));
+
+        let install = Install {
+            command: "install",
+            sudo: "",
+            scope: SystemdScope::User,
+            binaries: &["app", "tool"],
+            bin_dir: "bin",
+            unit: None,
+            sources: Sources::Local(&uploads),
+            ..track(&opts, &config)
+        };
+
+        let steps = first(&install);
+
+        assert_eq!(
+            report(&steps),
+            "\
+installing bin/app: new
+installing bin/tool: new
+changed 2 of 2 files
+"
+        );
+        assert_eq!(
+            commands(&steps),
+            [
+                "mkdir -p bin",
+                "install -m 0755 src/app bin/app",
+                "mkdir -p bin",
+                "install -m 0755 src/tool bin/tool",
+            ]
+        );
+
+        let mut state = up_to_date(&install);
+        state.files[1] = file("old", 0o755);
+        let steps = decide(&install, &state);
+
+        assert_eq!(
+            report(&steps),
+            "\
+installing bin/tool: changed
+changed 1 of 2 files
+"
+        );
+        assert_eq!(steps.installed, ["tool"]);
+
+        // NB: A unit runs one binary, but the service is stopped for whichever
+        // binary changed, and says so once.
+        let install = Install {
+            unit: Some(("app", "app.service")),
+            ..install
+        };
+
+        let mut state = up_to_date(&install);
+        state.files[1] = file("old", 0o755);
+        let steps = decide(&install, &state);
+        assert!(report(&steps).starts_with("stopping app: binary changed\n"));
+
+        state.files[0] = file("old", 0o755);
+        let steps = decide(&install, &state);
+        assert!(
+            report(&steps).contains("restarting app: binary changed\n"),
+            "{}",
+            report(&steps)
+        );
     }
 
     /// The service is stopped before its binary is replaced.
@@ -1904,7 +1987,7 @@ running post_start: echo started
         assert_eq!(steps.summary, "up to date, 1 file unchanged");
 
         let install = Install {
-            binary: None,
+            binaries: &[],
             sources: Sources::Staged(".kick-deploy"),
             ..install
         };
@@ -1988,7 +2071,7 @@ running post_start: echo started
         // With nothing to compare, the commands always run.
         let install = Install {
             unit: None,
-            binary: None,
+            binaries: &[],
             ..track(&opts, &hooks)
         };
         assert_eq!(install.marker(), None);
@@ -2044,7 +2127,7 @@ running post_start: echo started
             },
             Install {
                 unit: None,
-                binary: None,
+                binaries: &[],
                 files: &files,
                 ..install
             },
@@ -2401,7 +2484,7 @@ changed 1 of 3 files, track restarted
         let (opts, config) = (Common::default(), configured());
         let steps = first(&Install {
             unit: None,
-            binary: None,
+            binaries: &[],
             ..track(&opts, &config)
         });
         assert!(steps.steps.iter().all(|step| step.hint.is_none()));
@@ -2440,7 +2523,7 @@ changed 1 of 3 files, track restarted
         )];
 
         let steps = first(&Install {
-            binary: None,
+            binaries: &[],
             files: &files,
             unit: None,
             sources: Sources::Local(&uploads),

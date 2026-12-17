@@ -17,11 +17,11 @@ In a Cargo project with a binary, with no configuration at all:
 kick install
 ```
 
-This builds with `cargo build --release` and installs the binary of the primary
-crate into `~/.local/bin` (or `$XDG_BIN_HOME` if set). The binary is the
-crate's only bin target, as Cargo finds them: `[[bin]]` entries, `src/main.rs`
-and `src/bin/`. A crate with several bin targets needs `binary` set in
-[`[build]`](reference/config/build.md) to say which one is installed.
+This builds with `cargo build --release` and installs the binaries of the
+primary crate into `~/.local/bin` (or `$XDG_BIN_HOME` if set). Like
+`cargo install`, it installs every bin target of the crate, as Cargo finds them:
+`[[bin]]` entries, `src/main.rs` and `src/bin/`. Set `binary` in
+[`[build]`](reference/config/build.md) to install only one of them.
 To see what it would do first, add `--dry-run`:
 
 ```sh

@@ -217,6 +217,19 @@ fn name_from_path(path: &RelativePath, package_name: &str, main: &RelativePath) 
     Some(path.file_stem()?.to_owned())
 }
 
+/// The binaries to install from the given bin targets when every one of them
+/// is installed, in the order they are found.
+pub(crate) fn every_binary(package: &str, targets: &[BinTarget]) -> Result<Vec<String>> {
+    if targets.is_empty() {
+        return Err(Message::DeployNoBinTargets {
+            package: package.to_owned(),
+        }
+        .into());
+    }
+
+    Ok(targets.iter().map(|t| t.name.clone()).collect())
+}
+
 /// The binary to build and install from the given bin targets when none is
 /// configured, which is the only one.
 pub(crate) fn default_binary(package: &str, targets: &[BinTarget]) -> Result<String> {
@@ -426,6 +439,32 @@ mod tests {
         let files = ["src/main.rs", "src/bar.rs"];
         let error = default(&toml, &files).unwrap_err().to_string();
         assert!(error.contains("`foo`, `bar`"), "{error}");
+    }
+
+    fn every(toml: &str, files: &[&str]) -> Result<Vec<String>> {
+        let manifest = Manifest::parse_for_test("Cargo.toml", toml).unwrap();
+        let targets = manifest.bin_targets(&Memory::new(files)).unwrap();
+        every_binary("foo-cli", &targets)
+    }
+
+    #[test]
+    fn every_binary_in_order() {
+        let files = ["src/main.rs", "src/bin/tool.rs", "src/bin/aux/main.rs"];
+        assert_eq!(every(PACKAGE, &files).unwrap(), ["foo-cli", "aux", "tool"]);
+
+        assert_eq!(every(PACKAGE, &["src/main.rs"]).unwrap(), ["foo-cli"]);
+
+        let toml = format!("{PACKAGE}\n[[bin]]\nname = \"b\"\n");
+        assert_eq!(
+            every(&toml, &["src/main.rs", "src/bin/b.rs"]).unwrap(),
+            ["b", "foo-cli"]
+        );
+    }
+
+    #[test]
+    fn every_binary_needs_one() {
+        let error = every(PACKAGE, &["src/lib.rs"]).unwrap_err().to_string();
+        assert!(error.contains("no bin targets"), "{error}");
     }
 
     #[test]

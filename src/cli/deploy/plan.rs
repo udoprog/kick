@@ -176,6 +176,17 @@ impl Plan {
         !self.custom || self.systemd.is_some()
     }
 
+    /// Whether every bin target of the package is installed, which an install
+    /// does like `cargo install` unless `binary` names one. A unit runs a
+    /// single binary, so an install with one needs to know which, as does a
+    /// deployment.
+    pub(crate) fn installs_every_binary(&self) -> bool {
+        self.section == Section::Install
+            && self.binary.is_none()
+            && !self.custom
+            && self.systemd.is_none()
+    }
+
     /// The socket unit which activates the service, if one is installed.
     pub(crate) fn socket(&self) -> Option<&SystemdSocket> {
         self.systemd

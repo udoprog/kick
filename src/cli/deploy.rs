@@ -14,7 +14,7 @@ use fanfare::Scope;
 use relative_path::RelativePath;
 use termcolor::WriteColor;
 
-use crate::cargo;
+use crate::cargo::{self, BinTarget, Manifest};
 use crate::cli::WithRepos;
 use crate::cli::dangerous::{Affected, Dangerous};
 use crate::cli::with_repos::repo_label;
@@ -37,6 +37,7 @@ use self::plan::{Builtins, Dirs, Plan, local_home};
 use self::state::{Checksum, State};
 use self::steps::{Install, Sources, Steps, SysusersInstall};
 use crate::tilde::Tilde;
+use crate::workspace::Crates;
 
 mod events;
 mod follow;
@@ -67,9 +68,10 @@ const SYSUSERS_COMMANDS: &[&str] = &["systemd-sysusers", "getent"];
 pub(crate) struct Common {
     /// The name of the binary to install.
     ///
-    /// This overrides the `binary` option in the `[build]` section, and
-    /// defaults to the `package` being built or the name of the primary crate
-    /// in the project.
+    /// This overrides the `binary` option in the `[build]` section. By default
+    /// `kick install` installs every bin target of the package being built,
+    /// while `kick deploy` and an install with a systemd unit install its only
+    /// one.
     pub(crate) binary: Option<String>,
     /// The profile to use, as defined in a `profiles.<name>` section.
     ///
@@ -641,10 +643,13 @@ pub(crate) fn deploy(
     let mut ssh = Ssh::new(scope, plan, opts)?;
     let homes = check_access(scope, o, opts, plan, targets, &mut ssh)?;
 
-    let binary = match &plan.binary {
-        Some(binary) => Some(binary.clone()),
-        None if plan.needs_binary() => Some(default_binary(cx, repo, plan.package.as_deref())?),
-        None => None,
+    let binaries = binaries(cx, repo, plan)?;
+
+    // NB: Only an install without a unit has several binaries, so this is the
+    // one a unit runs whenever there is a unit.
+    let binary = match &binaries[..] {
+        [binary] => Some(binary.as_str()),
+        _ => None,
     };
 
     let root = cx.to_path(repo.path());
@@ -654,19 +659,20 @@ pub(crate) fn deploy(
         build_project(scope, o, opts, plan, &root, &manifest_dir)?;
     }
 
-    // NB: The binary which is installed, if kick installs it rather than the
-    // configured commands.
-    let installed = match (&binary, plan.custom) {
-        (Some(binary), false) => Some((
-            built_binary(scope, opts, plan, &manifest_dir, binary)?,
-            binary.as_str(),
-        )),
-        _ => None,
-    };
+    // NB: The binaries which are installed, if kick installs them rather than
+    // the configured commands.
+    let mut installed = Vec::new();
 
-    let files = collect_files(cx, repo, plan, &root, installed.as_ref())?;
+    if !plan.custom {
+        for binary in &binaries {
+            let path = built_binary(scope, opts, plan, &manifest_dir, binary)?;
+            installed.push((path, binary.as_str()));
+        }
+    }
 
-    let unit_name = plan.unit_name(binary.as_deref());
+    let files = collect_files(cx, repo, plan, &root, &installed)?;
+
+    let unit_name = plan.unit_name(binary);
     let socket_name = plan.socket_name(unit_name.as_deref());
     let sysusers_file = plan.sysusers_file(unit_name.as_deref());
     check_staged(
@@ -731,7 +737,7 @@ pub(crate) fn deploy(
         let mut checksums = checksums.clone();
         let mut sysusers = None;
 
-        let units = match (&unit_name, &binary) {
+        let units = match (&unit_name, binary) {
             (Some(name), Some(binary)) => {
                 let units = render_units(
                     plan,
@@ -788,7 +794,7 @@ pub(crate) fn deploy(
         let host = HostDeployment {
             target,
             dirs,
-            binary: installed.as_ref().map(|(_, binary)| *binary),
+            binaries: installed.iter().map(|(_, binary)| *binary).collect(),
             installs,
             uploads,
             checksums,
@@ -798,7 +804,7 @@ pub(crate) fn deploy(
 
         // NB: With `commands` installing the binary there might be nothing
         // left to do.
-        if host.binary.is_none()
+        if host.binaries.is_empty()
             && host.installs.is_empty()
             && host.units.is_none()
             && plan.config.post_install.is_empty()
@@ -808,7 +814,7 @@ pub(crate) fn deploy(
         }
 
         step(scope, opts, &target.host, |scope| {
-            session.deploy(scope, o, index, binary.as_deref(), &host)
+            session.deploy(scope, o, index, &binaries, &host)
         })?;
     }
 
@@ -1120,19 +1126,19 @@ struct Files {
     installs: Vec<(String, String, Mode)>,
 }
 
-/// Collect the files to upload and install, which is the built binary as
-/// `(path, name)` if kick installs it and the configured files.
+/// Collect the files to upload and install, which are the built binaries as
+/// `(path, name)` which kick installs and the configured files.
 fn collect_files(
     cx: &Ctxt<'_>,
     repo: &Repo,
     plan: &Plan,
     root: &Path,
-    binary: Option<&(PathBuf, &str)>,
+    binaries: &[(PathBuf, &str)],
 ) -> Result<Files> {
     let mut uploads = Vec::new();
     let mut installs = Vec::new();
 
-    if let Some((path, binary)) = binary {
+    for (path, binary) in binaries {
         uploads.push((path.clone(), (*binary).to_owned()));
     }
 
@@ -1596,8 +1602,9 @@ struct HostDeployment<'a> {
     target: &'a Target,
     /// The directories, with `~` expanded for the host.
     dirs: Dirs,
-    /// The binary being installed, unless it is installed by `commands`.
-    binary: Option<&'a str>,
+    /// The binaries being installed, none if they are installed by
+    /// `commands`.
+    binaries: Vec<&'a str>,
     /// Files to install, as `(staged file name, destination, mode)`.
     installs: Vec<(String, String, Mode)>,
     /// Files which can be uploaded, as `(local path, staged file name)`,
@@ -1631,7 +1638,7 @@ impl HostDeployment<'_> {
             config: &plan.config,
             sudo: plan.sudo_prefix(),
             scope: plan.scope,
-            binary: self.binary,
+            binaries: &self.binaries,
             bin_dir: &self.dirs.bin_dir,
             files: &self.installs,
             unit_dir: &self.dirs.unit_dir,
@@ -1665,7 +1672,7 @@ impl Session<'_> {
         scope: &Scope,
         o: &mut dyn WriteColor,
         index: usize,
-        binary: Option<&str>,
+        binaries: &[String],
         host: &HostDeployment<'_>,
     ) -> Result<()> {
         let install = host.install(self.plan, self.opts);
@@ -1687,7 +1694,8 @@ impl Session<'_> {
             DeployKind::Local => Vec::new(),
         };
 
-        let describe = |o: &mut dyn io::Write| print_details(o, self.plan, binary, host, &uploads);
+        let describe =
+            |o: &mut dyn io::Write| print_details(o, self.plan, binaries, host, &uploads);
 
         if self.opts.dry_run {
             describe(o)?;
@@ -1931,7 +1939,7 @@ fn tell_login(scope: &Scope, target: &Target) {
 fn print_details(
     o: &mut dyn io::Write,
     plan: &Plan,
-    binary: Option<&str>,
+    binaries: &[String],
     host: &HostDeployment<'_>,
     uploads: &[(PathBuf, String)],
 ) -> Result<()> {
@@ -1972,8 +1980,10 @@ fn print_details(
         }
     }
 
-    if let Some(binary) = binary {
-        lines.push(format!("binary: {binary}"));
+    match binaries {
+        [] => {}
+        [binary] => lines.push(format!("binary: {binary}")),
+        binaries => lines.push(format!("binaries: {}", binaries.join(", "))),
     }
 
     if plan.custom {
@@ -2033,7 +2043,7 @@ fn print_details(
 
     let mut installed = Vec::new();
 
-    if let Some(binary) = host.binary {
+    for binary in &host.binaries {
         installed.push(format!("{} -> {bin_dir}/{binary} (0755)", from(binary)));
     }
 
@@ -2297,12 +2307,48 @@ fn cargo_build(
     run(scope, o, opts, &mut command)
 }
 
-/// The binary installed when none is configured, which is the only bin target
-/// of the package being built: the configured package, else the primary
-/// package of the project, else the package at its root.
-fn default_binary(cx: &Ctxt<'_>, repo: &Repo, package: Option<&str>) -> Result<String> {
-    let workspace = repo.workspace(cx)?;
+/// The binaries kick knows about: those it installs, unless `commands` install
+/// them, and the one a unit runs.
+///
+/// That is the configured binary, else every bin target of the package being
+/// built for an install which installs every one, else its only bin target.
+/// See [`Plan::installs_every_binary`] and [`package_manifest`].
+fn binaries(cx: &Ctxt<'_>, repo: &Repo, plan: &Plan) -> Result<Vec<String>> {
+    choose_binaries(plan, || {
+        let workspace = repo.workspace(cx)?;
+        let manifest = package_manifest(workspace, plan.package.as_deref())?;
+        let name = manifest.ensure_package()?.name()?.to_owned();
+        Ok((name, manifest.bin_targets(cx)?))
+    })
+}
 
+/// Choose the binaries of a plan, where `package` is the name and the bin
+/// targets of the package being built, which are only looked for when no
+/// binary is configured.
+fn choose_binaries(
+    plan: &Plan,
+    package: impl FnOnce() -> Result<(String, Vec<BinTarget>)>,
+) -> Result<Vec<String>> {
+    if let Some(binary) = &plan.binary {
+        return Ok(vec![binary.clone()]);
+    }
+
+    if !plan.needs_binary() {
+        return Ok(Vec::new());
+    }
+
+    let (name, targets) = package()?;
+
+    if plan.installs_every_binary() {
+        cargo::every_binary(&name, &targets)
+    } else {
+        Ok(vec![cargo::default_binary(&name, &targets)?])
+    }
+}
+
+/// The manifest of the package being built: the configured package, else the
+/// primary package of the project, else the package at its root.
+fn package_manifest<'w>(workspace: &'w Crates, package: Option<&str>) -> Result<&'w Manifest> {
     let manifest = match package {
         Some(name) => workspace
             .packages()
@@ -2319,9 +2365,7 @@ fn default_binary(cx: &Ctxt<'_>, repo: &Repo, package: Option<&str>) -> Result<S
         },
     };
 
-    let name = manifest.ensure_package()?.name()?;
-    let targets = manifest.bin_targets(cx)?;
-    cargo::default_binary(name, &targets)
+    Ok(manifest)
 }
 
 /// The directory cargo is run in, which is where `cargo_toml` points to if it
@@ -2874,7 +2918,146 @@ mod tests {
     use crate::config::{Build, Deploy, DeployKind, Section, Systemd, SystemdScope};
     use crate::manifest::{Table, Value, parse_table};
 
-    use super::{Choice, Common, Opts, Target, choose_profile, expand_home, ssh_targets};
+    use super::{
+        Choice, Common, Opts, Plan, Target, choose_binaries, choose_profile, expand_home,
+        ssh_targets,
+    };
+    use crate::cargo::BinTarget;
+    use crate::config::{CommandLine, ConfigCommand};
+
+    /// The binaries chosen for a plan of the given section, configuration and
+    /// options, from a package with the given bin targets.
+    fn chosen(
+        section: Section,
+        config: Deploy,
+        opts: &Common,
+        bins: &[&str],
+    ) -> Result<Vec<String>, String> {
+        let plan = Plan::new(
+            section,
+            &config,
+            config.clone(),
+            None,
+            &Build::default(),
+            opts,
+        );
+
+        let targets = bins
+            .iter()
+            .map(|name| BinTarget {
+                name: (*name).to_owned(),
+                path: format!("src/bin/{name}.rs").into(),
+            })
+            .collect();
+
+        choose_binaries(&plan, || Ok((String::from("app"), targets))).map_err(|e| e.to_string())
+    }
+
+    fn unit() -> Deploy {
+        Deploy {
+            systemd: Some(Systemd::default()),
+            ..Deploy::default()
+        }
+    }
+
+    /// An install without a unit installs every bin target, like `cargo
+    /// install`, unless `binary` names one.
+    #[test]
+    fn install_every_binary() {
+        let none = Common::default();
+        let install = |bins| chosen(Section::Install, Deploy::default(), &none, bins);
+
+        assert_eq!(install(&["app", "tool"]).unwrap(), ["app", "tool"]);
+        assert_eq!(install(&["app"]).unwrap(), ["app"]);
+
+        let error = install(&[]).unwrap_err();
+        assert!(error.contains("no bin targets"), "{error}");
+
+        let tool = Common {
+            binary: Some(String::from("tool")),
+            ..Common::default()
+        };
+
+        assert_eq!(
+            chosen(Section::Install, Deploy::default(), &tool, &["app", "tool"]).unwrap(),
+            ["tool"]
+        );
+
+        let config = Deploy {
+            build: Build {
+                binary: Some(String::from("tool")),
+                ..Build::default()
+            },
+            ..Deploy::default()
+        };
+
+        assert_eq!(
+            chosen(Section::Install, config, &none, &["app", "tool"]).unwrap(),
+            ["tool"]
+        );
+    }
+
+    /// A deployment, and an install with a unit, install one binary and have
+    /// to be told which when there are several.
+    #[test]
+    fn deploy_one_binary() {
+        let none = Common::default();
+
+        for (section, config) in [
+            (Section::Deploy, Deploy::default()),
+            (Section::Install, unit()),
+        ] {
+            assert_eq!(
+                chosen(section, config.clone(), &none, &["app"]).unwrap(),
+                ["app"]
+            );
+
+            let error = chosen(section, config.clone(), &none, &["app", "tool"]).unwrap_err();
+            assert!(error.contains("`app`, `tool`"), "{error}");
+
+            let tool = Common {
+                binary: Some(String::from("tool")),
+                ..Common::default()
+            };
+
+            assert_eq!(
+                chosen(section, config, &tool, &["app", "tool"]).unwrap(),
+                ["tool"]
+            );
+        }
+    }
+
+    /// Commands which install the binaries leave nothing for kick to install,
+    /// unless a unit runs one of them.
+    #[test]
+    fn custom_commands_choose_binary_for_unit() {
+        let none = Common::default();
+
+        let commands = vec![ConfigCommand {
+            line: CommandLine::Line(String::from("make install")),
+            sudo: false,
+        }];
+
+        let config = Deploy {
+            commands: commands.clone(),
+            ..Deploy::default()
+        };
+
+        assert!(
+            chosen(Section::Install, config, &none, &["app", "tool"])
+                .unwrap()
+                .is_empty()
+        );
+
+        let config = Deploy { commands, ..unit() };
+
+        let error = chosen(Section::Install, config.clone(), &none, &["app", "tool"]).unwrap_err();
+        assert!(error.contains("`app`, `tool`"), "{error}");
+        assert_eq!(
+            chosen(Section::Install, config, &none, &["app"]).unwrap(),
+            ["app"]
+        );
+    }
 
     fn profiles(names: &[&str]) -> Deploy {
         let mut deploy = Deploy::default();
@@ -3899,7 +4082,7 @@ systemd = { scope = "user", sysusers = {} }
                 HostDeployment {
                     target,
                     dirs: self.plan.dirs.clone(),
-                    binary: Some("track"),
+                    binaries: vec!["track"],
                     installs: vec![(
                         String::from("track.toml"),
                         String::from("/etc/track.toml"),
@@ -3992,7 +4175,13 @@ systemd = { scope = "user", sysusers = {} }
 
                 for (index, target) in self.targets.iter().enumerate() {
                     super::super::step(scope, opts, &target.host, |scope| {
-                        session.deploy(scope, o, index, Some("track"), &self.host(target))
+                        session.deploy(
+                            scope,
+                            o,
+                            index,
+                            &[String::from("track")],
+                            &self.host(target),
+                        )
                     })?;
                 }
 

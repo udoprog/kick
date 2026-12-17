@@ -332,7 +332,7 @@ mod tests {
             config: &Deploy::default(),
             sudo: "sudo -n ",
             scope: SystemdScope::System,
-            binary: Some("track"),
+            binaries: &["track"],
             bin_dir: "/usr/local/bin",
             files: &files,
             unit_dir: "/etc/systemd/system",
@@ -422,7 +422,7 @@ if test -e \"${XDG_STATE_HOME:-$HOME/.local/state}/kick/deploy/track.service-710
     fn nothing_to_ask_for() {
         let question = with(|install| {
             Install {
-                binary: None,
+                binaries: &[],
                 files: &[],
                 unit: None,
                 sysusers: None,
