@@ -25,10 +25,9 @@ read = ["manual/**/*.md", "images/**"]
 config = { source = "manual", blob = "https://github.com/udoprog/kick/blob/main/" }
 
 # GitHub's logo for the links to the repository, from sockel's `github` set
-# (shipped under GitHub's terms) and shown with sockel's `BrandLogo`. The
-# site has no icons of its own, but trug-icons lists `icons/` all the same.
+# (shipped under GitHub's terms) and shown with sockel's `BrandLogo`.
 [[module]]
 package = "trug-icons"
-version = "0.2.0"
-read = ["icons/*.svg", "pkg:sockel/brands/github/*.svg"]
-config = { sets = { "sockel:github" = ["GitHub_Invertocat_Black", "GitHub_Invertocat_White"] } }
+version = "0.2.2"
+read = ["pkg:sockel/brands/github/*.svg"]
+config = { sets = { "sockel:github" = ["github-invertocat-black", "github-invertocat-white"] } }

@@ -23,8 +23,8 @@ use route::Route;
 fn github_logo() -> Html {
     html! {
         <BrandLogo
-            src={class::Icon::GitHubInvertocatBlack.url()}
-            dark={class::Icon::GitHubInvertocatWhite.url()}
+            src={class::Icon::GithubInvertocatBlack.url()}
+            dark={class::Icon::GithubInvertocatWhite.url()}
             alt="" />
     }
 }
