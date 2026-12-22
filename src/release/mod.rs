@@ -379,7 +379,14 @@ impl<'a> Version<'a> {
     }
 
     /// Check if release is a pre-release.
+    ///
+    /// Any tag makes a semantic version a pre-release, while dates and names
+    /// need one with a number.
     pub(crate) fn is_pre(&self) -> bool {
+        if matches!(self.kind, VersionKind::SemanticVersion(..)) {
+            return !self.names.is_empty();
+        }
+
         if let Some(first) = self.names.first()
             && first.is_pre()
         {
@@ -394,43 +401,68 @@ impl<'a> Version<'a> {
         self.append.push(part);
     }
 
+    /// The tags and appended components of the version.
+    ///
+    /// In a semantic version like `1.0.0-rc.1`, the appended `1` is the number
+    /// of the tag before it, so this gives the same as for `1.0.0-rc1`.
+    fn components(&self) -> (Vec<Tag<'a>>, &[&'a str]) {
+        let mut names = self.names.clone();
+
+        if matches!(self.kind, VersionKind::SemanticVersion(..))
+            && let Some(last) = names.last_mut()
+            && last.tail.is_none()
+            && let Some((first, rest)) = self.append.split_first()
+            && let Ok(number) = first.parse()
+        {
+            last.tail = Some(Tail::Number(number));
+            return (names, rest);
+        }
+
+        (names, &self.append)
+    }
+
     /// Coerce into a debian version.
     pub(crate) fn debian_version(&self) -> Result<String> {
-        match &self.kind {
+        let (names, append) = self.components();
+
+        let (base, (pre, other)) = match &self.kind {
             VersionKind::SemanticVersion(version) => {
-                if let (Some(name), other) = find_pre(&self.names) {
-                    return Ok(format!("{version}~{name}{}", dot_extend(&other)));
-                }
-
-                Ok(format!("{version}{}", dot_extend(&self.names)))
+                let (pre, other) = find_pre(&names);
+                let mut other = other.into_iter();
+                let pre = pre.or_else(|| other.next());
+                (version.to_string(), (pre, other.collect()))
             }
-            VersionKind::Date(date) => {
-                if let (Some(name), other) = find_pre(&self.names) {
-                    return Ok(format!(
-                        "{}.{}.{}~{name}{}",
-                        date.year,
-                        date.month,
-                        date.day,
-                        dot_extend(&other)
-                    ));
-                }
-
-                Ok(format!(
-                    "{}.{}.{}{}",
-                    date.year,
-                    date.month,
-                    date.day,
-                    dot_extend(&self.names)
-                ))
-            }
+            VersionKind::Date(date) => (
+                format!("{}.{}.{}", date.year, date.month, date.day),
+                find_pre(&names),
+            ),
             VersionKind::Name(name) => {
-                let (Some(name), other) = find_pre([name].into_iter().chain(&self.names)) else {
+                let (Some(pre), other) = find_pre([name].into_iter().chain(&names)) else {
                     return Err(Error::from(Message::ReleaseUnknownDebianVersion));
                 };
 
-                Ok(format!("0.0.0~{name}{}", dot_extend(&other)))
+                (String::from("0.0.0"), (Some(pre), other))
             }
+        };
+
+        let mut out = base;
+
+        if let Some(pre) = pre {
+            out.push('~');
+            out.push_str(&pre.to_string());
         }
+
+        for name in other {
+            out.push('.');
+            out.push_str(&name.to_string());
+        }
+
+        for part in append.iter().filter(|part| !part.is_empty()) {
+            out.push('.');
+            out.push_str(part);
+        }
+
+        Ok(out)
     }
 
     /// Ensures that the version is a valid ProductVersion, suitable for use in
@@ -510,7 +542,11 @@ impl<'a> Version<'a> {
 
         match &self.kind {
             VersionKind::SemanticVersion(version) => {
-                from_version(version, find_pre_only(&self.names))
+                let (names, _) = self.components();
+
+                // A pre-release without a number is older than numbered ones.
+                let pre = find_pre_only(&names).or((!names.is_empty()).then_some(0));
+                from_version(version, pre)
             }
             VersionKind::Date(date) => from_date_revision(*date, find_pre_only(&self.names)),
             VersionKind::Name(name) => {
@@ -645,28 +681,6 @@ where
     (found, other)
 }
 
-fn dot_extend<I>(iter: I) -> DotExtend<I> {
-    DotExtend { iter }
-}
-
-struct DotExtend<I> {
-    iter: I,
-}
-
-impl<I> fmt::Display for DotExtend<I>
-where
-    I: Copy + IntoIterator,
-    I::Item: fmt::Display,
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for name in self.iter {
-            write!(f, ".{name}")?;
-        }
-
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{Date, ReleaseOpts};
@@ -726,6 +740,49 @@ mod tests {
         assert_eq!(version, "v1.2.3");
         assert_eq!(tag, "v1.2.3");
         assert_eq!(semver, "1.2.3");
+    }
+
+    #[test]
+    fn package_versions() {
+        let opts = ReleaseOpts::default();
+        let env = Env::new();
+        let today = Date::today().unwrap();
+
+        for (input, pre, deb, msi) in [
+            ("1.0.0", false, "1.0.0", "1.0.999"),
+            ("1.0.0-rc1", true, "1.0.0~rc1", "1.0.1"),
+            ("1.0.0-rc.1", true, "1.0.0~rc1", "1.0.1"),
+            ("1.0.0-beta", true, "1.0.0~beta", "1.0.0"),
+            ("1.0.0-beta.1", true, "1.0.0~beta1", "1.0.1"),
+            ("1.0.0-beta.2", true, "1.0.0~beta2", "1.0.2"),
+            ("1.0.0-beta.2.3", true, "1.0.0~beta2.3", "1.0.2"),
+            ("1.0.0-beta.fc39", true, "1.0.0~beta.fc39", "1.0.0"),
+            ("1.0.0-rc1.fc39", true, "1.0.0~rc1.fc39", "1.0.1"),
+            ("1.0.0-rc.1.fc39", true, "1.0.0~rc1.fc39", "1.0.1"),
+            ("1.0.0-foo-rc.1", true, "1.0.0~rc1.foo", "1.0.1"),
+            ("1.0.0-foo-bar", true, "1.0.0~foo.bar", "1.0.0"),
+            ("1.0.0-gitffcc11", true, "1.0.0~gitffcc11", "1.0.0"),
+            ("1.0.0.fc39", false, "1.0.0.fc39", "1.0.999"),
+            ("1.2.fc39", false, "1.2.fc39", "1.2.999"),
+            ("2026-12-22", false, "2026.12.22", "26.12.22999"),
+            ("2026-12-22-rc1", true, "2026.12.22~rc1", "26.12.22001"),
+            ("2026-12-22-beta", false, "2026.12.22.beta", "26.12.22999"),
+            ("2026-12-22-rc.1", false, "2026.12.22.rc.1", "26.12.22999"),
+            ("2026-12-22.fc39", false, "2026.12.22.fc39", "26.12.22999"),
+            ("nightly1", true, "0.0.0~nightly1", "0.0.1"),
+            ("nightly1.fc39", true, "0.0.0~nightly1.fc39", "0.0.1"),
+        ] {
+            let version = opts.parse_version(&env, today, input).unwrap();
+            assert_eq!(version.to_string(), input);
+            assert_eq!(version.is_pre(), pre, "{input}");
+            assert_eq!(version.debian_version().unwrap(), deb, "{input}");
+            assert_eq!(version.msi_version().unwrap(), msi, "{input}");
+        }
+
+        let version = opts.parse_version(&env, today, "nightly").unwrap();
+        assert!(!version.is_pre());
+        assert!(version.debian_version().is_err());
+        assert_eq!(version.msi_version().unwrap(), "0.0.999");
     }
 
     #[test]

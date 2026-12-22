@@ -46,9 +46,13 @@ env:
 
 Several formats are accepted for the version itself:
 
-* A version number, optionally with custom tags, like `1.2.3-pre1`.
+* A version number, optionally with custom tags, like `1.2.3-pre1`. Any tag
+  makes it a pre-release, as in semantic versioning, so `1.2.3-rc.1` and
+  `1.2.3-beta` are older than `1.2.3`. A number after a `.` is the number of the
+  tag, so packages of `1.2.3-rc.1` and `1.2.3-rc1` have the same version.
 * A calendar date (`YYYY-MM-DD`), optionally with custom tags, like
-  `2023-12-11-pre1`.
+  `2023-12-11-pre1`. A tag suffixed with a number makes it a pre-release, while
+  one without, as in `2023-12-11-beta`, doesn't.
 * An alphabetical name, like `nightly`, which maps to a dated version number
   where numeric versions are strictly required. A name suffixed with a number,
   like `nightly1`, is treated as a pre-release.

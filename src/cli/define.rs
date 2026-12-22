@@ -85,8 +85,9 @@ pub(crate) struct Opts {
     /// If specified, the a yes or a no will be written to the specified
     /// variable depending on if it's a prerelease or not.
     ///
-    /// Pre-releases are versions which are anything beyond strictly a semantic
-    /// version or dated release.
+    /// A semantic version with any tag is a pre-release, like 1.2.3-rc.1 or
+    /// 1.2.3-beta. Dates and names are only pre-releases with a number, like
+    /// 2023-12-11-pre1 or nightly1.
     ///
     /// For example, an argument of --is-pre-to prerelease would cause
     /// prerelease=yes\n to be written.
