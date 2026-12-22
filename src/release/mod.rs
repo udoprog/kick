@@ -423,6 +423,23 @@ impl<'a> Version<'a> {
 
     /// Coerce into a debian version.
     pub(crate) fn debian_version(&self) -> Result<String> {
+        self.package_version()
+            .context(Message::ReleaseUnknownDebianVersion)
+    }
+
+    /// Coerce into an rpm version, which is the same as for debian, except that
+    /// a name without a number, like `nightly`, is used as it is.
+    pub(crate) fn rpm_version(&self) -> String {
+        if let Some(version) = self.package_version() {
+            return version;
+        }
+
+        self.to_string().replace('-', ".")
+    }
+
+    /// A version for package managers where `-` is not allowed and `~` sorts
+    /// before the end of the version, or `None` for names without a number.
+    fn package_version(&self) -> Option<String> {
         let (names, append) = self.components();
 
         let (base, (pre, other)) = match &self.kind {
@@ -437,11 +454,8 @@ impl<'a> Version<'a> {
                 find_pre(&names),
             ),
             VersionKind::Name(name) => {
-                let (Some(pre), other) = find_pre([name].into_iter().chain(&names)) else {
-                    return Err(Error::from(Message::ReleaseUnknownDebianVersion));
-                };
-
-                (String::from("0.0.0"), (Some(pre), other))
+                let (pre, other) = find_pre([name].into_iter().chain(&names));
+                (String::from("0.0.0"), (Some(pre?), other))
             }
         };
 
@@ -462,7 +476,7 @@ impl<'a> Version<'a> {
             out.push_str(part);
         }
 
-        Ok(out)
+        Some(out)
     }
 
     /// Ensures that the version is a valid ProductVersion, suitable for use in
@@ -776,12 +790,14 @@ mod tests {
             assert_eq!(version.to_string(), input);
             assert_eq!(version.is_pre(), pre, "{input}");
             assert_eq!(version.debian_version().unwrap(), deb, "{input}");
+            assert_eq!(version.rpm_version(), deb, "{input}");
             assert_eq!(version.msi_version().unwrap(), msi, "{input}");
         }
 
         let version = opts.parse_version(&env, today, "nightly").unwrap();
         assert!(!version.is_pre());
         assert!(version.debian_version().is_err());
+        assert_eq!(version.rpm_version(), "nightly");
         assert_eq!(version.msi_version().unwrap(), "0.0.999");
     }
 

@@ -71,9 +71,11 @@ fn rpm(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) ->
         }
     };
 
+    let version = release.rpm_version();
+
     let mut builder = rpm::Builder::new(name, ARCH);
     builder
-        .version(&release)
+        .version(&version)
         .license(license)
         .description(description)
         .compression(rpm::Compression::Gzip);
@@ -119,7 +121,7 @@ fn rpm(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) ->
     let output = opts.output.make_directory(cx, repo, "rpm");
     output.write_package(
         scope,
-        format_args!("{name}-{release}-{ARCH}.rpm"),
+        format_args!("{name}-{version}-{ARCH}.rpm"),
         |_, out| builder.write_to(out).context(Message::RpmBuild),
     )
 }

@@ -26,14 +26,16 @@ enum Source {
 pub(crate) enum Message {
     #[message("Opening {0}")]
     OpenFile(PathBuf),
+    #[message("Reading the start of the file")]
+    ReadStart,
     #[message("Opening ELF stream")]
     OpenElfStream,
+    #[message("Reading the libraries needed by the ELF file")]
+    ReadNeeded,
+    #[message("Reading the symbol versions needed by the ELF file")]
+    ReadVersions,
     #[message("Spawning {program}")]
     Spawning { program: &'static str },
-    #[message("Missing stdout from {program}")]
-    MissingStdout { program: &'static str },
-    #[message("Reading output from {program}")]
-    ReadingOutput { program: &'static str },
     #[message("Writing input to {program}")]
     WritingInput { program: &'static str },
     #[message("Waiting for {program}")]

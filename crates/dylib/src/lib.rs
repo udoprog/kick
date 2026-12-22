@@ -1,6 +1,6 @@
 #![warn(unreachable_pub)]
 
-//! Dynamic library dependency probing for ELF executables.
+//! Dependency probing for executables.
 
 mod by_elf;
 mod error;
@@ -14,8 +14,9 @@ pub use self::find_requires::detect as has_rpm_find_requires;
 
 /// Probe RPM `Requires` dependencies for an executable.
 ///
-/// Uses `/usr/lib/rpm/find-requires` when available, falling back to inspecting
-/// the ELF headers and `ldd -v` output.
+/// Uses `/usr/lib/rpm/find-requires` when available, falling back to reading the
+/// libraries and symbol versions an ELF file needs, or the interpreter of a
+/// script.
 pub fn find_rpm_requires(exe: impl AsRef<Path>) -> Result<Vec<String>> {
     if find_requires::detect() {
         find_requires::find(exe)
