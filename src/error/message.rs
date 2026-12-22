@@ -856,6 +856,10 @@ pub(crate) enum Message {
         "Cannot use `--args` since `ExecStart` is set in `{table}`, which replaces the command the built-in template would start"
     )]
     DeployArgsWithExecStart { table: String },
+    #[message(
+        "Expected `args` in `{label}` to be a list with an item for each argument, such as `[\"--port\", \"80\"]`"
+    )]
+    DeployArgsNotList { label: String },
     #[message("Missing binary to install: {}", .0.tilde())]
     DeployMissingBinary(PathBuf),
     #[message("Missing file name: {path}")]

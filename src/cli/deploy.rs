@@ -981,6 +981,17 @@ fn check_systemd(plan: &Plan, opts: &Opts) -> Result<()> {
         .into());
     }
 
+    // NB: The option and an `ExecStart` directive both replace the variable, and
+    // what a custom template makes of it is its own business.
+    if template.is_none()
+        && opts.args.is_empty()
+        && !systemd.directives.contains("service", "ExecStart")
+        && let Some(args) = systemd.variables.get("args")
+        && args.as_array().is_none()
+    {
+        return Err(ErrorMessage::DeployArgsNotList { label }.into());
+    }
+
     Ok(())
 }
 
@@ -3686,6 +3697,46 @@ m bob web
 
         let error = super::check_systemd(&plan, &opts).unwrap_err();
         assert!(error.to_string().contains("with a user unit"), "{error}");
+    }
+
+    /// The built-in template can't tell which arguments a string stands for.
+    #[test]
+    fn args_have_to_be_a_list() {
+        use clap::Parser;
+
+        let check = |args: Value, opts: &Opts| {
+            let base = Deploy {
+                systemd: Some(Systemd {
+                    variables: Table::from_iter([(String::from("args"), args)]),
+                    ..Systemd::default()
+                }),
+                ..Deploy::default()
+            };
+
+            let plan = super::Plan::new(
+                Section::Deploy,
+                &base,
+                base.clone(),
+                None,
+                &Build::default(),
+                opts,
+            );
+
+            super::check_systemd(&plan, opts).map_err(|e| e.to_string())
+        };
+
+        let none = Opts::default();
+        check(Value::from(vec!["--port", "80"]), &none).unwrap();
+
+        let error = check(Value::from("--port 80"), &none).unwrap_err();
+        assert_eq!(
+            error,
+            r#"Expected `args` in `[deploy.systemd]` to be a list with an item for each argument, such as `["--port", "80"]`"#
+        );
+
+        // The option replaces it.
+        let opts = Opts::try_parse_from(["deploy", "--args", "--port 80"]).unwrap();
+        check(Value::from("--port 80"), &opts).unwrap();
     }
 
     /// Runs the command over configured repos, none of which are deployed for

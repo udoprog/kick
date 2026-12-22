@@ -51,14 +51,14 @@ KillSignal={{ kill_signal }}
 {%- endif %}
 {%- if "Environment" not in service_directives %}
 {%- for key, value in environment | default({}) | items %}
-Environment={{ key }}={{ value }}
+Environment={{ (key ~ "=" ~ value) | systemd_quote }}
 {%- endfor %}
 {%- endif %}
 {%- if "EnvironmentFile" not in service_directives and environment_file is defined %}
 EnvironmentFile={{ environment_file }}
 {%- endif %}
 {%- if "ExecStart" not in service_directives %}
-ExecStart={{ exec }}{% if args is defined %} {{ args | join(" ") }}{% endif %}
+ExecStart={{ exec }}{% if args is defined %} {{ args | systemd_quote }}{% endif %}
 {%- endif %}
 {%- if "Restart" not in service_directives %}
 Restart={{ restart | default("always") }}

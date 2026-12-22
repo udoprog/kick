@@ -1165,6 +1165,16 @@ User={{ user }}
 {%- endif %}
 ```
 
+Values are written as they are, so one which contains whitespace is split up by
+systemd in directives like `ExecStart=` and `Environment=`. The `systemd_quote`
+filter quotes a value as a single word if it needs to be, or each item of a list
+as a word of its own:
+
+```jinja
+ExecStart={{ exec }} {{ args | systemd_quote }}
+Environment={{ ("GREETING=" ~ greeting) | systemd_quote }}
+```
+
 [minijinja]: https://docs.rs/minijinja
 
 <br>
@@ -1284,7 +1294,7 @@ In `[Service]`:
   `args` can also be set with `--args <args>`, which overrides the variable.
   Values are taken as they are given, so `--args --user x` passes `--user x` to
   the service, and an argument which itself contains whitespace has to be
-  specified through the variable.
+  specified through the variable. A variable which isn't a list is an error.
 * `Restart=` from `restart`, which defaults to `always`.
 * `RestartSec=` from `restart_sec`, which defaults to `5`.
 * `TimeoutStopSec=` from `timeout_stop_sec`.
@@ -1293,6 +1303,14 @@ In `[Install]`:
 
 * `WantedBy=` from `wanted_by`, which defaults to `multi-user.target`, or
   `default.target` for a [user unit](#user-units).
+
+Each item of `args` and each entry in `environment` reaches the service as it is
+written, since the template quotes those which contain whitespace, quotes or
+backslashes. `exec` is not quoted, since it can be a whole command line, and
+neither are pass-through directives.
+
+systemd still expands `%` in both, such as `%h` to a home directory, and
+`$VAR` and `${VAR}` in `args`. Write `%%` and `$$` for the plain characters.
 
 Anything else is added with a [directive](#pass-through-directives). If you
 need the unit to look entirely different, copy the template out of

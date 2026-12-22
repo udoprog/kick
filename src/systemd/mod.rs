@@ -5,6 +5,7 @@
 //!
 //! [minijinja]: https://docs.rs/minijinja
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -530,6 +531,65 @@ pub(crate) fn table(label: &str, section: &str) -> String {
     format!("[{base}.{section}]")
 }
 
+/// Quote a word so that systemd reads it back as it is, leaving words which
+/// need no quoting alone.
+///
+/// Specifiers such as `%h` and variables such as `$HOME` are still expanded.
+fn quote(word: &str) -> Cow<'_, str> {
+    let special = |c: char| matches!(c, ' ' | '"' | '\'' | '\\') || c.is_ascii_control();
+
+    // NB: A `;` on its own separates commands.
+    if !word.is_empty() && word != ";" && !word.contains(special) {
+        return Cow::Borrowed(word);
+    }
+
+    let mut out = String::from("\"");
+
+    for c in word.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_ascii_control() => out.push_str(&format!("\\x{:02x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+
+    out.push('"');
+    Cow::Owned(out)
+}
+
+/// The `systemd_quote` filter, which quotes a value as a single word, or each
+/// item of a list as a word of its own.
+fn systemd_quote(value: &minijinja::Value) -> Result<String, minijinja::Error> {
+    use minijinja::value::ValueKind;
+
+    fn word(value: &minijinja::Value) -> Result<String, minijinja::Error> {
+        match value.kind() {
+            ValueKind::String | ValueKind::Number | ValueKind::Bool => {
+                Ok(quote(&value.to_string()).into_owned())
+            }
+            kind => Err(minijinja::Error::new(
+                minijinja::ErrorKind::InvalidOperation,
+                format!("expected a string, number or boolean to quote, got {kind}"),
+            )),
+        }
+    }
+
+    match value.kind() {
+        ValueKind::Seq | ValueKind::Iterable => {
+            let words = value
+                .try_iter()?
+                .map(|value| word(&value))
+                .collect::<Result<Vec<_>, _>>()?;
+
+            Ok(words.join(" "))
+        }
+        _ => word(value),
+    }
+}
+
 fn env() -> minijinja::Environment<'static> {
     let mut env = minijinja::Environment::new();
     // NB: Unit files are not markup, so values are used exactly as given.
@@ -539,6 +599,7 @@ fn env() -> minijinja::Environment<'static> {
     // templates have to be explicit about what is optional through `default()`
     // or `is defined`.
     env.set_undefined_behavior(minijinja::UndefinedBehavior::Strict);
+    env.add_filter("systemd_quote", systemd_quote);
     // NB: Unit files are expected to end with a newline like any other text
     // file, and minijinja would otherwise eat the one the template ends with.
     env.set_syntax(
@@ -979,6 +1040,81 @@ WantedBy=multi-user.target
 ";
 
         assert_eq!(unit, expected);
+    }
+
+    /// Arguments and environment variables are quoted when systemd would
+    /// otherwise read something else, and only then.
+    #[test]
+    fn default_template_quotes() {
+        let unit = service(
+            r##"
+args = [
+    "--name", "hello world", "", ";", "a;b", "it's", 'say "hi"', 'C:\dir', "tab\there", "new\nline",
+    "\u0001", "--home=%h", "$PORT", "~", "#", "å", 80, 1.5,
+]
+
+[environment]
+A = "hello world"
+B = ""
+C = 'say "hi"'
+D = 'C:\dir'
+E = "it's"
+F = "%h/$X;y=z"
+G = 8080
+"##,
+            &Directives::default(),
+        );
+
+        let lines = |directive: &str| {
+            unit.lines()
+                .filter_map(|line| line.strip_prefix(directive))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            lines("ExecStart="),
+            [
+                r#"/usr/local/bin/track --name "hello world" "" ";" a;b "it's" "say \"hi\"" "C:\\dir" "tab\there" "new\nline" "\x01" --home=%h $PORT ~ # å 80 1.5"#
+            ]
+        );
+        assert_eq!(
+            lines("Environment="),
+            [
+                r#""A=hello world""#,
+                "B=",
+                r#""C=say \"hi\"""#,
+                r#""D=C:\\dir""#,
+                r#""E=it's""#,
+                "F=%h/$X;y=z",
+                "G=8080",
+            ]
+        );
+
+        // The space has always been there, and removing it would change units
+        // which are already installed.
+        let unit = service("args = []", &Directives::default());
+        assert!(
+            unit.contains("\nExecStart=/usr/local/bin/track \n"),
+            "{unit}"
+        );
+    }
+
+    /// A custom template quotes a single value or a whole list.
+    #[test]
+    fn quote_filter() {
+        let quote = |value: minijinja::Value| {
+            render(
+                "{{ value | systemd_quote }}",
+                &BTreeMap::from([("value", value)]),
+            )
+        };
+
+        assert_eq!(quote("a b".into()).unwrap(), r#""a b""#);
+        assert_eq!(quote(vec!["a b", "c"].into()).unwrap(), r#""a b" c"#);
+        assert!(quote(vec![vec!["nested"]].into()).is_err());
+        assert!(quote(BTreeMap::from([("a", "b")]).into()).is_err());
+        assert!(quote(().into()).is_err());
     }
 
     /// A custom template sees the directives of every section, even those
