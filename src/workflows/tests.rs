@@ -277,7 +277,15 @@ fn job_has_matrix_detection() {
     let parse = |src: &str| {
         let doc = nondestructive::yaml::from_slice(src).unwrap();
         let mapping = doc.as_ref().as_mapping().unwrap();
-        build_job("build", mapping, &HashSet::new(), &[], Eval::empty()).unwrap()
+        build_job(
+            "build",
+            mapping,
+            &HashSet::new(),
+            &[],
+            &RunDefaults::default(),
+            Eval::empty(),
+        )
+        .unwrap()
     };
 
     let plain =
@@ -307,7 +315,14 @@ fn job_with(src: &str, ignore: &[&str], filter: &[(&str, &str)]) -> Result<Job> 
     let ignore = ignore.iter().map(|&key| key.to_owned()).collect();
     let filter = filter.iter().map(|&(k, v)| (k.to_owned(), v.to_owned()));
     let filter = filter.collect::<Vec<_>>();
-    build_job("build", mapping, &ignore, &filter, Eval::empty())
+    build_job(
+        "build",
+        mapping,
+        &ignore,
+        &filter,
+        &RunDefaults::default(),
+        Eval::empty(),
+    )
 }
 
 /// The combinations of a job with the given matrix.
@@ -945,7 +960,7 @@ fn condition_which_is_a_boolean() {
     let src = "steps:\n  - if: false\n    run: a\n  - if: true\n    run: b\n  - run: c\n";
     let doc = nondestructive::yaml::from_slice(src).unwrap();
     let mapping = doc.as_ref().as_mapping().unwrap();
-    let (steps, _, _) = load_steps(&mapping, Eval::empty()).unwrap();
+    let (steps, _, _) = load_steps(&mapping, &RunDefaults::default(), Eval::empty()).unwrap();
     let conditions = steps.iter().map(|step| step.condition.as_deref());
 
     assert_eq!(
@@ -962,7 +977,7 @@ fn load_step(step: &str) -> Result<Rc<Step>> {
         .as_ref()
         .as_mapping()
         .context(Message::ActionExpectedMapping)?;
-    let (steps, _, _) = load_steps(&mapping, Eval::empty())?;
+    let (steps, _, _) = load_steps(&mapping, &RunDefaults::default(), Eval::empty())?;
     steps
         .into_iter()
         .next()
@@ -1006,11 +1021,47 @@ fn env_of_a_job_becomes_text() {
     let src = "env: {CI: true, JOBS: 4, NONE: ~}\nsteps: []\n";
     let doc = nondestructive::yaml::from_slice(src).unwrap();
     let mapping = doc.as_ref().as_mapping().unwrap();
-    let (_, _, tree) = load_steps(&mapping, Eval::empty()).unwrap();
+    let (_, _, tree) = load_steps(&mapping, &RunDefaults::default(), Eval::empty()).unwrap();
 
     assert_eq!(tree.get(["env", "CI"]), Some(RStr::new("true")));
     assert_eq!(tree.get(["env", "JOBS"]), Some(RStr::new("4")));
     assert_eq!(tree.get(["env", "NONE"]), Some(RStr::new("")));
+}
+
+#[test]
+fn defaults_are_only_for_scripts() {
+    let defaults = RunDefaults {
+        shell: Some(String::from("sh")),
+        working_directory: Some(String::from("dir")),
+    };
+
+    let src = "steps:\n  - run: a\n  - {run: b, shell: bash}\n  - uses: c\n";
+    let doc = nondestructive::yaml::from_slice(src).unwrap();
+    let mapping = doc.as_ref().as_mapping().unwrap();
+    let (steps, _, _) = load_steps(&mapping, &defaults, Eval::empty()).unwrap();
+
+    let found = steps
+        .iter()
+        .map(|step| (step.shell.as_deref(), step.working_directory.as_deref()));
+
+    assert_eq!(
+        found.collect::<Vec<_>>(),
+        [
+            (Some("sh"), Some("dir")),
+            (Some("bash"), Some("dir")),
+            (None, None),
+        ]
+    );
+}
+
+#[test]
+fn defaults_which_cannot_be_read_are_reported() {
+    let error = job("runs-on: a\ndefaults: {run: {shell: [a]}}\nsteps: []\n");
+
+    assert_eq!(
+        error.err().unwrap().display_chain().to_string(),
+        ".defaults.run: .shell: Expected text, a number or a boolean, but found a list"
+    );
 }
 
 #[test]

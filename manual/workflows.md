@@ -110,6 +110,11 @@ A few things to know about how jobs run:
   GitHub this goes for every command of a pipeline if the step has
   `shell: bash`, and otherwise only for the last one. Bash still loads your
   startup files first, so that steps have your `PATH`.
+* The shells are `bash`, `sh`, `pwsh` and `powershell`. A step which asks for
+  another one, such as `python` or a command with `{0}`, fails.
+* `defaults.run` of the workflow and of the job set the `shell` and the
+  `working-directory` of `run:` steps which don't have their own. The job wins
+  over the workflow for each of the two. Steps of an action don't use them.
 * Every step gets the `env:` of the workflow and of the job, also those which are
   actions. The closest one wins: a step over its job, and a job over the
   workflow. What a step writes to `$GITHUB_ENV` is for every step after it, and

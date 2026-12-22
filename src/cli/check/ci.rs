@@ -2818,7 +2818,7 @@ mod tests {
     use crate::changes::{WorkflowError, edited_workflow};
     use crate::edits;
     use crate::lints::{self, LintLevel};
-    use crate::workflows::{Eval, Tree, build_job};
+    use crate::workflows::{Eval, RunDefaults, Tree, build_job};
 
     use super::{
         Cargo, FeatureCheckOptions, FeatureComboReport, JobChecks, RunIdentity,
@@ -4265,7 +4265,15 @@ mod tests {
         let jobs = doc.as_ref().as_mapping().unwrap().get("jobs").unwrap();
         let job = jobs.as_mapping().unwrap().get("test").unwrap();
         let job = job.as_mapping().unwrap();
-        let job = build_job("test", job, &HashSet::new(), &[], Eval::empty()).unwrap();
+        let job = build_job(
+            "test",
+            job,
+            &HashSet::new(),
+            &[],
+            &RunDefaults::default(),
+            Eval::empty(),
+        )
+        .unwrap();
 
         let mut actions = Actions::default();
         actions.check("actions-rs/toolchain", &ActionsRsToolchainActionsCheck);

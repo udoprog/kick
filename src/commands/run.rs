@@ -1,19 +1,42 @@
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::path::Path;
 use std::rc::Rc;
 use std::str;
 
 use crate::process::OsArg;
 use crate::rstr::{RStr, RString};
-use crate::shell::Shell;
+
+/// What runs a script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Interpreter {
+    Bash {
+        /// Whether it fails if any command of a pipeline does, rather than only
+        /// the last one.
+        pipefail: bool,
+    },
+    Sh,
+    /// Windows PowerShell.
+    Powershell,
+    /// PowerShell Core.
+    Pwsh,
+}
+
+impl fmt::Display for Interpreter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Bash { .. } => "bash",
+            Self::Sh => "sh",
+            Self::Powershell => "powershell",
+            Self::Pwsh => "pwsh",
+        })
+    }
+}
 
 pub(super) enum RunKind {
     Shell {
         script: Box<RStr>,
-        shell: Shell,
-        /// Whether bash fails if any command of a pipeline does, rather than
-        /// only the last one.
-        pipefail: bool,
+        interpreter: Interpreter,
     },
     Command {
         command: OsArg,
@@ -61,11 +84,10 @@ impl Run {
     }
 
     /// Setup a script to run.
-    pub(super) fn script(script: impl Into<Box<RStr>>, shell: Shell, pipefail: bool) -> Self {
+    pub(super) fn script(script: impl Into<Box<RStr>>, interpreter: Interpreter) -> Self {
         Self::with_run(RunKind::Shell {
             script: script.into(),
-            shell,
-            pipefail,
+            interpreter,
         })
     }
 

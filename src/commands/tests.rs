@@ -1216,6 +1216,7 @@ fn step_which_is_not_skipped_fails_without_what_it_needs() {
 
     for (first, expected) in [
         (with_shell("powershell"), "PowerShell not available"),
+        (with_shell("pwsh"), "PowerShell Core (`pwsh`) not available"),
         (with_shell("cmd"), "Unsupported shell: cmd"),
         (
             uses("me/old@v1", Some("true")),
@@ -1475,6 +1476,99 @@ jobs:
     let host = Fake::new(&[(0, "")]);
     run(0, &["repo"], &host, |_| {}, workflow(SOURCE));
     assert_eq!(*host.ran.lock().unwrap(), ["echo no flag 3.1", "bash"]);
+}
+
+/// Run the only job of a workflow, returning its scripts as they are
+/// written, and the commands which run them.
+fn run_scripts(source: &str) -> (Vec<String>, Vec<String>) {
+    let host = Fake::new(&[(0, ""); 8]);
+    let configure = |c: &mut SessionConfig<'_, '_>| c.id = String::from("1");
+    let (shown, _) = run(2, &["repo"], &host, configure, workflow(source));
+    assert_eq!(*host.errors.lock().unwrap(), [""; 0]);
+
+    let shown = shown.to_string();
+    let commands = shown.lines().filter(|line| line.contains("GITHUB_ENV="));
+    let commands = commands.map(str::to_owned).collect();
+    let scripts = host.scripts.lock().unwrap().clone();
+    (scripts, commands)
+}
+
+#[test]
+fn defaults_of_the_workflow_and_the_job_are_used_by_scripts() {
+    const SOURCE: &str = "
+defaults: {run: {shell: bash, working-directory: outer}}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy: {matrix: {dir: [a]}}
+    env: {SUB: b}
+    defaults: {run: {working-directory: '${{ matrix.dir }}/${{ env.SUB }}'}}
+    steps:
+    - run: echo job
+    - run: echo step
+      shell: sh
+      working-directory: own
+    - uses: me/composite@v1
+";
+
+    let (scripts, commands) = run_scripts(SOURCE);
+
+    assert_eq!(
+        scripts,
+        [
+            "set -eo pipefail; echo job",
+            "echo step",
+            // The steps of an action are left alone.
+            "set -e; echo nobody",
+        ]
+    );
+
+    assert!(commands[0].contains("(cd repo/a/b && "), "{commands:?}");
+    assert!(commands[0].contains(" -i /"), "{commands:?}");
+    assert!(commands[1].contains("(cd repo/own && "), "{commands:?}");
+    assert!(
+        commands[1].contains("bash -i -c 'exec sh -e \"$0\"' /nonexistent/cache/sessions/1/"),
+        "{commands:?}"
+    );
+    assert!(commands[2].contains("(cd repo && "), "{commands:?}");
+}
+
+#[test]
+fn defaults_of_a_job_leave_what_they_do_not_set_to_the_workflow() {
+    const SOURCE: &str = "
+defaults: {run: {shell: bash, working-directory: outer}}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults: {run: {shell: sh}}
+    steps:
+    - run: echo
+";
+
+    let (scripts, commands) = run_scripts(SOURCE);
+    assert_eq!(scripts, ["echo"]);
+    assert!(commands[0].contains("(cd repo/outer && "), "{commands:?}");
+}
+
+#[test]
+fn default_shell_which_is_not_supported_fails_only_steps_which_run() {
+    const SOURCE: &str = "
+defaults: {run: {shell: python}}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - run: print(1)
+      if: false
+    - run: echo
+      shell: bash
+    - run: print(2)
+";
+
+    let host = Fake::new(&[(0, "")]);
+    run(0, &["repo"], &host, |_| {}, workflow(SOURCE));
+    assert_eq!(*host.ran.lock().unwrap(), ["echo", "bash"]);
+    assert_eq!(*host.errors.lock().unwrap(), ["Unsupported shell: python"]);
 }
 
 const ENV_OF_EVERY_LEVEL: &str = "

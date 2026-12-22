@@ -768,6 +768,8 @@ pub(crate) enum Message {
     StepWrittenFile { name: String },
     #[message("PowerShell not available")]
     PowershellNotAvailable,
+    #[message("PowerShell Core (`pwsh`) not available")]
+    PwshNotAvailable,
     #[message("Bash is not available")]
     BashNotAvailable,
     #[message("Path does not start with `mnt`")]

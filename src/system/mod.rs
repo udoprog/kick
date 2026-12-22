@@ -42,6 +42,7 @@ const TESTS: &[(Name, ProbeFn, Allow)] = &[
     (Name::Exact("git"), git_probe, Allow::Default),
     (Name::Exact("wsl"), wsl_probe, Allow::System32),
     (Name::Exact("powershell"), powershell_probe, Allow::Default),
+    (Name::Exact("pwsh"), pwsh_probe, Allow::Default),
     (Name::Exact("bash"), bash_probe, Allow::Default),
     (Name::Exact("podman"), podman_probe, Allow::Default),
     (Name::Exact("dnf"), dnf_probe, Allow::Default),
@@ -62,6 +63,7 @@ pub(crate) struct System {
     pub(crate) git: Vec<Git>,
     pub(crate) wsl: Vec<Wsl>,
     pub(crate) powershell: Vec<Generic>,
+    pub(crate) pwsh: Vec<Generic>,
     pub(crate) bash: Vec<Generic>,
     pub(crate) node: Vec<Node>,
     pub(crate) podman: Vec<Generic>,
@@ -108,6 +110,8 @@ impl System {
             .iter()
             .map(|c| ("powershell", c.path.as_path(), None));
 
+        let pwsh = self.pwsh.iter().map(|c| ("pwsh", c.path.as_path(), None));
+
         let d = self.bash.iter().map(|c| ("bash", c.path.as_path(), None));
 
         let e = self
@@ -120,7 +124,7 @@ impl System {
             .iter()
             .map(|c| ("node", c.path.as_path(), Some(c.version.to_string())));
 
-        a.chain(b).chain(c).chain(d).chain(e).chain(f)
+        a.chain(b).chain(c).chain(pwsh).chain(d).chain(e).chain(f)
     }
 
     #[cfg(windows)]
@@ -433,6 +437,14 @@ fn wsl_probe(scope: &Scope, s: &mut System, path: &Path) -> Result<()> {
 fn powershell_probe(scope: &Scope, s: &mut System, path: &Path) -> Result<()> {
     if probe(scope, path, "-Help")? {
         s.powershell.push(Generic::new(path.to_owned()));
+    }
+
+    Ok(())
+}
+
+fn pwsh_probe(scope: &Scope, s: &mut System, path: &Path) -> Result<()> {
+    if probe(scope, path, "--version")? {
+        s.pwsh.push(Generic::new(path.to_owned()));
     }
 
     Ok(())

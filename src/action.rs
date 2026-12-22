@@ -14,7 +14,7 @@ use relative_path::{RelativePath, RelativePathBuf};
 
 use crate::commands::StringObjectId;
 use crate::error::{Context, Message, Result};
-use crate::workflows::{self, Eval, Step};
+use crate::workflows::{self, Eval, RunDefaults, Step};
 
 /// Configuration of an action.
 pub(super) struct Action {
@@ -258,7 +258,7 @@ impl<'repo> ActionContext<'repo> {
                 .into());
             }
 
-            let (steps, _, _) = workflows::load_steps(&runs, eval)?;
+            let (steps, _, _) = workflows::load_steps(&runs, &RunDefaults::default(), eval)?;
             self.steps = steps;
 
             if let Some(s) = runs.get("pre").and_then(|v| v.as_str()) {

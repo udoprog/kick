@@ -15,7 +15,7 @@ use crate::config::Os;
 use crate::error::{Context, Error, Message, Result};
 use crate::process::{self, Command, CommandLog, MergedOutput, OsArg};
 use crate::rstr::{RStr, RString, Secrets};
-use crate::shell::Shell;
+use crate::system::Generic;
 use crate::workflows::{Matrix, Step};
 
 use super::host::Host;
@@ -23,8 +23,8 @@ use super::report::{self, Presented};
 use super::scheduler::Next;
 use super::written::{parse_key_values, parse_paths};
 use super::{
-    ActionConfig, Env, Record, Run, RunKind, RunOn, Schedule, ScheduleBasicCommand, ScheduleGroup,
-    ScheduleUse, Scheduler, Session, SessionConfig,
+    ActionConfig, Env, Interpreter, Record, Run, RunKind, RunOn, Schedule, ScheduleBasicCommand,
+    ScheduleGroup, ScheduleUse, Scheduler, Session, SessionConfig,
 };
 
 const WINDOWS_BASH_MESSAGE: &str = r#"Bash is not installed by default on Windows!
@@ -400,7 +400,7 @@ struct Prepared<'run> {
     /// The command as it is run by WSL.
     inner: Option<Command>,
     /// The script which is run by the command.
-    source: Option<(Cow<'run, RStr>, Shell)>,
+    source: Option<(Cow<'run, RStr>, Interpreter)>,
     /// A script to write before running the command.
     script: Option<(Rc<Path>, Box<RStr>)>,
 }
@@ -527,8 +527,12 @@ fn setup<'run>(
                 command.env(key, value);
             }
 
-            if let RunKind::Shell { script, shell, .. } = &run.run {
-                source = Some((Cow::Borrowed(script.as_ref()), *shell));
+            if let RunKind::Shell {
+                script,
+                interpreter,
+            } = &run.run
+            {
+                source = Some((Cow::Borrowed(script.as_ref()), *interpreter));
             }
         }
         RunOn::Wsl(dist) => {
@@ -982,6 +986,19 @@ fn bash_script(script: &RStr, pipefail: bool) -> Box<RStr> {
     out.into()
 }
 
+/// Find the bash to use, telling how to install it if there is none.
+fn find_bash<'a>(c: &SessionConfig<'_, 'a>) -> Result<&'a Generic> {
+    let Some(bash) = c.cx.system.bash.first() else {
+        if let Os::Windows = &c.cx.os {
+            tracing::warn!("{WINDOWS_BASH_MESSAGE}");
+        };
+
+        return Err(Message::BashNotAvailable.into());
+    };
+
+    Ok(bash)
+}
+
 fn setup_same<'a>(
     c: &SessionConfig<'_, 'a>,
     path: &Path,
@@ -990,32 +1007,35 @@ fn setup_same<'a>(
     match &run.run {
         RunKind::Shell {
             script,
-            shell,
-            pipefail,
-        } => match shell {
-            Shell::Powershell => {
-                let Some(powershell) = c.cx.system.powershell.first() else {
-                    return Err(Message::PowershellNotAvailable.into());
+            interpreter,
+        } => match *interpreter {
+            Interpreter::Powershell | Interpreter::Pwsh => {
+                let (found, missing) = match interpreter {
+                    Interpreter::Pwsh => (&c.cx.system.pwsh, Message::PwshNotAvailable),
+                    _ => (&c.cx.system.powershell, Message::PowershellNotAvailable),
                 };
 
+                let powershell = found.first().context(missing)?;
                 let mut c = powershell.command_in(path);
                 c.arg("-Command");
                 c.arg(script);
                 Ok((c, &[], None))
             }
-            Shell::Bash => {
-                let Some(bash) = c.cx.system.bash.first() else {
-                    if let Os::Windows = &c.cx.os {
-                        tracing::warn!("{WINDOWS_BASH_MESSAGE}");
-                    };
-
-                    return Err(Message::BashNotAvailable.into());
-                };
-
+            Interpreter::Bash { pipefail } => {
+                let bash = find_bash(c)?;
                 let mut c = bash.command_in(path);
                 c.args(["-i"]);
                 let script_file =
-                    ScriptFile::inline(None, true, bash_script(script, *pipefail), "bash");
+                    ScriptFile::inline(None, true, bash_script(script, pipefail), "bash");
+                Ok((c, &bash.paths, Some(script_file)))
+            }
+            // Only an interactive bash reads the startup files which set up
+            // `PATH`, so it is what starts `sh`.
+            Interpreter::Sh => {
+                let bash = find_bash(c)?;
+                let mut c = bash.command_in(path);
+                c.args(["-i", "-c", "exec sh -e \"$0\""]);
+                let script_file = ScriptFile::inline(None, true, script.clone(), "sh");
                 Ok((c, &bash.paths, Some(script_file)))
             }
         },
@@ -1045,7 +1065,7 @@ fn setup_wsl<'run, 'a>(
     Command,
     String,
     Option<ScriptFile>,
-    Option<(Cow<'run, RStr>, Shell)>,
+    Option<(Cow<'run, RStr>, Interpreter)>,
 ) {
     let mut seen = HashSet::new();
     let mut wslenv = String::new();
@@ -1057,28 +1077,38 @@ fn setup_wsl<'run, 'a>(
     match &run.run {
         RunKind::Shell {
             script,
-            shell,
-            pipefail,
-        } => match shell {
-            Shell::Powershell => {
-                c = Command::new("powershell");
-                c.args(["-Command"]);
-                c.arg(script);
+            interpreter,
+        } => {
+            match *interpreter {
+                Interpreter::Powershell | Interpreter::Pwsh => {
+                    c = Command::new(interpreter.to_string());
+                    c.args(["-Command"]);
+                    c.arg(script);
+                }
+                Interpreter::Bash { pipefail } => {
+                    c = Command::new("bash");
+                    c.args(["-i", "$KICK_SCRIPT_FILE"]);
+                    script_file = Some(ScriptFile::inline(
+                        Some("KICK_SCRIPT_FILE"),
+                        false,
+                        bash_script(script, pipefail),
+                        "bash",
+                    ));
+                }
+                Interpreter::Sh => {
+                    c = Command::new("bash");
+                    c.args(["-i", "-c", "exec sh -e $KICK_SCRIPT_FILE"]);
+                    script_file = Some(ScriptFile::inline(
+                        Some("KICK_SCRIPT_FILE"),
+                        false,
+                        script.clone(),
+                        "sh",
+                    ));
+                }
+            }
 
-                script_source = Some((Cow::Borrowed(script.as_ref()), Shell::Powershell));
-            }
-            Shell::Bash => {
-                c = Command::new("bash");
-                c.args(["-i", "$KICK_SCRIPT_FILE"]);
-                script_file = Some(ScriptFile::inline(
-                    Some("KICK_SCRIPT_FILE"),
-                    false,
-                    bash_script(script, *pipefail),
-                    "bash",
-                ));
-                script_source = Some((Cow::Borrowed(script.as_ref()), Shell::Bash));
-            }
-        },
+            script_source = Some((Cow::Borrowed(script.as_ref()), *interpreter));
+        }
         RunKind::Command { command, args } => {
             c = Command::new(command);
             c.args(args.as_ref());
@@ -1096,7 +1126,8 @@ fn setup_wsl<'run, 'a>(
             ));
 
             let source = RString::from("exec node $KICK_SCRIPT_FILE".to_owned());
-            script_source = Some((Cow::Owned(source), Shell::Bash));
+            let interpreter = Interpreter::Bash { pipefail: false };
+            script_source = Some((Cow::Owned(source), interpreter));
         }
     }
 
@@ -1203,7 +1234,7 @@ mod tests {
             (false, "set -e; false\necho"),
             (true, "set -eo pipefail; false\necho"),
         ] {
-            let run = Run::script("false\necho", Shell::Bash, pipefail);
+            let run = Run::script("false\necho", Interpreter::Bash { pipefail });
             let (command, _, script_file, _) = setup_wsl(&run, []);
 
             let args = command.args.iter().map(|arg| arg.to_exposed_lossy());
@@ -1214,6 +1245,37 @@ mod tests {
             };
 
             assert!(contents.str_eq(expected), "{contents}");
+        }
+    }
+
+    #[test]
+    fn shells_are_started_in_wsl() {
+        for (interpreter, expected, contents) in [
+            (
+                Interpreter::Sh,
+                &["bash", "-i", "-c", "exec sh -e $KICK_SCRIPT_FILE"][..],
+                Some("echo"),
+            ),
+            (Interpreter::Pwsh, &["pwsh", "-Command", "echo"], None),
+            (
+                Interpreter::Powershell,
+                &["powershell", "-Command", "echo"],
+                None,
+            ),
+        ] {
+            let run = Run::script("echo", interpreter);
+            let (command, _, script_file, _) = setup_wsl(&run, []);
+
+            let line = [&command.command].into_iter().chain(&command.args);
+            let line = line.map(|arg| arg.to_exposed_lossy());
+            assert!(line.eq(expected.iter().copied()), "{interpreter}");
+
+            let written = script_file.map(|file| match file.kind {
+                ScriptFileKind::Inline { contents, .. } => contents.to_exposed().into_owned(),
+                ScriptFileKind::Existing { .. } => panic!("expected a script"),
+            });
+
+            assert_eq!(written.as_deref(), contents, "{interpreter}");
         }
     }
 

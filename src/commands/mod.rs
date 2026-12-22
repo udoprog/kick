@@ -40,7 +40,7 @@ mod run_on;
 use self::run_on::RunOn;
 
 mod run;
-use self::run::{Run, RunKind};
+use self::run::{Interpreter, Run, RunKind};
 
 mod schedule;
 use self::schedule::{

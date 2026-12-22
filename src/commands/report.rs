@@ -5,9 +5,8 @@ use fanfare::Scope;
 
 use crate::process::{self, Command, CommandLog, OsArg};
 use crate::rstr::RStr;
-use crate::shell::Shell;
 
-use super::SessionConfig;
+use super::{Interpreter, SessionConfig};
 
 /// What was shown of the commands run for a repo, which is kept for `kick
 /// execution show`.
@@ -46,7 +45,7 @@ pub(super) struct Presented {
     /// The command, or every line of a script.
     pub(super) lines: Vec<String>,
     /// A script which is shown in addition to the command which runs it.
-    pub(super) script: Option<(Shell, String)>,
+    pub(super) script: Option<(Interpreter, String)>,
 }
 
 impl Presented {
@@ -76,8 +75,8 @@ impl Presented {
             record.line(&format!("$ {line}"));
         }
 
-        if let Some((shell, script)) = &self.script {
-            let script = format!("# {shell} script:\n{script}");
+        if let Some((interpreter, script)) = &self.script {
+            let script = format!("# {interpreter} script:\n{script}");
             // NB: Writing to the output of a command never fails.
             _ = log.output().write_all(script.as_bytes());
             record.output(script.as_bytes());
@@ -92,8 +91,8 @@ impl Presented {
             record.line(&format!("$ {line}"));
         }
 
-        if let Some((shell, script)) = &self.script {
-            let script = format!("# {shell} script:\n{script}");
+        if let Some((interpreter, script)) = &self.script {
+            let script = format!("# {interpreter} script:\n{script}");
             record.output(script.as_bytes());
         }
     }
@@ -108,8 +107,8 @@ impl Presented {
             }
         }
 
-        if let Some((shell, script)) = &self.script {
-            let mut script = format!("# {shell} script:\n{script}");
+        if let Some((interpreter, script)) = &self.script {
+            let mut script = format!("# {interpreter} script:\n{script}");
 
             if !script.ends_with('\n') {
                 script.push('\n');

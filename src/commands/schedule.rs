@@ -8,13 +8,12 @@ use crate::error::{Context, Error, Message, Result};
 use crate::config::Os;
 use crate::process::OsArg;
 use crate::rstr::{RStr, RString};
-use crate::shell::Shell;
 use crate::workflows::{Eval, Step, Tree, Unset};
 
 use super::env::eval_step;
 use super::{
-    ActionConfig, ActionRunner, ActionRunners, Env, Run, RunOn, Session, SessionConfig, StepEnv,
-    Uses,
+    ActionConfig, ActionRunner, ActionRunners, Env, Interpreter, Run, RunOn, Session,
+    SessionConfig, StepEnv, Uses,
 };
 
 /// Schedule outputs.
@@ -300,11 +299,11 @@ impl ScheduleRun {
         let script = eval_step(eval, &self.script, is_skipped)?;
 
         // The shell of a step which is skipped might not be supported.
-        let shell = match &self.step.shell {
+        let interpreter = match &self.step.shell {
             Some(shell) if !is_skipped => {
-                to_shell(&eval.eval(shell).context(Message::WorkflowEvalExpr)?)?
+                to_interpreter(&eval.eval(shell).context(Message::WorkflowEvalExpr)?)?
             }
-            _ => Shell::Bash,
+            _ => Interpreter::Bash { pipefail: false },
         };
 
         let name = self
@@ -321,10 +320,7 @@ impl ScheduleRun {
             .map(|v| Ok::<_, Error>(eval_step(eval, v, is_skipped)?.into_owned()))
             .transpose()?;
 
-        // GitHub only does this for steps which ask for bash.
-        let pipefail = self.step.shell.is_some();
-
-        let run = Run::script(script.as_ref(), shell, pipefail)
+        let run = Run::script(script.as_ref(), interpreter)
             .with_id(self.step.id.clone())
             .with_name(name.as_deref())
             .with_env(env.build_os_env())
@@ -335,10 +331,13 @@ impl ScheduleRun {
     }
 }
 
-fn to_shell(shell: &RStr) -> Result<Shell> {
+fn to_interpreter(shell: &RStr) -> Result<Interpreter> {
     match shell.to_exposed().as_ref() {
-        "bash" => Ok(Shell::Bash),
-        "powershell" => Ok(Shell::Powershell),
+        // GitHub only sets `pipefail` for steps which ask for bash.
+        "bash" => Ok(Interpreter::Bash { pipefail: true }),
+        "sh" => Ok(Interpreter::Sh),
+        "powershell" => Ok(Interpreter::Powershell),
+        "pwsh" => Ok(Interpreter::Pwsh),
         _ => Err(Message::UnsupportedShell {
             shell: shell.to_string(),
         }

@@ -189,6 +189,7 @@ pub(crate) fn build_job(
     value: yaml::Mapping<'_>,
     ignore: &HashSet<String>,
     filter: &[(String, String)],
+    defaults: &RunDefaults,
     eval: &Eval,
 ) -> Result<Job> {
     let tree = eval.tree().clone().with_own_unset();
@@ -212,7 +213,10 @@ pub(crate) fn build_job(
                 .get("steps")
                 .and_then(|steps| steps.as_sequence())
                 .map(|steps| steps.id()),
-            matrices: build_steps(&value, name, combinations, eval)?,
+            matrices: {
+                let defaults = RunDefaults::load(&value, defaults)?;
+                build_steps(&value, name, combinations, &defaults, eval)?
+            },
         },
     };
 
@@ -245,6 +249,7 @@ fn build_steps(
     value: &yaml::Mapping<'_>,
     name: Option<&str>,
     combinations: Vec<Matrix>,
+    defaults: &RunDefaults,
     eval: &Eval,
 ) -> Result<Vec<(Matrix, Steps)>> {
     let runs_on = value
@@ -259,7 +264,7 @@ fn build_steps(
         let tree = tree.with_own_unset();
         let eval = Eval::new(&tree);
 
-        let (steps, step_mappings, tree) = load_steps(value, eval)?;
+        let (steps, step_mappings, tree) = load_steps(value, defaults, eval)?;
         let eval = Eval::new(&tree);
 
         let steps = Steps {
@@ -333,9 +338,42 @@ fn build_labels(eval: &Eval, value: yaml::Value<'_>) -> Result<Vec<RString>> {
     Ok(labels)
 }
 
+/// What the scripts of a job use where a step doesn't say, which is
+/// `defaults.run` of the job over that of the workflow.
+#[derive(Default, Clone)]
+pub(crate) struct RunDefaults {
+    shell: Option<String>,
+    working_directory: Option<String>,
+}
+
+impl RunDefaults {
+    /// Load what a workflow or a job sets, over what is around it.
+    fn load(mapping: &yaml::Mapping<'_>, outer: &Self) -> Result<Self> {
+        let run = get_mapping(mapping, "defaults");
+        let run = run.and_then(|defaults| get_mapping(&defaults, "run"));
+
+        let Some(run) = run else {
+            return Ok(outer.clone());
+        };
+
+        let text = |key| {
+            get_text(&run, key).with_context(|| Message::WorkflowKey {
+                name: String::from("defaults.run"),
+            })
+        };
+
+        Ok(Self {
+            shell: text("shell")?.or_else(|| outer.shell.clone()),
+            working_directory: text("working-directory")?
+                .or_else(|| outer.working_directory.clone()),
+        })
+    }
+}
+
 /// Load steps from the given YAML value.
 pub(crate) fn load_steps(
     mapping: &yaml::Mapping<'_>,
+    defaults: &RunDefaults,
     eval: &Eval,
 ) -> Result<(Vec<Rc<Step>>, Vec<StepMapping>, Rc<Tree>)> {
     let mut steps = Vec::new();
@@ -362,7 +400,7 @@ pub(crate) fn load_steps(
 
         let env = extract_text(&value, "env").with_context(at)?;
         let with = extract_text(&value, "with").with_context(at)?;
-        let working_directory = text("working-directory")?;
+        let mut working_directory = text("working-directory")?;
 
         let mut condition = None;
         let mut condition_mapping = None;
@@ -401,7 +439,12 @@ pub(crate) fn load_steps(
         let name = text("name")?;
         let run = text("run")?;
         let run_mapping = value.get("run").filter(|_| run.is_some()).map(|v| v.id());
-        let shell = text("shell")?;
+        let mut shell = text("shell")?;
+
+        if run.is_some() {
+            shell = shell.or_else(|| defaults.shell.clone());
+            working_directory = working_directory.or_else(|| defaults.working_directory.clone());
+        }
 
         steps.push(Rc::new(Step {
             id: id.map(Cow::into_owned).map(RString::into_rc),
@@ -686,6 +729,11 @@ fn extract_text(m: &yaml::Mapping<'_>, name: &str) -> Result<BTreeMap<String, St
     Ok(values)
 }
 
+fn get_mapping<'a>(m: &yaml::Mapping<'a>, name: &str) -> Option<yaml::Mapping<'a>> {
+    let value = m.get(name)?;
+    value.resolve_alias().unwrap_or(value).as_mapping()
+}
+
 fn get_text(m: &yaml::Mapping<'_>, name: &str) -> Result<Option<String>> {
     let Some(value) = m.get(name) else {
         return Ok(None);
@@ -805,6 +853,7 @@ impl WorkflowManifest<'_, '_> {
         tree.insert_prefix(["env"], new_env);
 
         let eval = Eval::new(&tree);
+        let defaults = RunDefaults::load(&mapping, &RunDefaults::default())?;
 
         let jobs = mapping
             .get("jobs")
@@ -818,10 +867,10 @@ impl WorkflowManifest<'_, '_> {
         for (name, job) in jobs {
             let name = str::from_utf8(name).context(Message::WorkflowDecodingJobName)?;
 
-            outputs.push(build_job(name, job, ignore, filter, eval).with_context(|| {
-                Message::WorkflowBuildingJob {
-                    name: name.to_owned(),
-                }
+            let job = build_job(name, job, ignore, filter, &defaults, eval);
+
+            outputs.push(job.with_context(|| Message::WorkflowBuildingJob {
+                name: name.to_owned(),
             })?);
         }
 
