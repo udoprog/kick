@@ -28,6 +28,7 @@ pub(crate) use self::bins::{BinTarget, default_binary, every_binary};
 mod bins;
 
 use std::collections::HashSet;
+use std::path::Path;
 
 use musli::{Decode, Encode};
 use nondestructive::toml::{Document, Table, TableMut, Value};
@@ -353,6 +354,46 @@ impl Manifest {
                 cfg,
                 Dependencies::new(table, crates, WorkspaceTable::dependencies),
             ));
+        }
+
+        output
+    }
+
+    /// The directories of path dependencies of every kind. Those which are
+    /// inherited are looked up in the `[workspace.dependencies]` of `root`.
+    pub(crate) fn path_dependencies(&self, root: &Manifest) -> Vec<RelativePathBuf> {
+        let inherited = root.as_workspace().and_then(|w| w.dependencies());
+
+        let targets = self
+            .table(TARGET)
+            .into_iter()
+            .flat_map(|target| target.iter())
+            .filter_map(|(_, value)| value.as_table());
+
+        let mut output = Vec::new();
+
+        for table in self.root().into_iter().chain(targets) {
+            for kind in DEPS {
+                let Some(deps) = table.get(kind).and_then(|deps| deps.as_table()) else {
+                    continue;
+                };
+
+                for (key, value) in deps.iter() {
+                    let item = DependencyItem::new(value);
+
+                    let (dir, path) = if item.is_workspace() == Some(true) {
+                        let item = inherited.and_then(|deps| deps.get(key));
+                        (root.dir(), item.and_then(|item| item.path()))
+                    } else {
+                        (self.dir(), item.path())
+                    };
+
+                    // An absolute path has no meaning relative to a manifest.
+                    if let Some(path) = path.filter(|path| !Path::new(path).has_root()) {
+                        output.push(dir.join(path));
+                    }
+                }
+            }
         }
 
         output

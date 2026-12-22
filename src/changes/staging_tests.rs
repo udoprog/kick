@@ -2952,3 +2952,57 @@ fn check_which_fails_keeps_what_it_found() {
         "{pending:?}"
     );
 }
+
+/// The members of a workspace are the ones Cargo has.
+#[test]
+fn workspace_members() {
+    let project = Project::new();
+
+    let write = |path: &str, toml: &str| {
+        let path = project.path(path).join("Cargo.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, toml).unwrap();
+    };
+
+    let package = |name: &str, dependencies: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\n{dependencies}")
+    };
+
+    write(
+        "",
+        &format!(
+            "{}[workspace]\nmembers = [\"crates/*-core\"]\nexclude = [\"crates/old-core\", \"ex\"]\n",
+            package("proj", "sub = { path = \"sub\" }\nex = { path = \"ex\" }\n"),
+        ),
+    );
+    write("crates/a-core", &package("a-core", ""));
+    write("crates/my-lib-core", &package("my-lib-core", ""));
+    write("crates/old-core", &package("old-core", ""));
+    // Not a member, so it doesn't need a manifest.
+    fs::create_dir_all(project.path("crates/other")).unwrap();
+    write(
+        "sub",
+        &package(
+            "sub",
+            "deep = { path = \"../deep\" }\nproj = { path = \"..\" }\n",
+        ),
+    );
+    write("deep", &package("deep", ""));
+    write("ex", &package("ex", "via-ex = { path = \"../via-ex\" }\n"));
+    write("via-ex", &package("via-ex", ""));
+
+    let (names, _) = project.with_cx(|r| {
+        let cx = r.cx();
+        let repo = cx.repos().next().unwrap();
+        let crates = repo.require_workspace(cx)?;
+        let primary = crates.primary_package()?.ensure_package()?.name()?;
+        assert_eq!(primary, "proj");
+
+        crates
+            .packages()
+            .map(|m| Ok(m.ensure_package()?.name()?.to_owned()))
+            .collect::<Result<Vec<_>>>()
+    });
+
+    assert_eq!(names, ["proj", "a-core", "my-lib-core", "sub", "deep"]);
+}

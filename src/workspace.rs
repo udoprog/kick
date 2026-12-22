@@ -35,7 +35,9 @@ pub(crate) fn open(cx: &Ctxt<'_>, repo: &RepoRef) -> Result<Option<Crates>> {
 
     let manifest_path = cx.config.manifest_path(repo);
 
-    let primary_package = match cx.config.name(repo).or(repo.repo().map(|repo| repo.name)) {
+    let configured = cx.config.name(repo);
+
+    let primary_package = match configured.or(repo.repo().map(|repo| repo.name)) {
         Some(name) => Some(Box::from(name)),
         None => dir_name(cx, repo.path()),
     };
@@ -44,73 +46,101 @@ pub(crate) fn open(cx: &Ctxt<'_>, repo: &RepoRef) -> Result<Option<Crates>> {
         return Ok(None);
     };
 
-    let mut queue = VecDeque::new();
-    queue.push_back(manifest);
+    // Directories which have been queued, so that each is only loaded once.
+    let mut visited = HashSet::from([manifest.dir().normalize()]);
 
-    let mut visited = HashSet::new();
+    // Manifests to load, with the index of the workspace each is a member of.
+    let mut queue = VecDeque::from([(manifest, None)]);
 
     let mut manifests = Vec::new();
     let mut workspaces = Vec::new();
     let mut packages = Vec::new();
 
-    while let Some(manifest) = queue.pop_front() {
-        if !visited.insert(manifest.dir().to_owned()) {
-            tracing::trace!(?manifest, "Already loaded");
-            continue;
-        }
-
-        if manifest.is_package() {
-            packages.push(manifests.len());
-        }
-
+    while let Some((manifest, workspace)) = queue.pop_front() {
         tracing::trace!(path = ?manifest.path(), "Processing manifest");
 
-        if let Some(workspace) = manifest.as_workspace() {
-            let members = expand_members(cx, &manifest, workspace.members())?;
+        let index = manifests.len();
 
-            for manifest_dir in members {
-                let manifest_path = manifest_dir.join(CARGO_TOML);
-
-                let manifest = cargo::open(cx, &manifest_path)
-                    .with_context(|| Message::RelativePath(manifest_path.to_string()))?
-                    .with_context(|| Message::WorkspaceMissingManifest {
-                        path: manifest_path.to_string(),
-                    })?;
-
-                queue.push_back(manifest);
-            }
-
-            workspaces.push(manifests.len());
+        if manifest.is_package() {
+            packages.push(index);
         }
 
+        let is_workspace = manifest.as_workspace().is_some();
+
+        if is_workspace {
+            workspaces.push(index);
+        }
+
+        let workspace = if is_workspace { Some(index) } else { workspace };
         manifests.push(manifest);
+
+        let Some(manifest) = manifests.get(index) else {
+            continue;
+        };
+
+        // Without a workspace, a package stands on its own.
+        let Some(root) = workspace.and_then(|index| manifests.get(index)) else {
+            continue;
+        };
+
+        let mut members = Vec::new();
+
+        if is_workspace {
+            members.extend(expand_members(cx, root)?);
+        }
+
+        members.extend(path_members(root, manifest));
+
+        for manifest_dir in members {
+            if !visited.insert(manifest_dir.normalize()) {
+                tracing::trace!(?manifest_dir, "Already loaded");
+                continue;
+            }
+
+            let manifest_path = manifest_dir.join(CARGO_TOML);
+
+            let manifest = cargo::open(cx, &manifest_path)
+                .with_context(|| Message::RelativePath(manifest_path.to_string()))?
+                .with_context(|| Message::WorkspaceMissingManifest {
+                    path: manifest_path.to_string(),
+                })?;
+
+            queue.push_back((manifest, workspace));
+        }
     }
 
     Ok(Some(Crates {
         primary_package,
+        is_primary_configured: configured.is_some(),
         manifests,
         packages,
         workspaces,
     }))
 }
 
-fn expand_members<'a>(
-    cx: &Ctxt<'_>,
-    manifest: &Manifest,
-    iter: impl Iterator<Item = &'a RelativePath>,
-) -> Result<Vec<RelativePathBuf>> {
+/// The directories which match `members` in the workspace of `root`, without
+/// those it excludes.
+fn expand_members(cx: &Ctxt<'_>, root: &Manifest) -> Result<Vec<RelativePathBuf>> {
     let mut output = Vec::new();
 
-    for path in iter {
+    let Some(workspace) = root.as_workspace() else {
+        return Ok(output);
+    };
+
+    for path in workspace.members() {
         // Glob from the manifest directory as resolved by the context, so
         // that a repo redirected to a worktree is expanded in the worktree.
-        let manifest_dir = cx.to_path(manifest.dir());
+        let manifest_dir = cx.to_path(root.dir());
         let glob = Glob::new(&manifest_dir, path);
 
         for path in glob.matcher() {
-            let path = manifest
-                .dir()
-                .join(path.with_context(|| Message::ListingDir(manifest_dir.clone()))?);
+            let path = path.with_context(|| Message::ListingDir(manifest_dir.clone()))?;
+
+            if workspace.is_excluded(&path) {
+                continue;
+            }
+
+            let path = root.dir().join(path);
 
             if !cx.to_path(&path).is_dir() {
                 continue;
@@ -123,9 +153,39 @@ fn expand_members<'a>(
     Ok(output)
 }
 
+/// The directories of the path dependencies of `manifest` which are members of
+/// the workspace of `root`, as Cargo makes those inside of its directory which
+/// aren't excluded.
+fn path_members(root: &Manifest, manifest: &Manifest) -> Vec<RelativePathBuf> {
+    let Some(workspace) = root.as_workspace() else {
+        return Vec::new();
+    };
+
+    let root_dir = root.dir().normalize();
+
+    manifest
+        .path_dependencies(root)
+        .into_iter()
+        .filter_map(|dir| {
+            let dir = dir.normalize();
+            let path = dir.strip_prefix(&root_dir).ok()?;
+
+            if path.starts_with(relative_path::Component::ParentDir) || workspace.is_excluded(path)
+            {
+                return None;
+            }
+
+            Some(root.dir().join(path))
+        })
+        .collect()
+}
+
 #[derive(Debug)]
 pub(crate) struct Crates {
     primary_package: Option<Box<str>>,
+    /// Whether the name of the primary package is configured, rather than
+    /// guessed from the repo.
+    is_primary_configured: bool,
     /// List of loaded packages and their associated manifests.
     manifests: Vec<Manifest>,
     /// Index of manifests which have a package declaration in them.
@@ -147,6 +207,7 @@ impl Crates {
 
         Self {
             primary_package: None,
+            is_primary_configured: false,
             manifests,
             packages,
             workspaces,
@@ -211,6 +272,9 @@ impl Crates {
     }
 
     /// Find the primary crate in the workspace.
+    ///
+    /// This is its only package, else the one with the name of the project,
+    /// else the one in its root unless another name is configured.
     pub(crate) fn primary_package(&self) -> Result<&Manifest> {
         // Single package, easy to determine primary package.
         if let &[index] = &self.packages[..] {
@@ -238,6 +302,13 @@ impl Crates {
                     return Ok(manifest);
                 }
             }
+        }
+
+        if !self.is_primary_configured
+            && let Some(root) = self.manifests.first()
+            && root.is_package()
+        {
+            return Ok(root);
         }
 
         let mut names = Vec::with_capacity(self.manifests.len());
@@ -369,5 +440,127 @@ mod tests {
             .map(|manifest| manifest.as_package().unwrap().license(&crates).unwrap());
 
         assert_eq!(licenses.collect::<Vec<_>>(), ["outer", "inner", "outer"]);
+    }
+
+    /// The directories which `manifest` adds to the workspace of `root`.
+    fn path_members(root: &str, path: &str, manifest: &str) -> Vec<String> {
+        let root = Manifest::parse_for_test("repo/Cargo.toml", root).unwrap();
+        let manifest = Manifest::parse_for_test(path, manifest).unwrap();
+
+        super::path_members(&root, &manifest)
+            .into_iter()
+            .map(|dir| dir.into_string())
+            .collect()
+    }
+
+    #[test]
+    fn path_dependencies_are_members() {
+        let root = r#"
+            [workspace]
+            exclude = ["excluded"]
+
+            [workspace.dependencies]
+            shared = { path = "crates/shared" }
+            unused = { path = "crates/unused" }
+            registry = "1"
+        "#;
+
+        let members = path_members(
+            root,
+            "repo/crates/a/Cargo.toml",
+            r#"
+            [dependencies]
+            normal = { path = "../normal", version = "0.1.0" }
+            optional = { path = "../optional", optional = true }
+            nested = { path = "nested" }
+            shared.workspace = true
+            registry.workspace = true
+            serde = "1"
+            excluded = { path = "../../excluded/b" }
+            outside = { path = "../../../outside" }
+            absolute = { path = "/absolute" }
+
+            [dev-dependencies]
+            dev = { path = "../dev" }
+
+            [build-dependencies]
+            build = { path = "../build" }
+
+            [target.'cfg(windows)'.dependencies]
+            windows = { path = "../windows" }
+            "#,
+        );
+
+        assert_eq!(
+            members,
+            [
+                "repo/crates/normal",
+                "repo/crates/optional",
+                "repo/crates/a/nested",
+                "repo/crates/shared",
+                "repo/crates/dev",
+                "repo/crates/build",
+                "repo/crates/windows",
+            ]
+        );
+    }
+
+    #[test]
+    fn root_dependencies_outside_of_the_project() {
+        let root = Manifest::parse_for_test(
+            "Cargo.toml",
+            "[workspace]\n[dependencies]\na = { path = \"../a\" }\nb = { path = \"./b\" }\n",
+        )
+        .unwrap();
+
+        assert_eq!(super::path_members(&root, &root), ["b"]);
+    }
+
+    #[test]
+    fn excluded_unless_written_out() {
+        let is_excluded = |members: &str, exclude: &str, dir: &str| {
+            let toml = format!("[workspace]\nmembers = {members}\nexclude = {exclude}\n");
+            let manifest = Manifest::parse_for_test("Cargo.toml", &toml).unwrap();
+            let workspace = manifest.as_workspace().unwrap();
+            workspace.is_excluded(dir.as_ref())
+        };
+
+        let globbed = r#"["crates/*"]"#;
+        assert!(is_excluded(globbed, r#"["crates/foo"]"#, "crates/foo"));
+        assert!(is_excluded(globbed, r#"["./crates/foo/"]"#, "crates/foo"));
+        assert!(is_excluded(globbed, r#"["crates"]"#, "crates/foo"));
+        assert!(!is_excluded(globbed, r#"["crates/foo"]"#, "crates/foobar"));
+        assert!(!is_excluded(globbed, r#"["crates/f*"]"#, "crates/foo"));
+
+        let written = r#"["crates/foo"]"#;
+        assert!(!is_excluded(written, written, "crates/foo"));
+        assert!(!is_excluded(written, r#"["crates"]"#, "crates/foo/nested"));
+        assert!(is_excluded(written, r#"["crates"]"#, "crates/bar"));
+        assert!(!is_excluded(r#"["."]"#, r#"["sub"]"#, "sub"));
+    }
+
+    #[test]
+    fn primary_package_is_the_root_unless_named() {
+        let manifests = || {
+            [("Cargo.toml", "root"), ("sub/Cargo.toml", "sub")]
+                .map(|(path, name)| {
+                    let toml = format!("[workspace]\n[package]\nname = \"{name}\"\n");
+                    Manifest::parse_for_test(path, &toml).unwrap()
+                })
+                .to_vec()
+        };
+
+        let primary = |name: &str, is_configured| {
+            let mut crates = Crates::from_manifests_for_test(manifests());
+            crates.primary_package = Some(name.into());
+            crates.is_primary_configured = is_configured;
+            let package = crates.primary_package()?.ensure_package()?;
+            Ok::<_, crate::error::Error>(package.name()?.to_owned())
+        };
+
+        assert_eq!(primary("project", false).unwrap(), "root");
+        assert_eq!(primary("sub", false).unwrap(), "sub");
+        assert_eq!(primary("sub", true).unwrap(), "sub");
+        assert!(primary("typo", true).is_err());
     }
 }

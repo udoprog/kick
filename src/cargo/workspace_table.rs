@@ -16,9 +16,24 @@ impl<'a> WorkspaceTable<'a> {
 
     /// Get list of members.
     pub(crate) fn members(&self) -> impl Iterator<Item = &'a RelativePath> + use<'a> {
-        let members = self.doc.get("members").and_then(|v| v.as_array());
+        self.paths("members")
+    }
 
-        members
+    /// Whether `exclude` leaves out the directory `dir`, which is relative to
+    /// the one of the workspace.
+    ///
+    /// As in Cargo, `exclude` has no wildcards, and anything under a path
+    /// which is written out in `members` is not excluded.
+    pub(crate) fn is_excluded(&self, dir: &RelativePath) -> bool {
+        let dir = dir.normalize();
+        let is_under = |path: &RelativePath| dir.starts_with(path.normalize());
+        self.paths("exclude").any(is_under) && !self.paths("members").any(is_under)
+    }
+
+    fn paths(&self, key: &str) -> impl Iterator<Item = &'a RelativePath> + use<'a> {
+        let paths = self.doc.get(key).and_then(|v| v.as_array());
+
+        paths
             .into_iter()
             .flatten()
             .flat_map(|v| Some(RelativePath::new(v.as_str()?)))
