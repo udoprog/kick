@@ -346,6 +346,8 @@ pub(crate) enum Message {
     ReleaseEmptyVarIdentifier { input: String },
     #[message("Numerical overflow at '{input}'")]
     ReleaseNumericalOverflow { input: String },
+    #[message("Variable `{name}` refers to itself")]
+    ReleaseRecursiveVariable { name: String },
     #[message("Could not determine version")]
     ReleaseMissingVersion,
     #[message("Bad --define argument `{define}`")]

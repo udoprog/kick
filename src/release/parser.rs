@@ -123,12 +123,23 @@ fn parse<'a>(
     Ok(parser.release()?.some())
 }
 
+/// Test for an error about the value of a number or variable, rather than about
+/// the input having some other form.
+fn is_evaluation_error(error: &Error) -> bool {
+    matches!(
+        error.message(),
+        Message::ReleaseNumericalOverflow { .. } | Message::ReleaseRecursiveVariable { .. }
+    )
+}
+
 struct Parser<'vars, 'a, 'b> {
     data: &'a str,
     vars: &'vars Vars<'a>,
     index: usize,
     prefixes: &'b HashSet<String>,
     max_prefix: usize,
+    /// The variables whose values are being parsed.
+    active: Vec<&'a str>,
 }
 
 impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
@@ -141,7 +152,18 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
             index: 0,
             prefixes,
             max_prefix,
+            active: Vec::new(),
         }
+    }
+
+    /// The input from `start` up to the current position.
+    fn since(&self, start: usize) -> &'a str {
+        self.data.get(start..self.index).unwrap_or_default()
+    }
+
+    /// The input from `start`.
+    fn rest(&self, start: usize) -> &'a str {
+        self.data.get(start..).unwrap_or_default()
     }
 
     fn ws(&mut self) {
@@ -150,19 +172,27 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
         }
     }
 
-    /// Inner parsing.
-    fn parse<P, O>(&self, input: &'a str, parse: P) -> Result<Outcome<O>>
+    /// Parse `input`, which is the value of the variable `name`.
+    fn parse<P, O>(&self, name: &'a str, input: &'a str, parse: P) -> Result<Outcome<O>>
     where
         P: FnOnce(&mut Parser<'vars, 'a, 'b>) -> Result<Outcome<O>>,
     {
+        if self.active.contains(&name) {
+            return Err(Error::from(Message::ReleaseRecursiveVariable {
+                name: name.to_owned(),
+            }));
+        }
+
         let mut parser = Parser::new(input, self.vars, self.prefixes);
+        parser.active.clone_from(&self.active);
+        parser.active.push(name);
         parser.ws();
         let output = parse(&mut parser)?;
         parser.ws();
 
         if parser.peek() != EOF {
             return Err(Error::from(Message::ReleaseUnexpectedInput {
-                input: parser.data[parser.index..].to_owned(),
+                input: parser.rest(parser.index).to_owned(),
             }));
         }
 
@@ -179,7 +209,7 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
             return Ok(Outcome::MissingVar);
         };
 
-        self.parse(value, parse)
+        self.parse(name, value, parse)
     }
 
     fn peek(&mut self) -> char {
@@ -232,7 +262,14 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
 
             match self.number()? {
                 Outcome::Some(patch) => Outcome::Some((self.index, Some(patch))),
-                Outcome::None => Outcome::Some((at, None)),
+                Outcome::None => {
+                    // An appended component follows, like `fc39` in `1.2.fc39`.
+                    if matches!(self.peek(), ident_start!()) {
+                        self.index = at;
+                    }
+
+                    Outcome::Some((at, None))
+                }
                 Outcome::MissingVar => Outcome::MissingVar,
             }
         } else {
@@ -244,10 +281,22 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
             None => (self.index, None),
         };
 
+        let major = propagate!(major).context(Message::ReleaseExpectedMajor)?;
+        let minor = propagate!(minor).context(Message::ReleaseExpectedMinor)?;
+        let original = self.data.get(start..end).unwrap_or_default();
+
+        let original = if !original.contains('%') {
+            Cow::Borrowed(original)
+        } else if let Some(patch) = patch {
+            Cow::Owned(format!("{major}.{minor}.{patch}"))
+        } else {
+            Cow::Owned(format!("{major}.{minor}"))
+        };
+
         Ok(Outcome::Some(SemanticVersion {
-            original: Cow::Borrowed(&self.data[start..end]),
-            major: propagate!(major).context(Message::ReleaseExpectedMajor)?,
-            minor: propagate!(minor).context(Message::ReleaseExpectedMinor)?,
+            original,
+            major,
+            minor,
             patch,
         }))
     }
@@ -284,9 +333,9 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
             self.next();
         }
 
-        let end = self.index;
+        let name = self.since(start);
         expect!(self, '}');
-        Ok(&self.data[start..end])
+        Ok(name)
     }
 
     fn prefix(&mut self) -> Option<&'a str> {
@@ -299,7 +348,7 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
         while matches!(self.peek(), ident_start!()) {
             self.next();
 
-            let value = &self.data[start..self.index];
+            let value = self.since(start);
 
             if self.prefixes.contains(value) {
                 return Some(value);
@@ -349,16 +398,24 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
     }
 
     /// Test if a semantic version or date follows, optionally behind a prefix,
-    /// without consuming any input.
+    /// without consuming any input. One which can't be evaluated counts, so
+    /// that parsing it reports why.
     fn is_version(&mut self) -> bool {
+        fn test<T>(result: Result<Outcome<T>>) -> bool {
+            match result {
+                Ok(outcome) => matches!(outcome, Outcome::Some(..)),
+                Err(error) => is_evaluation_error(&error),
+            }
+        }
+
         let start = self.index;
         self.prefix();
 
         let is_version = matches!(self.peek(), '0'..='9')
-            && (matches!(self.version(), Ok(Outcome::Some(..))) || {
+            && (test(self.version()) || {
                 self.index = start;
                 self.prefix();
-                matches!(self.date(), Ok(Outcome::Some(..)))
+                test(self.date())
             });
 
         self.index = start;
@@ -369,7 +426,7 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
         let start = self.index;
 
         while matches!(self.peek(), ident_start!()) {
-            if matches!(&self.data[start..self.index], "git") {
+            if self.since(start) == "git" {
                 break;
             }
 
@@ -380,7 +437,7 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
             return None;
         }
 
-        Some(&self.data[start..self.index])
+        Some(self.since(start))
     }
 
     fn ident(&mut self) -> Result<&'a str> {
@@ -394,12 +451,11 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
 
         if start == self.index {
             return Err(Error::from(Message::ReleaseEmptyIdentifier {
-                input: self.data[start..].to_owned(),
+                input: self.rest(start).to_owned(),
             }));
         }
 
-        let end = self.index;
-        Ok(&self.data[start..end])
+        Ok(self.since(start))
     }
 
     fn number(&mut self) -> Result<Outcome<u32>> {
@@ -436,7 +492,7 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
             return Ok(Outcome::None);
         }
 
-        Ok(Outcome::Some(&self.data[start..self.index]))
+        Ok(Outcome::Some(self.since(start)))
     }
 
     fn number_rem(&mut self, start: usize) -> Result<u32> {
@@ -445,13 +501,15 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
         while let digit @ '0'..='9' = self.peek() {
             self.next();
 
-            let Some(update) = number.checked_mul(10) else {
+            let digit = u32::from(digit as u8 - b'0');
+
+            let Some(update) = number.checked_mul(10).and_then(|n| n.checked_add(digit)) else {
                 return Err(Error::from(Message::ReleaseNumericalOverflow {
-                    input: self.data[start..self.index].to_owned(),
+                    input: self.since(start).to_owned(),
                 }));
             };
 
-            number = update + (digit as u8 - b'0') as u32;
+            number = update;
         }
 
         Ok(number)
@@ -480,7 +538,7 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
 
         let Some(name) = self.channel_ident() else {
             return Err(Error::from(Message::ReleaseEmptyVarIdentifier {
-                input: self.data[start..].to_owned(),
+                input: self.rest(start).to_owned(),
             }));
         };
 
@@ -511,20 +569,28 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
                                 break 'release Outcome::MissingVar;
                             };
 
-                            break 'release self.parse(value, Parser::release)?;
+                            break 'release self.parse(other, value, Parser::release)?;
                         }
                     },
                     '0'..='9' => {
                         let stored = self.index;
 
-                        if let Ok(Outcome::Some(version)) = self.version() {
-                            break 'kind Outcome::Some(VersionKind::SemanticVersion(version));
+                        match self.version() {
+                            Ok(Outcome::Some(version)) => {
+                                break 'kind Outcome::Some(VersionKind::SemanticVersion(version));
+                            }
+                            Err(error) if is_evaluation_error(&error) => return Err(error),
+                            _ => {}
                         }
 
                         self.index = stored;
 
-                        if let Ok(Outcome::Some(date)) = self.date() {
-                            break 'kind Outcome::Some(VersionKind::Date(date));
+                        match self.date() {
+                            Ok(Outcome::Some(date)) => {
+                                break 'kind Outcome::Some(VersionKind::Date(date));
+                            }
+                            Err(error) if is_evaluation_error(&error) => return Err(error),
+                            _ => {}
                         }
 
                         self.index = stored;
@@ -581,7 +647,7 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
             }
 
             if let Outcome::Some(release) = &mut release {
-                release.append.push(&self.data[start..self.index]);
+                release.append.push(self.since(start));
             }
         }
 
@@ -626,7 +692,7 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
                 }
                 _ => {
                     return Err(Error::from(Message::ReleaseUnexpectedInput {
-                        input: self.data[self.index..].to_owned(),
+                        input: self.rest(self.index).to_owned(),
                     }));
                 }
             }
@@ -971,5 +1037,97 @@ fn names() {
         let v = parse(input);
         assert_eq!(v.name, name, "{input}");
         assert_eq!(v.to_string(), version, "{input}");
+    }
+}
+
+#[cfg(test)]
+fn eval(input: &str, defines: &[(&str, &str)]) -> Result<String> {
+    let mut vars = Vars::new(Date::new(2023, 1, 1)?);
+
+    for &(key, value) in defines {
+        vars.insert(key, value);
+    }
+
+    let prefixes = HashSet::from([String::from("v")]);
+    let version = expr(input, &vars, &prefixes)?;
+    Ok(version.map(|v| v.to_string()).unwrap_or_default())
+}
+
+#[test]
+fn number_overflow() {
+    assert_eq!(eval("1.2.4294967295", &[]).unwrap(), "1.2.4294967295");
+
+    for (input, number) in [
+        ("1.2.4294967296", "4294967296"),
+        ("trug-1.2.4294967296", "4294967296"),
+        ("1.2.42949672950", "42949672950"),
+        ("nightly4294967296", "4294967296"),
+        ("4294967296-01-01", "4294967296"),
+    ] {
+        let error = eval(input, &[]).unwrap_err();
+
+        assert!(
+            matches!(error.message(), Message::ReleaseNumericalOverflow { input } if input == number),
+            "{input}: {error}"
+        );
+    }
+}
+
+#[test]
+fn recursive_variables() {
+    let defines = [("a", "%a"), ("b", "%c"), ("c", "%{b}"), ("d", "%b")];
+
+    for (input, variable) in [
+        ("%a", "a"),
+        ("%b", "b"),
+        ("%d", "b"),
+        ("1.%{a}.0", "a"),
+        ("1.2.%b", "b"),
+        ("trug-1.%{a}.0", "a"),
+        ("2023-%{a}-01", "a"),
+        ("1.2.3-%a", "a"),
+        ("1.2.3-rc%a", "a"),
+        ("name-git%a", "a"),
+    ] {
+        let error = eval(input, &defines).unwrap_err();
+
+        assert!(
+            matches!(error.message(), Message::ReleaseRecursiveVariable { name } if name == variable),
+            "{input}: {error}"
+        );
+    }
+
+    // Using a variable more than once is not recursion.
+    let defines = [("n", "1"), ("m", "%n")];
+    assert_eq!(eval("1.%{n}.%{m}-rc%n", &defines).unwrap(), "1.1.1-rc1");
+}
+
+#[test]
+fn variables_in_version() {
+    let defines = [("minor", "5"), ("patch", "007")];
+
+    for (input, expected) in [
+        ("1.%{minor}.0", "1.5.0"),
+        ("1.%minor", "1.5"),
+        ("1.%{minor}.", "1.5"),
+        ("v1.2.%patch", "v1.2.7"),
+        ("trug-1.%{minor}.0-rc1", "1.5.0-rc1"),
+        ("01.02.03", "01.02.03"),
+    ] {
+        assert_eq!(eval(input, &defines).unwrap(), expected, "{input}");
+    }
+}
+
+#[test]
+fn appended_without_patch() {
+    for (input, expected) in [
+        ("1.2.fc39", "1.2.fc39"),
+        ("1.2.fc39.x86", "1.2.fc39.x86"),
+        ("trug-v1.2.fc39", "v1.2.fc39"),
+        ("1.2.", "1.2"),
+        ("1.2.-beta1", "1.2-beta1"),
+        ("1.2. || 1.3", "1.2"),
+    ] {
+        assert_eq!(eval(input, &[]).unwrap(), expected, "{input}");
     }
 }
