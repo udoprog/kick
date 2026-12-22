@@ -2,7 +2,7 @@
 mod tests;
 
 use std::collections::VecDeque;
-use std::fs;
+use std::fs::{self, FileType};
 use std::io;
 use std::mem;
 use std::path::Path;
@@ -42,94 +42,127 @@ impl<'a> Glob<'a> {
     pub(crate) fn matcher(&self) -> Matcher<'_> {
         Matcher {
             root: self.root,
-            queue: [(RelativePathBuf::new(), self.components.as_ref())]
-                .into_iter()
-                .collect(),
+            queue: VecDeque::from([Pending {
+                path: RelativePathBuf::new(),
+                rest: self.components.as_ref(),
+                walked: false,
+            }]),
         }
     }
 }
 
+/// A path which the components in `rest` remain to be matched under.
+struct Pending<'a> {
+    path: RelativePathBuf,
+    rest: &'a [Component<'a>],
+    /// The path was found through `**`, so that any literal components after it
+    /// are looked for in every directory, and most of them don't exist.
+    walked: bool,
+}
+
+pub(crate) struct Matcher<'a> {
+    root: &'a Path,
+    queue: VecDeque<Pending<'a>>,
+}
+
 impl<'a> Matcher<'a> {
     /// Perform an expansion in the filesystem.
-    fn expand_filesystem<M>(
+    fn expand_filesystem(
         &mut self,
-        current: &RelativePathBuf,
+        current: &RelativePath,
+        fragment: &Fragment<'_>,
         rest: &'a [Component<'a>],
-        mut m: M,
-    ) -> io::Result<()>
-    where
-        M: FnMut(&str) -> bool,
-    {
-        let path = current.to_path(self.root);
-
-        match fs::metadata(&path) {
-            Ok(m) => {
-                if !m.is_dir() {
-                    return Ok(());
-                }
+        walked: bool,
+    ) -> io::Result<()> {
+        for (name, _) in read_dir(&current.to_path(self.root))? {
+            if fragment.is_match(&name) {
+                self.queue.push_back(Pending {
+                    path: current.join(name),
+                    rest,
+                    walked,
+                });
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok(());
-            }
-            Err(e) => return Err(e),
-        }
-
-        for e in fs::read_dir(path)? {
-            let e = e?;
-            let c = e.file_name();
-            let c = c.to_string_lossy();
-
-            if !m(&c) {
-                continue;
-            }
-
-            let mut new = current.clone();
-            new.push(&*c);
-            self.queue.push_back((new, rest));
         }
 
         Ok(())
     }
 
     /// Perform star star expansion.
-    fn walk(&mut self, current: &RelativePathBuf, rest: &'a [Component<'a>]) -> io::Result<()> {
-        let path = current.to_path(self.root);
+    ///
+    /// Links to directories are matched but not entered, since they can lead
+    /// back to a parent directory.
+    fn walk(&mut self, current: RelativePathBuf, rest: &'a [Component<'a>]) -> io::Result<()> {
+        let mut dirs = VecDeque::from([current.clone()]);
 
-        self.queue.push_back((current.clone(), rest));
+        self.queue.push_back(Pending {
+            path: current,
+            rest,
+            walked: true,
+        });
 
-        let mut queue = VecDeque::new();
-        queue.push_back((current.to_owned(), path));
+        while let Some(dir) = dirs.pop_front() {
+            for (name, file_type) in read_dir(&dir.to_path(self.root))? {
+                let path = dir.join(name);
 
-        while let Some((current, path)) = queue.pop_front() {
-            match fs::metadata(&path) {
-                Ok(m) => {
-                    if !m.is_dir() {
-                        return Ok(());
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if file_type.is_dir() {
+                    dirs.push_back(path.clone());
+                } else if !rest.is_empty() {
                     continue;
                 }
-                Err(e) => return Err(e),
-            }
 
-            for e in fs::read_dir(path)? {
-                let e = e?;
-                let c = e.file_name();
-                let c = c.to_string_lossy();
-                let next = current.join(&*c);
-                self.queue.push_back((next.clone(), rest));
-                queue.push_back((next, e.path()));
+                self.queue.push_back(Pending {
+                    path,
+                    rest,
+                    walked: true,
+                });
             }
         }
 
         Ok(())
     }
+
+    fn exists(&self, path: &RelativePath) -> io::Result<bool> {
+        match fs::symlink_metadata(path.to_path(self.root)) {
+            Ok(..) => Ok(true),
+            Err(e) if is_missing(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
 }
 
-pub(crate) struct Matcher<'a> {
-    root: &'a Path,
-    queue: VecDeque<(RelativePathBuf, &'a [Component<'a>])>,
+/// The entries of the directory at `path` sorted by name, which are none if it
+/// is not a directory. Names which are not UTF-8 are left out.
+fn read_dir(path: &Path) -> io::Result<Vec<(String, FileType)>> {
+    let dir = match fs::read_dir(path) {
+        Ok(dir) => dir,
+        Err(e) if is_missing(&e) => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+
+    let mut entries = Vec::new();
+
+    for e in dir {
+        let e = e?;
+
+        let Ok(name) = e.file_name().into_string() else {
+            tracing::debug!(path = ?e.path(), "Ignoring name which is not UTF-8");
+            continue;
+        };
+
+        entries.push((name, e.file_type()?));
+    }
+
+    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+    Ok(entries)
+}
+
+/// Test if an error means that there is nothing at a path, or that one of its
+/// parents is a file.
+fn is_missing(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
 }
 
 impl Iterator for Matcher<'_> {
@@ -137,7 +170,11 @@ impl Iterator for Matcher<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         'outer: loop {
-            let (mut path, mut components) = self.queue.pop_front()?;
+            let Pending {
+                mut path,
+                rest: mut components,
+                walked,
+            } = self.queue.pop_front()?;
 
             while let [first, rest @ ..] = components {
                 match first {
@@ -148,16 +185,14 @@ impl Iterator for Matcher<'_> {
                         path = path.join(normal);
                     }
                     Component::Fragment(fragment) => {
-                        if let Err(e) =
-                            self.expand_filesystem(&path, rest, |name| fragment.is_match(name))
-                        {
+                        if let Err(e) = self.expand_filesystem(&path, fragment, rest, walked) {
                             return Some(Err(e));
                         }
 
                         continue 'outer;
                     }
                     Component::StarStar => {
-                        if let Err(e) = self.walk(&path, rest) {
+                        if let Err(e) = self.walk(path, rest) {
                             return Some(Err(e));
                         }
 
@@ -166,6 +201,14 @@ impl Iterator for Matcher<'_> {
                 }
 
                 components = rest;
+            }
+
+            if walked {
+                match self.exists(&path) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(e) => return Some(Err(e)),
+                }
             }
 
             return Some(Ok(path));
@@ -254,57 +297,49 @@ impl<'a> Fragment<'a> {
     }
 
     /// Test if the given string matches the current fragment.
-    pub(crate) fn is_match(&self, string: &str) -> bool {
-        let mut backtrack = VecDeque::new();
-        backtrack.push_back((self.as_parts(), string));
+    pub(crate) fn is_match(&self, mut string: &str) -> bool {
+        let mut parts = self.as_parts();
+        // The parts after the last wildcard, and the string they were last
+        // tried on.
+        let mut retry = None;
 
-        while let Some((mut parts, mut string)) = backtrack.pop_front() {
-            while let Some(part) = parts.first() {
-                match part {
-                    Part::Star => {
-                        // Peek the next literal component. If we have a
-                        // trailing wildcard (which this constitutes) then it
-                        // is by definition a match.
-                        let Some(Part::Literal(peek)) = parts.get(1) else {
-                            return true;
-                        };
-
-                        let Some(peek) = peek.chars().next() else {
-                            return true;
-                        };
-
-                        while let Some(c) = string.chars().next() {
-                            if c == peek {
-                                backtrack.push_front((
-                                    parts,
-                                    string.get(c.len_utf8()..).unwrap_or_default(),
-                                ));
-                                break;
-                            }
-
-                            string = string.get(c.len_utf8()..).unwrap_or_default();
-                        }
-                    }
-                    Part::Literal(literal) => {
-                        // The literal component must be an exact prefix of the
-                        // current string.
-                        let Some(remainder) = string.strip_prefix(literal) else {
-                            return false;
-                        };
-
+        loop {
+            match parts {
+                [Part::Star] => return true,
+                [Part::Star, rest @ ..] => {
+                    retry = Some((rest, string));
+                    parts = rest;
+                    continue;
+                }
+                [Part::Literal(literal), rest @ ..] => {
+                    if let Some(remainder) = string.strip_prefix(literal) {
                         string = remainder;
+                        parts = rest;
+                        continue;
                     }
                 }
-
-                parts = parts.get(1..).unwrap_or_default();
+                [] => {
+                    if string.is_empty() {
+                        return true;
+                    }
+                }
             }
 
-            if string.is_empty() {
-                return true;
+            // Let the last wildcard match one more character.
+            let Some((rest, tried)) = retry else {
+                return false;
+            };
+
+            let mut chars = tried.chars();
+
+            if chars.next().is_none() {
+                return false;
             }
+
+            parts = rest;
+            string = chars.as_str();
+            retry = Some((rest, string));
         }
-
-        false
     }
 
     /// Get parts of the fragment.
