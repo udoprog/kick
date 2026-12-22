@@ -125,6 +125,12 @@ impl<'a> Package<'a> {
         self.table().get("version")?.as_str()
     }
 
+    /// Get the version field, which may be inherited.
+    #[inline]
+    pub(crate) fn resolved_version(&self, crates: &'a Crates) -> Option<&'a str> {
+        self.string(crates, "version")
+    }
+
     /// Get the license field.
     #[inline]
     pub(crate) fn license(&self, crates: &'a Crates) -> Option<&'a str> {

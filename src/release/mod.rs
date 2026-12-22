@@ -142,7 +142,7 @@ impl ReleaseOpts {
 
         let package = workspace.primary_package()?.ensure_package()?;
 
-        let Some(version) = package.version() else {
+        let Some(version) = package.resolved_version(workspace) else {
             return Ok(None);
         };
 
@@ -699,6 +699,43 @@ where
 mod tests {
     use super::{Date, ReleaseOpts};
     use crate::env::Env;
+    use crate::testing::with_repo;
+
+    /// The version of a release which gets it from the project.
+    fn project_version(files: &[(&str, &str)]) -> crate::error::Result<String> {
+        with_repo("[repo.app]\n", files, |cx, repo| {
+            let opts = ReleaseOpts::default();
+            Ok(opts.version(cx, repo)?.to_string())
+        })
+    }
+
+    #[test]
+    fn version_of_the_project() {
+        let member = "[package]\nname = \"tool\"\nversion.workspace = true\n";
+
+        let version = project_version(&[(
+            "Cargo.toml",
+            "[package]\nname = \"tool\"\nversion = \"0.1.0\"\n",
+        )]);
+        assert_eq!(version.unwrap(), "0.1.0");
+
+        let version = project_version(&[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"tool\"]\n\n[workspace.package]\nversion = \"1.2.3\"\n",
+            ),
+            ("tool/Cargo.toml", member),
+        ]);
+        assert_eq!(version.unwrap(), "1.2.3");
+
+        // The workspace has no version to inherit.
+        let version = project_version(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"tool\"]\n"),
+            ("tool/Cargo.toml", member),
+        ]);
+        let error = version.unwrap_err().to_string();
+        assert!(error.contains("Could not determine version"), "{error}");
+    }
 
     fn version(version: &str, full_version: bool) -> String {
         let opts = ReleaseOpts {
