@@ -1,23 +1,25 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use clap::Parser;
 use fanfare::Scope;
+use relative_path::RelativePath;
 
 use crate::cargo::rust_version::NO_PUBLISH_VERSION_OMIT;
-use crate::cargo::{self, RustVersion};
+use crate::cargo::{self, Manifest, RustVersion};
 use crate::changes::Change;
 use crate::cli::WithRepos;
-use crate::ctxt::Ctxt;
+use crate::ctxt::{Ctxt, Paths};
 use crate::error::{Context, Error, Message, Result};
 use crate::model::Repo;
 use crate::process::{self, Command};
 use crate::restore::Restore;
 use crate::tilde::Tilde;
 use crate::utils::move_paths;
+use crate::workspace::Crates;
 
 /// Oldest version where rust-version was introduced.
 const RUST_VERSION_SUPPORTED: RustVersion = RustVersion::new(1, 56);
@@ -25,14 +27,16 @@ const RUST_VERSION_SUPPORTED: RustVersion = RustVersion::new(1, 56);
 const EARLIEST: RustVersion = RUST_VERSION_SUPPORTED;
 /// Final fallback version to use if *nothing* else can be figured out.
 const LATEST: RustVersion = RustVersion::new(1, 68);
+/// The name of the lock file cargo keeps next to a workspace root.
+const CARGO_LOCK: &str = "Cargo.lock";
 /// Default command to build.
 const DEFAULT_COMMAND: &[&str] = &["cargo", "build", "--all-features"];
 
 #[derive(Default, Debug, Clone, Parser)]
 pub(crate) struct Opts {
-    /// Keep the existing Cargo.lock file. By default this is moved out of the
-    /// way, to test that version selection selects a version of all
-    /// dependencies which can compile.
+    /// Keep the existing Cargo.lock file. By default the one of the workspace
+    /// is moved out of the way, to test that version selection selects a
+    /// version of all dependencies which can compile.
     #[arg(long)]
     keep_cargo_lock: bool,
     /// Do not remove [dev-dependencies].
@@ -108,9 +112,6 @@ fn msrv(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
         .unwrap_or(LATEST)
         .max(earliest);
 
-    let cargo_lock = cx.to_path(manifest.dir().join("Cargo.lock"));
-    let cargo_lock_original = cargo_lock.with_extension("lock.original");
-
     tracing::debug!("Testing Rust {earliest}-{latest}");
     let mut candidates = Bisect::new(earliest, latest);
 
@@ -129,6 +130,13 @@ fn msrv(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
 
         packages.push((manifest, p));
     }
+
+    let cargo_locks = if opts.keep_cargo_lock {
+        BTreeSet::new()
+    } else {
+        let manifests = packages.iter().map(|&(manifest, _)| manifest);
+        cargo_locks(cx.paths, repo.path(), crates, manifests)
+    };
 
     while let Some(version) = candidates.current() {
         let version_string = version.to_string();
@@ -209,8 +217,8 @@ fn msrv(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
             }
         }
 
-        if !opts.keep_cargo_lock && cargo_lock.is_file() {
-            move_aside(&mut restore, &cargo_lock, &cargo_lock_original)?;
+        for path in cargo_locks.iter().filter(|path| path.is_file()) {
+            move_aside(&mut restore, path, &path.with_extension("lock.original"))?;
         }
 
         let builds = try_version(scope, version, packages.len(), |step, index| {
@@ -315,6 +323,53 @@ fn try_version(
     step.result("builds");
     step.ok();
     Ok(true)
+}
+
+/// The paths of the `Cargo.lock` files Cargo uses for the given packages of
+/// the repo in `repo`, one for each workspace they are in.
+fn cargo_locks<'a>(
+    paths: Paths<'_>,
+    repo: &RelativePath,
+    crates: &Crates,
+    packages: impl IntoIterator<Item = &'a Manifest>,
+) -> BTreeSet<PathBuf> {
+    let mut locks = BTreeSet::new();
+
+    for manifest in packages {
+        let root = crates
+            .workspace_of(manifest.dir())
+            .and_then(|(index, _)| crates.manifests().nth(index));
+
+        let path = match root {
+            Some(root) => paths.to_path(root.dir().join(CARGO_LOCK)),
+            // The package might be in a workspace which isn't loaded.
+            None => closest_lock(paths, repo, manifest.dir())
+                .unwrap_or_else(|| paths.to_path(manifest.dir().join(CARGO_LOCK))),
+        };
+
+        locks.insert(path);
+    }
+
+    locks
+}
+
+/// The lock file in `dir`, or the closest parent with one in the repo.
+fn closest_lock(paths: Paths<'_>, repo: &RelativePath, dir: &RelativePath) -> Option<PathBuf> {
+    let repo = repo.normalize();
+    let dir = dir.normalize();
+    let mut current = Some(dir.as_relative_path());
+
+    while let Some(dir) = current.filter(|dir| dir.starts_with(&repo)) {
+        let path = paths.to_path(dir.join(CARGO_LOCK));
+
+        if path.is_file() {
+            return Some(path);
+        }
+
+        current = dir.parent();
+    }
+
+    None
 }
 
 /// Move `path` aside to `original`, to be moved back by `restore`.
