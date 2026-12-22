@@ -295,9 +295,169 @@ fn job_has_matrix_detection() {
 
 /// Build a job from the given lines.
 fn job(src: &str) -> Result<Job> {
+    job_with(src, &[], &[])
+}
+
+/// Build a job, ignoring some matrix variables and filtering by others.
+fn job_with(src: &str, ignore: &[&str], filter: &[(&str, &str)]) -> Result<Job> {
     let doc = nondestructive::yaml::from_slice(src).unwrap();
     let mapping = doc.as_ref().as_mapping().unwrap();
-    build_job("build", mapping, &HashSet::new(), &[], Eval::empty())
+    let ignore = ignore.iter().map(|&key| key.to_owned()).collect();
+    let filter = filter.iter().map(|&(k, v)| (k.to_owned(), v.to_owned()));
+    let filter = filter.collect::<Vec<_>>();
+    build_job("build", mapping, &ignore, &filter, Eval::empty())
+}
+
+/// The combinations of a job with the given matrix.
+fn combinations(matrix: &str, ignore: &[&str], filter: &[(&str, &str)]) -> Vec<String> {
+    let src = format!("runs-on: a\nstrategy:\n  matrix: {matrix}\n");
+    let job = job_with(&src, ignore, filter).unwrap();
+    let matrices = job.matrices();
+    matrices.map(|m| m.display().to_string()).collect()
+}
+
+#[test]
+fn include_is_added_to_the_combinations_it_does_not_change() {
+    // The example in the documentation of GitHub.
+    let matrix = "
+    fruit: [apple, pear]
+    animal: [cat, dog]
+    include:
+      - color: green
+      - color: pink
+        animal: cat
+      - fruit: apple
+        shape: circle
+      - fruit: banana
+      - fruit: banana
+        animal: cat
+";
+
+    assert_eq!(
+        combinations(matrix, &[], &[]),
+        [
+            "{animal=cat, color=pink, fruit=apple, shape=circle}",
+            "{animal=dog, color=green, fruit=apple, shape=circle}",
+            "{animal=cat, color=pink, fruit=pear}",
+            "{animal=dog, color=green, fruit=pear}",
+            "{fruit=banana}",
+            "{animal=cat, fruit=banana}",
+        ]
+    );
+
+    let matrix = "{os: [linux, mac], rust: [stable, beta], include: [{os: linux, extra: yes}]}";
+
+    assert_eq!(
+        combinations(matrix, &[], &[]),
+        [
+            "{extra=yes, os=linux, rust=stable}",
+            "{extra=yes, os=linux, rust=beta}",
+            "{os=mac, rust=stable}",
+            "{os=mac, rust=beta}",
+        ]
+    );
+}
+
+#[test]
+fn exclude_removes_what_it_matches_before_include() {
+    let matrix = "{os: [linux, mac], v: [1, 2], exclude: [{os: mac}, {os: linux, v: 1}, {x: 1}]}";
+    assert_eq!(combinations(matrix, &[], &[]), ["{os=linux, v=2}"]);
+
+    let matrix = "{os: [linux, mac], exclude: [{os: mac}], include: [{os: mac, v: 1}]}";
+    assert_eq!(
+        combinations(matrix, &[], &[]),
+        ["{os=linux}", "{os=mac, v=1}"]
+    );
+
+    let matrix = "{cfg: [{os: linux, v: 1}, {os: mac, v: 1}], exclude: [{cfg: {os: mac}}]}";
+    assert_eq!(combinations(matrix, &[], &[]), ["{cfg={os=linux, v=1}}"]);
+
+    let matrix = "{os: [linux], exclude: [{os: linux}]}";
+    assert_eq!(combinations(matrix, &[], &[]), [""; 0]);
+}
+
+#[test]
+fn matrices_without_combinations_run_once() {
+    for matrix in ["{}", "{os: []}", "{include: []}", "${{ fromJSON(x) }}"] {
+        assert_eq!(combinations(matrix, &[], &[]), ["{}"], "{matrix}");
+    }
+
+    let matrix = "{include: [{os: linux}, {os: mac, list: [a, b]}]}";
+    assert_eq!(
+        combinations(matrix, &[], &[]),
+        ["{os=linux}", "{list=[a, b], os=mac}"]
+    );
+}
+
+#[test]
+fn matrix_variables_are_ignored_and_filtered() {
+    let matrix = "{os: [linux, mac], v: [1, 2], include: [{os: mac, x: y}, {v: 3}]}";
+
+    assert_eq!(
+        combinations(matrix, &["os"], &[]),
+        ["{v=1, x=y}", "{v=2, x=y}", "{v=3}"]
+    );
+
+    assert_eq!(
+        combinations(matrix, &[], &[("os", "mac"), ("v", "1"), ("v", "3")]),
+        ["{os=mac, v=1, x=y}"]
+    );
+
+    assert_eq!(combinations(matrix, &[], &[("os", "other")]), [""; 0]);
+    assert_eq!(combinations(matrix, &[], &[("other", "a")]).len(), 5);
+    assert_eq!(combinations("{}", &[], &[("os", "linux")]), ["{}"]);
+}
+
+#[test]
+fn matrix_values_are_read_by_expressions() {
+    let job = job("
+runs-on: ${{ matrix.cfg.os }}
+name: ${{ matrix.cfg.rust }} ${{ matrix.cfg.deep.er }}${{ matrix.cfg.none }}
+strategy:
+  matrix:
+    cfg:
+      - {rust: stable, os: [self-hosted, linux], deep: {er: 1}, none: null}
+      - {rust: beta, os: windows-latest}
+steps: []
+")
+    .unwrap();
+
+    let found = job.steps().iter().map(|(_, steps)| {
+        let name = steps.name.as_ref().unwrap();
+        (name.to_string(), steps.runs_on.to_string())
+    });
+
+    assert_eq!(
+        found.collect::<Vec<_>>(),
+        [
+            ("stable 1".to_owned(), "self-hosted, linux".to_owned()),
+            ("beta ".to_owned(), "windows-latest".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn lists_in_a_matrix_are_arrays() {
+    let value = |value: &str| MatrixValue::Text(RString::from(value));
+    let doc = nondestructive::yaml::from_slice("a").unwrap();
+
+    let mut matrix = Matrix::new();
+    let list = MatrixValue::List(vec![value("a"), value("bc")]);
+    matrix.insert("list", list, doc.as_ref().id());
+    let tree = Tree::new().with_matrix(&matrix);
+
+    // A tree which is merged into another one keeps them.
+    for tree in [&tree, &Tree::new().with_extended(&tree)] {
+        let eval = Eval::new(tree);
+        let expected = || Ok(Expr::Array(["a".into(), "bc".into()].into()));
+        assert_eq!(eval.expr("matrix.list"), expected());
+        assert_eq!(eval.expr("matrix.list.*"), expected());
+
+        for (needle, expected) in [("bc", true), ("b", false)] {
+            let source = format!("contains(matrix.list, '{needle}')");
+            assert_eq!(eval.test(&source), Ok(expected));
+        }
+    }
 }
 
 #[test]

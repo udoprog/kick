@@ -571,7 +571,7 @@ impl JobChecks<'_> {
         let mut outdated = Vec::new();
         let mut seen = HashSet::new();
 
-        for matrix in job.matrices() {
+        for matrix in job.matrices().chain(&job.matrix_entries) {
             let Some((value, id)) = matrix.get_with_id("rust") else {
                 continue;
             };
@@ -585,12 +585,18 @@ impl JobChecks<'_> {
             }
         }
 
-        let ids = outdated.iter().map(|&(id, ..)| id).collect::<HashSet<_>>();
+        let mut duplicates = HashMap::new();
 
-        let duplicates = match self.rust_version {
-            Some(rust_version) => duplicate_entries(self.doc, job, &ids, rust_version),
-            None => HashMap::new(),
-        };
+        if let Some(rust_version) = self.rust_version {
+            let mut ids = outdated.iter().map(|&(id, ..)| id).collect::<HashSet<_>>();
+
+            for id in unmatched_excludes(self.doc, job, &ids, rust_version) {
+                ids.remove(&id);
+            }
+
+            outdated.retain(|(id, ..)| ids.contains(id));
+            duplicates = duplicate_entries(self.doc, job, &ids, rust_version);
+        }
 
         let mut edits = self.edits.for_lint(lints::CI);
 
@@ -619,6 +625,67 @@ impl JobChecks<'_> {
         let rust_version = self.rust_version?;
         (rust_version > version).then_some((version, rust_version))
     }
+}
+
+/// Find the outdated versions in `exclude` which have to stay as they are.
+///
+/// Once the versions in `outdated` are replaced with `rust_version`, all of them
+/// are the same version in the matrix. An entry can only exclude that if the same
+/// was excluded for each of them, and otherwise no longer has any effect.
+fn unmatched_excludes(
+    doc: &yaml::Document,
+    job: &Job,
+    outdated: &HashSet<Id>,
+    rust_version: RustVersion,
+) -> Vec<Id> {
+    let rust_version = rust_version.to_string();
+
+    let sequence = |key: &str| {
+        let id = job.matrix_sequences.get(key);
+        let sequence = id.and_then(|&id| doc.value(id).as_sequence());
+        sequence.into_iter().flatten()
+    };
+
+    let text = |value: yaml::Value<'_>| match value_to_text(value) {
+        Ok(text) => text.unwrap_or_default(),
+        Err(..) => value.to_string(),
+    };
+
+    let replaced = sequence("rust")
+        .map(|item| (item.id(), text(item)))
+        .filter(|(id, version)| outdated.contains(id) || *version == rust_version)
+        .map(|(_, version)| version)
+        .collect::<HashSet<_>>();
+
+    let mut entries = Vec::new();
+
+    for mapping in sequence("exclude").filter_map(|item| item.as_mapping()) {
+        let Some(version) = mapping.get("rust") else {
+            continue;
+        };
+
+        let others = mapping
+            .iter()
+            .filter(|(key, _)| *key != "rust")
+            .map(|(key, value)| (key.to_vec(), text(value)))
+            .collect::<BTreeMap<_, _>>();
+
+        entries.push((version.id(), text(version), others));
+    }
+
+    let is_excluded = |version: &String, others: &BTreeMap<_, _>| {
+        let mut entries = entries.iter();
+        entries.any(|(_, v, o)| v == version && o == others)
+    };
+
+    entries
+        .iter()
+        .filter(|(id, ..)| outdated.contains(id))
+        .filter(|(_, version, others)| {
+            !replaced.contains(version) || !replaced.iter().all(|v| is_excluded(v, others))
+        })
+        .map(|(id, ..)| *id)
+        .collect()
 }
 
 /// Find matrix entries which duplicate another entry once the versions in
@@ -656,7 +723,7 @@ fn duplicate_entries(
         }
     }
 
-    if let Some(sequence) = sequence("include") {
+    for sequence in ["include", "exclude"].into_iter().filter_map(sequence) {
         let mut seen = HashSet::new();
         let mut updated = Vec::new();
 
@@ -1106,6 +1173,16 @@ fn missing_features_fix(
         // The value might be that of an `include` instead.
         let items = doc.value(sequence).as_sequence();
         let is_item = items.is_some_and(|items| items.iter().any(|v| v.id() == item));
+
+        // These would no longer apply to the value once it is changed.
+        let is_referred_to = job.matrix_entries.iter().any(|entry| {
+            let value = entry.get_with_id(key);
+            value.is_some_and(|(value, _)| value.str_eq(val))
+        });
+
+        if is_item && is_referred_to {
+            continue;
+        }
 
         if missing_set.contains(val) {
             if !is_item {
@@ -4279,6 +4356,24 @@ mod tests {
             (
                 "rust:\n        - '1.80'\n        - '1.85'\n        - stable",
                 "rust:\n        - '1.90'\n        - stable",
+            ),
+            // Entries which refer to a version follow it.
+            (
+                "{rust: ['1.80', stable], os: [a, b], exclude: [{rust: '1.80', os: a}], include: [{rust: '1.80', x: y}]}",
+                "{rust: ['1.90', stable], os: [a, b], exclude: [{rust: '1.90', os: a}], include: [{rust: '1.90', x: y}]}",
+            ),
+            (
+                "{rust: ['1.80', '1.85'], os: [a, b], exclude: [{rust: '1.80', os: a}, {rust: '1.85', os: a}]}",
+                "{rust: ['1.90'], os: [a, b], exclude: [{rust: '1.90', os: a}]}",
+            ),
+            // The version which is left isn't excluded for `a`.
+            (
+                "{rust: ['1.80', '1.90'], os: [a, b], exclude: [{rust: '1.80', os: a}]}",
+                "{rust: ['1.90'], os: [a, b], exclude: [{rust: '1.80', os: a}]}",
+            ),
+            (
+                "{rust: ['1.90'], os: [a, b], exclude: [{rust: '1.80', os: a}]}",
+                "{rust: ['1.90'], os: [a, b], exclude: [{rust: '1.80', os: a}]}",
             ),
         ] {
             let job = |matrix| format!("    strategy:\n      matrix:\n        {matrix}\n");

@@ -853,6 +853,7 @@ jobs:
             ("    - run: cargo check -F ${{ matrix.one }}\n", true),
             ("    - run: cargo check -F ${{ matrix.several }}\n", false),
             ("    - run: cargo check ${{ matrix.args }}\n", true),
+            ("    - run: cargo check -F ${{ matrix.excluded }}\n", false),
         ] {
             let ci = format!(
                 "on: push
@@ -867,6 +868,8 @@ jobs:
                 match steps {
                     s if s.contains("one") => "one: [bad]",
                     s if s.contains("several") => "several: ['a,bad']",
+                    s if s.contains("excluded") =>
+                        "{excluded: [bad], os: [a, b], exclude: [{excluded: bad, os: b}]}",
                     _ => "args: [-F bad]",
                 }
             );

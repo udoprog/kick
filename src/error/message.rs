@@ -535,12 +535,12 @@ pub(crate) enum Message {
     WorkflowStepIndex(usize),
     #[message("Bad matrix key")]
     WorkflowBadMatrixKey,
-    #[message(".include[{index}][{key}]: Matrix value in array must be scalar")]
-    WorkflowIncludeArrayNotScalar { index: usize, key: String },
-    #[message(".include[{index}][{key}]: Value must be a scalar value")]
-    WorkflowIncludeNotScalar { index: usize, key: String },
-    #[message(".{key}[{index}]: Matrix array value must be scalar")]
-    WorkflowMatrixArrayNotScalar { key: String, index: usize },
+    #[message(".matrix.{name}[{index}].{key}")]
+    WorkflowMatrixEntry {
+        name: String,
+        index: usize,
+        key: String,
+    },
     #[message("Decoding key")]
     WorkflowDecodingKey,
     #[message(".{name}.{key}")]

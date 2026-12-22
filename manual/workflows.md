@@ -139,8 +139,11 @@ A few things to know about how jobs run:
   skipped with a warning. `kick check` still keeps the version of the workflow it
   calls up to date.
 * `--same-os` ignores `runs-on` and runs every job on the current system.
+* The matrix of a job is expanded the way GitHub does it, with `exclude` and
+  `include`. A value which is a mapping is read as `matrix.<key>.<name>`.
 * `--matrix-filter os=ubuntu-latest` only runs the matrix combinations with
-  that value, and `--matrix-ignore <key>` drops a matrix variable.
+  that value, and `--matrix-ignore <key>` drops a matrix variable. Jobs whose
+  matrix has no such variable aren't filtered.
 * If your machine lacks something a job needs, such as a C compiler, the OpenSSL
   headers or the Node version an action asks for, kick warns with the command
   which installs it as a `Hint: run: …`. `--fix` runs those commands for you,

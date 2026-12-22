@@ -191,18 +191,23 @@ pub(crate) fn build_job(
 
     let name = value.get("name").and_then(|v| v.as_str());
 
+    let Matrices {
+        combinations,
+        entries,
+    } = build_matrices(&value, ignore, filter, eval)?;
+
     let kind = match value.get("uses").and_then(|v| Some((v.id(), v.as_str()?))) {
         Some((uses_id, uses)) => JobKind::Reusable {
             uses: uses.to_owned(),
             uses_id,
-            matrices: build_matrices(&value, ignore, filter, eval)?,
+            matrices: combinations,
         },
         None => JobKind::Steps {
             steps_id: value
                 .get("steps")
                 .and_then(|steps| steps.as_sequence())
                 .map(|steps| steps.id()),
-            matrices: build_steps(&value, name, ignore, filter, eval)?,
+            matrices: build_steps(&value, name, combinations, eval)?,
         },
     };
 
@@ -225,6 +230,7 @@ pub(crate) fn build_job(
         id: id.to_owned(),
         name: name.map(str::to_owned),
         matrix_sequences,
+        matrix_entries: entries,
         kind,
     })
 }
@@ -233,8 +239,7 @@ pub(crate) fn build_job(
 fn build_steps(
     value: &yaml::Mapping<'_>,
     name: Option<&str>,
-    ignore: &HashSet<String>,
-    filter: &[(String, String)],
+    combinations: Vec<Matrix>,
     eval: &Eval,
 ) -> Result<Vec<(Matrix, Steps)>> {
     let runs_on = value
@@ -244,8 +249,8 @@ fn build_steps(
 
     let mut matrices = Vec::new();
 
-    for matrix in build_matrices(value, ignore, filter, eval)? {
-        let tree = eval.tree().with_prefix(["matrix"], matrix.matrix.clone());
+    for matrix in combinations {
+        let tree = eval.tree().with_matrix(&matrix);
         let tree = tree.with_own_unset();
         let eval = Eval::new(&tree);
 
@@ -417,168 +422,215 @@ pub(crate) fn load_steps(
     Ok((steps, step_mappings, tree))
 }
 
-/// Iterate over all matrices.
+/// The matrix strategy of a job.
+struct Matrices {
+    combinations: Vec<Matrix>,
+    /// The entries of `include` and `exclude`.
+    entries: Vec<Matrix>,
+}
+
+/// Build every combination of a matrix by the rules of GitHub: `exclude` removes
+/// the combinations it matches, and then each entry of `include` is added to
+/// those it doesn't change a value of, or is one of its own if there are none.
 fn build_matrices(
     value: &yaml::Mapping<'_>,
     ignore: &HashSet<String>,
     filter: &[(String, String)],
     eval: &Eval,
-) -> Result<Vec<Matrix>> {
-    let mut matrices = Vec::new();
-    let mut included = Vec::new();
+) -> Result<Matrices> {
+    let matrix = value
+        .get("strategy")
+        .and_then(|strategy| strategy.as_mapping())
+        .and_then(|strategy| strategy.get("matrix"))
+        .and_then(|matrix| matrix.as_mapping());
+
     let mut variables = Vec::new();
+    let mut include = Vec::new();
+    let mut exclude = Vec::new();
 
-    'bail: {
-        let Some(strategy) = value.get("strategy").and_then(|s| s.as_mapping()) else {
-            break 'bail;
-        };
+    for (key, value) in matrix.into_iter().flatten() {
+        let key = str::from_utf8(key).context(Message::WorkflowBadMatrixKey)?;
 
-        let Some(matrix) = strategy
-            .get("matrix")
-            .and_then(|matrix| matrix.as_mapping())
-        else {
-            break 'bail;
-        };
+        match key {
+            "include" => include = matrix_entries(eval, key, value)?,
+            "exclude" => exclude = matrix_entries(eval, key, value)?,
+            key if ignore.contains(key) => {}
+            key => {
+                let values = matrix_values(eval, value).with_context(|| matrix_key(key))?;
 
-        let filter = |key: &str, value: &RStr| {
-            let mut has_key = false;
-
-            for (k, v) in filter {
-                if k == key {
-                    has_key = true;
-
-                    if value.str_eq(v) {
-                        return true;
-                    }
+                if !values.is_empty() {
+                    variables.push((key, values));
                 }
-            }
-
-            !has_key
-        };
-
-        for (key, value) in matrix {
-            let key = str::from_utf8(key).context(Message::WorkflowBadMatrixKey)?;
-
-            if key == "include" {
-                for (index, mapping) in value
-                    .as_sequence()
-                    .into_iter()
-                    .flatten()
-                    .flat_map(|v| v.as_mapping())
-                    .enumerate()
-                {
-                    let mut matrix = Matrix::new();
-
-                    for (key, value) in mapping {
-                        let id = value.id();
-                        let key = str::from_utf8(key).context(Message::WorkflowBadMatrixKey)?;
-
-                        if let Some(sequence) = value.as_sequence() {
-                            for value in sequence {
-                                let id = value.id();
-
-                                let value = value_as_string(eval, value)?.with_context(|| {
-                                    Message::WorkflowIncludeArrayNotScalar {
-                                        index,
-                                        key: key.to_owned(),
-                                    }
-                                })?;
-
-                                if filter(key, value.as_ref()) {
-                                    matrix.insert_with_id(key, value, id);
-                                }
-                            }
-                        }
-
-                        let value = value_as_string(eval, value)?.with_context(|| {
-                            Message::WorkflowIncludeNotScalar {
-                                index,
-                                key: key.to_owned(),
-                            }
-                        })?;
-
-                        if filter(key, value.as_ref()) {
-                            matrix.insert_with_id(key, value, id);
-                        }
-                    }
-
-                    included.push(matrix);
-                }
-
-                continue;
-            }
-
-            if ignore.contains(key) {
-                continue;
-            }
-
-            let mut values = Vec::new();
-            let id = value.id();
-
-            if let Some(sequence) = value.as_sequence() {
-                for (index, value) in sequence.iter().enumerate() {
-                    let id = value.id();
-
-                    let value = value_as_string(eval, value)?.with_context(|| {
-                        Message::WorkflowMatrixArrayNotScalar {
-                            key: key.to_owned(),
-                            index,
-                        }
-                    })?;
-
-                    if filter(key, value.as_ref()) {
-                        values.push((value, id));
-                    }
-                }
-            }
-
-            if let Some(value) = value_as_string(eval, value)?
-                && filter(key, &value)
-            {
-                values.push((value, id));
-            }
-
-            if !values.is_empty() {
-                variables.push((key, values));
             }
         }
-    };
+    }
+
+    let entries = include.iter().chain(&exclude).cloned().collect();
+
+    for entry in &mut include {
+        entry.values.retain(|key, _| !ignore.contains(key));
+    }
+
+    include.retain(|entry| !entry.is_empty());
+
+    if variables.is_empty() && include.is_empty() {
+        return Ok(Matrices {
+            combinations: vec![Matrix::new()],
+            entries,
+        });
+    }
+
+    let mut originals = Vec::new();
 
     if !variables.is_empty() {
-        let mut positions = vec![0usize; variables.len()];
+        originals.push(Matrix::new());
+    }
 
-        'outer: loop {
-            let mut matrix = Matrix::new();
+    for (key, values) in variables {
+        let mut next = Vec::new();
 
-            for (n, &p) in positions.iter().enumerate() {
-                let (key, ref values) = variables[n];
-                let (ref value, id) = values[p];
-                matrix.insert_with_id(key, value, id);
+        for matrix in &originals {
+            for (value, id) in &values {
+                let mut matrix = matrix.clone();
+                matrix.insert(key, value.clone(), *id);
+                next.push(matrix);
             }
-
-            matrices.push(matrix);
-
-            for (p, (_, values)) in positions.iter_mut().zip(&variables) {
-                *p += 1;
-
-                if *p < values.len() {
-                    continue 'outer;
-                }
-
-                *p = 0;
-            }
-
-            break;
         }
+
+        originals = next;
     }
 
-    matrices.extend(included);
+    originals.retain(|matrix| !exclude.iter().any(|entry| matrix.is_excluded_by(entry)));
 
-    if matrices.is_empty() {
-        matrices.push(Matrix::new());
+    let mut combinations = Vec::new();
+
+    for original in &originals {
+        let mut matrix = original.clone();
+
+        for entry in include.iter().filter(|entry| original.accepts(entry)) {
+            for (key, value) in &entry.values {
+                if !original.values.contains_key(key) {
+                    matrix.values.insert(key.clone(), value.clone());
+                }
+            }
+        }
+
+        combinations.push(matrix);
     }
 
-    Ok(matrices)
+    include.retain(|entry| !originals.iter().any(|original| original.accepts(entry)));
+    combinations.extend(include);
+
+    // Jobs whose matrix has nothing to do with the filter are left alone.
+    let filter = filter
+        .iter()
+        .filter(|(key, _)| combinations.iter().any(|m| m.values.contains_key(key)))
+        .collect::<Vec<_>>();
+
+    combinations.retain(|matrix| {
+        filter.iter().all(|(key, _)| {
+            let value = matrix.get_with_id(key);
+            let mut expected = filter.iter().filter(|(k, _)| k == key);
+            value.is_some_and(|(value, _)| expected.any(|(_, v)| value.str_eq(v)))
+        })
+    });
+
+    Ok(Matrices {
+        combinations,
+        entries,
+    })
+}
+
+fn matrix_key(key: &str) -> Message {
+    Message::WorkflowMappingKey {
+        name: String::from("matrix"),
+        key: key.to_owned(),
+    }
+}
+
+/// Load the entries of `include` or `exclude`.
+fn matrix_entries(eval: &Eval, name: &str, value: yaml::Value<'_>) -> Result<Vec<Matrix>> {
+    let value = value.resolve_alias().unwrap_or(value);
+    let mut entries = Vec::new();
+
+    for (index, value) in value.as_sequence().into_iter().flatten().enumerate() {
+        let value = value.resolve_alias().unwrap_or(value);
+        let mut entry = Matrix::new();
+
+        for (key, value) in value.as_mapping().into_iter().flatten() {
+            let key = str::from_utf8(key).context(Message::WorkflowBadMatrixKey)?;
+
+            let loaded =
+                matrix_value(eval, value).with_context(|| Message::WorkflowMatrixEntry {
+                    name: name.to_owned(),
+                    index,
+                    key: key.to_owned(),
+                })?;
+
+            entry.insert(key, loaded, value.id());
+        }
+
+        entries.push(entry);
+    }
+
+    Ok(entries)
+}
+
+/// Load the values of a matrix variable.
+fn matrix_values(eval: &Eval, value: yaml::Value<'_>) -> Result<Vec<(MatrixValue, yaml::Id)>> {
+    let id = value.id();
+    let value = value.resolve_alias().unwrap_or(value);
+
+    if let Some(sequence) = value.as_sequence() {
+        return sequence
+            .iter()
+            .map(|value| Ok((matrix_value(eval, value)?, value.id())))
+            .collect();
+    }
+
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+
+    if let Some(source) = value.as_str() {
+        let values = eval.eval_list(source).context(Message::WorkflowEvalExpr)?;
+        let values = values
+            .into_iter()
+            .map(|value| (MatrixValue::Text(value), id));
+        return Ok(values.collect());
+    }
+
+    Ok(vec![(matrix_value(eval, value)?, id)])
+}
+
+fn matrix_value(eval: &Eval, value: yaml::Value<'_>) -> Result<MatrixValue> {
+    let value = value.resolve_alias().unwrap_or(value);
+
+    if let Some(sequence) = value.as_sequence() {
+        let values = sequence.iter().map(|value| matrix_value(eval, value));
+        return Ok(MatrixValue::List(values.collect::<Result<_>>()?));
+    }
+
+    if let Some(mapping) = value.as_mapping() {
+        let mut values = BTreeMap::new();
+
+        for (key, value) in mapping {
+            let key = str::from_utf8(key).context(Message::WorkflowBadMatrixKey)?;
+            values.insert(key.to_owned(), matrix_value(eval, value)?);
+        }
+
+        return Ok(MatrixValue::Mapping(values));
+    }
+
+    if value.is_null() {
+        return Ok(MatrixValue::Text(RString::new()));
+    }
+
+    let text = value_as_string(eval, value)?.context(Message::WorkflowExpectedScalar {
+        found: "something else",
+    })?;
+
+    Ok(MatrixValue::Text(text))
 }
 
 fn value_as_string(eval: &Eval, value: yaml::Value<'_>) -> Result<Option<RString>> {
@@ -777,6 +829,8 @@ pub(crate) struct Job {
     #[allow(unused)]
     pub(crate) name: Option<String>,
     pub(crate) matrix_sequences: BTreeMap<String, yaml::Id>,
+    /// The entries of `include` and `exclude` in the matrix.
+    pub(crate) matrix_entries: Vec<Matrix>,
     pub(crate) kind: JobKind,
 }
 
@@ -891,6 +945,8 @@ pub(crate) struct Step {
 struct Node {
     value: Option<RString>,
     children: BTreeMap<String, Node>,
+    /// The items of a list.
+    items: Vec<Node>,
 }
 
 impl Node {
@@ -898,7 +954,25 @@ impl Node {
         Self {
             value: None,
             children: BTreeMap::new(),
+            items: Vec::new(),
         }
+    }
+}
+
+impl From<&MatrixValue> for Node {
+    fn from(value: &MatrixValue) -> Self {
+        let mut node = Node::new();
+
+        match value {
+            MatrixValue::Text(value) => node.value = Some(value.clone()),
+            MatrixValue::List(values) => node.items = values.iter().map(Node::from).collect(),
+            MatrixValue::Mapping(values) => {
+                let values = values.iter();
+                node.children = values.map(|(k, v)| (k.clone(), Node::from(v))).collect();
+            }
+        }
+
+        node
     }
 }
 
@@ -952,6 +1026,18 @@ impl Tree {
         tree
     }
 
+    /// Return a modified clone of the current tree with the given matrix set.
+    fn with_matrix(&self, matrix: &Matrix) -> Self {
+        let mut tree = self.clone();
+        let node = tree.root.children.entry("matrix".to_owned()).or_default();
+
+        for (key, (value, _)) in &matrix.values {
+            node.children.insert(key.clone(), Node::from(value));
+        }
+
+        tree
+    }
+
     /// Modify the current tree and return it.
     pub(crate) fn with_extended(&self, other: &Self) -> Self {
         let mut this = self.clone();
@@ -973,8 +1059,9 @@ impl Tree {
             for (key, other) in other.children.iter() {
                 let node = this.children.entry(key.clone()).or_default();
 
-                if node.value.is_none() {
+                if node.value.is_none() && node.items.is_empty() {
                     node.value.clone_from(&other.value);
+                    node.items.clone_from(&other.items);
                 }
             }
 
@@ -1042,7 +1129,7 @@ impl Tree {
             .collect()
     }
 
-    /// Get a value from the tree.
+    /// Get a value from the tree, or the values in a list.
     pub(crate) fn get<K>(&self, key: K) -> Vec<&RStr>
     where
         K: IntoIterator<Item: AsRef<str>, IntoIter: Clone>,
@@ -1057,13 +1144,15 @@ impl Tree {
         while let Some((node, mut keys)) = queue.pop_front() {
             let Some(head) = keys.next() else {
                 output.extend(node.value.as_deref());
+                output.extend(node.items.iter().filter_map(|item| item.value.as_deref()));
                 continue;
             };
 
             let head = head.as_ref();
 
             if head == "*" {
-                queue.extend(node.children.values().map(|n| (n, keys.clone())));
+                let nodes = node.children.values().chain(&node.items);
+                queue.extend(nodes.map(|n| (n, keys.clone())));
             } else {
                 queue.extend(node.children.get(head).map(|n| (n, keys.clone())));
             }
@@ -1265,85 +1354,153 @@ impl Eval {
     }
 }
 
+/// The value of a matrix variable.
+#[derive(Clone)]
+pub(crate) enum MatrixValue {
+    Text(RString),
+    List(Vec<MatrixValue>),
+    Mapping(BTreeMap<String, MatrixValue>),
+}
+
+impl MatrixValue {
+    /// Test if the value is matched by one in `exclude`, where a mapping only
+    /// has to have the keys to match.
+    fn matches(&self, pattern: &Self) -> bool {
+        match (self, pattern) {
+            (Self::Text(value), Self::Text(pattern)) => value.exposed_eq(pattern),
+            (Self::List(values), Self::List(patterns)) => {
+                let mut pairs = values.iter().zip(patterns);
+                values.len() == patterns.len() && pairs.all(|(v, p)| v.matches(p))
+            }
+            (Self::Mapping(values), Self::Mapping(patterns)) => patterns
+                .iter()
+                .all(|(key, p)| values.get(key).is_some_and(|v| v.matches(p))),
+            _ => false,
+        }
+    }
+
+    fn is_same(&self, other: &Self) -> bool {
+        self.matches(other) && other.matches(self)
+    }
+}
+
+impl fmt::Debug for MatrixValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(value) => value.fmt(f),
+            Self::List(values) => values.fmt(f),
+            Self::Mapping(values) => values.fmt(f),
+        }
+    }
+}
+
+impl fmt::Display for MatrixValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(value) => {
+                let value = value.to_string_lossy();
+                write!(f, "{}", Shell::Bash.escape(value.as_ref()))
+            }
+            Self::List(values) => {
+                write!(f, "[")?;
+
+                for (index, value) in values.iter().enumerate() {
+                    let separator = if index == 0 { "" } else { ", " };
+                    write!(f, "{separator}{value}")?;
+                }
+
+                write!(f, "]")
+            }
+            Self::Mapping(values) => display_mapping(f, values),
+        }
+    }
+}
+
+fn display_mapping<'a>(
+    f: &mut fmt::Formatter<'_>,
+    values: impl IntoIterator<Item = (&'a String, &'a MatrixValue)>,
+) -> fmt::Result {
+    write!(f, "{{")?;
+
+    for (index, (key, value)) in values.into_iter().enumerate() {
+        let separator = if index == 0 { "" } else { ", " };
+        write!(f, "{separator}{key}={value}")?;
+    }
+
+    write!(f, "}}")
+}
+
 /// A matrix of variables.
 #[derive(Clone)]
 pub(crate) struct Matrix {
-    matrix: BTreeMap<String, RString>,
-    ids: BTreeMap<String, yaml::Id>,
+    values: BTreeMap<String, (MatrixValue, yaml::Id)>,
 }
 
 impl Matrix {
     /// Create a new matrix.
     pub(crate) fn new() -> Self {
         Self {
-            matrix: BTreeMap::new(),
-            ids: BTreeMap::new(),
+            values: BTreeMap::new(),
         }
     }
 
-    /// Get a value from the matrix.
+    /// Get a value from the matrix which is text.
     pub(crate) fn get_with_id(&self, key: &str) -> Option<(&RStr, yaml::Id)> {
-        let value = self.matrix.get(key)?;
-        let id = self.ids.get(key)?;
-        Some((value, *id))
+        match self.values.get(key)? {
+            (MatrixValue::Text(value), id) => Some((value, *id)),
+            _ => None,
+        }
     }
 
-    /// Insert a value into the matrix.
-    pub(crate) fn insert_with_id<K, V>(&mut self, key: K, value: V, id: yaml::Id)
-    where
-        K: AsRef<str>,
-        V: AsRef<RStr>,
-    {
-        self.matrix
-            .insert(key.as_ref().to_owned(), value.as_ref().to_owned());
-        self.ids.insert(key.as_ref().to_owned(), id);
+    fn insert(&mut self, key: &str, value: MatrixValue, id: yaml::Id) {
+        self.values.insert(key.to_owned(), (value, id));
+    }
+
+    /// Test if the matrix has every value of an entry in `exclude`.
+    fn is_excluded_by(&self, entry: &Self) -> bool {
+        let is_match = |(key, (pattern, _)): (&String, &(MatrixValue, yaml::Id))| {
+            let value = self.values.get(key);
+            value.is_some_and(|(value, _)| value.matches(pattern))
+        };
+
+        !entry.is_empty() && entry.values.iter().all(is_match)
+    }
+
+    /// Test if an entry in `include` can be added without changing a value.
+    fn accepts(&self, entry: &Self) -> bool {
+        entry.values.iter().all(|(key, (added, _))| {
+            let value = self.values.get(key);
+            value.is_none_or(|(value, _)| value.is_same(added))
+        })
     }
 
     /// Test if the matrix is empty.
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        self.matrix.is_empty()
+        self.values.is_empty()
     }
 
     #[inline]
     pub(crate) fn display(&self) -> Display<'_> {
-        Display {
-            matrix: &self.matrix,
-        }
+        Display { matrix: self }
     }
 }
 
 impl fmt::Debug for Matrix {
-    #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.matrix.fmt(f)
+        let values = self.values.iter().map(|(key, (value, _))| (key, value));
+        f.debug_map().entries(values).finish()
     }
 }
 
 pub(crate) struct Display<'a> {
-    matrix: &'a BTreeMap<String, RString>,
+    matrix: &'a Matrix,
 }
 
 impl fmt::Display for Display<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut it = self.matrix.iter();
-
-        let shell = Shell::Bash;
-
-        write!(f, "{{")?;
-
-        if let Some((key, value)) = it.next() {
-            let value = value.to_string_lossy();
-            write!(f, "{key}={}", shell.escape(value.as_ref()))?;
-
-            for (key, value) in it {
-                let value = value.to_string_lossy();
-                write!(f, ", {key}={}", shell.escape(value.as_ref()))?;
-            }
-        }
-
-        write!(f, "}}")?;
-        Ok(())
+        let values = self.matrix.values.iter();
+        display_mapping(f, values.map(|(key, (value, _))| (key, value)))
     }
 }
 
