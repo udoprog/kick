@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::mem::take;
 use std::ops::Range;
@@ -17,8 +17,9 @@ use crate::edits;
 use crate::keys::Keys;
 use crate::lints::{self, LintLevel};
 use crate::model::Repo;
-use crate::rstr::RStr;
-use crate::workflows::{Eval, Job, Step, StepMapping, WorkflowManifest, WorkflowManifests};
+use crate::workflows::{
+    Eval, Job, Step, StepMapping, WorkflowManifest, WorkflowManifests, value_to_text,
+};
 use crate::workspace::Crates;
 
 pub(crate) struct Ci<'a> {
@@ -290,9 +291,17 @@ fn validate_jobs(
         ..WorkflowLayout::default()
     };
 
+    let rust_version = ci.package.as_package().and_then(|p| p.rust_version());
+
     for job in w.jobs(&HashSet::new(), &[])? {
-        check_strategy_rust_version(ci, &job);
-        check_actions(ci, &job)?;
+        JobChecks {
+            doc: &w.doc,
+            actions: &ci.actions,
+            rust_version,
+            edits: &mut ci.edits,
+            errors: &mut ci.errors,
+        }
+        .check(&job)?;
 
         if job.id == "feature" || job.id == "features" {
             layout.has_feature_job = true;
@@ -350,110 +359,130 @@ fn validate_jobs(
     Ok(())
 }
 
-fn check_actions(ci: &mut Ci<'_>, job: &Job) -> Result<()> {
-    let policy = if job.id == "clippy" {
-        RustVersionPolicy::Named("stable")
-    } else {
-        RustVersionPolicy::MinimumSupported
-    };
-
-    for (_, steps) in &job.matrices {
-        for (step, mapping) in steps.steps.iter().zip(&steps.step_mappings) {
-            if let (Some(value), Some(uses)) = (&step.uses, mapping.uses) {
-                check_action(ci, step, mapping, uses, value)?;
-                check_uses_rust_version(ci, uses, value, policy)?;
-            }
-
-            if let (Some(value), Some(if_id)) = (&step.condition, mapping.condition) {
-                check_if_rust_version(ci, if_id, value)?;
-            }
-        }
-    }
-
-    Ok(())
+/// Checks of the actions and rust versions used by the jobs of a workflow.
+struct JobChecks<'a> {
+    doc: &'a yaml::Document,
+    actions: &'a Actions<'a>,
+    rust_version: Option<RustVersion>,
+    edits: &'a mut edits::Edits,
+    errors: &'a mut Vec<WorkflowError>,
 }
 
-fn check_action(
-    ci: &mut Ci<'_>,
-    step: &Step,
-    mapping: &StepMapping,
-    at: Id,
-    name: &RStr,
-) -> Result<()> {
-    let name = name.to_exposed();
-
-    let Some((base, _)) = name.split_once('@') else {
-        return Ok(());
-    };
-
-    if let Some((reason, uses)) = ci.actions.outdated(&name) {
-        ci.edits
-            .for_lint(lints::CI_ACTION_VERSIONS)
-            .set(at, reason, uses);
+impl JobChecks<'_> {
+    fn check(&mut self, job: &Job) -> Result<()> {
+        self.check_strategy_rust_version(job);
+        self.check_actions(job)
     }
 
-    if ci.actions.is_denied(base) {
-        let reason = match ci.actions.get_deny_reason(base) {
-            Some(reason) => reason.to_string(),
-            None => String::from("Action is denied"),
+    /// Test if the value at `id` contains an expression, so that what it
+    /// evaluates to is defined somewhere else.
+    fn is_expression(&self, id: Id) -> bool {
+        let value = self.doc.value(id);
+        value.as_str().is_some_and(|value| value.contains("${{"))
+    }
+
+    fn check_actions(&mut self, job: &Job) -> Result<()> {
+        let policy = if job.id == "clippy" {
+            RustVersionPolicy::Named("stable")
+        } else {
+            RustVersionPolicy::MinimumSupported
         };
 
-        ci.errors.push(WorkflowError::Error {
-            name: AsRef::<str>::as_ref(&name).to_owned(),
-            reason,
-        });
-    }
+        // Steps are repeated for every matrix entry.
+        let mut seen_uses = HashSet::new();
+        let mut seen_conditions = HashSet::new();
 
-    if let Some(check) = ci.actions.get_check(base) {
-        check.check(name.as_ref(), step, mapping, &mut ci.edits, &mut ci.errors)?;
-    }
+        for (_, steps) in &job.matrices {
+            for (step, mapping) in steps.steps.iter().zip(&steps.step_mappings) {
+                if let (Some(value), Some(uses)) = (&step.uses, mapping.uses) {
+                    let name = value.to_exposed();
 
-    Ok(())
-}
+                    if let Some((base, version)) = name.split_once('@')
+                        && seen_uses.insert((uses, base.to_owned()))
+                    {
+                        self.check_action(step, mapping, uses, &name, base)?;
+                        self.check_uses_rust_version(uses, base, version, policy);
+                    }
+                }
 
-#[derive(Debug, Clone, Copy)]
-enum RustVersionPolicy<'a> {
-    Named(&'a str),
-    MinimumSupported,
-}
-
-fn check_uses_rust_version(
-    ci: &mut Ci<'_>,
-    at: Id,
-    name: &RStr,
-    policy: RustVersionPolicy,
-) -> Result<()> {
-    let name = name.to_exposed();
-
-    let Some((name, version)) = name.split_once('@') else {
-        return Ok(());
-    };
-
-    let Some((author, "rust-toolchain")) = name.split_once('/') else {
-        return Ok(());
-    };
-
-    match policy {
-        RustVersionPolicy::Named(name) => {
-            if version != name {
-                ci.edits.for_lint(lints::CI).set(
-                    at,
-                    "Expected stable rust toolchain",
-                    format_args!("{author}/rust-toolchain@{name}"),
-                );
+                if let (Some(value), Some(if_id)) = (&step.condition, mapping.condition)
+                    && seen_conditions.insert(if_id)
+                {
+                    self.check_if_rust_version(if_id, value);
+                }
             }
         }
-        RustVersionPolicy::MinimumSupported => {
-            let Some(version) = RustVersion::parse(version) else {
-                return Ok(());
+
+        Ok(())
+    }
+
+    fn check_action(
+        &mut self,
+        step: &Step,
+        mapping: &StepMapping,
+        at: Id,
+        name: &str,
+        base: &str,
+    ) -> Result<()> {
+        let is_expression = self.is_expression(at);
+
+        if !is_expression && let Some((reason, uses)) = self.actions.outdated(name) {
+            self.edits
+                .for_lint(lints::CI_ACTION_VERSIONS)
+                .set(at, reason, uses);
+        }
+
+        if self.actions.is_denied(base) {
+            let reason = match self.actions.get_deny_reason(base) {
+                Some(reason) => reason.to_string(),
+                None => String::from("Action is denied"),
             };
 
-            let Some(rust_version) = ci.package.ensure_package()?.rust_version() else {
-                return Ok(());
-            };
+            self.errors.push(WorkflowError::Error {
+                name: name.to_owned(),
+                reason,
+            });
+        }
 
-            if rust_version > version {
-                ci.edits.for_lint(lints::CI).set(
+        if let Some(check) = self.actions.get_check(base) {
+            let uses = (!is_expression).then_some(at);
+            check.check(name, step, mapping, uses, self.edits, self.errors)?;
+        }
+
+        Ok(())
+    }
+
+    fn check_uses_rust_version(
+        &mut self,
+        at: Id,
+        name: &str,
+        version: &str,
+        policy: RustVersionPolicy<'_>,
+    ) {
+        let Some((author, "rust-toolchain")) = name.split_once('/') else {
+            return;
+        };
+
+        if self.is_expression(at) {
+            return;
+        }
+
+        match policy {
+            RustVersionPolicy::Named(name) => {
+                if version != name {
+                    self.edits.for_lint(lints::CI).set(
+                        at,
+                        "Expected stable rust toolchain",
+                        format_args!("{author}/rust-toolchain@{name}"),
+                    );
+                }
+            }
+            RustVersionPolicy::MinimumSupported => {
+                let Some((version, rust_version)) = self.outdated_rust_version(version) else {
+                    return;
+                };
+
+                self.edits.for_lint(lints::CI).set(
                     at,
                     format_args!(
                         "Outdated rust version in rust-toolchain action: got `{version}` but expected `{rust_version}`"
@@ -464,29 +493,22 @@ fn check_uses_rust_version(
         }
     }
 
-    Ok(())
-}
+    fn check_if_rust_version(&mut self, at: Id, value: &str) {
+        let Some((head, value)) = value.split_once("==") else {
+            return;
+        };
 
-fn check_if_rust_version(ci: &mut Ci<'_>, at: Id, value: &str) -> Result<()> {
-    let Some(rust_version) = ci.package.ensure_package()?.rust_version() else {
-        return Ok(());
-    };
+        if head.trim() != "matrix.rust" {
+            return;
+        }
 
-    let Some((head, value)) = value.split_once("==") else {
-        return Ok(());
-    };
+        let value = value.trim().trim_matches(|c| matches!(c, '\'' | '"'));
 
-    if head.trim() != "matrix.rust" {
-        return Ok(());
-    }
+        let Some((version, rust_version)) = self.outdated_rust_version(value) else {
+            return;
+        };
 
-    let Some(version) = RustVersion::parse(value.trim().trim_matches(|c| matches!(c, '\'' | '"')))
-    else {
-        return Ok(());
-    };
-
-    if rust_version > version {
-        ci.edits.for_lint(lints::CI).set(
+        self.edits.for_lint(lints::CI).set(
             at,
             format_args!(
                 "Outdated matrix.rust condition: got `{version}` but expected `{rust_version}`"
@@ -495,37 +517,150 @@ fn check_if_rust_version(ci: &mut Ci<'_>, at: Id, value: &str) -> Result<()> {
         );
     }
 
-    Ok(())
-}
+    /// Check that the correct rust-version is used in a job.
+    ///
+    /// Entries which would be the same as another one once updated are removed.
+    fn check_strategy_rust_version(&mut self, job: &Job) {
+        let mut outdated = Vec::new();
+        let mut seen = HashSet::new();
 
-/// Check that the correct rust-version is used in a job.
-fn check_strategy_rust_version(ci: &mut Ci, job: &Job) {
-    let Some(rust_version) = ci.package.as_package().and_then(|p| p.rust_version()) else {
-        return;
-    };
+        for (matrix, _) in &job.matrices {
+            let Some((value, id)) = matrix.get_with_id("rust") else {
+                continue;
+            };
 
-    for (matrix, _) in &job.matrices {
-        let Some((version, id)) = matrix.get_with_id("rust") else {
-            continue;
+            if !seen.insert(id) || self.is_expression(id) {
+                continue;
+            }
+
+            if let Some((version, rust_version)) = self.outdated_rust_version(&value.to_exposed()) {
+                outdated.push((id, version, rust_version));
+            }
+        }
+
+        let ids = outdated.iter().map(|&(id, ..)| id).collect::<HashSet<_>>();
+
+        let duplicates = match self.rust_version {
+            Some(rust_version) => duplicate_entries(self.doc, job, &ids, rust_version),
+            None => HashMap::new(),
         };
 
-        let version = &version.to_exposed();
+        let mut edits = self.edits.for_lint(lints::CI);
 
-        let Some(version) = RustVersion::parse(version.as_ref()) else {
-            continue;
-        };
-
-        if rust_version > version {
-            ci.edits.for_lint(lints::CI).set(
-                id,
-                format_args!(
-                    "build.{id}.strategy.matrix.rust: Found rust version `{version}` but expected `{rust_version}`",
-                    id = job.id,
-                ),
-                rust_version.to_string(),
+        for (id, version, rust_version) in outdated {
+            let reason = format!(
+                "build.{job}.strategy.matrix.rust: Found rust version `{version}` but expected `{rust_version}`",
+                job = job.id,
             );
+
+            if let Some(&(sequence, item)) = duplicates.get(&id) {
+                edits.remove_item(
+                    sequence,
+                    item,
+                    format_args!("{reason}, which is already in the matrix"),
+                );
+            } else {
+                edits.set(id, reason, rust_version.to_string());
+            }
         }
     }
+
+    /// Parse `version` if it is older than the rust version of the package,
+    /// which is returned with it.
+    fn outdated_rust_version(&self, version: &str) -> Option<(RustVersion, RustVersion)> {
+        let version = RustVersion::parse(version)?;
+        let rust_version = self.rust_version?;
+        (rust_version > version).then_some((version, rust_version))
+    }
+}
+
+/// Find matrix entries which duplicate another entry once the versions in
+/// `outdated` are replaced with `rust_version`.
+///
+/// Returns the sequence and the item to remove from it by outdated version.
+fn duplicate_entries(
+    doc: &yaml::Document,
+    job: &Job,
+    outdated: &HashSet<Id>,
+    rust_version: RustVersion,
+) -> HashMap<Id, (Id, Id)> {
+    let mut duplicates = HashMap::new();
+    let rust_version = rust_version.to_string();
+
+    let sequence = |key: &str| {
+        let id = *job.matrix_sequences.get(key)?;
+        doc.value(id).as_sequence()
+    };
+
+    // Values are compared as GitHub reads them, so that an unquoted `1.90`,
+    // which is the number `1.9`, isn't taken for the version `1.90`.
+    if let Some(sequence) = sequence("rust") {
+        let mut found = sequence
+            .iter()
+            .filter_map(|item| value_to_text(item).ok()?)
+            .any(|value| value == rust_version);
+
+        for item in sequence.iter().filter(|item| outdated.contains(&item.id())) {
+            if found {
+                duplicates.insert(item.id(), (sequence.id(), item.id()));
+            }
+
+            found = true;
+        }
+    }
+
+    if let Some(sequence) = sequence("include") {
+        let mut seen = HashSet::new();
+        let mut updated = Vec::new();
+
+        for item in sequence.iter() {
+            let Some(mapping) = item.as_mapping() else {
+                continue;
+            };
+
+            let version = mapping
+                .get("rust")
+                .map(|value| value.id())
+                .filter(|id| outdated.contains(id));
+
+            let entry = mapping
+                .iter()
+                .map(|(key, value)| {
+                    let value = if Some(value.id()) == version {
+                        Some(rust_version.clone())
+                    } else {
+                        value_to_text(value).ok()?
+                    };
+
+                    Some((key.to_vec(), value))
+                })
+                .collect::<Option<BTreeMap<_, _>>>();
+
+            let Some(entry) = entry else {
+                continue;
+            };
+
+            if let Some(version) = version {
+                updated.push((version, item.id(), entry));
+            } else {
+                seen.insert(entry);
+            }
+        }
+
+        for (version, item, entry) in updated {
+            if !seen.insert(entry) {
+                duplicates.insert(version, (sequence.id(), item));
+            }
+        }
+    }
+
+    duplicates
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RustVersionPolicy<'a> {
+    Named(&'a str),
+    MinimumSupported,
 }
 
 fn validate_on(
@@ -2472,15 +2607,17 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::path::Path;
 
-    use crate::changes::edited_workflow;
+    use crate::actions::{Actions, ActionsRsToolchainActionsCheck};
+    use crate::cargo::RustVersion;
+    use crate::changes::{WorkflowError, edited_workflow};
     use crate::edits;
     use crate::lints::{self, LintLevel};
-    use crate::workflows::{Eval, Tree};
+    use crate::workflows::{Eval, Tree, build_job};
 
     use super::{
-        Cargo, FeatureCheckOptions, FeatureComboReport, RunIdentity, check_env_deny_warnings,
-        check_feature_combos, evaluate_args, flags_deny_warnings, has_manual_deny_warnings,
-        identify_command, insert_cargo_flag, remove_manual_deny_warnings,
+        Cargo, FeatureCheckOptions, FeatureComboReport, JobChecks, RunIdentity,
+        check_env_deny_warnings, check_feature_combos, evaluate_args, flags_deny_warnings,
+        has_manual_deny_warnings, identify_command, insert_cargo_flag, remove_manual_deny_warnings,
         remove_missing_features_from_cmd, replace_feature_flags_with_all, replace_targets_with_lib,
         split_args, split_commands, split_redirects, stage_msrv_edits, stage_non_lib_combo_edits,
     };
@@ -3903,5 +4040,199 @@ mod tests {
             assert_eq!(updated, job(&[command]));
             assert!(fixed.is_empty(), "{command}");
         }
+    }
+
+    /// Check a job called `test` with the given lines in a package with
+    /// `rust-version = "1.90"`, returning the edited lines and what is reported.
+    fn check_job(lines: &str) -> (String, Vec<String>) {
+        const HEAD: &str = "jobs:\n  test:\n    runs-on: ubuntu-latest\n";
+
+        let doc = nondestructive::yaml::from_slice(format!("{HEAD}{lines}")).unwrap();
+        let jobs = doc.as_ref().as_mapping().unwrap().get("jobs").unwrap();
+        let job = jobs.as_mapping().unwrap().get("test").unwrap();
+        let job = job.as_mapping().unwrap();
+        let job = build_job("test", job, &HashSet::new(), &[], Eval::empty()).unwrap();
+
+        let mut actions = Actions::default();
+        actions.check("actions-rs/toolchain", &ActionsRsToolchainActionsCheck);
+        actions.latest("actions/checkout", "v5");
+        actions.deny("bad/action", Some("it is bad"));
+
+        let mut edits = edits::Edits::default();
+        let mut errors = Vec::new();
+
+        JobChecks {
+            doc: &doc,
+            actions: &actions,
+            rust_version: Some(RustVersion::new(1, 90)),
+            edits: &mut edits,
+            errors: &mut errors,
+        }
+        .check(&job)
+        .unwrap();
+
+        let mut reported = Vec::new();
+        reported.extend(edits.changes().map(|change| change.reason().to_owned()));
+        reported.extend(errors.iter().map(|error| match error {
+            WorkflowError::Error { name, reason } => format!("{name}: {reason}"),
+        }));
+
+        let updated = edited_workflow(Path::new("ci.yml"), &doc, &edits).unwrap();
+        let updated = updated.to_string();
+        (updated.strip_prefix(HEAD).unwrap().to_owned(), reported)
+    }
+
+    #[test]
+    fn matrix_toolchains_are_updated_in_the_matrix() {
+        let (updated, reported) = check_job(
+            r#"    strategy:
+      matrix:
+        rust: ["1.80", stable, 1.70]
+    steps:
+    - uses: dtolnay/rust-toolchain@${{matrix.rust}}
+    - uses: actions/checkout@v4
+    - uses: bad/action@v1
+    - run: cargo test
+      if: matrix.rust == '1.80'
+"#,
+        );
+
+        assert_eq!(
+            updated,
+            r#"    strategy:
+      matrix:
+        rust: ['1.90', stable]
+    steps:
+    - uses: dtolnay/rust-toolchain@${{matrix.rust}}
+    - uses: actions/checkout@v5
+    - uses: bad/action@v1
+    - run: cargo test
+      if: "matrix.rust == '1.90'"
+"#
+        );
+
+        assert_eq!(
+            reported,
+            [
+                "build.test.strategy.matrix.rust: Found rust version `1.80` but expected `1.90`",
+                "build.test.strategy.matrix.rust: Found rust version `1.70` but expected `1.90`, which is already in the matrix",
+                "Outdated action: got `v4` but expected `v5`",
+                "Outdated matrix.rust condition: got `1.80` but expected `1.90`",
+                "bad/action@v1: it is bad",
+            ]
+        );
+    }
+
+    #[test]
+    fn updated_matrix_entries_are_not_duplicated() {
+        for (matrix, expected) in [
+            ("rust: ['1.80', '1.90']", "rust: ['1.90']"),
+            // Unquoted, this is the number 1.9.
+            ("rust: ['1.80', 1.90]", "rust: ['1.90', 1.90]"),
+            ("rust: [stable, beta]", "rust: [stable, beta]"),
+            (
+                "rust: ['${{ env.MSRV || 1.80 }}', stable]",
+                "rust: ['${{ env.MSRV || 1.80 }}', stable]",
+            ),
+            (
+                "include: [{rust: '1.80', os: a}, {rust: '1.85', os: b}, {os: a, rust: '1.70'}]",
+                "include: [{rust: '1.90', os: a}, {rust: '1.90', os: b}]",
+            ),
+            (
+                "rust:\n        - '1.80'\n        - '1.85'\n        - stable",
+                "rust:\n        - '1.90'\n        - stable",
+            ),
+        ] {
+            let job = |matrix| format!("    strategy:\n      matrix:\n        {matrix}\n");
+            assert_eq!(check_job(&job(matrix)).0, job(expected), "{matrix}");
+        }
+    }
+
+    #[test]
+    fn literal_toolchains_are_updated() {
+        let (updated, reported) = check_job(
+            "    strategy:\n      matrix:\n        os: [a, b]\n    steps:\n    - uses: dtolnay/rust-toolchain@1.80\n",
+        );
+
+        assert!(updated.ends_with("- uses: dtolnay/rust-toolchain@1.90\n"));
+        assert_eq!(reported.len(), 1);
+    }
+
+    #[test]
+    fn replacing_actions_rs_toolchain_keeps_inputs() {
+        for (step, expected) in [
+            (
+                r#"actions-rs/toolchain@v1
+      with:
+        toolchain: stable
+        profile: minimal
+        components: clippy, rustfmt
+        target: wasm32-unknown-unknown
+        override: true
+"#,
+                r#"dtolnay/rust-toolchain@stable
+      with:
+        components: clippy, rustfmt
+        targets: wasm32-unknown-unknown
+"#,
+            ),
+            (
+                r#"actions-rs/toolchain@v1
+      with:
+        toolchain: ${{ matrix.rust }}
+        target: ${{ matrix.target }}
+        default: true
+        components: clippy
+"#,
+                r#"dtolnay/rust-toolchain@master
+      with:
+        toolchain: ${{ matrix.rust }}
+        targets: ${{ matrix.target }}
+        components: clippy
+"#,
+            ),
+            (
+                r#"actions-rs/toolchain@v1
+      with:
+        toolchain: nightly-2024-01-01
+        override: true
+"#,
+                r#"dtolnay/rust-toolchain@master
+      with:
+        toolchain: nightly-2024-01-01
+"#,
+            ),
+            (
+                r#"actions-rs/toolchain@v1
+      with:
+        toolchain: "1.91"
+        override: true
+"#,
+                "dtolnay/rust-toolchain@1.91\n",
+            ),
+            (
+                "actions-rs/toolchain@v1\n      with: {toolchain: beta, target: a, override: true}\n",
+                "dtolnay/rust-toolchain@beta\n      with: {targets: a}\n",
+            ),
+            (
+                "actions-rs/toolchain@v1\n",
+                "dtolnay/rust-toolchain@stable\n",
+            ),
+        ] {
+            let job = |step| format!("    steps:\n    - uses: {step}    - run: cargo test\n");
+            assert_eq!(check_job(&job(step)).0, job(expected), "{step}");
+        }
+    }
+
+    #[test]
+    fn expressions_in_actions_rs_toolchain_are_only_reported() {
+        let job = "    strategy:\n      matrix:\n        v: [v1, v2]\n    steps:\n    - uses: actions-rs/toolchain@${{ matrix.v }}\n      with:\n        toolchain: stable\n";
+        let (updated, reported) = check_job(job);
+
+        assert_eq!(updated, job);
+        assert_eq!(
+            reported,
+            ["actions-rs/toolchain@v1: there are better alternatives"]
+        );
     }
 }

@@ -172,7 +172,7 @@ impl<'a, 'cx> WorkflowManifests<'a, 'cx> {
     }
 }
 
-fn build_job(
+pub(crate) fn build_job(
     id: &str,
     value: yaml::Mapping<'_>,
     ignore: &HashSet<String>,
@@ -329,6 +329,7 @@ pub(crate) fn load_steps(
             condition: condition_mapping,
             uses: uses_mapping,
             run: run_mapping,
+            with: value.get("with").and_then(|v| Some(v.as_mapping()?.id())),
         });
     }
 
@@ -724,6 +725,7 @@ pub(crate) struct StepMapping {
     pub(crate) condition: Option<yaml::Id>,
     pub(crate) uses: Option<yaml::Id>,
     pub(crate) run: Option<yaml::Id>,
+    pub(crate) with: Option<yaml::Id>,
 }
 
 #[derive(Default, Debug, Clone)]

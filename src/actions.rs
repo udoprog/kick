@@ -2,6 +2,8 @@ pub(crate) mod latest;
 
 use std::collections::{HashMap, HashSet};
 
+use nondestructive::yaml;
+
 use crate::actions::latest::{Latest, LatestVersions, parse_uses};
 use crate::changes::WorkflowError;
 use crate::edits::{self, Edits};
@@ -10,11 +12,14 @@ use crate::workflows::{Step, StepMapping};
 
 /// A single actions check.
 pub(crate) trait ActionsCheck {
+    /// Check a step using the action `name`, where `uses` is its `uses` value
+    /// if that can be edited.
     fn check(
         &self,
         name: &str,
         step: &Step,
         mapping: &StepMapping,
+        uses: Option<yaml::Id>,
         edits: &mut Edits,
         errors: &mut Vec<WorkflowError>,
     ) -> Result<()>;
@@ -127,10 +132,11 @@ impl ActionsCheck for ActionsRsToolchainActionsCheck {
         name: &str,
         step: &Step,
         mapping: &StepMapping,
+        uses: Option<yaml::Id>,
         edits: &mut Edits,
         errors: &mut Vec<WorkflowError>,
     ) -> Result<()> {
-        let Some(uses_id) = mapping.uses else {
+        let Some(uses_id) = uses else {
             errors.push(WorkflowError::Error {
                 name: name.to_string(),
                 reason: String::from("there are better alternatives"),
@@ -138,39 +144,86 @@ impl ActionsCheck for ActionsRsToolchainActionsCheck {
             return Ok(());
         };
 
-        let toolchain = if let Some(toolchain) = step.with.get("toolchain") {
-            toolchain
-        } else {
-            "stable"
-        };
+        let toolchain = step
+            .with
+            .get("toolchain")
+            .map(|toolchain| toolchain.trim())
+            .filter(|toolchain| !toolchain.is_empty())
+            .unwrap_or("stable");
 
         let mut edits = edits.for_lint(crate::lints::CI);
 
-        let toolchain = if !toolchain.starts_with("${{") {
-            edits.remove_key(mapping.id, "With is incorrect", String::from("with"));
-            toolchain
+        // Other toolchains have no ref of their own, but are an input of `master`.
+        let (version, keep_toolchain) = if is_toolchain_ref(toolchain) {
+            (toolchain, false)
         } else {
-            edits.insert(
-                mapping.id,
-                "Update toolchain",
-                String::from("with"),
-                edits::Value::Mapping(vec![(
-                    String::from("toolchain"),
-                    edits::Value::String(toolchain.to_string()),
-                )]),
-            );
-
-            "master"
+            ("master", true)
         };
+
+        let is_dropped = |key: &str| match key {
+            "toolchain" => !keep_toolchain,
+            "profile" | "override" | "default" => true,
+            _ => false,
+        };
+
+        if let Some(with) = mapping.with {
+            if step.with.keys().all(|key| is_dropped(key)) {
+                edits.remove_key(
+                    mapping.id,
+                    "dtolnay/rust-toolchain needs no inputs",
+                    String::from("with"),
+                );
+            } else {
+                for (key, value) in &step.with {
+                    if key == "target" {
+                        edits.insert_before(
+                            with,
+                            key.clone(),
+                            "`target` is called `targets` in dtolnay/rust-toolchain",
+                            String::from("targets"),
+                            edits::Value::String(value.clone()),
+                        );
+                        edits.remove_key(
+                            with,
+                            "`target` is not an input of dtolnay/rust-toolchain",
+                            key.clone(),
+                        );
+                    } else if key == "toolchain" && is_dropped(key) {
+                        edits.remove_key(
+                            with,
+                            "`toolchain` is the version of dtolnay/rust-toolchain",
+                            key.clone(),
+                        );
+                    } else if is_dropped(key) {
+                        edits.remove_key(
+                            with,
+                            format_args!("`{key}` is not an input of dtolnay/rust-toolchain"),
+                            key.clone(),
+                        );
+                    }
+                }
+            }
+        }
 
         edits.set(
             uses_id,
             "actions-rs/toolchain has better alternatives",
-            edits::Value::String(format!("dtolnay/rust-toolchain@{toolchain}")),
+            edits::Value::String(format!("dtolnay/rust-toolchain@{version}")),
         );
 
         Ok(())
     }
+}
+
+/// Test if `dtolnay/rust-toolchain` has a ref for the given toolchain, which it
+/// has for channels and released versions.
+fn is_toolchain_ref(toolchain: &str) -> bool {
+    if matches!(toolchain, "stable" | "beta" | "nightly") {
+        return true;
+    }
+
+    let is_number = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    matches!(toolchain.split('.').count(), 2 | 3) && toolchain.split('.').all(is_number)
 }
 
 #[cfg(test)]
