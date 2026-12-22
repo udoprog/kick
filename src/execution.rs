@@ -7,13 +7,18 @@
 //! When any repo fails or the run is interrupted, its `Failed`/`Pending`
 //! status and captured output remain in the execution record so it can be
 //! inspected with `kick execution show [id]` and resumed with
-//! `kick execution --continue [id]`.
+//! `kick execution --continue [id]`. The record is saved as each repo is done,
+//! so that this holds for a run which is killed too.
+//!
+//! Records hold what is needed to run the command again, such as the values
+//! given with `-E`, so only the user can read them.
 
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::ctxt::Redirect;
 use crate::error::{Context, Error, Message, Result};
 use chrono::{DateTime, Local, Utc};
 use flate2::Compression;
@@ -30,6 +35,9 @@ const ENCODING: Encoding = Encoding::new();
 
 /// Magic header for serialized execution files.
 const MAGIC: &[u8] = b"\0kick-exec\x01";
+
+/// What the names of files which are still being written start with.
+const TEMP_PREFIX: &str = ".tmp-";
 
 /// Maximum number of stored executions retained by GC.
 pub(crate) const MAX_EXECUTIONS: usize = 20;
@@ -142,6 +150,15 @@ pub(crate) enum ExecutionSpec {
     GithubAction(GithubActionSpec),
 }
 
+/// A git worktree which was used instead of the main checkout of a repo.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+pub(crate) struct ExecutionWorktree {
+    /// Repo path relative to the execution root.
+    pub(crate) repo: RelativePathBuf,
+    /// Path of the worktree relative to the execution root.
+    pub(crate) path: RelativePathBuf,
+}
+
 /// A persisted execution plan and its outcomes.
 #[derive(Debug, Clone, Encode, Decode)]
 pub(crate) struct Execution {
@@ -161,6 +178,9 @@ pub(crate) struct Execution {
     pub(crate) spec: ExecutionSpec,
     /// Per-repository items and their recorded outcomes.
     pub(crate) items: Vec<ExecutionItem>,
+    /// The worktree which was selected, missing from older records.
+    #[musli(default, skip_encoding_if = Option::is_none)]
+    pub(crate) worktree: Option<ExecutionWorktree>,
 }
 
 impl Execution {
@@ -168,6 +188,7 @@ impl Execution {
     pub(crate) fn new(
         label: impl Into<String>,
         root: PathBuf,
+        redirect: Option<Redirect<'_>>,
         global: bool,
         spec: ExecutionSpec,
         items: Vec<ExecutionItem>,
@@ -185,6 +206,10 @@ impl Execution {
             global,
             spec,
             items,
+            worktree: redirect.map(|redirect| ExecutionWorktree {
+                repo: redirect.repo.to_owned(),
+                path: redirect.worktree.to_owned(),
+            }),
         }
     }
 
@@ -312,8 +337,11 @@ impl ExecutionStore {
     }
 
     /// Persist `execution` to disk.
+    ///
+    /// This replaces the file as a whole, so that there is always a complete
+    /// one to load.
     pub(crate) fn save(&self, execution: &Execution) -> Result<PathBuf> {
-        fs::create_dir_all(&self.dir).with_context(|| Message::Path(self.dir.clone()))?;
+        create_private_dir(&self.dir).with_context(|| Message::CreatingDir(self.dir.clone()))?;
         let path = self.path(&execution.id);
 
         let mut buf = Vec::from(MAGIC);
@@ -323,8 +351,13 @@ impl ExecutionStore {
                 id: execution.id.clone(),
             })?;
 
-        let file = fs::File::create(&path).with_context(|| Message::Path(path.clone()))?;
-        let mut encoder = GzEncoder::new(file, Compression::default());
+        // NB: Temporary files are only accessible by the user.
+        let mut file = tempfile::Builder::new()
+            .prefix(TEMP_PREFIX)
+            .tempfile_in(&self.dir)
+            .with_context(|| Message::CreatingTempFile(self.dir.clone()))?;
+
+        let mut encoder = GzEncoder::new(&mut file, Compression::default());
         encoder
             .write_all(&buf)
             .with_context(|| Message::Path(path.clone()))?;
@@ -332,7 +365,80 @@ impl ExecutionStore {
             .finish()
             .with_context(|| Message::Path(path.clone()))?;
 
+        file.as_file()
+            .sync_all()
+            .with_context(|| Message::SyncingFile(path.clone()))?;
+        file.persist(&path)
+            .with_context(|| Message::PersistingFile(path.clone()))?;
+
         Ok(path)
+    }
+
+    /// Record the outcome of a repo and save it at once, so that it's known
+    /// even if the rest of the run is killed.
+    pub(crate) fn record(
+        &self,
+        execution: &mut Execution,
+        repo: &RelativePath,
+        result: &Result<()>,
+        stdout: Vec<u8>,
+        duration_ms: u64,
+    ) {
+        let (status, error) = match result {
+            Ok(()) => (ItemStatus::Succeeded, None),
+            Err(error) => (ItemStatus::Failed, Some(error.display_chain().to_string())),
+        };
+
+        execution.record_outcome(repo, status, stdout, Vec::new(), error, duration_ms);
+
+        // NB: It's saved again at the end, which warns if it fails.
+        if let Err(error) = self.save(execution) {
+            tracing::debug!(?error, "Failed to save execution");
+        }
+    }
+
+    /// Make a directory which others have access to, and the files in it,
+    /// accessible by the user only.
+    #[cfg(unix)]
+    pub(crate) fn secure(&self) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = match fs::metadata(&self.dir) {
+            Ok(m) => m.permissions().mode(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(e).with_context(|| Message::ReadingMetadata(self.dir.clone()));
+            }
+        };
+
+        if mode & 0o077 == 0 {
+            return Ok(());
+        }
+
+        let set_mode =
+            |path: &Path, mode| match fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    Err(e).with_context(|| Message::SettingPermissions(path.to_owned()))
+                }
+                _ => Ok(()),
+            };
+
+        for entry in fs::read_dir(&self.dir).with_context(|| Message::Path(self.dir.clone()))? {
+            let entry = entry.with_context(|| Message::Path(self.dir.clone()))?;
+
+            if entry.file_type().is_ok_and(|ty| ty.is_file()) {
+                set_mode(&entry.path(), 0o600)?;
+            }
+        }
+
+        // NB: Last, since the files are left alone once this is done.
+        set_mode(&self.dir, mode & 0o700)
+    }
+
+    /// The directory of the user isn't accessible by others.
+    #[cfg(not(unix))]
+    pub(crate) fn secure(&self) -> Result<()> {
+        Ok(())
     }
 
     /// Load a specific execution by `id` (or prefix match if unambiguous).
@@ -458,6 +564,8 @@ impl ExecutionStore {
         let now = SystemTime::now();
         let mut removed = 0;
 
+        self.remove_temporary(now, max_age);
+
         for (index, id) in ids.iter().enumerate() {
             let path = self.path(id);
 
@@ -483,6 +591,49 @@ impl ExecutionStore {
         }
 
         Ok(removed)
+    }
+
+    /// Remove what is left of saves which were cut off.
+    fn remove_temporary(&self, now: SystemTime, max_age: Duration) {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return;
+        };
+
+        for entry in entries.flatten() {
+            let is_temporary = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(TEMP_PREFIX));
+
+            let path = entry.path();
+
+            if is_temporary && is_older_than(&path, now, max_age) && fs::remove_file(&path).is_ok()
+            {
+                tracing::trace!(path = %path.tilde(), "Removed old temporary file");
+            }
+        }
+    }
+}
+
+/// Create a directory which only the user has access to, in parents which are
+/// like any other.
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = fs::DirBuilder::new();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+
+    match builder.create(dir) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -599,12 +750,31 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime};
 
-    use relative_path::RelativePathBuf;
+    use musli::Encode;
+    use relative_path::{RelativePath, RelativePathBuf};
 
     use super::{
-        BatchSpec, Execution, ExecutionItem, ExecutionSpec, ExecutionStore, ItemStatus, RunSpec,
-        gc_old_changes,
+        BatchSpec, ENCODING, Execution, ExecutionItem, ExecutionSpec, ExecutionStore,
+        ExecutionWorktree, ItemStatus, MAGIC, RunSpec, TEMP_PREFIX, gc_old_changes,
     };
+    use crate::ctxt::Redirect;
+    use crate::error::{Error, Message};
+
+    fn sample(repos: &[&str], redirect: Option<Redirect<'_>>) -> Execution {
+        let items = repos
+            .iter()
+            .map(|&repo| ExecutionItem::pending(repo.into(), repo.to_owned()))
+            .collect();
+
+        Execution::new(
+            "Running `true`",
+            PathBuf::from("/tmp/root"),
+            redirect,
+            false,
+            sample_spec(),
+            items,
+        )
+    }
 
     fn sample_spec() -> ExecutionSpec {
         ExecutionSpec::Run(RunSpec {
@@ -631,6 +801,7 @@ mod tests {
         let mut exec = Execution::new(
             "Running `true`",
             PathBuf::from("/tmp/root"),
+            None,
             true,
             sample_spec(),
             vec![
@@ -677,6 +848,159 @@ mod tests {
     }
 
     #[test]
+    fn each_outcome_is_saved_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ExecutionStore::new(Some(dir.path()), dir.path());
+        let mut exec = sample(&["a", "b", "c"], None);
+        store.save(&exec).unwrap();
+
+        let id = exec.id.clone();
+        assert_eq!(store.load(&id).unwrap().counts(), (0, 0, 3));
+
+        store.record(
+            &mut exec,
+            RelativePath::new("a"),
+            &Ok(()),
+            b"ok".to_vec(),
+            1,
+        );
+        assert_eq!(store.load(&id).unwrap().counts(), (1, 0, 2));
+
+        let failed = Err(Error::new(Message::NoExecutionsFound));
+        store.record(&mut exec, RelativePath::new("b"), &failed, Vec::new(), 1);
+
+        let loaded = store.load(&id).unwrap();
+        assert_eq!(loaded.counts(), (1, 1, 1));
+        assert_eq!(loaded.items[0].stdout, b"ok");
+        assert_eq!(
+            loaded.items[1].error.as_deref(),
+            Some("No executions found")
+        );
+
+        // Nothing is left behind next to it.
+        assert_eq!(fs::read_dir(&store.dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn worktree_is_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ExecutionStore::new(Some(dir.path()), dir.path());
+
+        let redirect = Redirect {
+            repo: RelativePath::new("a"),
+            worktree: RelativePath::new("a/.wt/x"),
+        };
+
+        let exec = sample(&["a"], Some(redirect));
+        store.save(&exec).unwrap();
+
+        assert_eq!(
+            store.load(&exec.id).unwrap().worktree,
+            Some(ExecutionWorktree {
+                repo: "a".into(),
+                path: "a/.wt/x".into(),
+            })
+        );
+    }
+
+    /// Records used to end with the items.
+    #[test]
+    fn record_without_worktree_is_loaded() {
+        #[derive(Encode)]
+        struct Old {
+            id: String,
+            created_at: i64,
+            updated_at: i64,
+            label: String,
+            root: PathBuf,
+            global: bool,
+            spec: ExecutionSpec,
+            items: Vec<ExecutionItem>,
+        }
+
+        let exec = sample(&["a", "b"], None);
+
+        let old = Old {
+            id: exec.id.clone(),
+            created_at: exec.created_at,
+            updated_at: exec.updated_at,
+            label: exec.label.clone(),
+            root: exec.root.clone(),
+            global: exec.global,
+            spec: exec.spec.clone(),
+            items: exec.items.clone(),
+        };
+
+        let encoded = ENCODING.to_vec(&old).unwrap();
+
+        // One without a worktree can be read by older versions too.
+        assert_eq!(encoded, ENCODING.to_vec(&exec).unwrap());
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ExecutionStore::new(Some(dir.path()), dir.path());
+        fs::create_dir_all(&store.dir).unwrap();
+
+        let file = fs::File::create(store.path(&exec.id)).unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, &[MAGIC, &encoded].concat()).unwrap();
+        encoder.finish().unwrap();
+
+        let loaded = store.load(&exec.id).unwrap();
+        assert_eq!(loaded.worktree, None);
+        assert_eq!(loaded.remaining_repos(), ["a", "b"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_user_has_access() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ExecutionStore::new(Some(dir.path()), dir.path());
+
+        // There is nothing to do before the first execution.
+        store.secure().unwrap();
+        assert!(!store.dir.exists());
+
+        let mode =
+            |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let set_mode = |path: &std::path::Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        let path = store.save(&sample(&["a"], None)).unwrap();
+        assert_eq!((mode(&store.dir), mode(&path)), (0o700, 0o600));
+
+        // As older versions left them.
+        set_mode(&store.dir, 0o755);
+        set_mode(&path, 0o644);
+
+        store.secure().unwrap();
+        assert_eq!((mode(&store.dir), mode(&path)), (0o700, 0o600));
+    }
+
+    #[test]
+    fn gc_removes_stale_temporary_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ExecutionStore::new(Some(dir.path()), dir.path());
+        store.save(&sample(&["a"], None)).unwrap();
+
+        let old = store.dir.join(format!("{TEMP_PREFIX}old"));
+        let fresh = store.dir.join(format!("{TEMP_PREFIX}fresh"));
+
+        fs::write(&fresh, b"").unwrap();
+        fs::File::create(&old)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(7200))
+            .unwrap();
+
+        assert_eq!(store.gc(20, Duration::from_secs(3600)).unwrap(), 0);
+        assert!(!old.exists());
+        assert!(fresh.exists());
+        assert_eq!(store.list_ids().unwrap().len(), 1);
+    }
+
+    #[test]
     fn gc_prunes_excess_and_preserves_latest_incomplete() {
         let dir = tempfile::tempdir().unwrap();
         let store = ExecutionStore::new(Some(dir.path()), dir.path());
@@ -685,6 +1009,7 @@ mod tests {
             let mut exec = Execution::new(
                 format!("Run {i}"),
                 PathBuf::from("/tmp/root"),
+                None,
                 false,
                 sample_spec(),
                 vec![ExecutionItem::pending(

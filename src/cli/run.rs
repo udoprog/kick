@@ -12,9 +12,7 @@ use crate::cli::WithRepos;
 use crate::commands::{Batch, BatchOptions, Colors, LoadedWorkflows, Record, Session};
 use crate::ctxt::Ctxt;
 use crate::error::{Context, Error, Message, Result};
-use crate::execution::{
-    Execution, ExecutionItem, ExecutionSpec, ExecutionStore, ItemStatus, RunSpec,
-};
+use crate::execution::{Execution, ExecutionItem, ExecutionSpec, ExecutionStore, RunSpec};
 use crate::model::Repo;
 use crate::release::{Date, ReleaseOpts};
 use crate::terminal;
@@ -167,6 +165,14 @@ fn available(what: &str, mut names: impl Iterator<Item = String>) -> String {
 }
 
 impl Opts {
+    /// The options as they can be shown and stored, without secrets.
+    fn redacted(&self) -> Self {
+        Self {
+            batch_opts: self.batch_opts.redacted(),
+            ..self.clone()
+        }
+    }
+
     fn selects_workflow(&self, workflow: &str) -> bool {
         self.workflow.as_deref().is_none_or(|id| id == workflow)
     }
@@ -277,6 +283,7 @@ async fn run_plan<'repo>(
     let mut owned_execution = if existing.is_none() && repo_count > 0 {
         let root = with_repos.cx().paths.root();
         let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+        let redirect = with_repos.cx().paths.redirect;
         let spec = ExecutionSpec::Run(RunSpec {
             command: opts.command.clone(),
             args: opts.args.clone(),
@@ -295,7 +302,7 @@ async fn run_plan<'repo>(
             .into_iter()
             .map(|(repo, display)| ExecutionItem::pending(repo, display))
             .collect();
-        let exec = Execution::new(label.clone(), root, global_repos, spec, items);
+        let exec = Execution::new(label.clone(), root, redirect, global_repos, spec, items);
         if let Err(error) = store.save(&exec) {
             tracing::debug!(?error, "Failed to save initial execution plan");
         }
@@ -307,25 +314,13 @@ async fn run_plan<'repo>(
     let mut execution = existing.or(owned_execution.as_mut());
 
     let what = task_label(opts);
-    let hint = format!("for: {opts:?}");
+    let hint = format!("for: {:?}", opts.redacted());
 
     let mut report = |(repo, record, duration_ms, of_repo, result): Outcome| {
         found.extend(of_repo);
 
         if let Some(exec) = execution.as_deref_mut() {
-            let (status, error) = match &result {
-                Ok(()) => (ItemStatus::Succeeded, None),
-                Err(err) => (ItemStatus::Failed, Some(err.display_chain().to_string())),
-            };
-
-            exec.record_outcome(
-                &repo,
-                status,
-                record.into_bytes(),
-                Vec::new(),
-                error,
-                duration_ms,
-            );
+            store.record(exec, &repo, &result, record.into_bytes(), duration_ms);
         }
 
         result
@@ -778,6 +773,16 @@ mod tests {
             assert!(shown.contains("echo a"), "{args:?}: {shown}");
             assert!(!shown.contains("echo b"), "{args:?}: {shown}");
         }
+    }
+
+    #[test]
+    fn redacted_hides_values_of_environment() {
+        let args = ["run", "-E", "SECRET=hunter2", "-E", "PASSED", "true"];
+        let opts = Opts::try_parse_from(args).unwrap();
+
+        let shown = format!("{:?}", opts.redacted());
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(shown.contains(r#"["SECRET=***", "PASSED"]"#), "{shown}");
     }
 
     #[test]

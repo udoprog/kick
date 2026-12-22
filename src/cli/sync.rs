@@ -15,9 +15,7 @@ use crate::cli::config::commits;
 use crate::cli::dangerous::{Affected, Dangerous};
 use crate::ctxt::Ctxt;
 use crate::error::{Context, Error, Message, Result};
-use crate::execution::{
-    Execution, ExecutionItem, ExecutionSpec, ExecutionStore, ItemStatus, SyncSpec,
-};
+use crate::execution::{Execution, ExecutionItem, ExecutionSpec, ExecutionStore, SyncSpec};
 use crate::model::Repo;
 use crate::system::Git;
 use crate::terminal;
@@ -106,6 +104,7 @@ async fn run_plan<'repo>(
     let mut owned_execution = if existing.is_none() && !repos_meta.is_empty() {
         let root = with_repos.cx().paths.root();
         let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+        let redirect = with_repos.cx().paths.redirect;
         let spec = ExecutionSpec::Sync(SyncSpec {
             init_git: opts.init.is_some(),
         });
@@ -113,7 +112,14 @@ async fn run_plan<'repo>(
             .into_iter()
             .map(|(repo, display)| ExecutionItem::pending(repo, display))
             .collect();
-        let exec = Execution::new("Synchronizing repos", root, global_repos, spec, items);
+        let exec = Execution::new(
+            "Synchronizing repos",
+            root,
+            redirect,
+            global_repos,
+            spec,
+            items,
+        );
         if let Err(error) = store.save(&exec) {
             tracing::debug!(?error, "Failed to save initial execution plan");
         }
@@ -136,18 +142,7 @@ async fn run_plan<'repo>(
             },
             |(repo_path, duration_ms, result)| {
                 if let Some(exec) = execution.as_deref_mut() {
-                    let (status, error) = match &result {
-                        Ok(()) => (ItemStatus::Succeeded, None),
-                        Err(err) => (ItemStatus::Failed, Some(err.display_chain().to_string())),
-                    };
-                    exec.record_outcome(
-                        &repo_path,
-                        status,
-                        Vec::new(),
-                        Vec::new(),
-                        error,
-                        duration_ms,
-                    );
+                    store.record(exec, &repo_path, &result, Vec::new(), duration_ms);
                 }
 
                 result

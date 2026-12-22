@@ -56,6 +56,7 @@ use crate::config::{Config, Distribution, Os};
 use crate::ctxt::Paths;
 use crate::env::{Env, SecretString};
 use crate::error::{Context, Error, Message, Result};
+use crate::execution::{Execution, ExecutionWorktree};
 use crate::git_cache::GitCache;
 use crate::glob::Fragment;
 use crate::model::{Repo, RepoSource, State, load_from_git};
@@ -820,6 +821,13 @@ pub(crate) async fn entry(
         .unwrap_or(current_dir.as_path());
     let execution_store = crate::execution::ExecutionStore::new(state_base, execution_fallback);
 
+    if let Err(error) = execution_store.secure() {
+        tracing::warn!(
+            "Others might be able to read stored executions: {}",
+            error.display_chain()
+        );
+    }
+
     let mut continuing_execution = if let Command::Execution(exec_opts) = &opts.action {
         match exec_opts.action.continue_target() {
             None => {
@@ -1052,7 +1060,12 @@ pub(crate) async fn entry(
     // worktree that `kick check` staged its changes for.
     let staged_only = matches!(opts.action, Command::Changes(..));
 
-    let worktree = match nested_worktree(paths, repo_opts, staged_only, &repos, from_group) {
+    let worktree = match &continuing_execution {
+        Some(exec) => continued_worktree(&root, exec, &repos, from_group),
+        None => nested_worktree(paths, repo_opts, staged_only, &repos, from_group),
+    };
+
+    let worktree = match worktree {
         Ok(worktree) => worktree,
         Err(error) if inspecting => {
             report.selection_error = Some(error);
@@ -1602,6 +1615,49 @@ fn nested_worktree(
         })),
         _ => Ok(None),
     }
+}
+
+/// The `(repo, worktree)` pair to redirect when continuing `exec`, which has to
+/// be the one it was started with.
+fn continued_worktree(
+    root: &Path,
+    exec: &Execution,
+    repos: &[Repo],
+    from_group: bool,
+) -> Result<Option<(RelativePathBuf, RelativePathBuf)>> {
+    let Some(ExecutionWorktree { repo, path }) = &exec.worktree else {
+        return Ok(None);
+    };
+
+    let is_repo = |other: &RelativePath| other.normalize() == repo.normalize();
+
+    // It might be gone for a good reason once the repo is done.
+    if !exec.remaining_repos().iter().any(|repo| is_repo(repo)) {
+        return Ok(None);
+    }
+
+    let is_same = if from_group {
+        match worktree::detect(root, path, repos.iter().map(|r| r.path())) {
+            Some(worktree::Nested::Worktree {
+                repo: found,
+                checkout,
+            }) => is_repo(&found) && checkout == *path,
+            _ => false,
+        }
+    } else {
+        is_repo(RelativePath::new(""))
+            && worktree::detect_root(root, path).is_some_and(|checkout| checkout == *path)
+    };
+
+    if !is_same {
+        return Err(Error::new(Message::ExecutionWorktreeGone {
+            id: exec.id.clone(),
+            repo: display_repo_path(repo),
+            worktree: canonical(root, path),
+        }));
+    }
+
+    Ok(Some((repo.clone(), path.clone())))
 }
 
 fn canonical_root(root: &Path) -> PathBuf {
@@ -2467,11 +2523,13 @@ mod tests {
     use relative_path::RelativePath;
 
     use super::{
-        PathFilter, RepoOptions, check_path_filters, collect_repos, command, nested_worktree,
-        parse_args, remaining_repos, selects_global_repos, unregistered_git_checkout,
+        PathFilter, RepoOptions, check_path_filters, collect_repos, command, continued_worktree,
+        nested_worktree, parse_args, remaining_repos, selects_global_repos,
+        unregistered_git_checkout,
     };
     use crate::config;
     use crate::ctxt::{Paths, Redirect};
+    use crate::execution::{Execution, ExecutionItem, ExecutionSpec, ItemStatus, SyncSpec};
     use crate::glob::{Fragment, Glob};
     use crate::model::{Repo, RepoSource};
     use crate::system::Git;
@@ -5212,6 +5270,97 @@ license = \"private\"\n",
                 ("repo/unselected", None),
             ]
         );
+    }
+
+    #[test]
+    fn continuing_uses_the_same_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        init(&root.join("alpha"));
+        init(&root.join("beta"));
+        git(&root.join("alpha"), &["worktree", "add", "-q", ".wt/x"]);
+
+        let repo = |path: &str| Repo::new([RepoSource::Config(path.into())], path.into(), None);
+        let repos = [repo("alpha"), repo("beta")];
+
+        let new = |redirect| {
+            let items = ["alpha", "beta"]
+                .map(|repo| ExecutionItem::pending(repo.into(), repo.to_owned()))
+                .into();
+            let spec = ExecutionSpec::Sync(SyncSpec { init_git: false });
+            Execution::new("sync", root.to_owned(), redirect, false, spec, items)
+        };
+
+        let mut exec = new(Some(Redirect {
+            repo: RelativePath::new("alpha"),
+            worktree: RelativePath::new("alpha/.wt/x"),
+        }));
+
+        let continued = |exec: &Execution| {
+            continued_worktree(root, exec, &repos, true).map_err(|error| error.to_string())
+        };
+
+        assert_eq!(continued(&new(None)), Ok(None));
+        assert_eq!(
+            continued(&exec),
+            Ok(Some(("alpha".into(), "alpha/.wt/x".into())))
+        );
+
+        // Nothing but the worktree itself will do.
+        let worktree = root.join("alpha/.wt/x");
+        fs::remove_dir_all(&worktree).unwrap();
+        let error = continued(&exec).unwrap_err();
+        assert!(error.contains("worktree"), "{error}");
+
+        fs::create_dir_all(&worktree).unwrap();
+        assert!(continued(&exec).is_err());
+
+        init(&worktree);
+        assert!(continued(&exec).is_err());
+
+        // It's no longer needed.
+        let done = ItemStatus::Succeeded;
+        exec.record_outcome(
+            RelativePath::new("alpha"),
+            done,
+            Vec::new(),
+            Vec::new(),
+            None,
+            1,
+        );
+        assert_eq!(continued(&exec), Ok(None));
+    }
+
+    #[test]
+    fn continuing_standalone_repo_uses_the_same_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        init(root);
+        git(root, &["worktree", "add", "-q", "wt"]);
+
+        let repos = [Repo::new([RepoSource::Git], ".".into(), None)];
+
+        let exec = Execution::new(
+            "sync",
+            root.to_owned(),
+            Some(Redirect {
+                repo: RelativePath::new(""),
+                worktree: RelativePath::new("wt"),
+            }),
+            false,
+            ExecutionSpec::Sync(SyncSpec { init_git: false }),
+            vec![ExecutionItem::pending(".".into(), ".".into())],
+        );
+
+        assert_eq!(
+            continued_worktree(root, &exec, &repos, false).unwrap(),
+            Some(("".into(), "wt".into()))
+        );
+
+        fs::remove_dir_all(root.join("wt")).unwrap();
+        assert!(continued_worktree(root, &exec, &repos, false).is_err());
     }
 
     #[test]

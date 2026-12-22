@@ -67,7 +67,23 @@ pub(crate) struct BatchOptions {
     pub(super) matrix_filter: Vec<String>,
 }
 
+/// Hide the value of a `key=value` argument, which could be a secret.
+pub(crate) fn redact_value(arg: &str) -> String {
+    match arg.split_once('=') {
+        Some((key, _)) => format!("{key}=***"),
+        None => arg.to_owned(),
+    }
+}
+
 impl BatchOptions {
+    /// The options without the values of environment variables.
+    pub(crate) fn redacted(&self) -> Self {
+        Self {
+            env: self.env.iter().map(|env| redact_value(env)).collect(),
+            ..self.clone()
+        }
+    }
+
     /// Returns whether commands should inherit interactive terminal I/O.
     #[inline]
     pub(crate) fn is_interactive(&self) -> bool {

@@ -386,6 +386,26 @@ input instead of stalling the run, and with `PAGER` and `GIT_PAGER` set to
 `cat`, so `git log` prints straight through instead of opening a pager per repo.
 Pass `--interactive` when you do want to answer prompts.
 
+### Continue where a run stopped
+
+If the command fails for some of the repos, or is interrupted, continue with
+the ones which are left:
+
+```sh
+kick execution show
+kick execution continue
+```
+
+`show` tells how each repo went, and `continue` runs the same command again for
+those which failed or weren't reached. Each repo is recorded as soon as it is
+done, so this works even if kick was killed. It runs in the git worktree the
+command was started in, and refuses to if that is gone.
+
+What is recorded includes the values of variables passed with `-E`, since they
+are needed to continue. It is kept for up to 14 days, in files only you can
+read. To keep a secret out of them, pass only the name of a variable which is
+already set, as in `-E TOKEN`, and set it again when you continue.
+
 ## Follow what kick is doing
 
 Commands which take a while show what each repo is on as they run, with the

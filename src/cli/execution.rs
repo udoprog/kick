@@ -73,7 +73,7 @@ pub(crate) enum Action {
         all_output: bool,
     },
     /// Continue a failed or interrupted execution (defaults to the most recent
-    /// execution).
+    /// execution), in the git worktree it was started from.
     Continue {
         /// Execution ID (or unique prefix). Defaults to the most recent.
         id: Option<String>,
@@ -243,6 +243,11 @@ fn show_execution(exec: &Execution, show_all_output: bool) -> Result<()> {
             exec.root.tilde(),
             if exec.global { " (global)" } else { "" }
         )?;
+
+        if let Some(worktree) = &exec.worktree {
+            let path = worktree.path.to_path(&exec.root);
+            writeln!(o, "  Worktree: {}", path.tilde())?;
+        }
 
         write!(o, "  Result: ")?;
         o.set_color(&green)?;

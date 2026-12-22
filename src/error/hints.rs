@@ -57,6 +57,14 @@ pub(super) fn collect_hints(error: &Error) -> Vec<String> {
                 ),
                 _ => {}
             },
+            Message::ExecutionWorktreeGone { .. } => {
+                push_unique(
+                    &mut hints,
+                    String::from(
+                        "restore it with `git worktree add`, or run the command again where it should run instead",
+                    ),
+                );
+            }
             Message::NoExecutionsFound => {
                 push_unique(
                     &mut hints,
@@ -738,6 +746,14 @@ mod tests {
                 "API rate limit",
             ),
             (NoExecutionsFound, "`kick run`"),
+            (
+                ExecutionWorktreeGone {
+                    id: s("a"),
+                    repo: s("b"),
+                    worktree: PathBuf::from("/b/wt"),
+                },
+                "`git worktree add`",
+            ),
             (
                 PersistentSetAlreadyExists {
                     name: s("a"),

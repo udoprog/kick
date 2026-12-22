@@ -6,11 +6,9 @@ use clap::Parser;
 use fanfare::Scope;
 use relative_path::RelativePathBuf;
 
-use crate::commands::{ActionConfig, BatchOptions, Record, Session};
+use crate::commands::{ActionConfig, BatchOptions, Record, Session, redact_value};
 use crate::ctxt::Ctxt;
-use crate::execution::{
-    Execution, ExecutionItem, ExecutionSpec, ExecutionStore, GithubActionSpec, ItemStatus,
-};
+use crate::execution::{Execution, ExecutionItem, ExecutionSpec, ExecutionStore, GithubActionSpec};
 use crate::model::Repo;
 use crate::rstr::{RStr, RString};
 
@@ -24,6 +22,17 @@ pub(crate) struct Opts {
     id: String,
     /// Inputs to the action in key=value form.
     input: Vec<String>,
+}
+
+impl Opts {
+    /// The options as they can be shown and stored, without secrets.
+    fn redacted(&self) -> Self {
+        Self {
+            batch_opts: self.batch_opts.redacted(),
+            input: self.input.iter().map(|s| redact_value(s)).collect(),
+            ..self.clone()
+        }
+    }
 }
 
 /// What came out of running in a repo, and for how many milliseconds.
@@ -80,6 +89,7 @@ async fn run_plan<'repo>(
     let mut owned_execution = if existing.is_none() && repo_count > 0 {
         let root = with_repos.cx().paths.root();
         let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+        let redirect = with_repos.cx().paths.redirect;
         let spec = ExecutionSpec::GithubAction(GithubActionSpec {
             id: opts.id.clone(),
             input: opts.input.clone(),
@@ -89,7 +99,7 @@ async fn run_plan<'repo>(
             .into_iter()
             .map(|(repo, display)| ExecutionItem::pending(repo, display))
             .collect();
-        let exec = Execution::new(label.clone(), root, global_repos, spec, items);
+        let exec = Execution::new(label.clone(), root, redirect, global_repos, spec, items);
         if let Err(error) = store.save(&exec) {
             tracing::debug!(?error, "Failed to save initial execution plan");
         }
@@ -101,23 +111,11 @@ async fn run_plan<'repo>(
     let mut execution = existing.or(owned_execution.as_mut());
 
     let what = format!("action {}", opts.id);
-    let hint = format!("for: {opts:?}");
+    let hint = format!("for: {:?}", opts.redacted());
 
     let mut report = |(repo, record, duration_ms, result): Outcome| -> Result<()> {
         if let Some(exec) = execution.as_deref_mut() {
-            let (status, error) = match &result {
-                Ok(()) => (ItemStatus::Succeeded, None),
-                Err(err) => (ItemStatus::Failed, Some(err.display_chain().to_string())),
-            };
-
-            exec.record_outcome(
-                &repo,
-                status,
-                record.into_bytes(),
-                Vec::new(),
-                error,
-                duration_ms,
-            );
+            store.record(exec, &repo, &result, record.into_bytes(), duration_ms);
         }
 
         result

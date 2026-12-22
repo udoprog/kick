@@ -174,6 +174,12 @@ pub(crate) enum Message {
     InvalidExecutionId { id: String },
     #[message("{}: Invalid execution file header", .0.tilde())]
     InvalidExecutionHeader(PathBuf),
+    #[message("Execution `{id}` ran in the git worktree {} of repo `{repo}`, which is gone or no longer a worktree of it", .worktree.tilde())]
+    ExecutionWorktreeGone {
+        id: String,
+        repo: String,
+        worktree: PathBuf,
+    },
 
     // --- Repo sets ---
     #[message(

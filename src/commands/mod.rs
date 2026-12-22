@@ -17,7 +17,7 @@ mod session_config;
 use self::session_config::SessionConfig;
 
 mod batch_options;
-pub(crate) use self::batch_options::BatchOptions;
+pub(crate) use self::batch_options::{BatchOptions, redact_value};
 
 mod colors;
 pub(crate) use self::colors::Colors;
