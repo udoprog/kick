@@ -948,12 +948,8 @@ fn update_locks(
             continue;
         };
 
-        let full = cx.to_path(&path);
-
         if let Some(git) = cx.system.git.first() {
-            let dir = full
-                .parent()
-                .ok_or_else(|| Error::new(Message::LockFileNoParent))?;
+            let dir = cx.to_path(manifest.dir());
 
             if !git
                 .is_tracked(scope, dir, std::path::Path::new(CARGO_LOCK))
@@ -967,7 +963,7 @@ fn update_locks(
         }
 
         let Some((content, packages)) =
-            update_lock(&lock, versions).with_context(|| Message::Path(full.clone()))?
+            update_lock(&lock, versions).with_context(|| Message::Path(cx.to_path(&path)))?
         else {
             continue;
         };

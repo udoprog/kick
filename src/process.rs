@@ -258,11 +258,22 @@ impl Command {
         self
     }
 
+    /// Set the directory to run in, where an empty path is the current one.
     pub(crate) fn current_dir<P>(&mut self, dir: P) -> &mut Self
     where
         P: AsRef<Path>,
     {
-        self.current_dir = Some(dir.as_ref().to_owned());
+        let dir = dir.as_ref();
+
+        // NB: The parent of a relative path like `Cargo.lock` is empty, which
+        // the system refuses to run a command in as if it doesn't exist.
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+
+        self.current_dir = Some(dir.to_owned());
         self
     }
 

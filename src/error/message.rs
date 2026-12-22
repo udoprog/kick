@@ -1248,8 +1248,6 @@ pub(crate) enum Message {
     VersionNoCratesToRelease,
     #[message("Checking with the changed versions")]
     VersionCheckWithChanged,
-    #[message("lock file has no parent")]
-    LockFileNoParent,
     #[message("Testing if {path} is tracked")]
     TestingTracked { path: String },
     #[message("Parsing lock file")]

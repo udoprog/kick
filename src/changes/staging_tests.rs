@@ -49,6 +49,8 @@ struct Project {
     dir: tempfile::TempDir,
     home: PathBuf,
     global: Global,
+    /// The current directory relative to `home`, if it is inside of it.
+    current: Option<&'static str>,
 }
 
 impl Project {
@@ -90,7 +92,12 @@ impl Project {
         fs::write(proj.join("README.md"), README).unwrap();
 
         let global = Global::new(&path, &home, true);
-        Self { dir, home, global }
+        Self {
+            dir,
+            home,
+            global,
+            current: None,
+        }
     }
 
     /// Register the repo `name`, a workspace with the given crates which
@@ -182,7 +189,7 @@ impl Project {
 
         let paths = Paths {
             root,
-            current: None,
+            current: self.current.map(RelativePath::new),
             config: None,
             cache: None,
             redirect: worktree.map(|worktree| crate::ctxt::Redirect {
@@ -564,6 +571,67 @@ fn version_updates_lock() {
         .unwrap();
     assert_eq!(
         pending,
+        LOCK.replace(
+            "name = \"proj\"\nversion = \"0.1.0\"",
+            "name = \"proj\"\nversion = \"0.2.0\""
+        )
+    );
+}
+
+/// Set for the test binary when it is run in the directory of a project.
+const IN_REPO: &str = "KICK_TEST_IN_REPO";
+
+/// The current directory is shared by every test in a process, so the test is
+/// run again by itself in a process which is started in the repo.
+#[test]
+fn version_updates_lock_in_directory_of_repo() {
+    if std::env::var_os(IN_REPO).is_some() {
+        let home = std::env::current_dir()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_owned();
+        let config = home.parent().unwrap().join("config/kick/Kick.toml");
+
+        let project = Project {
+            dir: tempfile::tempdir().unwrap(),
+            global: Global::new(&config, &home, true),
+            home,
+            current: Some("proj"),
+        };
+
+        let ((), cx) = project
+            .with_cx(|r| crate::cli::version::entry(r, &version(&["--minor", "--no-check"])));
+
+        assert_eq!(cx.to_path("proj/Cargo.lock"), Path::new("Cargo.lock"));
+        let (_, failed) = apply(&cx, true, false);
+        assert_eq!(failed, 0);
+        return;
+    }
+
+    let project = Project::new();
+    fs::write(project.path("Cargo.lock"), LOCK).unwrap();
+    init_repo(&project.path(""));
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "changes::staging_tests::version_updates_lock_in_directory_of_repo",
+        ])
+        .env(IN_REPO, "1")
+        .current_dir(project.path(""))
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert_eq!(
+        project.read("Cargo.lock"),
         LOCK.replace(
             "name = \"proj\"\nversion = \"0.1.0\"",
             "name = \"proj\"\nversion = \"0.2.0\""
@@ -1136,6 +1204,7 @@ fn apply_changes_emits_per_repo_not_grouped_by_kind() {
         dir,
         home: home.clone(),
         global: Global::new(&config_path, &home, true),
+        current: None,
     };
 
     let ((), cx) = project.with_cx(|r| {

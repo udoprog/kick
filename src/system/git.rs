@@ -1477,6 +1477,17 @@ mod tests {
     }
 
     #[test]
+    fn empty_directory_is_the_current_one() {
+        let g = Git::new("git".into());
+        let scope = fanfare::testing::Recorder::new();
+
+        assert_eq!(
+            g.is_work_tree(&scope, "").unwrap(),
+            g.is_work_tree(&scope, ".").unwrap()
+        );
+    }
+
+    #[test]
     fn get_url_explains_failures() {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path();
