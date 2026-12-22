@@ -50,7 +50,8 @@ pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts)
     let latest = latest_actions(&scope, &with_repos.cx);
     check_root_manifest(&with_repos.cx)?;
 
-    with_repos.run(
+    // Each finding stands by itself, so those made before an error are kept.
+    with_repos.run_keeping(
         "check",
         format_args!("check: {opts:?}"),
         |scope, cx, repo| {
@@ -460,7 +461,6 @@ mod tests {
     use crate::env::Env;
     use crate::model::Repo;
     use crate::overlay::Overlay;
-    use crate::repo_sets::RepoSets;
     use crate::system::{Git, System};
     use crate::templates::Templating;
     use crate::urls::Urls;
@@ -748,8 +748,6 @@ mod tests {
         .unwrap();
         assert_eq!(repos.len(), 1);
 
-        let dir = tempfile::tempdir().unwrap();
-        let mut sets = RepoSets::new(dir.path().join("sets"), dir.path().join("tmp-sets")).unwrap();
         let system = System::default();
         let env = Env::new();
 
@@ -765,7 +763,6 @@ mod tests {
             rustc_version: None,
             warnings: std::sync::Mutex::new(Vec::new()),
             changes: std::sync::Mutex::new(Vec::new()),
-            sets: &mut sets,
             env: &env,
             overlay: Overlay::new(),
         };

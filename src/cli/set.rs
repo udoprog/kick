@@ -6,7 +6,7 @@ use super::{RepoOptions, Set, SetOp, SetOperations, evaluate_sets};
 use crate::ctxt::Ctxt;
 use crate::error::{Error, Message, Result};
 use crate::git_cache::GitCache;
-use crate::repo_sets::{SetKind, validate_name};
+use crate::repo_sets::{RepoSets, SetKind, validate_name};
 use crate::tilde::Tilde;
 
 #[derive(Debug, Parser)]
@@ -106,13 +106,14 @@ pub(crate) enum Action {
 
 pub(crate) fn entry(
     scope: &Scope,
-    cx: &mut Ctxt<'_>,
+    cx: &Ctxt<'_>,
+    sets: &mut RepoSets,
     opts: &Opts,
     parallelism: usize,
 ) -> Result<()> {
     match &opts.action {
         Action::Ls => {
-            let summaries = cx.sets.list()?;
+            let summaries = sets.list()?;
 
             if summaries.is_empty() {
                 println!("No sets found");
@@ -161,7 +162,7 @@ pub(crate) fn entry(
             if let [(SetOp::Add, Set::Named(name))] = ops.sets.as_slice() {
                 validate_name(name)?;
 
-                let Some((_, set)) = cx.sets.load_with_kind(name)? else {
+                let Some((_, set)) = sets.load_with_kind(name)? else {
                     return Err(Error::new(Message::SetNotFound {
                         name: name.to_owned(),
                     }));
@@ -181,7 +182,7 @@ pub(crate) fn entry(
                 cx.config,
                 cx.paths,
                 cx.repos,
-                cx.sets,
+                sets,
                 &mut git_cache,
                 true,
             )?;
@@ -194,7 +195,7 @@ pub(crate) fn entry(
         }
         Action::Create { name, force, .. } => {
             let repos: Vec<RelativePathBuf> = cx.repos().map(|r| r.path().to_owned()).collect();
-            let path = cx.sets.create_persistent(name, &repos, *force)?;
+            let path = sets.create_persistent(name, &repos, *force)?;
             let count = plural(repos.len(), "repo", "repos");
             println!(
                 "Created persistent set `{name}` with {count} ({})",
@@ -203,7 +204,7 @@ pub(crate) fn entry(
         }
         Action::Add { name, create, .. } => {
             let repos: Vec<RelativePathBuf> = cx.repos().map(|r| r.path().to_owned()).collect();
-            let (added, path) = cx.sets.add_persistent(name, &repos, *create)?;
+            let (added, path) = sets.add_persistent(name, &repos, *create)?;
             let count = plural(added, "repo", "repos");
             println!(
                 "Added {count} to persistent set `{name}` ({})",
@@ -212,7 +213,7 @@ pub(crate) fn entry(
         }
         Action::Remove { name, .. } => {
             let repos: Vec<RelativePathBuf> = cx.repos().map(|r| r.path().to_owned()).collect();
-            let (removed, path) = cx.sets.remove_persistent(name, &repos)?;
+            let (removed, path) = sets.remove_persistent(name, &repos)?;
             let count = plural(removed, "repo", "repos");
             println!(
                 "Removed {count} from persistent set `{name}` ({})",
@@ -220,18 +221,18 @@ pub(crate) fn entry(
             );
         }
         Action::Rm { name } => {
-            let kind = cx.sets.delete(name)?;
+            let kind = sets.delete(name)?;
             println!("Deleted {kind} set `{name}`");
         }
         Action::Mv { old, new } => {
-            let path = cx.sets.rename_persistent(old, new)?;
+            let path = sets.rename_persistent(old, new)?;
             println!(
                 "Renamed persistent set `{old}` to `{new}` ({})",
                 path.tilde()
             );
         }
         Action::Edit { name } => {
-            let path = cx.sets.persistent_path_for_edit(name)?;
+            let path = sets.persistent_path_for_edit(name)?;
             crate::cli::config::run_editor(scope, &path)?;
         }
     }

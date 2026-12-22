@@ -3578,7 +3578,6 @@ systemd = { scope = "user", sysusers = {} }
                 rustc_version: None,
                 warnings: std::sync::Mutex::new(Vec::new()),
                 changes: std::sync::Mutex::new(Vec::new()),
-                sets: &mut sets,
                 env: &Env::new(),
                 overlay: Overlay::new(),
             };
@@ -3586,6 +3585,7 @@ systemd = { scope = "user", sysusers = {} }
             f(&mut WithRepos::new(
                 &fanfare::testing::Recorder::new(),
                 cx,
+                &mut sets,
                 1,
             ))
         }

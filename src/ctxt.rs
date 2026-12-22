@@ -18,8 +18,8 @@ use crate::error::{Context, Message, Result};
 use crate::model::{RenderRustVersions, Repo, RepoParams, RepoRef, State};
 use crate::overlay::Overlay;
 use crate::process::Command;
-use crate::repo_sets::RepoSets;
 use crate::rstr::Secrets;
+use crate::tilde::Tilde;
 use crate::workspace::Crates;
 use crate::{global, octokit, system};
 
@@ -186,7 +186,6 @@ pub(crate) struct Ctxt<'a> {
     pub(crate) rustc_version: Option<RustVersion>,
     pub(crate) warnings: Mutex<Vec<Warning>>,
     pub(crate) changes: Mutex<Vec<ChangeWrapper>>,
-    pub(crate) sets: &'a mut RepoSets,
     pub(crate) env: &'a Env,
     /// Pending file writes of staged changes.
     pub(crate) overlay: Overlay,
@@ -196,6 +195,57 @@ impl<'a> Ctxt<'a> {
     /// Check if context is terminated or not.
     pub(crate) fn is_terminated(&self) -> bool {
         self.term.load(Ordering::Relaxed)
+    }
+
+    /// A context which sees what is staged in this one, but keeps what is
+    /// staged in it to itself until it is merged.
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            term: self.term.clone(),
+            system: self.system,
+            git_credentials: self.git_credentials,
+            os: self.os.clone(),
+            dist: self.dist,
+            paths: self.paths,
+            config: self.config,
+            repos: self.repos,
+            rustc_version: self.rustc_version,
+            warnings: Mutex::default(),
+            changes: Mutex::default(),
+            env: self.env,
+            overlay: self.overlay.fork(),
+        }
+    }
+
+    /// Add the warnings of a fork, but nothing it staged, returning how many
+    /// changes that was.
+    pub(crate) fn discard(&self, fork: Self) -> usize {
+        self.warnings().append(&mut fork.warnings());
+        fork.changes().len()
+    }
+
+    /// Add the warnings of a fork and what it staged.
+    ///
+    /// Fails without adding any change if one writes a file which was written
+    /// here since the fork first used it.
+    pub(crate) fn merge(&self, fork: Self) -> Result<()> {
+        self.warnings().append(&mut fork.warnings());
+        let staged = std::mem::take(&mut *fork.changes_mut());
+
+        let mut changes = self.changes_mut();
+
+        if let Err(files) = self.overlay.merge(fork.overlay, changes.len()) {
+            let files = files
+                .iter()
+                .map(|path| path.tilde().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+
+            return Err(Message::ChangedByAnotherRepo { files }.into());
+        }
+
+        changes.extend(staged);
+        Ok(())
     }
 
     /// Get known github authentication.

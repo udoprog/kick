@@ -88,6 +88,10 @@ warning of its own unless it is a `Cargo.lock`.
 A file kick writes is committed whole, so if you had other edits in, say,
 `Cargo.toml`, they become part of the release commit.
 
+If anything fails before the files are saved, such as the check, the new versions
+in that repo are [dropped](fixing.md#when-a-repository-fails), so running the
+command again doesn't bump them twice.
+
 If the files are saved but the commit fails, because of a commit hook for
 example, fix the cause and run `kick changes --save` to make the commit from
 the files which were already saved.

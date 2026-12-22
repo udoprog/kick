@@ -1202,12 +1202,11 @@ pub(crate) async fn entry(
         rustc_version: ctxt::rustc_version(scope),
         warnings: std::sync::Mutex::new(Vec::new()),
         changes: std::sync::Mutex::new(Vec::new()),
-        sets: &mut sets,
         env: &env,
         overlay: overlay::Overlay::new(),
     };
 
-    let mut with_repos = WithRepos::new(scope, cx, shared.parallelism());
+    let mut with_repos = WithRepos::new(scope, cx, &mut sets, shared.parallelism());
     // Commands which only show changes neither save them nor touch an
     // existing changes.gz.
     let mut read_only = false;
@@ -1339,7 +1338,8 @@ pub(crate) async fn entry(
             read_only = true;
             self::set::entry(
                 scope,
-                &mut with_repos.cx,
+                &with_repos.cx,
+                with_repos.sets,
                 &opts.action,
                 opts.shared.parallelism(),
             )?;

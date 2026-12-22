@@ -469,13 +469,12 @@ async fn run_repos(
         rustc_version: None,
         warnings: Mutex::default(),
         changes: Mutex::default(),
-        sets: &mut sets,
         env: &env,
         overlay: Overlay::new(),
     };
 
     let alone = repos.len() == 1;
-    let mut with_repos = WithRepos::new(&scope, cx, parallelism);
+    let mut with_repos = WithRepos::new(&scope, cx, &mut sets, parallelism);
     let mut recorded = Vec::new();
 
     let body = async |scope: &Scope, cx: &Ctxt<'_>, repo: &Repo| {

@@ -9,7 +9,7 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::error::{Context, Error, Message, Result};
 use crate::tilde::Tilde;
@@ -32,12 +32,22 @@ struct Entry {
     changes: BTreeSet<usize>,
     /// If the original content was recorded with staged changes.
     expected: bool,
+    /// The pending content the entry had when it was copied into a fork.
+    forked: Option<Vec<u8>>,
 }
+
+type Files = BTreeMap<PathBuf, Entry>;
 
 /// An in-memory filesystem overlay.
 #[derive(Default)]
 pub(crate) struct Overlay {
-    files: Mutex<BTreeMap<PathBuf, Entry>>,
+    files: Arc<Mutex<Files>>,
+    /// The files of the overlay this is a fork of.
+    parent: Option<Arc<Mutex<Files>>>,
+}
+
+fn lock(files: &Mutex<Files>) -> MutexGuard<'_, Files> {
+    files.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A file which is expected to have the given content before a pending write
@@ -77,8 +87,75 @@ impl Overlay {
         Self::default()
     }
 
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<PathBuf, Entry>> {
-        self.files.lock().unwrap_or_else(|e| e.into_inner())
+    /// Construct an overlay which sees the pending writes of this one, but
+    /// whose own writes are only seen here once it is merged.
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            files: Arc::default(),
+            parent: Some(self.files.clone()),
+        }
+    }
+
+    /// Add the writes made in a fork, with `offset` added to the indexes of
+    /// the changes which contributed to them.
+    ///
+    /// Adds nothing if any of the files was written here after the fork first
+    /// used it, since that write would be undone. Returns how those files are
+    /// displayed.
+    pub(crate) fn merge(&self, fork: Self, offset: usize) -> Result<(), Vec<PathBuf>> {
+        let written = std::mem::take(&mut *fork.lock())
+            .into_iter()
+            .filter(|(_, e)| !e.changes.is_empty())
+            .collect::<Vec<_>>();
+
+        let mut files = self.lock();
+
+        let conflicts = written
+            .iter()
+            .filter(|(path, e)| {
+                let current = files.get(path).and_then(|e| e.pending.as_ref());
+                current != e.forked.as_ref() && current != e.pending.as_ref()
+            })
+            .map(|(_, e)| e.display.clone())
+            .collect::<Vec<_>>();
+
+        if !conflicts.is_empty() {
+            return Err(conflicts);
+        }
+
+        for (path, fork) in written {
+            let entry = files.entry(path).or_insert_with(|| Entry {
+                display: fork.display,
+                original: fork.original,
+                ..Entry::default()
+            });
+
+            entry.pending = fork.pending;
+            entry
+                .changes
+                .extend(fork.changes.iter().map(|n| n.saturating_add(offset)));
+        }
+
+        Ok(())
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Files> {
+        lock(&self.files)
+    }
+
+    /// Copy the entry for `key` from the overlay this is a fork of, if any.
+    fn inherit(&self, key: &Path) -> Option<Entry> {
+        let files = lock(self.parent.as_ref()?);
+        let entry = files.get(key)?;
+
+        Some(Entry {
+            display: entry.display.clone(),
+            original: entry.original.clone(),
+            pending: entry.pending.clone(),
+            changes: BTreeSet::new(),
+            expected: entry.expected,
+            forked: entry.pending.clone(),
+        })
     }
 
     /// Record the content a file is expected to have, as when loading staged
@@ -118,6 +195,12 @@ impl Overlay {
             return Ok(entry.pending.as_ref().or(entry.original.as_ref()).cloned());
         }
 
+        if let Some(entry) = self.inherit(&key) {
+            let content = entry.pending.as_ref().or(entry.original.as_ref()).cloned();
+            files.insert(key, entry);
+            return Ok(content);
+        }
+
         let original = read_original(path)?;
 
         files.insert(
@@ -145,31 +228,50 @@ impl Overlay {
 
     /// Test if the given path is a file as seen through the overlay.
     pub(crate) fn is_file(&self, path: &Path) -> bool {
-        let files = self.lock();
+        let key = key(path);
+        let exists = |e: &Entry| e.pending.is_some() || e.original.is_some();
 
-        match files.get(&key(path)) {
-            Some(entry) => entry.pending.is_some() || entry.original.is_some(),
+        if let Some(entry) = self.lock().get(&key) {
+            return exists(entry);
+        }
+
+        match self.inherit(&key) {
+            Some(entry) => exists(&entry),
             None => path.is_file(),
         }
     }
 
     /// Test if the given path has a pending write.
     pub(crate) fn is_pending(&self, path: &Path) -> bool {
-        let files = self.lock();
-        files.get(&key(path)).is_some_and(|e| e.pending.is_some())
+        let key = key(path);
+
+        if let Some(entry) = self.lock().get(&key) {
+            return entry.pending.is_some();
+        }
+
+        self.inherit(&key).is_some_and(|e| e.pending.is_some())
     }
 
     /// Get the names of files which are pending to be written directly in
     /// the given directory.
     pub(crate) fn pending_in(&self, dir: &Path) -> Vec<PathBuf> {
         let dir = key(dir);
-        let files = self.lock();
 
-        files
-            .iter()
-            .filter(|(path, e)| e.pending.is_some() && path.parent() == Some(dir.as_path()))
-            .flat_map(|(path, _)| Some(dir.join(path.file_name()?)))
-            .collect()
+        let pending = |files: &Files| {
+            files
+                .iter()
+                .filter(|(path, e)| e.pending.is_some() && path.parent() == Some(dir.as_path()))
+                .flat_map(|(path, _)| Some(dir.join(path.file_name()?)))
+                .collect::<BTreeSet<_>>()
+        };
+
+        let mut paths = pending(&self.lock());
+
+        if let Some(parent) = &self.parent {
+            paths.extend(pending(&lock(parent)));
+        }
+
+        paths.into_iter().collect()
     }
 
     /// Stage a write of the given content, contributed by the change with the
@@ -180,16 +282,19 @@ impl Overlay {
 
         let entry = match files.entry(key) {
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::btree_map::Entry::Vacant(e) => {
-                let original =
-                    read_original(path).with_context(|| Message::ReadingFile(path.to_owned()))?;
+            std::collections::btree_map::Entry::Vacant(e) => match self.inherit(e.key()) {
+                Some(entry) => e.insert(entry),
+                None => {
+                    let original = read_original(path)
+                        .with_context(|| Message::ReadingFile(path.to_owned()))?;
 
-                e.insert(Entry {
-                    display: path.to_owned(),
-                    original,
-                    ..Entry::default()
-                })
-            }
+                    e.insert(Entry {
+                        display: path.to_owned(),
+                        original,
+                        ..Entry::default()
+                    })
+                }
+            },
         };
 
         entry.pending = Some(content);

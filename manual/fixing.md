@@ -47,6 +47,21 @@ and skip the review step:
 kick check --save
 ```
 
+### When a repository fails
+
+If a command fails in a repository, what it had staged there is dropped, so you
+never save half of what it does. kick says so, and there is nothing to undo
+before you fix the cause and run the command again:
+
+```text
+!   warn repos/beta: Dropped 2 staged changes since the repo failed
+```
+
+Changes to the other repositories are staged, or saved, as usual.
+
+`kick check` is the exception. Everything it finds can be fixed by itself, so
+what it found before the error is kept.
+
 ### When a file changed in between
 
 kick only saves a file if it still has the content the change was made from. If

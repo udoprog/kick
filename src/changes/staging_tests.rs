@@ -239,12 +239,11 @@ impl Project {
             rustc_version: None,
             warnings: Mutex::new(Vec::new()),
             changes: Mutex::new(Vec::new()),
-            sets,
             env: Box::leak(Box::new(Env::new())),
             overlay: Overlay::new(),
         };
 
-        let mut with_repos = WithRepos::new(&Recorder::new(), cx, 1);
+        let mut with_repos = WithRepos::new(&Recorder::new(), cx, sets, 1);
         let output = f(&mut with_repos).unwrap();
         (output, with_repos.into_cx())
     }
@@ -2491,4 +2490,100 @@ fn files_which_are_not_saved_are_shown() {
     let saving = shown.group("saving files").task(repo(&project, "proj"));
     assert_eq!(saving.outcome(), Outcome::Failed);
     assert_eq!(saving.result(), Some("1 of 2 files saved"));
+}
+
+/// The files with a pending write, relative to the home directory.
+fn pending_files(project: &Project, cx: &Ctxt<'_>) -> Vec<String> {
+    cx.overlay
+        .pending()
+        .into_iter()
+        .filter(|w| !w.is_unchanged())
+        .map(|w| {
+            let path = w.path.strip_prefix(&project.home).unwrap();
+            path.to_str().unwrap().replace('\\', "/")
+        })
+        .collect()
+}
+
+fn failed_repos(cx: &Ctxt<'_>) -> Vec<String> {
+    cx.repos()
+        .filter(|repo| matches!(repo.state(), crate::model::State::Error))
+        .map(|repo| repo.path().to_string())
+        .collect()
+}
+
+/// A `Cargo.lock` which can't be parsed fails once the new version has been
+/// staged in the other files.
+#[test]
+fn version_which_fails_stages_nothing_in_that_repo() {
+    let project = Project::new();
+    project.add_workspace("ws", &["a"]);
+    let manifest = project.read("Cargo.toml");
+    fs::write(project.path("Cargo.lock"), "[[package\n").unwrap();
+
+    let (((), cx), shown) = terminal::capture(0, |_| {
+        project.with_cx(|r| {
+            crate::cli::version::entry(r, &version(&["--minor", "--no-check", "--commit"]))
+        })
+    });
+
+    assert_eq!(failed_repos(&cx), ["proj"]);
+    assert_eq!(pending_files(&project, &cx), ["ws/Cargo.toml"]);
+
+    let shown = shown.to_string();
+    assert!(
+        shown.contains("proj: Dropped 2 staged changes since the repo failed"),
+        "{shown}"
+    );
+
+    let commits = cx
+        .changes()
+        .iter()
+        .filter(|c| matches!(c.change, Change::ReleaseCommit { .. }))
+        .count();
+    assert_eq!(commits, 1);
+
+    // The index of each change still matches the files it writes.
+    for write in cx.overlay.pending() {
+        for index in write.changes {
+            assert!(matches!(
+                cx.changes()[index].change,
+                Change::SavePackage { .. }
+            ));
+        }
+    }
+
+    drop(cx);
+
+    let ((), cx) =
+        project.with_cx(|r| crate::cli::version::entry(r, &version(&["--minor", "--no-check"])));
+    let (_, failed) = apply(&cx, true, false);
+    assert_eq!(failed, 0);
+
+    assert_eq!(project.read("Cargo.toml"), manifest);
+    assert_eq!(project.read("src/lib.rs"), LIB_RS);
+
+    let ws = fs::read_to_string(project.home.join("ws/Cargo.toml")).unwrap();
+    assert!(ws.contains("version = \"0.4.0\""), "{ws}");
+}
+
+/// What a check finds before a link which can't be resolved is still staged.
+#[test]
+fn check_which_fails_keeps_what_it_found() {
+    let project = Project::new();
+    fs::write(
+        project.path("src/lib.rs"),
+        "//! See [other](other.md).\n\npub fn hello() {}\n",
+    )
+    .unwrap();
+
+    let (_, cx) = project.with_cx(|r| block_on(crate::cli::check::entry(r, &Default::default())));
+
+    assert_eq!(failed_repos(&cx), ["proj"]);
+
+    let pending = pending_files(&project, &cx);
+    assert!(
+        pending.iter().any(|path| path == "proj/Cargo.toml"),
+        "{pending:?}"
+    );
 }

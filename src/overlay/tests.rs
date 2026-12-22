@@ -302,3 +302,68 @@ fn write_atomic_keeps_permissions_and_links() {
     let mode = fs::metadata(&target).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o640);
 }
+
+#[test]
+fn fork_is_only_seen_once_merged() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    fs::write(&a, "a\n").unwrap();
+
+    let overlay = Overlay::new();
+    overlay.write(&a, b"one\n".to_vec(), 0).unwrap();
+
+    let fork = overlay.fork();
+    assert!(fork.is_pending(&a));
+    assert_eq!(fork.pending_in(dir.path()), std::slice::from_ref(&a));
+    assert_eq!(fork.read(&a).unwrap().as_deref(), Some(&b"one\n"[..]));
+
+    fork.write(&a, b"two\n".to_vec(), 0).unwrap();
+    fork.write(&b, b"new\n".to_vec(), 1).unwrap();
+    assert_eq!(fork.pending_in(dir.path()), [a.clone(), b.clone()]);
+    assert_eq!(overlay.read(&a).unwrap().as_deref(), Some(&b"one\n"[..]));
+    assert!(!overlay.is_file(&b));
+
+    overlay.merge(fork, 1).unwrap();
+
+    let pending = overlay.pending();
+    let [a, b] = pending.as_slice() else {
+        panic!("{pending:?}");
+    };
+
+    assert_eq!(a.original.as_deref(), Some(&b"a\n"[..]));
+    assert_eq!(a.content, b"two\n");
+    assert_eq!(a.changes.iter().copied().collect::<Vec<_>>(), [0, 1]);
+    assert_eq!(b.original, None);
+    assert_eq!(b.content, b"new\n");
+    assert_eq!(b.changes.iter().copied().collect::<Vec<_>>(), [2]);
+}
+
+#[test]
+fn merging_a_fork_never_undoes_a_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    fs::write(&a, "a\n").unwrap();
+
+    let overlay = Overlay::new();
+    let first = overlay.fork();
+    let second = overlay.fork();
+    let same = overlay.fork();
+
+    first.write(&a, b"first\n".to_vec(), 0).unwrap();
+    second.write(&a, b"second\n".to_vec(), 0).unwrap();
+    second.write(&b, b"second\n".to_vec(), 0).unwrap();
+    same.write(&a, b"first\n".to_vec(), 0).unwrap();
+
+    overlay.merge(first, 0).unwrap();
+    assert_eq!(
+        overlay.merge(second, 1).unwrap_err(),
+        std::slice::from_ref(&a)
+    );
+    overlay.merge(same, 1).unwrap();
+
+    let pending = overlay.pending();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].content, b"first\n");
+}

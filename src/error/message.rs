@@ -1102,6 +1102,10 @@ pub(crate) enum Message {
     StagingChange { what: String },
     #[message("{path}: Changes were not staged against {files}", path = .path.tilde())]
     ChangesUnexpectedFiles { path: PathBuf, files: String },
+    #[message(
+        "{files}: Changed by another repo at the same time, use `--parallelism 1` to run one repo at a time"
+    )]
+    ChangedByAnotherRepo { files: String },
     #[message("Cannot use --output and --output-from-env together")]
     DefineConflictingOutputFlags,
     #[message("Calculating MSI version")]

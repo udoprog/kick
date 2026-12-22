@@ -103,12 +103,11 @@ fn run_in(
         rustc_version: None,
         warnings: std::sync::Mutex::new(Vec::new()),
         changes: std::sync::Mutex::new(Vec::new()),
-        sets: &mut sets,
         env: &Env::new(),
         overlay: Overlay::new(),
     };
 
-    let mut with_repos = WithRepos::new(scope, cx, 1);
+    let mut with_repos = WithRepos::new(scope, cx, &mut sets, 1);
     let client = match server {
         Some(server) => octokit::Client::with_url(&server.url).unwrap(),
         None => octokit::Client::new(octokit::Auth::None).unwrap(),

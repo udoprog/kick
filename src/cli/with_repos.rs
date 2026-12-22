@@ -6,6 +6,7 @@ use std::thread;
 use crate::ctxt::Ctxt;
 use crate::error::Result;
 use crate::model::Repo;
+use crate::repo_sets::{RepoSet, RepoSets};
 use crate::terminal;
 
 use fanfare::{Group, Scope};
@@ -28,26 +29,70 @@ fn group(scope: &Scope, what: impl fmt::Display, total: usize) -> Option<Group> 
     (total > 0).then(|| scope.group(what, total))
 }
 
+/// What to do with the changes a repo staged before its command failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnError {
+    /// Drop them, since they can be half of what the command does.
+    Drop,
+    /// Keep them, for a command whose changes each stand by themselves.
+    Keep,
+}
+
+/// Merge what a repo staged in `fork` into `cx`, unless its command failed
+/// and `on_error` says to drop it.
+fn finish<'repo>(
+    cx: &Ctxt<'repo>,
+    fork: Ctxt<'repo>,
+    repo: &Repo,
+    on_error: OnError,
+    result: Result<()>,
+) -> Result<()> {
+    let Err(error) = result else {
+        return cx.merge(fork);
+    };
+
+    let label = repo_label(cx, repo.path());
+
+    match on_error {
+        OnError::Drop => {
+            let dropped = cx.discard(fork);
+
+            if dropped > 0 {
+                let s = if dropped == 1 { "" } else { "s" };
+                tracing::warn!("{label}: Dropped {dropped} staged change{s} since the repo failed");
+            }
+        }
+        OnError::Keep => {
+            if let Err(error) = cx.merge(fork) {
+                tracing::warn!("{label}: {}", error.display_chain());
+            }
+        }
+    }
+
+    Err(error)
+}
+
 /// Run over repos asynchronously in parallel with live TUI progress and a
 /// reporting callback invoked as each repo completes.
 async fn with_repos_async<'repo, T>(
     scope: &Scope,
-    cx: &mut Ctxt<'repo>,
+    cx: &Ctxt<'repo>,
+    sets: &mut RepoSets,
     what: impl fmt::Display,
     hint: impl fmt::Display,
     parallelism: usize,
     f: impl AsyncFn(&Scope, &Ctxt<'repo>, &'repo Repo) -> Result<T>,
     mut report_fn: impl FnMut(T) -> Result<()>,
 ) -> Result<()> {
-    let mut good = crate::repo_sets::RepoSet::default();
-    let mut bad = crate::repo_sets::RepoSet::default();
+    let mut good = RepoSet::default();
+    let mut bad = RepoSet::default();
 
     let total = cx.repos().count();
     let parallelism = parallelism.max(1);
     let group = group(scope, &what, total);
 
     if let Some(group) = &group {
-        let (cx, what, f) = (&*cx, &what, &f);
+        let (what, f) = (&what, &f);
 
         let mut futures = futures_util::stream::FuturesUnordered::new();
         let mut count = 0;
@@ -73,14 +118,15 @@ async fn with_repos_async<'repo, T>(
 
                 futures.push(async move {
                     tracing::trace!("Running `{what}`");
-                    let result = f(&task, cx, repo).instrument(span.clone()).await;
-                    (result, repo, span, task)
+                    let fork = cx.fork();
+                    let result = f(&task, &fork, repo).instrument(span.clone()).await;
+                    (result, fork, repo, span, task)
                 });
 
                 count += 1;
             }
 
-            let Some((result, repo, span, task)) = futures.next().await else {
+            let Some((result, fork, repo, span, task)) = futures.next().await else {
                 break;
             };
 
@@ -96,7 +142,7 @@ async fn with_repos_async<'repo, T>(
                 Err(error) => Err(error),
             };
 
-            match result {
+            match finish(cx, fork, repo, OnError::Drop, result) {
                 Ok(()) => {
                     task.ok();
                     repo.set_success();
@@ -117,22 +163,23 @@ async fn with_repos_async<'repo, T>(
         }
     }
 
-    cx.sets.save_temporary("good", good, &hint);
-    cx.sets.save_temporary("bad", bad, &hint);
+    sets.save_temporary("good", good, &hint);
+    sets.save_temporary("bad", bad, &hint);
     Ok(())
 }
 
 /// Run over repos sequentially with an async body (used when interactive stdio
 /// or single-repo streaming is needed), each as a task of its own.
-async fn with_repos_direct_async<'repo, T>(
+async fn with_repos_direct_async<'repo>(
     scope: &Scope,
-    cx: &mut Ctxt<'repo>,
+    cx: &Ctxt<'repo>,
+    sets: &mut RepoSets,
     what: impl fmt::Display,
     hint: impl fmt::Display,
-    mut f: impl AsyncFnMut(&Scope, &Ctxt<'repo>, &'repo Repo) -> Result<T>,
+    mut f: impl AsyncFnMut(&Scope, &Ctxt<'repo>, &'repo Repo) -> Result<()>,
 ) -> Result<()> {
-    let mut good = crate::repo_sets::RepoSet::default();
-    let mut bad = crate::repo_sets::RepoSet::default();
+    let mut good = RepoSet::default();
+    let mut bad = RepoSet::default();
 
     let group = group(scope, &what, cx.repos().count());
 
@@ -161,9 +208,11 @@ async fn with_repos_direct_async<'repo, T>(
         let task = group.task(label);
 
         tracing::trace!("Running `{what}`");
-        let result = f(&task, cx, repo).instrument(span.clone()).await;
+        let fork = cx.fork();
+        let result = f(&task, &fork, repo).instrument(span.clone()).await;
 
         let _span = span.enter();
+        let result = finish(cx, fork, repo, OnError::Drop, result);
 
         if let Err(error) = result {
             task.fail_with(&error);
@@ -182,42 +231,41 @@ async fn with_repos_direct_async<'repo, T>(
         bad.insert(repo);
     }
 
-    cx.sets.save_temporary("good", good, &hint);
-    cx.sets.save_temporary("bad", bad, &hint);
+    sets.save_temporary("good", good, &hint);
+    sets.save_temporary("bad", bad, &hint);
 
     Ok(())
 }
 
 /// Run over repos in parallel across up to `parallelism` worker threads with
 /// live TUI progress.
-fn with_repos<'repo, T>(
+fn with_repos<'repo>(
     scope: &Scope,
-    cx: &mut Ctxt<'repo>,
+    cx: &Ctxt<'repo>,
+    sets: &mut RepoSets,
     what: impl fmt::Display + Sync,
     hint: impl fmt::Display,
     parallelism: usize,
-    f: impl Fn(&Scope, &Ctxt<'repo>, &'repo Repo) -> Result<T> + Sync,
+    on_error: OnError,
+    f: impl Fn(&Scope, &Ctxt<'repo>, &'repo Repo) -> Result<()> + Sync,
 ) -> Result<()> {
     let repos: Vec<&'repo Repo> = cx.repos().collect();
     let total = repos.len();
 
     if total == 0 {
-        cx.sets
-            .save_temporary("good", crate::repo_sets::RepoSet::default(), &hint);
-        cx.sets
-            .save_temporary("bad", crate::repo_sets::RepoSet::default(), &hint);
+        sets.save_temporary("good", RepoSet::default(), &hint);
+        sets.save_temporary("bad", RepoSet::default(), &hint);
         return Ok(());
     }
 
     let workers = parallelism.max(1).min(total);
     let group = scope.group(&what, total);
 
-    let good = Mutex::new(crate::repo_sets::RepoSet::default());
-    let bad = Mutex::new(crate::repo_sets::RepoSet::default());
+    let good = Mutex::new(RepoSet::default());
+    let bad = Mutex::new(RepoSet::default());
     let next = AtomicUsize::new(0);
 
     {
-        let cx = &*cx;
         let what = &what;
         let f = &f;
         let group = &group;
@@ -250,7 +298,9 @@ fn with_repos<'repo, T>(
                         let task = group.task(label);
 
                         tracing::trace!("Running `{what}`");
-                        let result = f(&task, cx, repo);
+                        let fork = cx.fork();
+                        let result = f(&task, &fork, repo);
+                        let result = finish(cx, fork, repo, on_error, result);
 
                         if let Err(error) = result {
                             task.fail_with(&error);
@@ -283,14 +333,15 @@ fn with_repos<'repo, T>(
     // Silence unused mut warning if no repos were skipped.
     let _ = &mut good;
 
-    cx.sets.save_temporary("good", good, &hint);
-    cx.sets.save_temporary("bad", bad, &hint);
+    sets.save_temporary("good", good, &hint);
+    sets.save_temporary("bad", bad, &hint);
 
     Ok(())
 }
 
 pub(crate) struct WithRepos<'repo> {
     pub(crate) cx: Ctxt<'repo>,
+    pub(crate) sets: &'repo mut RepoSets,
     parallelism: usize,
     /// What the command is shown in, the application's.
     scope: Scope,
@@ -298,9 +349,15 @@ pub(crate) struct WithRepos<'repo> {
 
 impl<'repo> WithRepos<'repo> {
     #[inline]
-    pub(crate) fn new(scope: &Scope, cx: Ctxt<'repo>, parallelism: usize) -> Self {
+    pub(crate) fn new(
+        scope: &Scope,
+        cx: Ctxt<'repo>,
+        sets: &'repo mut RepoSets,
+        parallelism: usize,
+    ) -> Self {
         Self {
             cx,
+            sets,
             parallelism,
             scope: scope.clone(),
         }
@@ -324,6 +381,9 @@ impl<'repo> WithRepos<'repo> {
         self.cx
     }
 
+    /// Run over repos in parallel.
+    ///
+    /// What a repo stages is dropped if `f` fails for it.
     #[inline]
     pub(crate) fn run(
         &mut self,
@@ -331,7 +391,38 @@ impl<'repo> WithRepos<'repo> {
         hint: impl fmt::Display,
         f: impl Fn(&Scope, &Ctxt<'repo>, &'repo Repo) -> Result<()> + Sync,
     ) -> Result<()> {
-        with_repos(&self.scope, &mut self.cx, what, hint, self.parallelism, f)
+        self.run_with(what, hint, OnError::Drop, f)
+    }
+
+    /// Like [`WithRepos::run`], but keeps what a repo staged before `f`
+    /// failed for it.
+    #[inline]
+    pub(crate) fn run_keeping(
+        &mut self,
+        what: impl fmt::Display + Sync,
+        hint: impl fmt::Display,
+        f: impl Fn(&Scope, &Ctxt<'repo>, &'repo Repo) -> Result<()> + Sync,
+    ) -> Result<()> {
+        self.run_with(what, hint, OnError::Keep, f)
+    }
+
+    fn run_with(
+        &mut self,
+        what: impl fmt::Display + Sync,
+        hint: impl fmt::Display,
+        on_error: OnError,
+        f: impl Fn(&Scope, &Ctxt<'repo>, &'repo Repo) -> Result<()> + Sync,
+    ) -> Result<()> {
+        with_repos(
+            &self.scope,
+            &self.cx,
+            self.sets,
+            what,
+            hint,
+            self.parallelism,
+            on_error,
+            f,
+        )
     }
 
     #[inline]
@@ -341,7 +432,7 @@ impl<'repo> WithRepos<'repo> {
         hint: impl fmt::Display,
         f: impl AsyncFnMut(&Scope, &Ctxt<'repo>, &'repo Repo) -> Result<()>,
     ) -> Result<()> {
-        with_repos_direct_async(&self.scope, &mut self.cx, what, hint, f).await
+        with_repos_direct_async(&self.scope, &self.cx, self.sets, what, hint, f).await
     }
 
     #[inline]
@@ -354,7 +445,8 @@ impl<'repo> WithRepos<'repo> {
     ) -> Result<()> {
         with_repos_async(
             &self.scope,
-            &mut self.cx,
+            &self.cx,
+            self.sets,
             what,
             hint,
             self.parallelism,
