@@ -68,7 +68,10 @@ published are skipped as usual, `--skip <crate>` leaves a member out, and
 
 Crates which inherit their version through `version.workspace = true` are
 changed by updating `[workspace.package] version`. Since every crate which
-inherits the workspace version shares it, they all change together.
+inherits the workspace version shares it, they all change together. This
+includes crates with `publish = false`, whose version is updated in
+`Cargo.lock` and in dependencies on them, but which are left out of the release
+commit's message and tags.
 
 `kick check` reports members of a group whose version differs from the highest
 version in the group, and with `--save` updates them to match. Members which

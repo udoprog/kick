@@ -669,6 +669,34 @@ fn plan<'a>(
     })
 }
 
+/// The planned `versions` along with those of every other package which
+/// inherits its version from the workspace, if that changes to `workspace`.
+///
+/// These are the packages which are not published. They are not released, but
+/// their version changes all the same.
+fn with_inherited(
+    packages: &[Candidate],
+    versions: &HashMap<String, VersionChange>,
+    workspace: Option<&Version>,
+) -> HashMap<String, VersionChange> {
+    let mut changed = versions.clone();
+
+    let Some(new) = workspace else {
+        return changed;
+    };
+
+    for package in packages.iter().filter(|p| p.version.is_inherited()) {
+        changed
+            .entry(package.name.clone())
+            .or_insert_with(|| VersionChange {
+                old: package.version.version().unwrap_or(new).clone(),
+                new: new.clone(),
+            });
+    }
+
+    changed
+}
+
 #[tracing::instrument(skip_all)]
 fn version(
     scope: &Scope,
@@ -758,6 +786,8 @@ fn version(
         workspace: new_workspace_version,
     } = plan;
 
+    let changed = with_inherited(&packages, &versions, new_workspace_version.as_ref());
+
     // Replacements are made before any version is changed in a manifest, since a
     // pattern could otherwise capture the new version of one crate as the old
     // version of another.
@@ -818,13 +848,13 @@ fn version(
         }
 
         if let Some(mut root) = modified.root_mut() {
-            changed_manifest |= modify_manifest_table(&mut root, &versions)?;
+            changed_manifest |= modify_manifest_table(&mut root, &changed)?;
 
             if let Some(mut workspace) = root
                 .get_into_mut(cargo::WORKSPACE)
                 .and_then(|d| d.into_table_mut())
             {
-                changed_manifest |= modify_manifest_table(&mut workspace, &versions)?;
+                changed_manifest |= modify_manifest_table(&mut workspace, &changed)?;
 
                 if let Some(new) = &new_workspace_version
                     && let Some(mut version) = workspace
@@ -859,7 +889,7 @@ fn version(
 
     scope
         .step("updating Cargo.lock")
-        .run(|step| update_locks(step, cx, workspace, &versions))?;
+        .run(|step| update_locks(step, cx, workspace, &changed))?;
 
     if opts.commit {
         let per_crate = is_per_crate_release(&candidates, &groups, filter, version_set, &versions);

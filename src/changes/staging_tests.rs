@@ -638,6 +638,93 @@ fn version_updates_lock_in_directory_of_repo() {
     );
 }
 
+/// A crate which is not published still changes version when it inherits it
+/// from the workspace, while one with a version of its own doesn't.
+#[test]
+fn version_updates_unpublished_crates_which_inherit() {
+    let project = Project::new();
+
+    let member = |name: &str, manifest: &str| {
+        fs::create_dir_all(project.path(name).join("src")).unwrap();
+        fs::write(project.path(name).join("src/lib.rs"), "").unwrap();
+        fs::write(
+            project.path(name).join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nedition = \"2024\"\n{manifest}"),
+        )
+        .unwrap();
+    };
+
+    let lock = |inherited: &str| {
+        let package = |name: &str, version: &str| {
+            format!("\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n")
+        };
+
+        format!(
+            "version = 4\n{}{}{}{}",
+            package("other", "2.0.0"),
+            package("proj", inherited),
+            package("three", "1.2.3"),
+            package("two", inherited)
+        )
+    };
+
+    fs::write(
+        project.path("Cargo.toml"),
+        "[workspace]\n\
+         members = [\"proj\", \"other\", \"two\", \"three\"]\n\
+         \n\
+         [workspace.package]\n\
+         version = \"1.2.3\"\n",
+    )
+    .unwrap();
+
+    member("proj", "version.workspace = true\n");
+    member("other", "version = \"2.0.0\"\n");
+    member("two", "version.workspace = true\npublish = false\n");
+    member(
+        "three",
+        "version = \"1.2.3\"\n\
+         publish = false\n\
+         \n\
+         [dependencies]\n\
+         two = { path = \"../two\", version = \"1.2.3\" }\n",
+    );
+    fs::write(project.path("Cargo.lock"), lock("1.2.3")).unwrap();
+
+    let two = project.read("two/Cargo.toml");
+    let three = project.read("three/Cargo.toml");
+
+    let ((), cx) = project.with_cx(|r| {
+        crate::cli::version::entry(r, &version(&["--patch", "proj", "--no-check", "--commit"]))
+    });
+
+    let released = cx
+        .changes()
+        .iter()
+        .find_map(|c| match &c.change {
+            Change::ReleaseCommit {
+                version, packages, ..
+            } => Some(super::release_tags(version, packages)),
+            _ => None,
+        })
+        .expect("release commit staged");
+    assert_eq!(released, ["proj-1.2.4"]);
+
+    for write in cx.overlay.pending() {
+        fs::write(&write.path, &write.content).unwrap();
+    }
+
+    assert_eq!(project.read("Cargo.lock"), lock("1.2.4"));
+    assert_eq!(project.read("two/Cargo.toml"), two);
+    assert_eq!(
+        project.read("three/Cargo.toml"),
+        three.replace(
+            "path = \"../two\", version = \"1.2.3\"",
+            "path = \"../two\", version = \"1.2.4\""
+        )
+    );
+}
+
 #[test]
 fn version_without_lock_creates_none() {
     let project = Project::new();
