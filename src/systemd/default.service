@@ -51,7 +51,7 @@ KillSignal={{ kill_signal }}
 {%- endif %}
 {%- if "Environment" not in service_directives %}
 {%- for key, value in environment | default({}) | items %}
-Environment={{ (key ~ "=" ~ value) | systemd_quote }}
+Environment={{ (key ~ "=" ~ (("true" if value else "false") if value is boolean else value)) | systemd_quote }}
 {%- endfor %}
 {%- endif %}
 {%- if "EnvironmentFile" not in service_directives and environment_file is defined %}

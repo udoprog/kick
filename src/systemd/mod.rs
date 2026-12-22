@@ -560,6 +560,11 @@ fn quote(word: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// How a boolean is written, which minijinja would spell `True` and `False`.
+fn boolean(value: &minijinja::Value) -> &'static str {
+    if value.is_true() { "true" } else { "false" }
+}
+
 /// The `systemd_quote` filter, which quotes a value as a single word, or each
 /// item of a list as a word of its own.
 fn systemd_quote(value: &minijinja::Value) -> Result<String, minijinja::Error> {
@@ -567,9 +572,8 @@ fn systemd_quote(value: &minijinja::Value) -> Result<String, minijinja::Error> {
 
     fn word(value: &minijinja::Value) -> Result<String, minijinja::Error> {
         match value.kind() {
-            ValueKind::String | ValueKind::Number | ValueKind::Bool => {
-                Ok(quote(&value.to_string()).into_owned())
-            }
+            ValueKind::Bool => Ok(boolean(value).to_owned()),
+            ValueKind::String | ValueKind::Number => Ok(quote(&value.to_string()).into_owned()),
             kind => Err(minijinja::Error::new(
                 minijinja::ErrorKind::InvalidOperation,
                 format!("expected a string, number or boolean to quote, got {kind}"),
@@ -600,6 +604,10 @@ fn env() -> minijinja::Environment<'static> {
     // or `is defined`.
     env.set_undefined_behavior(minijinja::UndefinedBehavior::Strict);
     env.add_filter("systemd_quote", systemd_quote);
+    env.set_formatter(|out, state, value| match value.kind() {
+        minijinja::value::ValueKind::Bool => Ok(out.write_str(boolean(value))?),
+        _ => minijinja::escape_formatter(out, state, value),
+    });
     // NB: Unit files are expected to end with a newline like any other text
     // file, and minijinja would otherwise eat the one the template ends with.
     env.set_syntax(
@@ -1050,7 +1058,7 @@ WantedBy=multi-user.target
             r##"
 args = [
     "--name", "hello world", "", ";", "a;b", "it's", 'say "hi"', 'C:\dir', "tab\there", "new\nline",
-    "\u0001", "--home=%h", "$PORT", "~", "#", "å", 80, 1.5,
+    "\u0001", "--home=%h", "$PORT", "~", "#", "å", 80, 1.5, true, false,
 ]
 
 [environment]
@@ -1061,6 +1069,8 @@ D = 'C:\dir'
 E = "it's"
 F = "%h/$X;y=z"
 G = 8080
+H = true
+I = false
 "##,
             &Directives::default(),
         );
@@ -1075,7 +1085,7 @@ G = 8080
         assert_eq!(
             lines("ExecStart="),
             [
-                r#"/usr/local/bin/track --name "hello world" "" ";" a;b "it's" "say \"hi\"" "C:\\dir" "tab\there" "new\nline" "\x01" --home=%h $PORT ~ # å 80 1.5"#
+                r#"/usr/local/bin/track --name "hello world" "" ";" a;b "it's" "say \"hi\"" "C:\\dir" "tab\there" "new\nline" "\x01" --home=%h $PORT ~ # å 80 1.5 true false"#
             ]
         );
         assert_eq!(
@@ -1088,6 +1098,8 @@ G = 8080
                 r#""E=it's""#,
                 "F=%h/$X;y=z",
                 "G=8080",
+                "H=true",
+                "I=false",
             ]
         );
 
@@ -1097,6 +1109,17 @@ G = 8080
         assert!(
             unit.contains("\nExecStart=/usr/local/bin/track \n"),
             "{unit}"
+        );
+    }
+
+    /// Booleans are written in a custom template as they are configured.
+    #[test]
+    fn booleans() {
+        let ctx = BTreeMap::from([("on", true), ("off", false)]);
+
+        assert_eq!(
+            render("{{ on }} {{ off }} {{ on | systemd_quote }}", &ctx).unwrap(),
+            "true false true"
         );
     }
 
