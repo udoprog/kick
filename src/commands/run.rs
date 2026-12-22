@@ -11,6 +11,9 @@ pub(super) enum RunKind {
     Shell {
         script: Box<RStr>,
         shell: Shell,
+        /// Whether bash fails if any command of a pipeline does, rather than
+        /// only the last one.
+        pipefail: bool,
     },
     Command {
         command: OsArg,
@@ -58,10 +61,11 @@ impl Run {
     }
 
     /// Setup a script to run.
-    pub(super) fn script(script: impl Into<Box<RStr>>, shell: Shell) -> Self {
+    pub(super) fn script(script: impl Into<Box<RStr>>, shell: Shell, pipefail: bool) -> Self {
         Self::with_run(RunKind::Shell {
             script: script.into(),
             shell,
+            pipefail,
         })
     }
 

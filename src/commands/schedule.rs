@@ -321,7 +321,10 @@ impl ScheduleRun {
             .map(|v| Ok::<_, Error>(eval_step(eval, v, is_skipped)?.into_owned()))
             .transpose()?;
 
-        let run = Run::script(script.as_ref(), shell)
+        // GitHub only does this for steps which ask for bash.
+        let pipefail = self.step.shell.is_some();
+
+        let run = Run::script(script.as_ref(), shell, pipefail)
             .with_id(self.step.id.clone())
             .with_name(name.as_deref())
             .with_env(env.build_os_env())

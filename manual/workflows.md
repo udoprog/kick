@@ -66,7 +66,9 @@ kick run --job fmt --dry-run
 With `--verbose` (`-V`) each step's command is printed too.
 
 Drop `--dry-run` and the steps run, in the repository, with your own toolchain.
-`kick run --workflow ci` runs every job of a workflow.
+`kick run --workflow ci` runs every job of a workflow. If there is no job or
+workflow by that name in any of the repos, kick fails and lists the ones there
+are.
 
 Every step leaves a line with its result and time, or why it was skipped. What a
 step prints is only shown if it fails:
@@ -100,6 +102,10 @@ A few things to know about how jobs run:
 * Other `uses:` steps are real actions. kick downloads them, caches them and
   runs them with the `env:` of the step. An action can also be in a directory of
   its repository, such as `actions/cache/restore@v4`.
+* A `run:` step stops at the first command which fails, and fails with it. As on
+  GitHub this goes for every command of a pipeline if the step has
+  `shell: bash`, and otherwise only for the last one. Bash still loads your
+  startup files first, so that steps have your `PATH`.
 * Every step gets the `env:` of the workflow and of the job, also those which are
   actions. The closest one wins: a step over its job, and a job over the
   workflow. What a step writes to `$GITHUB_ENV` is for every step after it, and

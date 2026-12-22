@@ -689,6 +689,16 @@ pub(crate) enum Message {
     MissingActionRunner { action: String },
     #[message("WSL not available")]
     WslNotAvailable,
+    #[message("There is no workflow `{workflow}`, {available}")]
+    RunNoSuchWorkflow { workflow: String, available: String },
+    #[message("There is no job `{job}`, {available}")]
+    RunNoSuchJob { job: String, available: String },
+    #[message("There is no job `{job}` in workflow `{workflow}`, {available}")]
+    RunNoSuchJobInWorkflow {
+        job: String,
+        workflow: String,
+        available: String,
+    },
     #[message("Unsupported runs-on directive: {runs_on}")]
     UnsupportedRunsOn { runs_on: String },
     #[message("Failed to truncate temporary file: {}", .0.tilde())]

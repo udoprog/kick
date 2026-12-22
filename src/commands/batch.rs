@@ -423,8 +423,8 @@ impl Prepared<'_> {
             presented.script = self
                 .source
                 .as_ref()
-                .filter(|_| self.script.is_some())
-                .map(|(source, shell)| (*shell, report::text(source, c.exposed)));
+                .zip(self.script.as_ref())
+                .map(|((_, shell), (_, script))| (*shell, report::text(script, c.exposed)));
 
             return presented;
         }
@@ -521,7 +521,7 @@ fn setup<'run>(
                 command.env(key, value);
             }
 
-            if let RunKind::Shell { script, shell } = &run.run {
+            if let RunKind::Shell { script, shell, .. } = &run.run {
                 source = Some((Cow::Borrowed(script.as_ref()), *shell));
             }
         }
@@ -908,13 +908,34 @@ fn as_same_dist_specific(c: &SessionConfig<'_, '_>, command: &str) -> Option<Vec
     }
 }
 
+/// The script as it is written for bash, which stops at the first command that
+/// fails like it does on GitHub.
+///
+/// Bash is interactive so that the startup files of the user set up `PATH`. The
+/// options are set by the script since these files aren't written for them, and
+/// on its first line so that errors name the right one.
+fn bash_script(script: &RStr, pipefail: bool) -> Box<RStr> {
+    let mut out = RString::from(if pipefail {
+        "set -eo pipefail; "
+    } else {
+        "set -e; "
+    });
+
+    out.push_rstr(script);
+    out.into()
+}
+
 fn setup_same<'a>(
     c: &SessionConfig<'_, 'a>,
     path: &Path,
     run: &Run,
 ) -> Result<(Command, &'a [PathBuf], Option<ScriptFile>)> {
     match &run.run {
-        RunKind::Shell { script, shell } => match shell {
+        RunKind::Shell {
+            script,
+            shell,
+            pipefail,
+        } => match shell {
             Shell::Powershell => {
                 let Some(powershell) = c.cx.system.powershell.first() else {
                     return Err(Message::PowershellNotAvailable.into());
@@ -936,7 +957,8 @@ fn setup_same<'a>(
 
                 let mut c = bash.command_in(path);
                 c.args(["-i"]);
-                let script_file = ScriptFile::inline(None, true, script.clone(), "bash");
+                let script_file =
+                    ScriptFile::inline(None, true, bash_script(script, *pipefail), "bash");
                 Ok((c, &bash.paths, Some(script_file)))
             }
         },
@@ -976,7 +998,11 @@ fn setup_wsl<'run, 'a>(
     let mut c;
 
     match &run.run {
-        RunKind::Shell { script, shell } => match shell {
+        RunKind::Shell {
+            script,
+            shell,
+            pipefail,
+        } => match shell {
             Shell::Powershell => {
                 c = Command::new("powershell");
                 c.args(["-Command"]);
@@ -990,7 +1016,7 @@ fn setup_wsl<'run, 'a>(
                 script_file = Some(ScriptFile::inline(
                     Some("KICK_SCRIPT_FILE"),
                     false,
-                    script.clone(),
+                    bash_script(script, *pipefail),
                     "bash",
                 ));
                 script_source = Some((Cow::Borrowed(script.as_ref()), Shell::Bash));
@@ -1112,6 +1138,26 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn scripts_stop_at_the_first_failure() {
+        for (pipefail, expected) in [
+            (false, "set -e; false\necho"),
+            (true, "set -eo pipefail; false\necho"),
+        ] {
+            let run = Run::script("false\necho", Shell::Bash, pipefail);
+            let (command, _, script_file, _) = setup_wsl(&run, []);
+
+            let args = command.args.iter().map(|arg| arg.to_exposed_lossy());
+            assert!(args.eq(["-i", "$KICK_SCRIPT_FILE"]));
+
+            let Some(ScriptFileKind::Inline { contents, .. }) = script_file.map(|f| f.kind) else {
+                panic!("expected a script");
+            };
+
+            assert!(contents.str_eq(expected), "{contents}");
+        }
     }
 
     fn pair(key: &str, value: &str) -> (String, String) {

@@ -42,6 +42,8 @@ struct Fake {
     results: Mutex<VecDeque<(i32, &'static str)>>,
     /// The scripts which were written and the programs which were run.
     ran: Mutex<Vec<String>>,
+    /// The scripts as they were written, with what kick adds to them.
+    scripts: Mutex<Vec<String>>,
     /// Why the batches which failed did.
     errors: Mutex<Vec<String>>,
     /// The scripts which write to a file, which one, and what.
@@ -107,7 +109,7 @@ impl Host for Fake {
             (RunKind::Node { script_file, .. }, _) => {
                 script_file.file_name().map(OsStr::to_string_lossy)
             }
-            (_, Some((_, script))) => Some(script.to_exposed()),
+            (RunKind::Shell { script, .. }, Some(_)) => Some(script.to_exposed()),
             _ => None,
         };
 
@@ -138,9 +140,10 @@ impl Host for Fake {
             }
         }
 
-        if let Some((_, script)) = script {
-            let script = script.to_exposed().into_owned();
-            self.ran.lock().unwrap().push(script);
+        if let (RunKind::Shell { script, .. }, Some((_, written))) = (&run.run, script) {
+            let exposed = |script: &RStr| script.to_exposed().into_owned();
+            self.ran.lock().unwrap().push(exposed(script));
+            self.scripts.lock().unwrap().push(exposed(written));
         }
 
         Ok(())
@@ -271,6 +274,13 @@ fn actions() -> ActionRunners {
         (
             "me/hash@v1",
             composite(vec![step(None, "echo ${{ inputs.hash }}")]),
+        ),
+        (
+            "me/shell@v1",
+            composite(vec![Step {
+                shell: Some(String::from("bash")),
+                ..step(None, "echo action")
+            }]),
         ),
         ("me/repo/sub@v1", composite(vec![step(None, "echo sub")])),
         (
@@ -830,9 +840,40 @@ fn more_verbose_job_shows_what_runs_the_script() {
     );
 
     assert!(
-        output.contains("\n# bash script:\ncargo build\n"),
+        output.contains("\n# bash script:\nset -e; cargo build\n"),
         "{output}"
     );
+}
+
+#[test]
+fn scripts_stop_at_the_first_command_which_fails() {
+    const SOURCE: &str = "
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - run: |
+        false | true
+        echo
+    - run: asks for it
+      shell: bash
+    - uses: me/shell@v1
+";
+
+    let host = Fake::new(&[(0, ""); 3]);
+    let (shown, _) = run(0, &["."], &host, |_| {}, workflow(SOURCE));
+
+    assert_eq!(
+        *host.scripts.lock().unwrap(),
+        [
+            "set -e; false | true\necho\n",
+            "set -eo pipefail; asks for it",
+            "set -eo pipefail; echo action",
+        ]
+    );
+
+    // What kick adds is only of interest when showing how the script is run.
+    assert!(!shown.to_string().contains("set -e"), "{shown}");
 }
 
 #[test]
