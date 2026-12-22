@@ -889,10 +889,14 @@ that systemd owns, is installed together with a socket unit through
 `[deploy.systemd.socket]`. It takes the same forms as the `systemd` option:
 
 ```toml
-[deploy.systemd]
 # The built-in socket template, configured through variables.
+[deploy.systemd]
 socket = true
+```
+
+```toml
 # Or your own template.
+[deploy.systemd]
 socket = "systemd/kanban.socket"
 ```
 
@@ -1288,7 +1292,7 @@ In `[Service]`:
   unit when its user is created by a generated [sysusers.d file](#system-users).
 * `KillSignal=` from `kill_signal`.
 * `Environment=` from `environment`, a table which becomes one `Environment=`
-  per entry.
+  per entry. Booleans are written as `true` and `false`.
 * `EnvironmentFile=` from `environment_file`.
 * `ExecStart=` from `exec` followed by `args`, a list which is appended to it.
   `args` can also be set with `--args <args>`, which overrides the variable.

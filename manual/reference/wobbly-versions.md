@@ -53,9 +53,9 @@ Several formats are accepted for the version itself:
 * A calendar date (`YYYY-MM-DD`), optionally with custom tags, like
   `2023-12-11-pre1`. A tag suffixed with a number makes it a pre-release, while
   one without, as in `2023-12-11-beta`, doesn't.
-* An alphabetical name, like `nightly`, which maps to a dated version number
-  where numeric versions are strictly required. A name suffixed with a number,
-  like `nightly1`, is treated as a pre-release.
+* An alphabetical name, like `nightly`. A name suffixed with a number, like
+  `nightly1`, is treated as a pre-release. Where a numeric version is required it
+  is one of `0.0.0`, which `kick deb` only accepts for a name with a number.
 
 A version or date can be prefixed with a name, matching the `<crate>-<version>`
 tags created by `kick version --commit`:

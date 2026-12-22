@@ -15,13 +15,13 @@ package = "reinstallme-trug"
 version = "0.1"
 config = { name = "kick", repo = "udoprog/kick", platforms = ["x86_64-linux", "aarch64-macos"], version = "any", windows = "zip" }
 
-# manual.rs is rendered from ../manual by the trug-manual module, with the
-# images it embeds, and compiled in through build.rs.
+# manual.rs is rendered from ../manual by the trug-manual module, and
+# compiled in through build.rs.
 [[module]]
 package = "trug-manual"
 version = "0.4"
 root = ".."
-read = ["manual/**/*.md", "images/**"]
+read = ["manual/**/*.md"]
 config = { source = "manual", blob = "https://github.com/udoprog/kick/blob/main/" }
 
 # GitHub's logo for the links to the repository, from sockel's `github` set

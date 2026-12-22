@@ -6,8 +6,8 @@ filters, tests, conditionals and loops:
   These are expanded with the project's [variables].
 * [Workflow templates](#workflows), where GitHub's own expressions are kept.
 * [systemd unit templates][unit-templates] in `[deploy]`.
-* The archive name given to [`kick compress --name`](#archive-names), where
-  variables use single braces.
+* The archive name given to [`kick zip --name` and `kick gzip
+  --name`](#archive-names), where variables use single braces.
 
 Output is never escaped, and a line with only a block on it, such as
 `{% if body %}`, leaves nothing behind.

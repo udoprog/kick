@@ -18,11 +18,12 @@
 //! directories without a `Kick.toml` are skipped. This allows splitting the
 //! global configuration over several version-controlled repositories.
 //!
-//! Paths in them, including the `[repo."<path>"]` keys, may be absolute, start
-//! with `~/`, or be relative in which case they are resolved against the
-//! directory holding the file which sets them, just like relative paths in a
-//! project `Kick.toml`. Environment variables are interpolated in them as
-//! described in [`crate::interpolate`].
+//! Paths in them may be absolute, start with `~/`, or be relative in which case
+//! they are resolved against the directory holding the file which sets them,
+//! just like relative paths in a project `Kick.toml`. The exception is relative
+//! `[repo."<path>"]` keys, which are resolved against the `root` set in the
+//! machine-local [`CONFIG_TOML`], and are an error without one. Environment
+//! variables are interpolated in them as described in [`crate::interpolate`].
 //!
 //! A top-level `discover` list in any of these files names directories whose
 //! direct children are projects if they hold a `Kick.toml`. A discovered

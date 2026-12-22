@@ -16,9 +16,11 @@ bumping versions.
 Available fields are:
 
 * `paths` - Array of [patterns](./package.md#patterns) for the files to perform
-  the replacement in.
+  the replacement in, relative to the directory of the crate being bumped.
 * `pattern` - A regular expression which performs the replacement. Use the
   `?P<version>` group name to define what is being replaced.
+* `crate` - Optional name of the crate whose version is replaced. Without it, a
+  replacement is made for every crate which is bumped.
 
 <br>
 

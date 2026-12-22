@@ -37,4 +37,12 @@ which are not set are empty.
   lists.
 * `package.repo` the `owner/name` of the repo, if it is hosted on GitHub.
 
+The following don't come from the `Cargo.toml`:
+
+* `rust_versions` has `rustc`, the version of your `rustc` if there is one, and
+  `edition_2018` and `edition_2021`, the first versions with those editions.
+* `random` has a `minute`, an `hour` and a `day` of the week from 0 to 6, which are
+  picked per repo and stay the same, such as for the `schedule` of a
+  [workflow](./workflows.md).
+
 Run `kick variables` to see the variables of each repo.

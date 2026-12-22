@@ -93,8 +93,6 @@ several lines is hidden by itself if it has at least four characters. Give
 `--exposed` to see and record them as they are. With `--interactive` a command
 writes straight to your terminal, so kick can't hide what it prints.
 
-![Running a matrix job on Windows and on Linux through WSL](../images/wsl.png)
-
 A few things to know about how jobs run:
 
 * `actions/checkout` steps are skipped: you are already in the checkout. Neither
@@ -333,11 +331,7 @@ jobs:
     steps:
     - uses: udoprog/actions@kick
     - uses: actions/download-artifact@v8
-      with: {name: dist-macos-latest, path: dist}
-    - uses: actions/download-artifact@v8
-      with: {name: dist-windows-latest, path: dist}
-    - uses: actions/download-artifact@v8
-      with: {name: dist-ubuntu-latest, path: dist}
+      with: {pattern: "dist-*", merge-multiple: true, path: dist}
     - run: kick gh release --upload "dist/*" --github-action
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

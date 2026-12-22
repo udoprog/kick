@@ -1388,7 +1388,6 @@ impl<'a> Item<'a> {
         })
     }
 
-    /// Whether the item carries `#[doc(no_inline)]`.
     /// Whether the item has `#[doc(inline)]`, `Some(true)`, or
     /// `#[doc(no_inline)]`, `Some(false)`.
     pub(super) fn doc_inline(self) -> Option<bool> {

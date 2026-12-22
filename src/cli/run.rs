@@ -39,10 +39,10 @@ pub(crate) struct Opts {
     /// Run commands associated with a Github workflow.
     #[arg(long)]
     workflow: Option<String>,
-    /// Run all commands associated with a Github workflows job.
+    /// Run all commands associated with a job in a Github workflow.
     #[arg(long)]
     job: Option<String>,
-    /// List all jobs associated with a Github workflows.
+    /// List all jobs in the Github workflows.
     #[arg(long)]
     list_jobs: bool,
     /// Only runs command on the current OS.

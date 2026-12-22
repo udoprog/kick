@@ -30,8 +30,8 @@ const URL_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default, Debug, Parser)]
 pub(crate) struct Opts {
-    /// Perform URL checks where we go out and try and fetch every references
-    /// URL.
+    /// Fetch every URL the documentation links to, and report the ones which
+    /// are broken.
     #[arg(long)]
     url_checks: bool,
     /// Enable or disable check lints for this run (`id`, `+id`, or `-id`).

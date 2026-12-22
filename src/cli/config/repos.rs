@@ -40,7 +40,7 @@ pub(super) enum Action {
     ///
     /// A repo which is not a git checkout of its own, has uncommitted changes,
     /// or has commits which are not on any remote is refused unless `--force`
-    /// is given. If `repos.toml` names it as the default, that setting is
+    /// is given. If `config.toml` names it as the default, that setting is
     /// removed.
     #[command(alias = "remove")]
     Rm {
@@ -53,12 +53,12 @@ pub(super) enum Action {
     /// Show or set the default location `kick config add` writes to.
     ///
     /// The default is stored as `default = "<name>"` in the machine-local
-    /// `repos.toml` next to the global `Kick.toml`.
+    /// `config.toml` next to the global `Kick.toml`.
     Default {
         /// The name of the repo to make the default, or `.` for the top-level
         /// configuration. Without it the current default is shown.
         name: Option<String>,
-        /// Remove the default from `repos.toml`, falling back to picking one
+        /// Remove the default from `config.toml`, falling back to picking one
         /// as described in the manual.
         #[arg(long, conflicts_with = "name")]
         clear: bool,

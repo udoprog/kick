@@ -15,9 +15,11 @@ kick version
 ```
 
 Without any options, `kick version` lists every publishable crate with its
-version. In a workspace, crates which inherit `workspace.package.version` are
-marked `workspace`, and crates which share a version through a
-[version group](#version-several-crates-together) name it:
+version. These are the members of the workspace as cargo sees them, which includes
+path dependencies inside it and leaves out what is under `exclude`. In a workspace,
+crates which inherit `workspace.package.version` are marked `workspace`, and crates
+which share a version through a [version group](#version-several-crates-together)
+name it:
 
 ```text
 repos/kick: foo 0.1.0 (workspace; group: foo, foo-macros)
@@ -39,7 +41,6 @@ kick version --minor --commit --dry-run
 
 ```text
 .: hello 0.1.0 -> 0.2.0
-✓   0.0s kick bump version .
 ./Cargo.toml:
 1    [package]
 2    name = "hello"
@@ -47,6 +48,7 @@ kick version --minor --commit --dry-run
     +version = "0.2.0"
 4    authors = ["Jane Doe <jane@example.com>"]
 5    edition = "2024"
+✓   0.0s kick bump version .
     info Would make commit `Release 0.2.0`
     info Would make tag `0.2.0`
 ```
@@ -62,8 +64,8 @@ kick version --minor --commit --save
 
 ```text
 .: hello 0.1.0 -> 0.2.0
-✓   0.0s kick bump version .
 ...
+✓   0.0s kick bump version .
 ✓   0.0s kick saving files . · 1 file saved
 ✓   0.0s committing · `Release 0.2.0`, 1 file
 ✓   0.0s tagging · `0.2.0`

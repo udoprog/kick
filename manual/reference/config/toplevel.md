@@ -266,7 +266,6 @@ variables are available for expansion, beyond what's defined in the
 * `header_marker` a header marker that can be used to indicate the end of a
   generated documentation header; this is only set if a trailing documentation
   section is in use (optional).
-* `job_name` the name of the CI job, as specified in the `job_name` setting.
 * `rust_versions.rustc` the rust version detected by running `rustc
   --version` (optional).
 * `rust_versions.edition_2018` the rust version that corresponds to the 2018

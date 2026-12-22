@@ -18,9 +18,10 @@ use crate::cli::WithRepos;
 pub(crate) struct Opts {
     #[command(flatten)]
     pub(crate) batch_opts: BatchOptions,
-    /// Identifier of the workflow to run.
+    /// The action to run, as `<owner>/<repo>[/<path>]@<version>`, such as
+    /// `actions/cache/restore@v4`.
     id: String,
-    /// Inputs to the action in key=value form.
+    /// Inputs to the action, each in `key=value` form.
     input: Vec<String>,
 }
 

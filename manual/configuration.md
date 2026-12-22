@@ -67,10 +67,10 @@ crate documentation in `src/lib.rs` and in the README it generates from it:
 ```text
 ./README.md:
 1    # hello
-    +
+2    
     +[<img alt="github" src="https://img.shields.io/badge/github-example/hello-8da0cb?style=for-the-badge&logo=github" height="20">](https://github.com/example/hello)
     +
-2    Say hello to the world.
+3    Say hello to the world.
 ```
 
 The variables available in templates, and how to define your own, are
@@ -115,17 +115,18 @@ It lists every `Kick.toml` it looked for in load order, what each one sets,
 which repos it found and whether the command would run over them:
 
 ```text
-Root: /home/me/hello
+Root: ~/hello
 Current: . (relative to the root)
 Worktree: none
 
 Configuration, in load order:
   1. built-in defaults (built-in)
        sets: variables.ci_name, variables.weekly_name
-  2. /home/me/hello/Kick.toml (loaded)
+  2. ~/hello/Kick.toml (loaded)
        applies to every repo
-       sets: license, authors, badges
-  3. /home/me/.config/kick/Kick.toml (missing)
+       version 1.0
+       sets: license, authors, badge
+  3. ~/.config/kick/Kick.toml (missing)
        global user configuration, applies to every repo as the least specific layer
 ...
 ```
@@ -164,7 +165,7 @@ as it is loaded, and whether each `[repo."<path>"]` section applied:
 
 ```text
 config: Kick.toml (loaded)
-config: global /home/me/.config/kick/Kick.toml (missing)
+config: global ~/.config/kick/Kick.toml (missing)
 ```
 
 ## Your own defaults: the global configuration
@@ -187,8 +188,9 @@ project's `Kick.toml` and `kick inspect` shows them coming from the global file
 instead:
 
 ```text
-  3. /home/me/.config/kick/Kick.toml (loaded)
+  3. ~/.config/kick/Kick.toml (loaded)
        global user configuration, applies to every repo as the least specific layer
+       version 1.0
        sets: license, authors
 ```
 
@@ -215,8 +217,9 @@ authors = ["Jane Doe <jane@private.example.com>"]
 `kick inspect` then names the repo each global file comes from:
 
 ```text
-  4. /home/me/.config/kick/repos.d/private/Kick.toml (loaded)
+  4. ~/.config/kick/repos.d/private/Kick.toml (loaded)
        global user configuration from repos.d/private, priority 10, applies to repos listed in it
+       version 1.0
        sets: authors
 ```
 

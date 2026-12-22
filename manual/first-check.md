@@ -78,7 +78,7 @@ note: lint `readme` — run `kick lint show readme` to configure or disable
     +assert_eq!(hello::greet(), "hello");
     +```
 ✓   0.0s kick check .
-    info Writing to /home/me/.local/state/kick/projects/%2Fhome%2Fme%2Fhello.gz, use `kick changes` to review it later
+    info Writing to ~/.local/state/kick/projects/%2Fhome%2Fme%2Fhello.gz, use `kick changes` to review it later
 ```
 
 There are two kinds of output here:
@@ -113,15 +113,15 @@ status so it can [gate CI](fixing.md#checking-in-ci).
 
 ## What check looks at
 
-Each part of `kick check` is a module, and each module can be turned off with
-[`disabled`](reference/config/toplevel.md#disabled) if it doesn't suit a
+`kick check` covers the following. The `readme` and `ci` modules can be turned off
+with [`disabled`](reference/config/toplevel.md#disabled) if they don't suit a
 project:
 
 * **`readme`**: generates `README.md` from the crate documentation at the top
   of `src/lib.rs` or `src/main.rs`, keeping both in sync. Code blocks become
-  `rust` blocks without the lines rustdoc hides, and rustdoc intra-doc links to your crate's items (such as
-  `[greet]`) become docs.rs links. Any link kick cannot resolve fails the check
-  instead of leaving a broken link in the README.
+  `rust` blocks without the lines rustdoc hides, and rustdoc intra-doc links to
+  your crate's items (such as `[greet]`) become docs.rs links. Any link kick
+  cannot resolve fails the check instead of leaving a broken link in the README.
 * **Cargo.toml**: checks package metadata expected for a published crate,
   orders the `[package]` keys consistently, and fills in `repository` from the
   `origin` remote. A missing `documentation` link is filled in once you

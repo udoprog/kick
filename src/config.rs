@@ -318,7 +318,7 @@ pub(crate) struct DeployFile {
 /// How a deployment reaches the machine it is installed on.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeployKind {
-    /// Upload with `scp` and install over `ssh`, the default.
+    /// Upload and install over `ssh`, the default.
     #[default]
     Ssh,
     /// Install on the machine `kick` is running on through the local shell.
@@ -1155,7 +1155,7 @@ impl RepoConfig {
         self.table.merge_with(other.table);
     }
 
-    /// Test if this repo wants the specified readme badge.
+    /// Test if this repo wants the specified lib badge.
     pub(crate) fn wants_lib_badge(&self, b: &ConfigBadge, enabled: bool) -> bool {
         let Some(id) = &b.id else {
             return enabled;
@@ -1165,7 +1165,7 @@ impl RepoConfig {
         self.lib_badges.is_enabled(id, enabled)
     }
 
-    /// Test if this repo wants the specified lib badge.
+    /// Test if this repo wants the specified readme badge.
     pub(crate) fn wants_readme_badge(&self, b: &ConfigBadge, enabled: bool) -> bool {
         let Some(id) = &b.id else {
             return enabled;

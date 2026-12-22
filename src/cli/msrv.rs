@@ -46,7 +46,8 @@ pub(crate) struct Opts {
     /// causes such packages to be included.
     #[arg(long)]
     include_no_publish: bool,
-    /// Earliest minor version to test. Default: 2024.
+    /// Earliest minor version to test. Default is the rust-version of the
+    /// project if it has one, else 2021.
     ///
     /// Supports the following special values, apart from minor version numbers:
     /// * 2024 - The first Rust version to support 2024 edition.

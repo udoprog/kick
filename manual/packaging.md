@@ -24,10 +24,10 @@ dest = "usr/share/applications/"
 * `binaries = true` includes the binaries of your crates, as built into
   `target/release`. Leave one out with `binaries = { exclude = ["web"] }`.
 * Each `[[package.files]]` entry copies files into the package. `source` may be
-  a [pattern](reference/config/package.md#patterns) such as `"assets/*"`, and `dest` is where they go: a directory if
-  it ends with a `/`, otherwise the path of the file. Set Unix file
-  permissions with `mode` (such as `mode = "0755"`), or omit it to preserve the
-  source file's permissions.
+  a [pattern](reference/config/package.md#patterns) such as `"assets/*"`, and
+  `dest` is where they go: a directory if it ends with a `/`, otherwise the path
+  of the file. Set Unix file permissions with `mode` (such as `mode = "0755"`),
+  or omit it to preserve the source file's permissions.
 
 kick packages what is already built, so build first:
 
@@ -109,6 +109,12 @@ configuration and `Cargo.toml` metadata, writing files such as
 `dist/tool-1.0.0-windows-x86_64.msi` and `dist/tool-1.0.0-windows-x86_64.msix`.
 Binaries are placed under `bin/`, and any `[[package.files]]` entries are added
 at their configured destinations.
+
+Windows only takes numeric versions, so a pre-release is told apart by its number,
+which has to be below 999. `1.0.0-rc.1` and `1.0.0-rc.2` are different versions,
+while `1.0.0-alpha` and `1.0.0-beta` are the same one, and
+`1.0.0-nightly.20261222` is an error. The major and minor version can be at most
+255, and the patch version at most 64.
 
 For `.msix`, pass `--publisher "CN=Your Name"` to set the package publisher
 identity. When omitted, kick defaults to `CN=<name>` with Microsoft's

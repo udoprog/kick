@@ -52,7 +52,8 @@ const DEMOS: &[Demo] = &[
         title: "Check a repository",
         about: "kick reports missing or outdated metadata and stages proposed fixes for review.",
         transcript: "> kick check
-./README.md: Missing README
+warning: missing README
+  --> ./README.md
 ./Cargo.toml:
   package.description: missing
   ...
@@ -70,24 +71,25 @@ const DEMOS: &[Demo] = &[
         title: "Run CI before you push",
         about: "kick reads .github/workflows and runs their jobs on your machine.",
         transcript: "> kick run --list-jobs
-Workflow: ci
-  Job: test {os=ubuntu-latest}
-  Job: test {os=windows-latest}
-  Job: fmt
-> kick run --job fmt --dry-run
-# In .
-cargo fmt --check",
+▸ .
+  ci
+    ├─ test {os=ubuntu-latest}
+    ├─ test {os=windows-latest}
+    └─ fmt
+> kick run --job fmt
+✓   0.4s ci / fmt › cargo fmt --check · exit code 0
+✓   0.4s ci / fmt · 1 step run
+✓   0.4s kick job fmt .",
         chapter: ("workflows", "Running GitHub workflows locally"),
     },
     Demo {
         title: "Work across many repos",
         about: "Run any command across multiple repositories. Repositories where a command fails are saved to the \"bad\" set so you can retry them.",
-        transcript: "> kick run git status --short
-# In repos/alpha
-git status --short
-# In repos/beta
-git status --short
-?? notes.txt
+        transcript: "> kick run cargo test
+✓   2.1s repos/alpha cargo test 1/2 · exit code 0
+✗   3.2s repos/beta  cargo test 2/2 · exit code 101
+error: test failed, to rerun pass `--lib`
+✗   3.2s kick cargo test · 1 ok · 1 failed
 > kick run --set bad cargo test",
         chapter: ("many-repos", "Managing many repositories"),
     },

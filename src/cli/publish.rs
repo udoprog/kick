@@ -48,8 +48,8 @@ pub(crate) struct Opts {
     /// --no-verify to cargo publish.
     #[arg(long)]
     no_verify: Vec<String>,
-    /// Provide a list of crates which we do not verify locally by adding
-    /// --allow-dirty to cargo publish.
+    /// Provide a list of crates which are published with their uncommitted
+    /// changes by adding --allow-dirty to cargo publish.
     #[arg(long)]
     allow_dirty: Vec<String>,
     /// Provide a list of crates which we remove all dev-dependencies from

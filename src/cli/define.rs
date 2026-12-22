@@ -67,7 +67,7 @@ pub(crate) struct Opts {
     format: Format,
     /// If specified, the version will be written to the specified name.
     ///
-    /// For example, an argument of --value-to version would cause
+    /// For example, an argument of --version-to version would cause
     /// version=<release>\n to be written.
     #[arg(long)]
     version_to: Option<String>,
@@ -82,8 +82,8 @@ pub(crate) struct Opts {
     /// See: https://learn.microsoft.com/en-us/windows/win32/msi/productversion
     #[arg(long)]
     msi_version_to: Option<String>,
-    /// If specified, the a yes or a no will be written to the specified
-    /// variable depending on if it's a prerelease or not.
+    /// If specified, a yes or a no will be written to the specified variable
+    /// depending on if it's a prerelease or not.
     ///
     /// A semantic version with any tag is a pre-release, like 1.2.3-rc.1 or
     /// 1.2.3-beta. Dates and names are only pre-releases with a number, like
@@ -105,11 +105,9 @@ pub(crate) struct Opts {
 }
 
 pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
-    with_repos.run(
-        "publish github release",
-        format_args!("github-release: {opts:?}"),
-        |_, cx, repo| define(cx, repo, opts),
-    )?;
+    with_repos.run("define", format_args!("define: {opts:?}"), |_, cx, repo| {
+        define(cx, repo, opts)
+    })?;
 
     Ok(())
 }

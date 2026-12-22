@@ -67,7 +67,7 @@ note: lint `readme` — run `kick lint show readme` to configure or disable
     +Say hello to the world.
     ...
 ✓   0.0s kick check .
-    info Writing to /home/me/.local/state/kick/projects/%2Fhome%2Fme%2Fhello.gz, use `kick changes` to review it later
+    info Writing to ~/.local/state/kick/projects/%2Fhome%2Fme%2Fhello.gz, use `kick changes` to review it later
 ```
 
 Nothing has been changed yet. Review what kick proposed with `kick changes`,

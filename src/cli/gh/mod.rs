@@ -37,13 +37,13 @@ enum Command {
     /// each preceded by a header naming its repo, workflow, job, conclusion and
     /// url.
     Logs(self::logs::Opts),
-    /// Modify workflows.
+    /// List, enable or disable workflows.
     Workflows(self::workflows::Opts),
     /// Trigger a workflow through a `workflow_dispatch` event.
     ///
     /// Inputs of the workflow are passed with `-f <key>=<value>`.
     Trigger(self::trigger::Opts),
-    /// Build a release and upload files.
+    /// Create or update a release and upload files to it.
     Release(self::release::Opts),
 }
 

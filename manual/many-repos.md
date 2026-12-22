@@ -19,6 +19,7 @@ one by its relative path and its URL:
 
 ```toml
 # ~/projects/Kick.toml
+kick = "1.0"
 branch = "main"
 
 [repo."repos/alpha"]
@@ -51,7 +52,7 @@ kick config add
 ```
 
 ```text
-Registered /home/me/src/alpha (https://github.com/example/alpha) in /home/me/.config/kick/Kick.toml
+Registered ~/src/alpha (https://github.com/example/alpha) in ~/.config/kick/Kick.toml
 ```
 
 It writes an entry like this, keeping any formatting and comments already in the
@@ -80,6 +81,7 @@ instead of registering each of them:
 
 ```toml
 # ~/.config/kick/Kick.toml
+kick = "1.0"
 discover = ["~/src"]
 ```
 
@@ -226,6 +228,7 @@ kick config repos add private               # new, with an empty Kick.toml
 
 ```toml
 # ~/.config/kick/repos.d/private/Kick.toml
+kick = "1.0"
 priority = 10
 authors = ["Jane Doe <jane@private.example.com>"]
 ```
@@ -373,7 +376,8 @@ $ (cd repos/beta && GIT_PAGER=cat PAGER=cat git status --short)
 ✓   0.0s kick git status --short · 2 ok
 ```
 
-The command runs in several repos at once. While repos are running they appear
+The command runs in up to 8 repos at once, or as many as given with `-j` or
+`KICK_PARALLELISM`. While repos are running they appear
 in the live progress view. What a command prints is only shown if it fails, so
 pass `--verbose` (`-V`) when the output is what you are after, as above. Each
 repo's command and output are printed together once it is done, so output from
@@ -561,8 +565,20 @@ to check a selection before running something over it.
 ## Check on CI everywhere
 
 With a GitHub token [set up](installing.md#check-that-it-works), `kick gh
-status` shows the latest run of every workflow in every repo: each file in the
-repo's `.github/workflows`, plus any workflow configured in `Kick.toml`:
+status` looks up the latest run of every workflow in every repo: each file in the
+repo's `.github/workflows`, plus any workflow configured in `Kick.toml`. It prints a
+line for each repo, followed by the jobs which failed:
+
+```text
+repos/alpha: ok (1 workflows)
+repos/beta: ok (2 workflows, 1 without runs)
+```
+
+`--verbose` shows each run, and `--jobs` its jobs too:
+
+```sh
+kick gh status --verbose
+```
 
 ```text
 repos/alpha: https://github.com/example/alpha
@@ -576,7 +592,8 @@ repos/beta: https://github.com/example/beta
   Workflow `release` (no runs)
 ```
 
-A workflow which has never run is listed as `no runs`. The list goes to stdout,
+An asterisk marks a run of the commit you have checked out, and a workflow which has
+never run is listed as `no runs`. The list goes to stdout,
 without colors, and the command fails if a latest run did, or if it timed out.
 One which was cancelled or waits for approval is shown as such without failing
 the command.

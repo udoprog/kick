@@ -56,8 +56,8 @@ enum Action {
     ///
     /// Directories inside of the home directory are stored with a `~/`
     /// prefix, and other directories by their absolute path. A relative key
-    /// written by hand is resolved against the directory holding the file
-    /// which declares it.
+    /// written by hand is resolved against the directory set with `kick config
+    /// root`.
     Add {
         /// The directory to register. Defaults to the git checkout containing
         /// the current directory, or the current directory itself.
@@ -160,12 +160,12 @@ enum Action {
     ///
     /// Without `--id`, the top-level directory if it is a git checkout and
     /// every repo under `repos.d/` which is a git checkout of its own are
-    /// synchronized. A directory must be a git checkout without uncommitted changes, on a
-    /// branch which tracks an upstream branch. After fetching it, a branch
-    /// which is behind is fast-forwarded, one which is ahead is pushed, and
-    /// one which has diverged has its local commits rebased onto the upstream
-    /// branch and is then pushed. If the rebase conflicts it is aborted,
-    /// leaving the branch as it was.
+    /// synchronized. A directory must be a git checkout without uncommitted
+    /// changes, on a branch which tracks an upstream branch. After fetching
+    /// it, a branch which is behind is fast-forwarded, one which is ahead is
+    /// pushed, and one which has diverged has its local commits rebased onto
+    /// the upstream branch and is then pushed. If the rebase conflicts it is
+    /// aborted, leaving the branch as it was.
     Sync,
     /// Show or set the root directory relative repository paths resolve
     /// against.
@@ -193,7 +193,7 @@ enum Action {
     /// Everything at the top level moves, including `.git` with its history
     /// and any uncommitted or untracked files, except what kick keeps there
     /// as machine-local state: `.github-token`, `sets/`, `changes.gz`,
-    /// `executions/`, `repos.toml` and `repos.d/`. Unless `repos.toml` names
+    /// `executions/`, `config.toml` and `repos.d/`. Unless `config.toml` names
     /// another repo as the default, `default = "<name>"` is set in it so
     /// projects keep being added to the same place.
     ///

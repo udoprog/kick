@@ -32,7 +32,7 @@ kick changes --save
 ```
 
 ```text
-./Cargo.toml:
+Cargo.toml:
 ...
 ✓   0.0s kick saving files . · 2 files saved
 ```
@@ -132,11 +132,12 @@ Edit the documentation, never the README, and let kick regenerate it. Change
 ```text
 ./README.md:
 1    # hello
-2   -Say hello to the world.
+2    
+3   -Say hello to the world.
     +Say hello to everyone.
-3    
-4    ```rust
-5    assert_eq!(hello::greet(), "hello");
+4    
+5    ```rust
+6    assert_eq!(hello::greet(), "hello");
 ```
 
 `kick check --save` brings the README back in step. Running `kick check` before

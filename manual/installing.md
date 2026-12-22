@@ -63,11 +63,11 @@ covers:
 ```text
 Os: Linux
 Dist: Fedora
-Root: /home/me/repo/hello
+Root: .
 Current: 
-Config: /home/me/.config/kick
-Cache: /home/me/.cache/kick
-Global config: /home/me/.config/kick/Kick.toml (absent)
+Config: ~/.config/kick
+Cache: ~/.cache/kick
+Global config: ~/.config/kick/Kick.toml (absent)
 ```
 
 You may also see a warning that no GitHub token was found. Most commands do not

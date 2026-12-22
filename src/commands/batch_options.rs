@@ -61,11 +61,11 @@ pub(crate) struct BatchOptions {
     /// windows.
     #[arg(long)]
     pub(super) shell: Option<Shell>,
-    /// Matrix values to ignore when running a Github workflows job.
+    /// Matrix variables to ignore when running a job in a Github workflow.
     #[arg(long)]
     pub(super) matrix_ignore: Vec<String>,
-    /// Filter matrix values with key=value arguments when running a Github
-    /// workflows job, only allowing the values which matches one of the
+    /// Filter matrix values with key=value arguments when running a job in a
+    /// Github workflow, only allowing the values which match one of the
     /// conditions specified.
     #[arg(long)]
     pub(super) matrix_filter: Vec<String>,

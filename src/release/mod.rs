@@ -50,8 +50,7 @@ pub(crate) struct ReleaseOpts {
     /// For example, if we start with a version like 1.2.3-beta1, appending fc39
     /// would result in 1.2.3-beta1.fc39.
     ///
-    /// A component must be a valid identifier, so it can only contain ascii
-    /// characters and digits and must start with a character.
+    /// A component can only contain ascii letters and digits.
     ///
     /// Empty components will be ignored and invalid components will cause an
     /// error.

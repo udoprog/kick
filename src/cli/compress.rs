@@ -43,15 +43,15 @@ pub(crate) struct Opts {
     release: ReleaseOpts,
     /// The architecture to append to the archive.
     ///
-    /// If not specified, defaults to the rust ARCH,
+    /// If not specified, defaults to the one kick was built for.
     #[arg(long)]
     arch: Option<String>,
     /// The operating system to append to the archive.
     ///
-    /// If not specified, defaults to the rust OS when compiling kick,
+    /// If not specified, defaults to the one kick was built for.
     #[arg(long)]
     os: Option<String>,
-    /// The name format to use for the archive
+    /// The name format to use for the archive.
     ///
     /// If unspecified, the name will be {project}-{release}-{arch}-{os}. This is
     /// a jinja template whose variables use single braces, see the templates

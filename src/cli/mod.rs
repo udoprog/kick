@@ -98,7 +98,7 @@ enum Command {
     /// config sync` synchronizes it with its upstream.
     #[command(alias = "project")]
     Config(ConfigAction),
-    /// Build an .deb package (builtin).
+    /// Build a .deb package (builtin).
     Deb(SharedAction<self::deb::Opts>),
     /// Collect and define release variables.
     Define(SharedAction<self::define::Opts>),
@@ -147,7 +147,7 @@ enum Command {
     /// Configure github authentication.
     ///
     /// This can be configured by setting the `GITHUB_TOKEN` environment
-    /// variable, passing `--github-token` with the token to any command,
+    /// variable, passing `--github-token` with the token to any command, or
     /// writing the token to your .github-token configuration file using this
     /// command.
     Login(SharedAction<self::login::Opts>),
@@ -157,7 +157,7 @@ enum Command {
     Msix(SharedAction<self::msix::Opts>),
     /// Find the minimum supported rust version.
     Msrv(SharedAction<self::msrv::Opts>),
-    /// Publish packages in reverse order of dependencies.
+    /// Publish packages, each one after the packages it depends on.
     Publish(SharedAction<self::publish::Opts>),
     /// Build an .rpm package (builtin).
     Rpm(SharedAction<self::rpm::Opts>),
@@ -410,7 +410,7 @@ struct RepoOptions {
     ///
     /// Sets prefixed with @ are special sets. @all refers to all repos. @dirty
     /// refers to dirty repos as detected by vcs. @outdated refers to repos that
-    /// are out-of-date with remote. @cached that have cached changes.
+    /// are out-of-date with remote. @cached refers to repos with staged changes.
     /// @unreleased refers to repos that point to a revision which does not have
     /// a remote tag.
     ///

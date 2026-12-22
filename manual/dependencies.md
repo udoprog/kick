@@ -107,8 +107,8 @@ as `1 file changed` or `nothing to upgrade`.
 The manifests and lock files `cargo upgrade` changed are put back as they
 were, and the changes are shown as diffs. Apply them with `kick changes --save`
 once you've looked them over, or pass `--save` straight away. Anything after
-the options is passed on to `cargo upgrade`, and `--workspace` and `--exclude
-<crate>` are passed along too.
+`--` is passed on to `cargo upgrade`, as in `kick upgrade -- --incompatible`,
+and `--workspace` and `--exclude <crate>` are passed along too.
 
 Some dependencies shouldn't be upgraded blindly. List them in the repo's
 configuration and `kick upgrade` leaves them alone:
@@ -149,9 +149,9 @@ kick msrv
 Pass `--verbose` to see why a version doesn't build.
 
 By default it runs `cargo build --all-features` and tries versions from the
-first with the 2024 edition up to your current `rustc`. `--earliest` and
-`--latest` change the range, and a command after the options replaces the
-build, such as `kick msrv -- cargo check`. Once you know it, declare it as
+`rust-version` in `Cargo.toml`, or the first with the 2021 edition without one,
+up to your current `rustc`. `--earliest` and `--latest` change the range, and a
+command after the options replaces the build, such as `kick msrv -- cargo check`. Once you know it, declare it as
 `rust-version` in `Cargo.toml`, and `kick check` keeps your CI testing with it,
 as [Running GitHub workflows locally](workflows.md#keeping-actions-up-to-date)
 shows. `--save` does this for you, in `[workspace.package]` for crates which
