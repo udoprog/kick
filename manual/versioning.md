@@ -336,6 +336,13 @@ temporarily removes such dev-dependencies from `Cargo.toml` during publishing
 and restores them afterwards. Pass `--keep-circular-dev` to leave the manifest
 alone and pass `--no-verify` instead.
 
+The modified `Cargo.toml` can only be published with cargo's `--allow-dirty`,
+which kick passes by itself. So that nothing else goes out with it, kick first
+verifies with git that the crate has no uncommitted changes, including in
+`Cargo.toml`, and otherwise fails with the files that do. The same goes for
+`--remove-dev <crate>`, which removes all dev-dependencies of a crate. Pass
+`--allow-dirty <crate>` to skip the check and publish the changes too.
+
 If you maintain a [trug] web-bundler module crate that ships a prebuilt
 WebAssembly (`.wasm`) file declared in its manifest, kick rebuilds it before
 publishing so the package never ships a stale binary:
@@ -359,9 +366,9 @@ in `include`. Install the target first with `rustup target add
 wasm32-unknown-unknown` if needed.
 
 Keep the generated `.wasm` file out of git via `.gitignore`. Because cargo
-treats the generated file as uncommitted, kick verifies with git that nothing
-else in the crate is dirty and then passes `--allow-dirty` for that crate. Pass
-`--allow-dirty <crate>` to skip that check.
+treats the generated file as uncommitted, kick makes the same check before it
+rebuilds the module, leaving out only the generated file, and then passes
+`--allow-dirty` for that crate. Pass `--allow-dirty <crate>` to skip the check.
 
 [trug]: https://github.com/udoprog/trug
 

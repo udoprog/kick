@@ -738,20 +738,20 @@ fn clean_except_trug_wasm() -> Result<()> {
     let wasm = RelativePathBuf::from("trug/module.wasm");
 
     // Clean.
-    check_clean_except(&scope, &g, &crate_dir, "module", &wasm)?;
+    check_clean_except(&scope, &g, &crate_dir, "module", Some(&wasm))?;
 
     // Only the wasm, untracked and not ignored.
     fs::create_dir_all(crate_dir.join("trug"))?;
     fs::write(crate_dir.join("trug/module.wasm"), b"\0asm")?;
-    check_clean_except(&scope, &g, &crate_dir, "module", &wasm)?;
+    check_clean_except(&scope, &g, &crate_dir, "module", Some(&wasm))?;
 
     // Changes outside of the crate don't count.
     fs::write(root.join("other.txt"), "changed")?;
-    check_clean_except(&scope, &g, &crate_dir, "module", &wasm)?;
+    check_clean_except(&scope, &g, &crate_dir, "module", Some(&wasm))?;
 
     // Untracked, unstaged and staged changes in the crate do.
     fs::write(crate_dir.join("trug/other.wasm"), b"")?;
-    let error = check_clean_except(&scope, &g, &crate_dir, "module", &wasm).unwrap_err();
+    let error = check_clean_except(&scope, &g, &crate_dir, "module", Some(&wasm)).unwrap_err();
     assert!(
         error.to_string().contains("module/trug/other.wasm"),
         "{error}"
@@ -767,10 +767,10 @@ fn clean_except_trug_wasm() -> Result<()> {
     fs::remove_file(crate_dir.join("trug/other.wasm"))?;
 
     fs::write(crate_dir.join("src/lib.rs"), "// changed")?;
-    assert!(check_clean_except(&scope, &g, &crate_dir, "module", &wasm).is_err());
+    assert!(check_clean_except(&scope, &g, &crate_dir, "module", Some(&wasm)).is_err());
 
     git(root, &["add", "module/src/lib.rs"]);
-    let error = check_clean_except(&scope, &g, &crate_dir, "module", &wasm).unwrap_err();
+    let error = check_clean_except(&scope, &g, &crate_dir, "module", Some(&wasm)).unwrap_err();
     assert!(error.to_string().contains("module/src/lib.rs"), "{error}");
     Ok(())
 }

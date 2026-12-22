@@ -533,13 +533,24 @@ fn publish_crate(
     publish::check_leftover_backup(&path)?;
 
     let mut allow_dirty = allow_dirty.clone();
+    let rewrites_manifest = *remove_dev || !circular_dev.is_empty();
+
+    // What kick changes in the crate needs `--allow-dirty`, which also stops
+    // cargo from refusing any other uncommitted change.
+    if (rewrites_manifest || trug_wasm.is_some())
+        && !matches!(allow_dirty, Some(AllowDirty::Argument))
+    {
+        part(scope, "checking for uncommitted changes", count, |part| {
+            publish::check_clean_except(part, cx.require_git()?, &path, name, trug_wasm.as_deref())
+        })
+        .with_context(|| Message::PublishNotPublishing {
+            dir: dir.to_string(),
+            name: name.clone(),
+        })?;
+    }
 
     if let Some(wasm) = trug_wasm {
         part(scope, "building trug module", count, |part| {
-            if allow_dirty.is_none() {
-                publish::check_clean_except(part, cx.require_git()?, &path, name, wasm)?;
-            }
-
             cargo.build_trug_module(part, &path, name, wasm)?;
             part.result(wasm.as_str());
             Ok(())
@@ -558,7 +569,7 @@ fn publish_crate(
     let mut command = publish_command(no_verify.as_ref(), allow_dirty.as_ref(), *dry_run, args);
     command.stdin(Stdio::null()).current_dir(&path);
 
-    let backup = if *remove_dev || !circular_dev.is_empty() {
+    let backup = if rewrites_manifest {
         part(scope, "removing dev-dependencies", count, |part| {
             remove_dev_dependencies(part, cx, manifest_dir, &path, *remove_dev, circular_dev)
         })?

@@ -1696,11 +1696,13 @@ fn preview_action(scope: &Scope, cx: &Ctxt<'_>, change: &Change, files: &[PathBu
             if let Some(allow_dirty) = allow_dirty {
                 match allow_dirty {
                     AllowDirty::DevDependency => {
-                        tracing::info!("{dir}: With `--allow-dirty` due to `--remove-dev`.");
+                        tracing::info!(
+                            "{dir}: With `--allow-dirty` due to `--remove-dev`, if nothing is uncommitted."
+                        );
                     }
                     AllowDirty::CircularDevDependency => {
                         tracing::info!(
-                            "{dir}: With `--allow-dirty` since circular dev-dependencies are removed."
+                            "{dir}: With `--allow-dirty` since circular dev-dependencies are removed, if nothing is uncommitted."
                         );
                     }
                     AllowDirty::Argument => {

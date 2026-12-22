@@ -178,13 +178,13 @@ async fn publish(
         };
 
         let allow_dirty = match (
+            allow_dirty.contains(name),
             remove_dev,
             !circular_dev.is_empty(),
-            allow_dirty.contains(name),
         ) {
-            (true, _, _) => Some(AllowDirty::DevDependency),
-            (_, true, _) => Some(AllowDirty::CircularDevDependency),
-            (_, _, true) => Some(AllowDirty::Argument),
+            (true, _, _) => Some(AllowDirty::Argument),
+            (_, true, _) => Some(AllowDirty::DevDependency),
+            (_, _, true) => Some(AllowDirty::CircularDevDependency),
             _ => None,
         };
 
@@ -1140,15 +1140,15 @@ pub(crate) fn check_trug_packaged(
 }
 
 /// Fail like cargo would if the crate `name` in `dir` has uncommitted changes,
-/// apart from the trug module `wasm`.
+/// apart from the trug module `wasm` if it has one.
 pub(crate) fn check_clean_except(
     scope: &Scope,
     git: &Git,
     dir: &Path,
     name: &str,
-    wasm: &RelativePathBuf,
+    wasm: Option<&RelativePath>,
 ) -> Result<()> {
-    let dirty = git.dirty_paths(scope, dir, &[wasm.as_str()])?;
+    let dirty = git.dirty_paths(scope, dir, wasm.map(RelativePath::as_str).as_slice())?;
 
     if !dirty.is_empty() {
         return Err(Message::CrateDirtyFiles {

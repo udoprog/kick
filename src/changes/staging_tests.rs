@@ -1307,8 +1307,12 @@ fn init_git(project: &Project) {
     fs::write(project.path("notes.txt"), "notes\n").unwrap();
     fs::write(project.path("other.txt"), "other\n").unwrap();
 
-    let proj = project.path("");
-    git(&proj, &["init", "-q"]);
+    init_repo(&project.path(""));
+}
+
+/// Make `dir` a git repository with everything in it committed.
+fn init_repo(dir: &Path) {
+    git(dir, &["init", "-q"]);
 
     for (key, value) in [
         ("user.name", "test"),
@@ -1317,11 +1321,11 @@ fn init_git(project: &Project) {
         ("tag.gpgsign", "false"),
         ("core.hooksPath", ".git/hooks"),
     ] {
-        git(&proj, &["config", key, value]);
+        git(dir, &["config", key, value]);
     }
 
-    git(&proj, &["add", "."]);
-    git(&proj, &["commit", "-q", "-m", "initial"]);
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-q", "-m", "initial"]);
 }
 
 /// The lines git prints in the project.
@@ -1918,6 +1922,7 @@ fn publish_without_dev_dependencies_restores_manifest() {
     let mut manifest = fs::read_to_string(&path).unwrap();
     manifest.push_str("\n[dev-dependencies]\nb = \"0.3\"\n");
     fs::write(&path, &manifest).unwrap();
+    init_repo(&project.home.join("ws"));
 
     let mut change = publish_change("ws/a", &[]);
 
@@ -1963,6 +1968,7 @@ fn publish_without_dev_dependencies_restores_manifest() {
     assert_eq!(
         told(&publishing),
         [
+            ("checking for uncommitted changes", Outcome::Ok, None),
             (
                 "building trug module",
                 Outcome::Ok,
@@ -1976,6 +1982,100 @@ fn publish_without_dev_dependencies_restores_manifest() {
             ("restoring Cargo.toml", Outcome::Ok, None),
         ]
     );
+}
+
+/// Plan and publish `b` of a workspace with `cargo` faked, where `b` ends with
+/// `manifest` and `dirty` is a file in it changed since it was committed.
+/// Returns the commands which were run, and the output of the failed step.
+#[cfg(unix)]
+fn publish_dirty(manifest: &str, dirty: Option<&str>, args: &[&str]) -> (Vec<String>, String) {
+    let project = Project::new();
+    project.add_workspace("ws", &["a", "b"]);
+
+    let ws = project.home.join("ws");
+    let b = ws.join("b");
+
+    let append = |path: &Path, text: &str| {
+        let content = fs::read_to_string(path).unwrap_or_default();
+        fs::write(path, content + text).unwrap();
+    };
+
+    append(
+        &ws.join("a/Cargo.toml"),
+        "\n[dependencies]\nb = { path = \"../b\", version = \"0.3.0\" }\n",
+    );
+    append(&b.join("Cargo.toml"), manifest);
+    fs::create_dir_all(b.join("src")).unwrap();
+    fs::write(b.join("src/lib.rs"), "").unwrap();
+    init_repo(&ws);
+
+    if manifest.contains("module.wasm") {
+        fs::create_dir_all(b.join("trug")).unwrap();
+        fs::write(b.join("trug/module.wasm"), "stale").unwrap();
+    }
+
+    if let Some(dirty) = dirty {
+        append(&b.join(dirty), "\n# changed\n");
+    }
+
+    let before = fs::read_to_string(b.join("Cargo.toml")).unwrap();
+
+    let index = project.dir.path().join("index");
+    fs::create_dir_all(&index).unwrap();
+
+    let opts = ["publish", "b", "--index", index.to_str().unwrap()];
+    let opts = opts.iter().chain(args);
+    let opts = crate::cli::publish::Opts::try_parse_from(opts).unwrap();
+    let ((), cx) = project.with_cx(|r| block_on(crate::cli::publish::entry(r, &opts)));
+
+    let cargo = FakeCargo::default();
+    let ran = cargo.ran.clone();
+    let (shown, _, failed) = apply_publish(&project, &cx, cargo);
+
+    let after = fs::read_to_string(b.join("Cargo.toml")).unwrap();
+    assert_eq!(before, after);
+
+    let ran = ran.lock().unwrap();
+    let ran = ran.iter().map(|(line, _)| line.clone()).collect::<Vec<_>>();
+    assert_eq!(failed, usize::from(ran.is_empty()));
+
+    let ws = shown.group("publish").task(repo(&project, "ws"));
+    let output = ws.step("publishing b 0.3.0").output().to_vec();
+    (ran, String::from_utf8(output).unwrap())
+}
+
+#[cfg(unix)]
+#[test]
+fn publish_refuses_uncommitted_changes() {
+    const DEV: &str = "\n[dev-dependencies]\na = { path = \"../a\", version = \"0.3.0\" }\n";
+    const TRUG: &str = "\n[package.metadata.trug.module]\nwasm = \"trug/module.wasm\"\n";
+
+    let both = format!("{DEV}{TRUG}");
+    let publish = "cargo publish --allow-dirty";
+    let build = "build b trug/module.wasm";
+
+    let cases: [(&str, &[&str], &[&str]); 4] = [
+        (DEV, &[], &[publish]),
+        (DEV, &["--remove-dev", "b"], &[publish]),
+        (TRUG, &[], &[build, publish]),
+        (&both, &[], &[build, publish]),
+    ];
+
+    for (manifest, args, expected) in cases {
+        let (ran, output) = publish_dirty(manifest, None, args);
+        assert_eq!(ran, expected, "{manifest} {args:?}: {output}");
+
+        for dirty in ["src/lib.rs", "notes.txt", "Cargo.toml"] {
+            let (ran, output) = publish_dirty(manifest, Some(dirty), args);
+            assert!(ran.is_empty(), "{manifest} {args:?} {dirty}: {ran:?}");
+            assert!(output.contains(&format!("b/{dirty}")), "{dirty}: {output}");
+            assert!(output.contains("--allow-dirty b"), "{dirty}: {output}");
+
+            let allow = [args, &["--allow-dirty", "b"]].concat();
+            let (ran, output) = publish_dirty(manifest, Some(dirty), &allow);
+            assert_eq!(ran, expected, "{manifest} {allow:?} {dirty}: {output}");
+        }
+    }
 }
 
 #[test]
