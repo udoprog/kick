@@ -118,6 +118,7 @@ fn installed(source: &str, dest: &str) -> Result<Vec<String>> {
         ("helper.sh", ""),
         ("assets/a.txt", ""),
         ("assets/b.txt", ""),
+        ("pages/[id].js", ""),
     ];
 
     with_repo(&config, &files, |cx, repo| {
@@ -164,7 +165,26 @@ fn dest_is_a_directory_for_a_wildcard() {
             installed("assets/a*", dest).unwrap(),
             ["usr/share/tool/a.txt"]
         );
+        assert_eq!(
+            installed("assets/[a].t?t", dest).unwrap(),
+            ["usr/share/tool/a.txt"]
+        );
     }
+}
+
+#[test]
+fn escaped_name_is_a_single_file() {
+    assert_eq!(
+        installed("pages/[[]id].js", "usr/share/tool/id.js").unwrap(),
+        ["usr/share/tool/id.js"]
+    );
+
+    let error = installed("pages/[id.js", "usr/share/tool/").unwrap_err();
+    let error = error.to_string();
+    assert!(
+        error.starts_with("Invalid pattern `pages/[id.js`"),
+        "{error}"
+    );
 }
 
 #[test]

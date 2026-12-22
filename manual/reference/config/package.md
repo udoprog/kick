@@ -63,12 +63,11 @@ not be empty or contain whitespace, `,`, `|`, `(` or `)`.
 Array which defines the files to copy.
 
 An entry in the array supports the following fields:
-* `source` which is the source paths being copied. This can also be a wildcard,
-  which has to match at least one file.
+* `source` which is the source paths being copied. This can also be a
+  [pattern](#patterns), which has to match at least one file.
 * `dest` which is the destination path where the file is being copied. If this
-  ends with a `/` it is the directory the file is placed in. If a wildcard is
-  specified as a source, this will always be the directory where the files are
-  placed.
+  ends with a `/` it is the directory the file is placed in. If the source has
+  a wildcard, this will always be the directory where the files are placed.
 * `mode` which is the file mode being applied, by default this uses the existing
   file mode.
 
@@ -86,6 +85,24 @@ source = "gnome/jpv@tedro.se/*"
 dest = "usr/share/gnome-shell/extensions/jpv@tedro.se/"
 mode = "0775"
 ```
+
+<br>
+
+#### Patterns
+
+Files are matched with the same wildcards as Cargo has in the `members` of a
+workspace:
+
+* `*` matches any number of characters in a name, including none.
+* `**` as a name of its own, such as in `src/**/*.rs`, matches any number of
+  directories.
+* `?` matches a single character.
+* `[..]` matches a single character out of those in the brackets, which can have
+  ranges such as `[a-z0-9]`. `[!..]` matches one which is not among them.
+
+A name which has one of these characters in it is written with the character in
+brackets, so `pages/[[]id].js` is the file `pages/[id].js`. A `[` without a `]`
+to close it is an error.
 
 <br>
 

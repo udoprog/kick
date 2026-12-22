@@ -2801,7 +2801,7 @@ mod tests {
             let filters = opts
                 .repos
                 .iter()
-                .map(|r| PathFilter::Glob(Fragment::parse(r)))
+                .map(|r| PathFilter::Glob(Fragment::parse(r).unwrap()))
                 .collect::<Vec<_>>();
             let set = set.map(|s| {
                 s.iter()

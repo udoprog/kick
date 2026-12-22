@@ -556,7 +556,7 @@ Extra files to install alongside the binary.
 
 An entry in the array supports the following fields:
 * `source` the local source path being copied, relative to the repo. This can
-  also be a wildcard.
+  also be a [pattern](./package.md#patterns).
 * `dest` the absolute path on the remote host the file is installed to. If this
   ends with a `/` the file name of the source is appended to it, which is what
   you want when the source is a wildcard.

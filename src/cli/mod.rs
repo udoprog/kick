@@ -378,7 +378,7 @@ struct RepoOptions {
     /// A path to an existing directory (relative to the current directory,
     /// absolute, or starting with `~/`) selects the repo containing it.
     /// Anything else is matched against the repo paths relative to the root,
-    /// and may use `*` wildcards.
+    /// and may use the wildcards `*`, `?` and `[..]`.
     ///
     /// Inside of a project, a directory outside of it which belongs to a repo
     /// declared in the global configuration selects among the global repos
@@ -1918,7 +1918,7 @@ fn apply_repo_options(
         .repos
         .iter()
         .map(|raw| PathFilter::new(raw, current_dir, home, paths.root, repos))
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()?;
 
     // A `-p` filter which is neither a directory inside of a repo nor matches
     // any repo path, like `.` at the root, would silently select nothing.
@@ -2263,21 +2263,26 @@ impl<'a> PathFilter<'a> {
     /// If it names an existing directory, relative to `current_dir`, absolute
     /// or starting with `~/`, it selects the repo containing that directory.
     /// Otherwise it is matched against the repo paths relative to `root`,
-    /// which itself may be relative to `current_dir`.
+    /// which itself may be relative to `current_dir`. One which is the same as
+    /// a repo path is never a pattern.
     fn new(
         raw: &'a str,
         current_dir: &Path,
         home: Option<&Path>,
         root: &Path,
         repos: &[Repo],
-    ) -> Self {
+    ) -> Result<Self> {
         if let Some(dir) = resolve_dir(raw, current_dir, home)
             && let Some(repo) = repo_containing(&dir, &current_dir.join(root), repos)
         {
-            return Self::Repo(repo.normalize());
+            return Ok(Self::Repo(repo.normalize()));
         }
 
-        Self::Glob(Fragment::parse(raw))
+        if let Some(repo) = repos.iter().find(|repo| repo.path() == raw) {
+            return Ok(Self::Repo(repo.path().normalize()));
+        }
+
+        Ok(Self::Glob(Fragment::parse(raw)?))
     }
 
     /// Test if the filter matches the repo at `path`.
@@ -3072,7 +3077,7 @@ groups = ["rust"]
         let mut matched = Vec::new();
 
         for file in &deploy.files {
-            for source in Glob::new(&repo_root, &file.source).matcher() {
+            for source in Glob::new(&repo_root, &file.source).unwrap().matcher() {
                 let path = repo_root.join(source.unwrap().as_str());
                 assert!(path.is_file(), "{}", path.display());
                 matched.push(path);
@@ -3177,7 +3182,7 @@ groups = ["rust"]
         let raw = filters.iter().map(|f| f.to_string()).collect::<Vec<_>>();
         let fragments = raw
             .iter()
-            .map(|f| PathFilter::Glob(Fragment::parse(f)))
+            .map(|f| PathFilter::Glob(Fragment::parse(f).unwrap()))
             .collect::<Vec<_>>();
 
         let result = check_path_filters(
@@ -3207,7 +3212,7 @@ groups = ["rust"]
             Some(
                 "Error: The `-p`/`--path` filter `.` does not match any repo configured in `/nonexistent-kick-root/Kick.toml`\n\
                  \n\
-                 Hint: `-p` takes a directory inside of a repo, or a repo path relative to `/nonexistent-kick-root` which supports `*` wildcards, such as `repos/foo` or `repos/bar`\n\
+                 Hint: `-p` takes a directory inside of a repo, or a repo path relative to `/nonexistent-kick-root` which supports the wildcards `*`, `?` and `[..]`, such as `repos/foo` or `repos/bar`\n\
                  Hint: use `--all` to run over every repo, or `--set` to select repos by set\n"
             )
         );
@@ -4403,7 +4408,7 @@ license = \"private\"\n",
     ) -> Vec<Vec<String>> {
         raw.iter()
             .map(|raw| {
-                let filter = PathFilter::new(raw, current, Some(home), root, repos);
+                let filter = PathFilter::new(raw, current, Some(home), root, repos).unwrap();
 
                 repos
                     .iter()
@@ -4529,7 +4534,7 @@ license = \"private\"\n",
         ];
         let filters = raw
             .iter()
-            .map(|r| PathFilter::new(r, &root, Some(&home), &root, &repos))
+            .map(|r| PathFilter::new(r, &root, Some(&home), &root, &repos).unwrap())
             .collect::<Vec<_>>();
         let error = check_path_filters(&root, &raw, &filters, repos.iter().map(|r| r.path()))
             .unwrap_err()
@@ -4538,6 +4543,27 @@ license = \"private\"\n",
             error.contains("filters `.`, `nope` do not match"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn path_filter_patterns() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let repos = test_repos(&["repos/a", "repos/b", "repos/[a]"]);
+        let select = |raw: &str| select(&[raw], &home, &home, &home, &repos).remove(0);
+
+        assert_eq!(select("repos/?"), ["repos/a", "repos/b"]);
+        assert_eq!(select("repos/[!a]"), ["repos/b"]);
+        // The path of a repo is not a pattern.
+        assert_eq!(select("repos/[a]"), ["repos/[a]"]);
+        assert_eq!(select("repos/[[]a]"), ["repos/[a]"]);
+
+        let Err(error) = PathFilter::new("repos/[a", &home, Some(&home), &home, &repos) else {
+            panic!("expected an error");
+        };
+
+        let error = error.to_string();
+        assert!(error.starts_with("Invalid pattern `repos/[a`"), "{error}");
     }
 
     #[test]

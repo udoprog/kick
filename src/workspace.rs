@@ -1,4 +1,5 @@
 use std::collections::{HashSet, VecDeque};
+use std::io;
 use std::ops::Deref;
 use std::path::PathBuf;
 
@@ -131,11 +132,19 @@ fn expand_members(cx: &Ctxt<'_>, root: &Manifest) -> Result<Vec<RelativePathBuf>
         // Glob from the manifest directory as resolved by the context, so
         // that a repo redirected to a worktree is expanded in the worktree.
         let manifest_dir = cx.to_path(root.dir());
-        let glob = Glob::new(&manifest_dir, path);
 
-        for path in glob.matcher() {
-            let path = path.with_context(|| Message::ListingDir(manifest_dir.clone()))?;
+        let mut paths = Glob::new(&manifest_dir, path)?
+            .matcher()
+            .collect::<io::Result<Vec<_>>>()
+            .with_context(|| Message::ListingDir(manifest_dir.clone()))?;
 
+        // As in Cargo, a pattern which matches nothing is the path itself, so
+        // that a directory with a `[` in its name can be written as it is.
+        if paths.is_empty() {
+            paths.push(path.to_owned());
+        }
+
+        for path in paths {
             if workspace.is_excluded(&path) {
                 continue;
             }
@@ -381,6 +390,7 @@ mod tests {
     use crate::cargo::Manifest;
     use crate::model::RepoRef;
     use crate::system::git::parse_url;
+    use crate::testing::with_repo;
 
     use super::Crates;
 
@@ -514,6 +524,51 @@ mod tests {
         .unwrap();
 
         assert_eq!(super::path_members(&root, &root), ["b"]);
+    }
+
+    /// The packages in a workspace with the given `members`.
+    fn members(members: &str) -> crate::error::Result<Vec<String>> {
+        let root = format!("[workspace]\nmembers = {members}\n");
+        let package = |name: &str| format!("[package]\nname = \"{name}\"\n");
+        let names = ["lib1", "lib2", "libx", "lib10", "odd"].map(package);
+
+        let files = [
+            ("Cargo.toml", root.as_str()),
+            ("crates/lib1/Cargo.toml", &names[0]),
+            ("crates/lib2/Cargo.toml", &names[1]),
+            ("crates/libx/Cargo.toml", &names[2]),
+            ("crates/lib10/Cargo.toml", &names[3]),
+            ("crates/[odd]/Cargo.toml", &names[4]),
+        ];
+
+        with_repo("[repo.app]\n", &files, |cx, repo| {
+            let crates = super::open(cx, repo)?.unwrap();
+
+            crates
+                .packages()
+                .map(|manifest| Ok(manifest.ensure_package()?.name()?.to_owned()))
+                .collect()
+        })
+    }
+
+    #[test]
+    fn members_are_patterns() {
+        for (pattern, expected) in [
+            (r#"["crates/lib[0-9]"]"#, &["lib1", "lib2"][..]),
+            (r#"["crates/lib[!0-9]"]"#, &["libx"]),
+            (r#"["crates/lib?"]"#, &["lib1", "lib2", "libx"]),
+            (r#"["crates/[[]*"]"#, &["odd"]),
+            // Matches nothing, so it is the path of a directory.
+            (r#"["crates/[odd]"]"#, &["odd"]),
+        ] {
+            assert_eq!(members(pattern).unwrap(), expected, "{pattern}");
+        }
+
+        let error = members(r#"["crates/lib[0-9"]"#).unwrap_err().to_string();
+        assert!(
+            error.starts_with("Invalid pattern `crates/lib[0-9`"),
+            "{error}"
+        );
     }
 
     #[test]

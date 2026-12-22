@@ -670,7 +670,7 @@ pub(crate) fn deploy(
     // NB: What a wildcard matches can change with the build, so this is checked
     // again once everything has been built.
     let mut destinations = generated.clone();
-    destinations.extend(configured_destinations(cx, repo, plan, &root));
+    destinations.extend(configured_destinations(cx, repo, plan, &root)?);
     check_destinations(targets, &homes, &destinations)?;
 
     if !opts.no_build {
@@ -1176,7 +1176,7 @@ fn collect_files(
     }
 
     for file in &plan.config.files {
-        let glob = Glob::new(root, &file.source);
+        let glob = Glob::new(root, &file.source)?;
         let mut matched = false;
 
         for source in glob.matcher() {
@@ -1235,18 +1235,18 @@ fn file_dest(file: &DeployFile, file_name: &str) -> String {
 
 /// The configured files which exist, as `(what is installed, destination)`.
 ///
-/// Anything which is wrong with them is left to [`collect_files`], since they
-/// might not have been built yet.
+/// Anything which is wrong with them, other than an invalid pattern, is left to
+/// [`collect_files`], since they might not have been built yet.
 fn configured_destinations(
     cx: &Ctxt<'_>,
     repo: &Repo,
     plan: &Plan,
     root: &Path,
-) -> Vec<(String, String)> {
+) -> Result<Vec<(String, String)>> {
     let mut out = Vec::new();
 
     for file in &plan.config.files {
-        let glob = Glob::new(root, &file.source);
+        let glob = Glob::new(root, &file.source)?;
 
         for relative in glob.matcher().filter_map(Result::ok) {
             if let Some(file_name) = relative.file_name() {
@@ -1256,7 +1256,7 @@ fn configured_destinations(
         }
     }
 
-    out
+    Ok(out)
 }
 
 /// Everything which is installed other than the configured files, as `(what is
@@ -4018,6 +4018,23 @@ files = [{ source = "conf/a.conf", dest = "/units/track.service" }]
                 "{error}"
             );
             assert!(error.ends_with("a.conf"), "{error}");
+        }
+
+        #[test]
+        fn invalid_pattern() {
+            let error = destination_error(
+                r#"
+build.binary = "track"
+[deploy]
+kind = "local"
+systemd = false
+files = [{ source = "conf/[ab.conf", dest = "/etc/" }]
+"#,
+            );
+            assert!(
+                error.starts_with("Invalid pattern `conf/[ab.conf`"),
+                "{error}"
+            );
         }
 
         #[test]

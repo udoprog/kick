@@ -15,7 +15,8 @@ bumping versions.
 
 Available fields are:
 
-* `paths` - Array of patterns to match when performing a version replacement.
+* `paths` - Array of [patterns](./package.md#patterns) for the files to perform
+  the replacement in.
 * `pattern` - A regular expression which performs the replacement. Use the
   `?P<version>` group name to define what is being replaced.
 

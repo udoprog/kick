@@ -613,7 +613,7 @@ pub(super) fn collect_hints(error: &Error) -> Vec<String> {
                 push_unique(
                     &mut hints,
                     format!(
-                        "`-p` takes a directory inside of a repo, or a repo path relative to `{}` which supports `*` wildcards{examples}",
+                        "`-p` takes a directory inside of a repo, or a repo path relative to `{}` which supports the wildcards `*`, `?` and `[..]`{examples}",
                         root.tilde()
                     ),
                 );

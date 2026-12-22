@@ -24,7 +24,7 @@ dest = "usr/share/applications/"
 * `binaries = true` includes the binaries of your crates, as built into
   `target/release`. Leave one out with `binaries = { exclude = ["web"] }`.
 * Each `[[package.files]]` entry copies files into the package. `source` may be
-  a wildcard such as `"assets/*"`, and `dest` is where they go: a directory if
+  a [pattern](reference/config/package.md#patterns) such as `"assets/*"`, and `dest` is where they go: a directory if
   it ends with a `/`, otherwise the path of the file. Set Unix file
   permissions with `mode` (such as `mode = "0755"`), or omit it to preserve the
   source file's permissions.

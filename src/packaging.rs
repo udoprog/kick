@@ -124,7 +124,7 @@ fn collect_files(
         let from = cx.to_path(repo.path());
 
         let source = RelativePath::new(&file.source);
-        let glob = Glob::new(&from, source);
+        let glob = Glob::new(&from, source)?;
         let mut matched = false;
 
         for source in glob.matcher() {

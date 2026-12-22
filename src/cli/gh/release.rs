@@ -30,7 +30,8 @@ pub(super) struct Opts {
     /// Indicates if the new release is a draft.
     #[arg(long)]
     draft: bool,
-    /// Pattern of release assets to upload.
+    /// Pattern of release assets to upload, which can have the wildcards `*`,
+    /// `**`, `?` and `[..]`.
     #[arg(long)]
     upload: Vec<RelativePathBuf>,
     /// Delete any existing releases.
@@ -139,6 +140,15 @@ async fn run(
     let Some(path) = repo.repo() else {
         return Err(Message::GhNotGithubRepo.into());
     };
+
+    // Before anything is changed, so that an invalid pattern has no effect.
+    let root = cx.to_path(repo.path());
+
+    let uploads = opts
+        .upload
+        .iter()
+        .map(|upload| Glob::new(&root, upload))
+        .collect::<Result<Vec<_>>>()?;
 
     let git_sha;
 
@@ -271,11 +281,7 @@ async fn run(
 
     let mut uploaded = 0usize;
 
-    for upload in &opts.upload {
-        let root = cx.to_path(repo.path());
-
-        let glob = Glob::new(&root, &upload);
-
+    for glob in &uploads {
         for m in glob.matcher() {
             let m = m.with_context(|| Message::ListingDir(root.clone()))?;
 

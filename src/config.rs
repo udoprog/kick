@@ -844,7 +844,7 @@ impl Replacement {
         mut stage: impl FnMut(Replaced) -> Result<()>,
     ) -> Result<()> {
         for path in &self.paths {
-            let glob = Glob::new(root, path);
+            let glob = Glob::new(root, path)?;
 
             for path in glob.matcher() {
                 let path = path.with_context(|| Message::ListingDir(root.to_owned()))?;

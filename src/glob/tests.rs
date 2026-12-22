@@ -5,28 +5,28 @@ use super::{Fragment, Glob};
 
 #[test]
 fn test_fragment() {
-    let fragment = Fragment::parse("abc*def.*");
+    let fragment = Fragment::parse("abc*def.*").unwrap();
     assert!(fragment.is_match("abc_xyz_def.exe"));
     assert!(fragment.is_match("abc_xyz_def."));
     assert!(!fragment.is_match("ab_xyz_def.exe"));
     assert!(!fragment.is_match("abcdef"));
     assert!(!fragment.is_match("abc_xyz_def"));
 
-    let fragment = Fragment::parse("*def");
+    let fragment = Fragment::parse("*def").unwrap();
     assert!(fragment.is_match("abcdef"));
     assert!(!fragment.is_match("abcdeftrailing"));
 
-    let fragment = Fragment::parse("abc*");
+    let fragment = Fragment::parse("abc*").unwrap();
     assert!(fragment.is_match("abcdef"));
     assert!(!fragment.is_match("leadingabc"));
 
-    let fragment = Fragment::parse("*def");
+    let fragment = Fragment::parse("*def").unwrap();
     assert!(fragment.is_match("abcdef"));
 }
 
 #[test]
 fn wildcard_goes_on_after_a_mismatch() {
-    let core = Fragment::parse("*-core");
+    let core = Fragment::parse("*-core").unwrap();
     assert!(core.is_match("my-core"));
     assert!(core.is_match("my-lib-core"));
     assert!(core.is_match("my-core-core"));
@@ -34,20 +34,101 @@ fn wildcard_goes_on_after_a_mismatch() {
     assert!(!core.is_match("my-lib-cor"));
     assert!(!core.is_match("my-core-lib"));
 
-    let md = Fragment::parse("*.md");
+    let md = Fragment::parse("*.md").unwrap();
     assert!(md.is_match("a.b.md"));
     assert!(md.is_match("v0.1.md"));
     assert!(!md.is_match("a.md.txt"));
 
-    let several = Fragment::parse("a*b*c");
+    let several = Fragment::parse("a*b*c").unwrap();
     assert!(several.is_match("abc"));
     assert!(several.is_match("a-b-b-c-c"));
     assert!(several.is_match("aåbäc"));
     assert!(!several.is_match("acb"));
 
     // Takes too long if every wildcard is tried everywhere.
-    let many = Fragment::parse("*a*a*a*a*a*a*a*a*a*a*b");
+    let many = Fragment::parse("*a*a*a*a*a*a*a*a*a*a*b").unwrap();
     assert!(!many.is_match(&"a".repeat(200)));
+}
+
+#[test]
+fn single_characters() {
+    let is_match = |pattern: &str, name: &str| Fragment::parse(pattern).unwrap().is_match(name);
+
+    for (pattern, matching, other) in [
+        ("lib?", &["lib1", "libå", "lib?"][..], &["lib", "lib10"][..]),
+        (
+            "lib[0-9]",
+            &["lib0", "lib5", "lib9"],
+            &["lib", "liba", "lib10", "lib-"],
+        ),
+        ("lib[!0-9]", &["liba", "lib-"], &["lib", "lib5", "libab"]),
+        ("[a-cx-z_]", &["a", "b", "y", "_"], &["d", "-", "w"]),
+        ("[à-ö]", &["ä", "ö"], &["a"]),
+        // A `-` at the start or end, and a `!` which isn't at the start.
+        ("[-a]", &["-", "a"], &["b"]),
+        ("[a-]", &["-", "a"], &["b"]),
+        ("[a!]", &["a", "!"], &["b"]),
+        // A `]` at the start is part of the set.
+        ("[]]", &["]"], &["[", ""]),
+        ("[]a]", &["]", "a"], &["b", "a]"]),
+        ("[!]]", &["a", "["], &["]"]),
+        ("[!!]", &["a"], &["!"]),
+        // The end of the range is before its start.
+        ("[z-a]", &[], &["a", "m", "z", "-"]),
+        ("[[]a]", &["[a]"], &["a", "[", "[[]a]"]),
+        ("[*][?]", &["*?"], &["ab"]),
+        ("a]", &["a]"], &["a"]),
+        // Together with a wildcard, which has to try again.
+        ("*[0-9]?", &["a1b", "a1b2c", "123"], &["a1", "1bc"]),
+        ("*-?.rs", &["a-b-c.rs"], &["a-b-.rs", "a.rs"]),
+    ] {
+        for name in matching {
+            assert!(is_match(pattern, name), "{pattern}: {name}");
+        }
+
+        for name in other {
+            assert!(!is_match(pattern, name), "{pattern}: {name}");
+        }
+    }
+}
+
+#[test]
+fn sets_have_to_be_closed() {
+    for pattern in ["[", "[]", "[!", "[!]", "a[b", "a[!b", "[a]["] {
+        let error = Fragment::parse(pattern).unwrap_err().to_string();
+        let expected = format!("Invalid pattern `{pattern}`:");
+        assert!(error.starts_with(&expected), "{error}");
+    }
+
+    // A set is part of a single name, and the whole pattern is in the error.
+    let error = Glob::new("root", "src/[a/b]").err().unwrap().to_string();
+    assert!(error.starts_with("Invalid pattern `src/[a/b]`:"), "{error}");
+}
+
+#[test]
+fn escaped_names_are_not_wildcards() {
+    let has_wildcard = |pattern: &str| Glob::new("root", pattern).unwrap().has_wildcard();
+
+    for pattern in ["a/b", "[[]a]", "a[*]/[?]b"] {
+        assert!(!has_wildcard(pattern), "{pattern}");
+    }
+
+    for pattern in ["a*", "a/?", "[ab]/c", "[!a]", "**"] {
+        assert!(has_wildcard(pattern), "{pattern}");
+    }
+}
+
+#[test]
+fn patterns_in_names_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    // Neither the root nor directories which are found are patterns.
+    let root = dir.path().join("[root]");
+    write(&root, &["[a]/x1", "[a]/x2", "[a]/xy", "a/x1"]);
+
+    assert_eq!(matches(&root, "*/x[0-9]"), ["[a]/x1", "[a]/x2", "a/x1"]);
+    assert_eq!(matches(&root, "**/x1"), ["[a]/x1", "a/x1"]);
+    assert_eq!(matches(&root, "[[]a]/x?"), ["[a]/x1", "[a]/x2", "[a]/xy"]);
+    assert_eq!(matches(&root, "[a]/x1"), ["a/x1"]);
 }
 
 fn write(root: &Path, paths: &[&str]) {
@@ -60,6 +141,7 @@ fn write(root: &Path, paths: &[&str]) {
 
 fn matches(root: &Path, pattern: &str) -> Vec<String> {
     Glob::new(root, pattern)
+        .unwrap()
         .matcher()
         .map(|path| path.unwrap().into_string())
         .collect()

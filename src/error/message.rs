@@ -297,6 +297,10 @@ pub(crate) enum Message {
     RelativePath(String),
     #[message("Listing {}", .0.tilde())]
     ListingDir(PathBuf),
+    #[message(
+        "Invalid pattern `{pattern}`: a `[` has no matching `]`, write it as `[[]` to match the character itself"
+    )]
+    InvalidPattern { pattern: String },
     #[message("Unsupported option `{option}` in `hashFiles`")]
     WorkflowHashFilesOption { option: String },
     #[message("Expected `{pattern}` in `hashFiles` to have no `.` or `..`")]

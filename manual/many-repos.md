@@ -536,8 +536,8 @@ all of them. To narrow the selection:
 
 * `-p`/`--path` selects by directory. A path to an existing directory, such as
   `-p .` or `-p ~/projects/repos/alpha/src`, selects the repo containing it.
-  Anything else is matched against repo paths relative to the root, using `*`
-  wildcards: `-p repos/alpha` or `-p 'repos/*'`.
+  Anything else is matched against repo paths relative to the root, using the
+  wildcards `*`, `?` and `[..]`: `-p repos/alpha` or `-p 'repos/*'`.
 * `-n`/`--repo-name` selects by name, such as `-n alpha`. A repo's name is its
   [`alias`](reference/config/toplevel.md#alias) if set, otherwise its
   [`name`](reference/config/toplevel.md#name), otherwise its directory name. A

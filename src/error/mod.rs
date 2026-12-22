@@ -354,13 +354,13 @@ mod tests {
             "\
 Error: The `-p`/`--path` filter `nope` does not match any repo configured in `/src/Kick.toml`
 
-Hint: `-p` takes a directory inside of a repo, or a repo path relative to `/src` which supports `*` wildcards, such as `a`
+Hint: `-p` takes a directory inside of a repo, or a repo path relative to `/src` which supports the wildcards `*`, `?` and `[..]`, such as `a`
 Hint: use `--all` to run over every repo, or `--set` to select repos by set
 ",
             "\
 \x1b[1;31mError:\x1b[0m The `-p`/`--path` filter `nope` does not match any repo configured in `/src/Kick.toml`
 
-\x1b[1;34mHint:\x1b[0m `-p` takes a directory inside of a repo, or a repo path relative to `/src` which supports `*` wildcards, such as `a`
+\x1b[1;34mHint:\x1b[0m `-p` takes a directory inside of a repo, or a repo path relative to `/src` which supports the wildcards `*`, `?` and `[..]`, such as `a`
 \x1b[1;34mHint:\x1b[0m use `--all` to run over every repo, or `--set` to select repos by set
 ",
         );
