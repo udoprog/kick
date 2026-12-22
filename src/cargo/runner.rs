@@ -347,14 +347,14 @@ fn read_output(
 
         let stdout_res = (|| -> Result<Vec<Message>> {
             let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
+            let mut buf = Vec::new();
             let mut messages = Vec::new();
 
             loop {
-                line.clear();
+                buf.clear();
 
                 if reader
-                    .read_line(&mut line)
+                    .read_until(b'\n', &mut buf)
                     .context(ErrorMessage::CargoReadOutput)?
                     == 0
                 {
@@ -362,6 +362,7 @@ fn read_output(
                 }
 
                 if json_mode {
+                    let line = String::from_utf8_lossy(&buf);
                     let trimmed = line.trim();
 
                     if trimmed.is_empty() {
@@ -415,10 +416,10 @@ fn read_output(
                             messages.push(Message::BuildFinished(finished));
                         }
                         Ok(Message::Other) => {}
-                        Err(_) => printed.print(line.as_bytes()),
+                        Err(_) => printed.print(&buf),
                     }
                 } else {
-                    printed.print(line.as_bytes());
+                    printed.print(&buf);
                 }
             }
 
@@ -485,7 +486,9 @@ fn prepare_command(command: &Command, colored: bool) -> (Command, bool) {
         "--message-format=json"
     };
 
-    let insert_at = scan_end.min(cmd.args.len());
+    // For `cargo run`, everything after the first positional argument belongs
+    // to the program.
+    let insert_at = after_subcommand.min(cmd.args.len());
     cmd.args.insert(insert_at, OsArg::from(format));
     (cmd, true)
 }
@@ -829,7 +832,46 @@ mod tests {
     }
 
     #[test]
-    fn prepares_cargo_build_and_inserts_before_separator() {
+    fn message_format_is_not_an_argument_of_the_program() {
+        let prepare = |args: &[&str]| {
+            let mut cmd = Command::new("cargo");
+            cmd.args(args.iter().copied());
+            let (prepared, json_mode) = prepare_command(&cmd, false);
+            assert!(json_mode);
+
+            prepared
+                .args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            prepare(&["run", "x"]),
+            ["run", "--message-format=json", "x"]
+        );
+        assert_eq!(
+            prepare(&["run", "--", "x"]),
+            ["run", "--message-format=json", "--", "x"]
+        );
+        assert_eq!(
+            prepare(&["+nightly", "--color", "never", "r", "-q", "x", "-y"]),
+            [
+                "+nightly",
+                "--color",
+                "never",
+                "r",
+                "--message-format=json",
+                "-q",
+                "x",
+                "-y",
+            ]
+        );
+        assert_eq!(prepare(&["build"]), ["build", "--message-format=json"]);
+    }
+
+    #[test]
+    fn prepares_cargo_test_with_separator() {
         let mut cmd = Command::new("cargo");
         cmd.args(["test", "--lib", "--", "--nocapture"]);
 
@@ -844,8 +886,8 @@ mod tests {
             args,
             [
                 "test",
-                "--lib",
                 "--message-format=json-diagnostic-rendered-ansi",
+                "--lib",
                 "--",
                 "--nocapture",
             ]
@@ -890,8 +932,8 @@ mod tests {
                 "--",
                 "cargo",
                 "build",
-                "--all-features",
                 "--message-format=json",
+                "--all-features",
             ]
         );
     }
@@ -979,6 +1021,29 @@ mod tests {
             [Message::BuildFinished(BuildFinished { success: true })]
         );
         assert_eq!(seen, ["   Compiling demo v0.1.0\n", "warning: test\n"]);
+    }
+
+    #[test]
+    fn reads_stdout_which_is_not_utf8() {
+        let stdout = b"printed \xff\n{\"reason\":\"build-finished\",\"success\":true}\n\xfe";
+
+        let read = |json_mode| {
+            let printed = Printed::new(&Recorder::new(), CommandLog::default(), false);
+            let opts = RunOptions::default();
+            let messages = read_output(&stdout[..], &b""[..], json_mode, opts, &printed).unwrap();
+            (messages, printed.held.into_inner().unwrap())
+        };
+
+        let (messages, held) = read(true);
+        assert_eq!(
+            messages,
+            [Message::BuildFinished(BuildFinished { success: true })]
+        );
+        assert_eq!(held, b"printed \xff\n\xfe\n");
+
+        let (messages, held) = read(false);
+        assert!(messages.is_empty());
+        assert_eq!(held, [&stdout[..], b"\n"].concat());
     }
 
     #[cfg(unix)]
