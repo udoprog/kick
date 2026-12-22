@@ -251,8 +251,6 @@ pub(crate) enum Message {
     PathInvalidUtf8,
     #[message("Destination is not valid UTF-8")]
     DestinationInvalidUtf8,
-    #[message("Parsing offset in `{0}`")]
-    GitParseOffset(String),
     #[message("Running `git {args}` in {dir}: Unexpected output `{output}`", dir = .dir.tilde())]
     GitUnexpectedOutput {
         args: String,

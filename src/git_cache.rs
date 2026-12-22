@@ -217,12 +217,8 @@ impl<'repo, 'a> GitCache<'repo, 'a> {
                         return Ok(true);
                     };
 
-                    if describe.offset.is_none() {
-                        tracing::trace!("No offset detected (tag: {})", describe.tag);
-                        return Ok(true);
-                    }
-
-                    Ok(false)
+                    tracing::trace!("{} commit(s) since tag {}", describe.offset, describe.tag);
+                    Ok(!describe.is_tagged())
                 })?;
             self.unreleased_init = true;
         }

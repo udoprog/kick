@@ -591,7 +591,7 @@ impl Git {
             self.remote_update(scope, dir)?;
         }
 
-        let args = ["describe", "--tags"];
+        let args = ["describe", "--tags", "--long"];
         let output = self.query(scope, dir, &args)?;
 
         if !output.status.success() {
@@ -604,25 +604,13 @@ impl Git {
             .with_context(|| running(dir, &args))?
             .trim();
 
-        let Some(((tag, offset), _)) = string
-            .rsplit_once('-')
-            .and_then(|(rest, hash)| Some((rest.rsplit_once('-')?, hash)))
-        else {
-            return Ok(Some(DescribeTags {
-                tag: string.to_string(),
-                offset: None,
-            }));
-        };
+        let describe = parse_describe(string).with_context(|| Message::GitUnexpectedOutput {
+            args: args.join(" "),
+            dir: absolute(dir),
+            output: string.to_owned(),
+        })?;
 
-        let offset = offset
-            .parse()
-            .with_context(|| Message::GitParseOffset(string.to_owned()))
-            .with_context(|| running(dir, &args))?;
-
-        Ok(Some(DescribeTags {
-            tag: tag.to_string(),
-            offset: Some(offset),
-        }))
+        Ok(Some(describe))
     }
 
     /// Test if `dir` is inside of a git work tree.
@@ -1297,9 +1285,30 @@ fn failed(output: &Output) -> Error {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct DescribeTags {
     pub(crate) tag: String,
-    pub(crate) offset: Option<usize>,
+    /// Number of commits since the tag.
+    pub(crate) offset: usize,
+}
+
+impl DescribeTags {
+    /// Test if the described commit is itself tagged.
+    pub(crate) fn is_tagged(&self) -> bool {
+        self.offset == 0
+    }
+}
+
+/// Parse the `<tag>-<offset>-g<hash>` output of `git describe --long`, where
+/// the tag might contain dashes.
+fn parse_describe(string: &str) -> Option<DescribeTags> {
+    let (rest, _) = string.rsplit_once('-')?;
+    let (tag, offset) = rest.rsplit_once('-')?;
+
+    Some(DescribeTags {
+        tag: tag.to_owned(),
+        offset: offset.parse().ok()?,
+    })
 }
 
 /// Git credentials.
@@ -1366,7 +1375,7 @@ pub(crate) fn strip_git_suffix(url: &mut Url) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Git, Upstream, parse_upstream, parse_url};
+    use super::{DescribeTags, Git, Upstream, parse_describe, parse_upstream, parse_url};
     use crate::worktree::tests::git;
 
     fn upstream(local: &str, remote: &str) -> Option<Upstream> {
@@ -1374,6 +1383,31 @@ mod tests {
             local: local.to_owned(),
             remote: remote.to_owned(),
         })
+    }
+
+    #[test]
+    fn describe_separates_tag_and_offset() {
+        let check = |string: &str, tag: &str, offset: usize| {
+            let describe = parse_describe(string).unwrap();
+            assert_eq!(
+                describe,
+                DescribeTags {
+                    tag: tag.to_owned(),
+                    offset,
+                }
+            );
+            assert_eq!(describe.is_tagged(), offset == 0, "{string}");
+        };
+
+        check("0.1.0-0-g1f51e9e", "0.1.0", 0);
+        check("0.1.0-1-g1f51e9e", "0.1.0", 1);
+        check("foo-macros-0.2.1-0-g1f51e9e", "foo-macros-0.2.1", 0);
+        check("foo-macros-0.2.1-12-g1f51e9e", "foo-macros-0.2.1", 12);
+        check("1.0.0-rc-1-0-g1f51e9e", "1.0.0-rc-1", 0);
+
+        assert_eq!(parse_describe(""), None);
+        assert_eq!(parse_describe("0.1.0"), None);
+        assert_eq!(parse_describe("foo-macros-0.2.1"), None);
     }
 
     #[test]

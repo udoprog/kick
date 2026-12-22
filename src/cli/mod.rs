@@ -1471,13 +1471,7 @@ pub(crate) async fn entry(
     }
 
     if let Some(opts) = repo_opts {
-        let mut remaining = RepoSet::default();
-
-        for repo in cx.repos() {
-            if !matches!(repo.state(), State::Error | State::Pending) {
-                remaining.insert(repo);
-            }
-        }
+        let remaining = remaining_repos(cx.repos());
 
         for name in opts.set_remaining.iter() {
             sets.save_temporary(name, remaining.clone(), "Remaining repo set");
@@ -1493,6 +1487,19 @@ pub(crate) async fn entry(
     }
 
     Ok(outcome)
+}
+
+/// The repos which failed or were never reached.
+fn remaining_repos<'a>(repos: impl IntoIterator<Item = &'a Repo>) -> RepoSet {
+    let mut remaining = RepoSet::default();
+
+    for repo in repos {
+        if matches!(repo.state(), State::Error | State::Pending) {
+            remaining.insert(repo);
+        }
+    }
+
+    remaining
 }
 
 /// Load configuration, failing on errors unless `inspecting`, in which case
@@ -2460,7 +2467,7 @@ mod tests {
 
     use super::{
         PathFilter, RepoOptions, check_path_filters, collect_repos, command, nested_worktree,
-        parse_args, selects_global_repos, unregistered_git_checkout,
+        parse_args, remaining_repos, selects_global_repos, unregistered_git_checkout,
     };
     use crate::config;
     use crate::ctxt::{Paths, Redirect};
@@ -2554,6 +2561,28 @@ mod tests {
         }
 
         assert!(command.find_subcommand("self-update").is_some());
+    }
+
+    #[test]
+    fn remaining_repos_are_failed_or_unvisited() {
+        let repo = |path: &str| Repo::new([RepoSource::Git], path.into(), None);
+
+        let repos = [
+            repo("succeeded"),
+            repo("failed"),
+            repo("unvisited"),
+            repo("disabled"),
+        ];
+
+        repos[0].set_success();
+        repos[1].set_error();
+        repos[3].disable();
+
+        let remaining = remaining_repos(&repos);
+        assert_eq!(
+            remaining.iter().collect::<Vec<_>>(),
+            ["failed", "unvisited"]
+        );
     }
 
     #[test]
