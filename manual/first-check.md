@@ -136,8 +136,8 @@ project:
   documentation and README, once you [configure them](reference/config/badges.md).
 
 `kick check --url-checks` also fetches every URL the documentation links to.
-Each broken one is reported on stderr with the file, line and column which link
-to it:
+Each one which is broken, can't be reached or doesn't answer within 30 seconds
+is reported on stderr with the file, line and column which link to it:
 
 ```text
 ✗  error bad url `https://example.com/missing`: 404 Not Found

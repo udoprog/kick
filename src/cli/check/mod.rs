@@ -2,8 +2,9 @@ pub(crate) mod cargo;
 pub(crate) mod ci;
 mod readme;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+use std::time::Duration;
 
 use crate::error::{Context, Error, Message, Result};
 use clap::Parser;
@@ -18,11 +19,14 @@ use crate::ctxt::{Ctxt, Paths};
 use crate::manifest;
 use crate::model::{Repo, UpdateParams};
 use crate::overlay;
-use crate::urls::{Test as UrlTest, UrlError, Urls};
+use crate::urls::{self, Test as UrlTest, UrlError, Urls};
 use crate::version_groups::{self, ResolvedGroups};
 use crate::workspace::Crates;
 
 use crate::cli::WithRepos;
+
+/// How long to wait for the answer to each URL.
+const URL_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default, Debug, Parser)]
 pub(crate) struct Opts {
@@ -67,18 +71,19 @@ pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts)
     let urls = urls.into_inner().unwrap_or_else(|e| e.into_inner());
 
     let paths = with_repos.cx.paths;
-    let mut problems = 0;
 
-    for (url, test) in urls.bad_urls() {
-        problems += 1;
+    let mut problems = report_bad_urls(
+        &scope,
+        paths,
+        urls.bad_urls().map(|(url, test)| {
+            let message = match &test.error {
+                Some(error) => format!("bad url `{url}`: {error}"),
+                None => format!("bad url `{url}`"),
+            };
 
-        let message = match &test.error {
-            Some(error) => format!("bad url `{url}`: {error}"),
-            None => format!("bad url `{url}`"),
-        };
-
-        scope.emit(bad_url(paths, test, message)?);
-    }
+            (message, test)
+        }),
+    )?;
 
     if opts.url_checks && urls.check_urls() > 0 {
         problems += scope
@@ -190,16 +195,38 @@ fn check_manifest(cx: &Ctxt<'_>, path: &RelativePath) -> Result<()> {
     Ok(())
 }
 
-/// A URL which is bad where `test` found it.
-fn bad_url(paths: Paths<'_>, test: &UrlTest, message: String) -> Result<Diagnostic> {
-    let (line, column, string) =
-        changes::temporary_line_fix(&test.file, test.range.start, test.line_offset)?;
+/// Report bad URLs, each a message and where it was found, sorted by place and
+/// returning how many there are.
+///
+/// The documentation of a crate is read both for its own README and for that of
+/// its repo, so the same place is only reported once.
+fn report_bad_urls<'a>(
+    scope: &Scope,
+    paths: Paths<'_>,
+    bad: impl IntoIterator<Item = (String, &'a UrlTest)>,
+) -> Result<usize> {
+    let mut places = BTreeMap::new();
 
-    Ok(Diagnostic::error(message)
-        .file(paths.display(&test.path))
-        .line(line)
-        .column(column)
-        .note(string.trim()))
+    for (message, test) in bad {
+        let (line, column, string) =
+            changes::temporary_line_fix(&test.file, test.range.start, test.line_offset)?;
+
+        places.insert((&test.path, line, column, message), string);
+    }
+
+    let count = places.len();
+
+    for ((path, line, column, message), string) in places {
+        scope.emit(
+            Diagnostic::error(message)
+                .file(paths.display(path))
+                .line(line)
+                .column(column)
+                .note(string.trim()),
+        );
+    }
+
+    Ok(count)
 }
 
 #[tracing::instrument(skip_all)]
@@ -403,11 +430,12 @@ async fn url_checks(scope: &Scope, paths: Paths<'_>, urls: Urls) -> Result<usize
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
 
     let total = urls.check_urls();
-    let checks = urls.check_urls_task(3, tx);
+    let client = urls::client(URL_TIMEOUT)?;
+    let checks = urls.check_urls_task(&client, 3, tx);
     tokio::pin!(checks);
     let mut count = 1;
     let mut completed = false;
-    let mut failed = 0;
+    let mut failed = Vec::new();
 
     scope.progress(0, total);
 
@@ -418,21 +446,11 @@ async fn url_checks(scope: &Scope, paths: Paths<'_>, urls: Urls) -> Result<usize
                 completed = true;
             }
             result = rx.recv() => {
-                let result = match result {
-                    Some(result) => result,
-                    None => break,
+                let Some(result) = result else {
+                    break;
                 };
 
-                match result {
-                    Ok(_) => {}
-                    Err(UrlError { url, status, tests }) => {
-                        failed += 1;
-
-                        for test in &tests {
-                            scope.emit(bad_url(paths, test, format!("bad url `{url}`: {status}"))?);
-                        }
-                    }
-                }
+                failed.extend(result);
 
                 scope.progress(count, total);
                 count += 1;
@@ -440,11 +458,21 @@ async fn url_checks(scope: &Scope, paths: Paths<'_>, urls: Urls) -> Result<usize
         }
     }
 
-    if failed > 0 {
-        scope.result(format!("{failed} bad"));
+    report_bad_urls(
+        scope,
+        paths,
+        failed.iter().flat_map(|UrlError { url, cause, tests }| {
+            tests
+                .iter()
+                .map(move |test| (format!("bad url `{url}`: {cause}"), test))
+        }),
+    )?;
+
+    if !failed.is_empty() {
+        scope.result(format!("{} bad", failed.len()));
     }
 
-    Ok(failed)
+    Ok(failed.len())
 }
 
 #[cfg(test)]
@@ -499,6 +527,68 @@ mod tests {
             assert_eq!(primary.ensure_package().unwrap().name().unwrap(), "beta");
 
             super::check(&Recorder::new(), cx, repo, &mut Urls::default(), None).unwrap();
+        });
+    }
+
+    /// The documentation of a crate in the root of a repo is read twice, for
+    /// the README of the repo and for that of the crate.
+    #[test]
+    fn bad_urls_are_reported_once_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("name");
+
+        let up = crate::urls::tests::serve(|_| Some(200));
+        let down = crate::urls::tests::refused();
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"name\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            format!(
+                "//! See <{down}/b>.\n//!\n//! See <{up}/ok> and <ftp://example.com/>.\n//!\n//! See <{down}/a> and <{down}/b>.\n"
+            ),
+        )
+        .unwrap();
+
+        git(dir.path(), &["init", "-q", root.to_str().unwrap()]);
+
+        with_repo(&root, |cx, repo| {
+            let mut urls = Urls::default();
+            super::check(&Recorder::new(), cx, repo, &mut urls, None).unwrap();
+            assert_eq!(urls.check_urls(), 3);
+            assert_eq!(urls.bad_urls().count(), 2);
+
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+
+            let (failed, shown) = fanfare::testing::record(|scope| {
+                runtime.block_on(super::url_checks(scope, cx.paths, urls))
+            });
+            assert_eq!(failed.unwrap(), 2);
+
+            let shown = shown
+                .diagnostics()
+                .iter()
+                .map(|d| {
+                    let (message, _) = d.message().split_once(": ").unwrap();
+                    (d.line().unwrap(), message.to_owned())
+                })
+                .collect::<Vec<_>>();
+
+            assert_eq!(
+                shown,
+                [
+                    (1, format!("bad url `{down}/b`")),
+                    (5, format!("bad url `{down}/a`")),
+                    (5, format!("bad url `{down}/b`")),
+                ]
+            );
         });
     }
 

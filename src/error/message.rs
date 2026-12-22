@@ -90,10 +90,6 @@ pub(crate) enum Message {
     UnsupportedUrlScheme { url: String },
     #[message("Invalid URL `{url}`")]
     InvalidUrl { url: String },
-    #[message("Building request for `{url}`")]
-    BuildingUrlRequest { url: String },
-    #[message("Checking URL `{url}`")]
-    CheckingUrl { url: String },
 
     #[message("Invalid semantic version `{0}`")]
     InvalidSemver(String),
