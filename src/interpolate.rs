@@ -166,6 +166,12 @@ pub(crate) fn string(
     Ok(out)
 }
 
+/// Escape a value which is stored to be interpolated later, so that every `$` in
+/// it is literal.
+pub(crate) fn escape(value: &str) -> String {
+    value.replace('$', "$$")
+}
+
 /// Split a leading variable name off of `input`, which is
 /// `[A-Za-z_][A-Za-z0-9_]*`.
 fn split_name(input: &str) -> (&str, &str) {
@@ -235,7 +241,7 @@ mod tests {
     use std::ffi::OsString;
     use std::path::Path;
 
-    use super::{Error, path, string};
+    use super::{Error, escape, path, string};
 
     fn lookup(name: &str) -> Option<OsString> {
         match name {
@@ -306,6 +312,10 @@ mod tests {
         assert_eq!(s("$$NAME").unwrap(), "$NAME");
         assert_eq!(s("$$$NAME").unwrap(), "$kick");
         assert_eq!(s("$${NAME}").unwrap(), "${NAME}");
+
+        for value in ["a", "a$b", "$NAME", "${NAME}", "a$$b", "$"] {
+            assert_eq!(s(&escape(value)).unwrap(), value);
+        }
     }
 
     #[test]

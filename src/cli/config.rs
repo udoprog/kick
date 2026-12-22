@@ -1856,6 +1856,46 @@ mod tests {
     }
 
     #[test]
+    fn adds_lists_and_removes_path_with_dollar() {
+        let f = Fixture::new();
+        let name = "a$KICK_TEST_UNSET";
+        let new = "b$KICK_TEST_UNSET";
+        fs::create_dir(f.home.join(name)).unwrap();
+        fs::create_dir(f.home.join(new)).unwrap();
+
+        let ls = || {
+            let global = Global::new(&f.config, &f.home, false);
+            let cx = Cx {
+                config: &f.config,
+                home: &f.home,
+                current_dir: &f.home,
+                git: None,
+            };
+            let mut out = Vec::new();
+            super::ls(&cx, &global, None, &[&f.config], &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+
+        f.run(None, add(name)).unwrap();
+        let kick = read(&f.config);
+        assert!(kick.contains("[repo.\"~/a$$KICK_TEST_UNSET\"]"), "{kick}");
+
+        let out = ls();
+        assert!(out.starts_with("~/a$$KICK_TEST_UNSET\n  path: "), "{out}");
+        assert!(!out.contains("error"), "{out}");
+
+        let e = error(f.run(None, add(name)));
+        assert!(e.contains("already registered"), "{e}");
+
+        f.mv(name, new).unwrap();
+        let out = ls();
+        assert!(out.starts_with("~/b$$KICK_TEST_UNSET\n  path: "), "{out}");
+
+        f.run(None, remove(new)).unwrap();
+        assert!(ls().contains("No projects registered"));
+    }
+
+    #[test]
     fn lists_discovered_projects() {
         let f = Fixture::new();
 

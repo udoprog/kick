@@ -46,6 +46,7 @@ use relative_path::RelativePathBuf;
 
 use crate::interpolate;
 use crate::manifest::{self, ManifestVersion};
+use crate::overlay;
 use crate::tilde::Tilde;
 use crate::worktree;
 
@@ -758,7 +759,7 @@ impl Global {
             fs::create_dir_all(parent).with_context(|| Message::CreatingDir(parent.to_owned()))?;
         }
 
-        fs::write(&write_path, doc.to_string()).with_context(|| Message::WritingFile(write_path))
+        overlay::write_atomic(&write_path, doc.to_string().as_bytes())
     }
 }
 
@@ -1063,7 +1064,7 @@ pub(crate) fn display(home: &Path, path: &Path) -> String {
 /// The key a directory is registered under in the global configuration: a
 /// path relative to `root` if `root` is configured and `path` is inside it,
 /// else a path starting with `~/` if it is inside of the home directory,
-/// otherwise the absolute path.
+/// otherwise the absolute path. It is escaped, since keys are interpolated.
 pub(crate) fn repo_storage_key(home: &Path, root: Option<&Path>, path: &Path) -> String {
     let path = normalize(path);
 
@@ -1071,17 +1072,17 @@ pub(crate) fn repo_storage_key(home: &Path, root: Option<&Path>, path: &Path) ->
         && let Ok(rest) = path.strip_prefix(normalize(root))
         && !rest.as_os_str().is_empty()
     {
-        return to_slashes(rest);
+        return interpolate::escape(&to_slashes(rest));
     }
 
-    display(&normalize(home), &path)
+    storage_key(home, &path)
 }
 
-/// The key a directory is registered under in the global configuration: a
-/// path starting with `~/` if it is inside of the home directory, otherwise
-/// the absolute path.
+/// A directory as it is stored in the global configuration: a path starting
+/// with `~/` if it is inside of the home directory, otherwise the absolute
+/// path. It is escaped, since it is interpolated when it is read.
 pub(crate) fn storage_key(home: &Path, path: &Path) -> String {
-    display(&normalize(home), &normalize(path))
+    interpolate::escape(&display(&normalize(home), &normalize(path)))
 }
 
 fn to_slashes(path: &Path) -> String {
@@ -1364,13 +1365,20 @@ impl Projects {
         ManifestVersion::of(&self.doc).with_context(|| Message::Path(self.path.clone()))
     }
 
-    /// Find a registered project by its key or its resolved path.
+    /// Find a registered project by its resolved path, or else by its key.
     pub(crate) fn find(&self, key: Option<&str>, path: &Path) -> Option<Project> {
         let path = normalize(path);
 
-        self.list().into_iter().find(|p| {
-            key.is_some_and(|k| k == p.key) || p.path.as_ref().is_ok_and(|p| same_path(p, &path))
-        })
+        let list = self.list();
+
+        // NB: A key can be spelled like the path of another project, since `$`
+        // is escaped in it.
+        let index = list
+            .iter()
+            .position(|p| p.path.as_ref().is_ok_and(|p| same_path(p, &path)))
+            .or_else(|| list.iter().position(|p| key == Some(p.key.as_str())))?;
+
+        list.into_iter().nth(index)
     }
 
     /// Test if the settings of the project registered under `key` are read
@@ -1594,8 +1602,7 @@ impl Projects {
             fs::create_dir_all(parent).with_context(|| Message::CreatingDir(parent.to_owned()))?;
         }
 
-        fs::write(&self.path, self.doc.to_string())
-            .with_context(|| Message::WritingFile(self.path.clone()))
+        overlay::write_atomic(&self.path, self.doc.to_string().as_bytes())
     }
 }
 
@@ -1962,6 +1969,56 @@ mod tests {
         assert!(projects.remove("/opt/b", Path::new("/opt/b")).is_err());
         projects.save().unwrap();
         assert!(Projects::open(&config, &home).unwrap().list().is_empty());
+    }
+
+    #[test]
+    fn dollar_in_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let config = dir.path().join("config/kick/Kick.toml");
+        let root = home.join("$root");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+
+        let global = Global::new(&config, &home, false);
+        let stored = super::storage_key(&home, &root);
+        assert_eq!(stored, "~/$$root");
+        global.set_root(Some(&stored)).unwrap();
+
+        let global = Global::new(&config, &home, false);
+        assert_eq!(global.root.as_deref(), Some(root.as_path()));
+
+        let paths = [
+            (root.join("a$b"), "a$$b"),
+            (home.join("a$b"), "~/a$$b"),
+            (Path::new("/opt/a$b").to_owned(), "/opt/a$$b"),
+            (Path::new("/opt/a$$b").to_owned(), "/opt/a$$$$b"),
+        ];
+
+        let mut projects = Projects::open_global(&config, &global).unwrap();
+
+        for (path, key) in &paths {
+            assert_eq!(projects.add(path, "https://example.com").unwrap(), *key);
+            assert!(projects.add(path, "https://example.com").is_err());
+        }
+
+        projects.save().unwrap();
+
+        let mut projects = Projects::open_global(&config, &global).unwrap();
+        let list = projects.list();
+        assert_eq!(list.len(), paths.len());
+
+        for (project, (path, _)) in list.iter().zip(&paths) {
+            assert_eq!(project.path.as_ref(), Ok(path));
+        }
+
+        // This is the path of one project and the key of another.
+        let removed = projects
+            .remove("/opt/a$$b", Path::new("/opt/a$$b"))
+            .unwrap();
+        assert_eq!(removed.key, "/opt/a$$$$b");
+
+        let key = projects.rename("~/a$$b", &home.join("$c")).unwrap();
+        assert_eq!(key, "~/$$c");
     }
 
     #[test]

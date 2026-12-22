@@ -11,6 +11,7 @@ use crate::ctxt::Paths;
 use crate::error::{Context, Error, Message, Result};
 use crate::global::{self, Global, Location};
 use crate::manifest::{self, ManifestVersion};
+use crate::overlay;
 use crate::templates::Templating;
 
 use super::Cx;
@@ -120,8 +121,7 @@ fn fix(ui: &Scope, cx: &Cx<'_>, global: &Global, path: &Path, dry_run: bool) -> 
     // NB: The configuration file is written last, so that it is still outdated
     // if a template can't be written.
     for file in files.iter().rev() {
-        fs::write(&file.path, &file.content)
-            .with_context(|| Message::WritingFile(file.path.clone()))?;
+        overlay::write_atomic(&file.path, file.content.as_bytes())?;
     }
 
     println!(
