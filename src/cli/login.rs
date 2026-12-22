@@ -1,7 +1,8 @@
 use std::fs;
 use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 
-use crate::error::{Context, Message, Result};
+use crate::error::{Context, Error, Message, Result};
 use clap::Parser;
 
 use crate::GITHUB_TOKEN;
@@ -61,22 +62,70 @@ pub(crate) fn entry(cx: &mut Ctxt<'_>, _: &Opts) -> Result<()> {
     let mut line = String::new();
     input.read_line(&mut line).context(Message::ReadingInput)?;
 
-    let line = line.trim();
+    let github_token = save(config, &line)?;
+    writeln!(out, "Wrote {}", github_token.tilde()).context(Message::WritingOutput)?;
+    Ok(())
+}
+
+/// Save the token which was entered, returning the path of its file.
+fn save(config: &Path, line: &str) -> Result<PathBuf> {
+    let token = line.trim();
+
+    if token.is_empty() {
+        return Err(Error::new(Message::EmptyGithubToken));
+    }
 
     fs::create_dir_all(config).with_context(|| Message::CreatingDir(config.to_owned()))?;
 
-    let github_token = config.join(GITHUB_TOKEN);
+    let path = config.join(GITHUB_TOKEN);
+    crate::fs::write_secure(&path, token.as_bytes())?;
+    Ok(path)
+}
 
-    (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&github_token)?;
-        let mut p = f.metadata()?.permissions();
-        crate::fs::set_secure(&mut p);
-        f.set_permissions(p)?;
-        f.write_all(line.as_bytes())?;
-        Ok(())
-    })()
-    .with_context(|| Message::WritingFile(github_token.clone()))?;
+#[cfg(test)]
+mod tests {
+    use std::fs;
 
-    writeln!(out, "Wrote {}", github_token.tilde()).context(Message::WritingOutput)?;
-    Ok(())
+    use super::save;
+
+    #[test]
+    fn refuses_empty_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("kick");
+
+        for line in ["", "\n", " \r\n"] {
+            assert!(save(&config, line).is_err());
+        }
+
+        assert!(!config.exists());
+
+        let path = save(&config, "a\n").unwrap();
+        assert!(save(&config, "\n").is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "a");
+    }
+
+    /// An existing file might not be writable by its owner.
+    #[test]
+    fn replaces_existing_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(crate::GITHUB_TOKEN);
+        fs::write(&path, "").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+
+        assert_eq!(save(dir.path(), " b \n").unwrap(), path);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "b");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
 }

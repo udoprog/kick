@@ -1144,6 +1144,8 @@ pub(crate) enum Message {
     NoFileName(PathBuf),
     #[message("Could not find a free path to move {} aside to", .0.tilde())]
     NoFreeBackupPath(PathBuf),
+    #[message("No token was entered, nothing was saved")]
+    EmptyGithubToken,
     #[message("missing config path")]
     MissingConfigPath,
     #[message("Cannot specify both --first-os and --each-os")]
