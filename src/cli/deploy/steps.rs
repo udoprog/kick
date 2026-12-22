@@ -1066,6 +1066,15 @@ impl Steps {
                     _ => writeln!(script, "{line}")?,
                 }
 
+                // NB: `set -e` ignores a command which fails on the left of
+                // `&&`, so the exit code of the whole line is checked too. It
+                // isn't done by wrapping the line in an `if`, since that would
+                // turn `set -e` off for all of it.
+                if let Action::Run { .. } = step.action {
+                    writeln!(script, "kick_code=$?")?;
+                    writeln!(script, "[ \"$kick_code\" -eq 0 ] || exit \"$kick_code\"")?;
+                }
+
                 writeln!(script, "kick_event 'end {index} {n} 0'")?;
             }
         }
@@ -2488,6 +2497,87 @@ changed 1 of 3 files, track restarted
             ..track(&opts, &config)
         });
         assert!(steps.steps.iter().all(|step| step.hint.is_none()));
+    }
+
+    /// A deployment of nothing but the given `post_install` commands.
+    fn only_commands(lines: &[&str]) -> Steps {
+        let opts = Common::default();
+        let config = Deploy {
+            post_install: lines.iter().map(|line| command(line, false)).collect(),
+            ..Deploy::default()
+        };
+
+        first(&Install {
+            unit: None,
+            binaries: &[],
+            ..track(&opts, &config)
+        })
+    }
+
+    /// The exit code of a configured line is checked before the line is
+    /// reported as done.
+    #[test]
+    fn script_checks_configured_commands() {
+        let steps = only_commands(&["tool migrate && systemctl reload nginx", "echo done"]);
+        let script = steps.script(&Marker::new(1)).unwrap();
+        let (_, commands) = script.split_once("exec 2>&1\n").unwrap();
+
+        assert_eq!(
+            commands,
+            r#"kick_event 'start 0 0'
+tool migrate && systemctl reload nginx
+kick_code=$?
+[ "$kick_code" -eq 0 ] || exit "$kick_code"
+kick_event 'end 0 0 0'
+kick_event 'start 1 0'
+echo done
+kick_code=$?
+[ "$kick_code" -eq 0 ] || exit "$kick_code"
+kick_event 'end 1 0 0'
+"#
+        );
+    }
+
+    /// The shell only goes on to the next command if the whole line succeeded,
+    /// and still stops in the middle of a line where `set -e` does.
+    #[cfg(unix)]
+    #[test]
+    fn shell_stops_at_a_failing_line() {
+        let cases = [
+            ("true && true", 0),
+            ("false || true", 0),
+            ("false && true; true", 0),
+            ("# nothing", 0),
+            ("false", 1),
+            ("false && true", 1),
+            ("(exit 3) && true", 3),
+            ("false; true", 1),
+        ];
+
+        for (line, code) in cases {
+            let script = only_commands(&[line, "echo next"])
+                .script(&Marker::new(1))
+                .unwrap();
+
+            let output = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+
+            let stdout = String::from_utf8(output.stdout).unwrap();
+
+            assert_eq!(output.status.code(), Some(code), "{line}: {stdout}");
+            assert_eq!(
+                stdout.contains(" end 0 0 0\n"),
+                code == 0,
+                "{line}: {stdout}"
+            );
+            assert_eq!(stdout.contains("next\n"), code == 0, "{line}: {stdout}");
+            assert!(
+                stdout.ends_with(&format!(" exit {code}\n")),
+                "{line}: {stdout}"
+            );
+        }
     }
 
     /// Paths and list-form commands are quoted so that the shell reads them

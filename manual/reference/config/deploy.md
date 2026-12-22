@@ -616,11 +616,16 @@ or a table:
   in the `[deploy]` section, there is no prefix.
 
 The commands of a [profile](#profiles) are added after the ones in `[deploy]`.
-The shell runs with `set -eu`, so a command which fails fails the deployment,
-and they show up among the commands printed by `--dry-run` and `-V`. They run
-over the same connection as the rest of the deployment. `kick` follows along
-through the standard output of the shell, so don't redirect it as a whole with
-something like `exec >file`.
+The shell runs with `set -eu`, so a command which fails fails the deployment.
+That goes for a whole command line as well, so `a && b` fails the deployment if
+either of them does, and something which is allowed to fail has to say so, as in
+`a || true`. As in any shell, `a && b; c` is decided by `c` alone when `a` fails,
+so make `c` an entry of its own if it depends on them.
+
+The commands show up among those printed by `--dry-run` and `-V`. They run over
+the same connection as the rest of the deployment. `kick` follows along through
+the standard output of the shell, so don't redirect it as a whole with something
+like `exec >file`.
 
 <br>
 
