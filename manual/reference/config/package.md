@@ -22,7 +22,9 @@ binaries = true
 ```
 
 This pulls any binaries associated with your crates that are present in
-`target/release`.
+`target/release`. The target directory is the one cargo reports, so
+[`cargo_toml`](toplevel.md#cargo_toml), a workspace, `CARGO_TARGET_DIR` and the
+`build.target-dir` setting are all taken into account.
 
 For example, if you have a crate named `foo`, kick looks for
 `target/release/foo` (or `foo.exe` on Windows).

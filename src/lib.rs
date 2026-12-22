@@ -147,6 +147,8 @@ mod system;
 mod systemd;
 mod templates;
 mod terminal;
+#[cfg(test)]
+mod testing;
 mod tilde;
 mod urls;
 mod utils;

@@ -2,9 +2,12 @@ use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 
-use super::run_staged;
+use fanfare::testing::Recorder;
+
+use super::{Opts, run_staged, upgrade};
 use crate::error::{Context, Error, Message, Result};
 use crate::overlay::Overlay;
+use crate::testing::with_repo;
 
 struct Files {
     _dir: tempfile::TempDir,
@@ -186,4 +189,37 @@ fn refused_if_changed_since_read() {
     assert!(result.is_err());
     assert!(!ran);
     assert_eq!(fs::read_to_string(&files.lock).unwrap(), "edited\n");
+}
+
+#[test]
+fn upgrades_the_configured_manifest() {
+    const ORIGINAL: &str = "[package]\nname = \"tool\"\n\n[dependencies]\nserde = \"1.0.0\"\n";
+    const UNRELATED: &str = "[package]\nname = \"unrelated\"\n";
+
+    let config = "[repo.app]\ncargo_toml = \"rust/Cargo.toml\"\n";
+    let files = [("Cargo.toml", UNRELATED), ("rust/Cargo.toml", ORIGINAL)];
+
+    with_repo(config, &files, |cx, repo| {
+        let upgraded = ORIGINAL.replace("1.0.0", "1.0.200");
+
+        upgrade(
+            &Recorder::new(),
+            cx,
+            &Opts::default(),
+            repo,
+            |_, command| {
+                let dir = command.current_dir.clone().unwrap();
+                assert_eq!(dir, cx.to_path("app/rust"));
+                fs::write(dir.join("Cargo.toml"), &upgraded).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        let path = cx.to_path("app/rust/Cargo.toml");
+        assert_eq!(fs::read_to_string(path).unwrap(), ORIGINAL);
+
+        let staged = cx.read_to_string("app/rust/Cargo.toml").unwrap();
+        assert_eq!(staged.as_deref(), Some(upgraded.as_str()));
+    });
 }

@@ -21,6 +21,9 @@ pub(crate) mod rust_version;
 
 pub(crate) mod runner;
 
+pub(crate) use self::target_dir::target_dir;
+mod target_dir;
+
 pub(crate) use self::bins::{BinTarget, default_binary, every_binary};
 mod bins;
 

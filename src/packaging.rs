@@ -1,20 +1,24 @@
 use core::fmt;
 use core::str::FromStr;
 
+#[cfg(not(unix))]
 use std::env::consts::EXE_EXTENSION;
+use std::env::consts::EXE_SUFFIX;
 use std::fs::{self, Metadata};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::error::{Context, Error, Message, Result};
 use fanfare::Scope;
-use relative_path::{RelativePath, RelativePathBuf};
+use relative_path::RelativePath;
 
+use crate::cargo;
 use crate::config::PackageFile;
 use crate::ctxt::Ctxt;
 use crate::glob::Glob;
 use crate::model::Repo;
 use crate::tilde::Tilde;
+use crate::workspace;
 
 /// Filesystem mode for regular files.
 const REGULAR_FILE: u16 = 0o100000;
@@ -40,7 +44,9 @@ pub(crate) fn install_files(
     verbose: bool,
 ) -> Result<()> {
     scope.step("collecting files").run(|scope| {
-        let (files, missing) = collect_files(scope, packager, cx, repo, verbose)?;
+        let (files, missing) = collect_files(scope, packager, cx, repo, verbose, |manifest_dir| {
+            cargo::target_dir(scope, manifest_dir)
+        })?;
 
         if missing > 0 {
             return Err(Message::PackagingErrors { missing }.into());
@@ -56,12 +62,16 @@ pub(crate) fn install_files(
 }
 
 /// Returns how many files were added, and how many binaries are missing.
+///
+/// `target_dir` finds the directory cargo builds into when run in the given
+/// directory.
 fn collect_files(
     scope: &Scope,
     packager: &mut dyn Packager,
     cx: &Ctxt<'_>,
     repo: &Repo,
     verbose: bool,
+    target_dir: impl FnOnce(&Path) -> PathBuf,
 ) -> Result<(usize, usize)> {
     let add = |path: &Path, dest: &dyn fmt::Display| {
         scope.activity(path.tilde());
@@ -72,7 +82,7 @@ fn collect_files(
         }
     };
 
-    let workspace = repo.workspace(cx)?;
+    let crates = repo.workspace(cx)?;
 
     let config = cx.config.package_binaries(repo);
 
@@ -80,7 +90,9 @@ fn collect_files(
     let mut missing = 0usize;
 
     if config.enabled.unwrap_or(false) {
-        for manifest in workspace.packages() {
+        let release = target_dir(&workspace::manifest_dir(cx, repo)).join("release");
+
+        for manifest in crates.packages() {
             for target in manifest.bin_targets(cx)? {
                 let name = target.name;
 
@@ -89,14 +101,7 @@ fn collect_files(
                     continue;
                 }
 
-                let mut b = RelativePathBuf::from(repo.path());
-
-                b.push("target");
-                b.push("release");
-                b.push(&name);
-                b.set_extension(EXE_EXTENSION);
-
-                let path = cx.to_path(b);
+                let path = release.join(format!("{name}{EXE_SUFFIX}"));
 
                 if !path.is_file() {
                     tracing::error!("Binary not found: {}", path.tilde());
@@ -247,3 +252,6 @@ pub(crate) struct Infer {
     pub(crate) size: u64,
     pub(crate) mtime: Option<SystemTime>,
 }
+
+#[cfg(test)]
+mod tests;

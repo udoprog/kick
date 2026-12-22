@@ -37,7 +37,7 @@ use self::plan::{Builtins, Dirs, Plan, local_home};
 use self::state::{Checksum, State};
 use self::steps::{Install, Sources, Steps, SysusersInstall};
 use crate::tilde::Tilde;
-use crate::workspace::Crates;
+use crate::workspace::{self, Crates};
 
 mod events;
 mod follow;
@@ -653,7 +653,7 @@ pub(crate) fn deploy(
     };
 
     let root = cx.to_path(repo.path());
-    let manifest_dir = manifest_dir(cx, repo);
+    let manifest_dir = workspace::manifest_dir(cx, repo);
 
     let unit_name = plan.unit_name(binary);
     let socket_name = plan.socket_name(unit_name.as_deref());
@@ -682,8 +682,10 @@ pub(crate) fn deploy(
     let mut installed = Vec::new();
 
     if !plan.custom {
+        let target_dir = cargo::target_dir(scope, &manifest_dir);
+
         for binary in &binaries {
-            let path = built_binary(scope, opts, plan, &manifest_dir, binary)?;
+            let path = built_binary(opts, plan, &target_dir, binary)?;
             installed.push((path, binary.as_str()));
         }
     }
@@ -1125,14 +1127,8 @@ fn run_configured(
 }
 
 /// The path of the built binary which is installed.
-fn built_binary(
-    scope: &Scope,
-    opts: &Opts,
-    plan: &Plan,
-    manifest_dir: &Path,
-    binary: &str,
-) -> Result<PathBuf> {
-    let mut path = target_dir(scope, manifest_dir);
+fn built_binary(opts: &Opts, plan: &Plan, target_dir: &Path, binary: &str) -> Result<PathBuf> {
+    let mut path = target_dir.to_owned();
     path.push(profile_dir(&plan.cargo_profile));
     path.push(binary);
     path.set_extension(EXE_EXTENSION);
@@ -2521,44 +2517,6 @@ fn package_manifest<'w>(workspace: &'w Crates, package: Option<&str>) -> Result<
     };
 
     Ok(manifest)
-}
-
-/// The directory cargo is run in, which is where `cargo_toml` points to if it
-/// is set.
-fn manifest_dir(cx: &Ctxt<'_>, repo: &Repo) -> PathBuf {
-    let path = match cx
-        .config
-        .cargo_toml(repo)
-        .and_then(|manifest| manifest.parent())
-    {
-        Some(dir) => repo.path().join(dir),
-        None => repo.path().to_owned(),
-    };
-
-    cx.to_path(path)
-}
-
-/// The target directory cargo builds into.
-///
-/// This asks cargo, since a workspace, `CARGO_TARGET_DIR` and the
-/// `build.target-dir` setting all change it, and falls back to `target` in
-/// the manifest directory.
-fn target_dir(scope: &Scope, manifest_dir: &Path) -> PathBuf {
-    let output = Command::new("cargo")
-        .args(["metadata", "--format-version", "1", "--no-deps"])
-        .lookup()
-        .current_dir(manifest_dir)
-        .stderr(Stdio::null())
-        .output(scope);
-
-    if let Ok(output) = output
-        && output.status.success()
-        && let Ok(metadata) = crate::cargo::runner::decode_metadata(&output.stdout)
-    {
-        return PathBuf::from(metadata.target_directory);
-    }
-
-    manifest_dir.join("target")
 }
 
 /// The directory under `target` which cargo puts the given profile in.

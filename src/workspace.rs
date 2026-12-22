@@ -1,5 +1,6 @@
 use std::collections::{HashSet, VecDeque};
 use std::ops::Deref;
+use std::path::PathBuf;
 
 use relative_path::{RelativePath, RelativePathBuf};
 
@@ -11,6 +12,21 @@ use crate::model::RepoRef;
 
 /// The default name of a cargo manifest `Cargo.toml`.
 pub(crate) const CARGO_TOML: &str = "Cargo.toml";
+
+/// The directory cargo is run in, which is where `cargo_toml` points to if it
+/// is set.
+pub(crate) fn manifest_dir(cx: &Ctxt<'_>, repo: &RepoRef) -> PathBuf {
+    let path = match cx
+        .config
+        .cargo_toml(repo)
+        .and_then(|manifest| manifest.parent())
+    {
+        Some(dir) => repo.path().join(dir),
+        None => repo.path().to_owned(),
+    };
+
+    cx.to_path(path)
+}
 
 /// Load a workspace starting at the given path.
 #[tracing::instrument(skip_all)]

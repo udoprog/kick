@@ -14,7 +14,7 @@ use crate::model::Repo;
 use crate::overlay::{self, Overlay};
 use crate::process::{self, Command};
 use crate::tilde::Tilde;
-use crate::workspace::CARGO_TOML;
+use crate::workspace::{self, CARGO_TOML};
 
 const CARGO_LOCK: &str = "Cargo.lock";
 
@@ -34,13 +34,32 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
     with_repos.run(
         "upgrade",
         format_args!("upgrade: {opts:?}"),
-        |scope, cx, repo| upgrade(scope, cx, opts, repo),
+        |scope, cx, repo| {
+            upgrade(scope, cx, opts, repo, |scope, command| {
+                let status = crate::cargo::runner::run(scope, command)?.status;
+
+                // The step shows what cargo printed.
+                if !status.success() {
+                    return Err(Error::new(Message::ReportedStatus {
+                        status: process::describe_status(status),
+                    }));
+                }
+
+                Ok(())
+            })
+        },
     )
 }
 
+/// Stage what `cargo upgrade` changes, which is run through `run`.
 #[tracing::instrument(skip_all)]
-fn upgrade(scope: &Scope, cx: &Ctxt<'_>, opts: &Opts, repo: &Repo) -> Result<()> {
-    let current_dir = cx.to_path(repo.path());
+fn upgrade(
+    scope: &Scope,
+    cx: &Ctxt<'_>,
+    opts: &Opts,
+    repo: &Repo,
+    run: impl FnOnce(&Scope, &mut Command) -> Result<()>,
+) -> Result<()> {
     let upgrade = cx.config.upgrade(repo);
 
     let files = scope.step("reading manifests").run(|_| {
@@ -77,21 +96,10 @@ fn upgrade(scope: &Scope, cx: &Ctxt<'_>, opts: &Opts, repo: &Repo) -> Result<()>
         command.arg(arg);
     }
 
-    command.current_dir(&current_dir);
+    command.current_dir(workspace::manifest_dir(cx, repo));
 
     let upgraded = scope.step("cargo upgrade").run(|step| {
-        let upgraded = run_staged(&cx.overlay, &paths, || {
-            let status = crate::cargo::runner::run(step, &mut command)?.status;
-
-            // The step shows what cargo printed.
-            if !status.success() {
-                return Err(Error::new(Message::ReportedStatus {
-                    status: process::describe_status(status),
-                }));
-            }
-
-            Ok(())
-        })?;
+        let upgraded = run_staged(&cx.overlay, &paths, || run(step, &mut command))?;
 
         step.result(match upgraded.len() {
             0 => String::from("nothing to upgrade"),

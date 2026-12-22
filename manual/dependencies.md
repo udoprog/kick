@@ -82,7 +82,8 @@ been released.
 
 `kick upgrade` runs `cargo upgrade` from
 [cargo-edit](https://github.com/killercup/cargo-edit) in each repo, so install
-that first (`cargo install cargo-edit`). Like everything else in kick, it
+that first (`cargo install cargo-edit`). It is run in the directory of the
+repo's [`cargo_toml`](reference/config/toplevel.md#cargo_toml). Like everything else in kick, it
 [stages](fixing.md#staged-changes) the result instead of writing it:
 
 ```sh
