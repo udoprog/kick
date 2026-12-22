@@ -96,6 +96,11 @@ If the files are saved but the commit fails, because of a commit hook for
 example, fix the cause and run `kick changes --save` to make the commit from
 the files which were already saved.
 
+A release fails before changing anything if one of its tags already exists. If
+the commit is made but tagging it fails, fix the cause and run
+`kick changes --save`, which goes on with the tags that are missing as long as the
+release commit is the last one.
+
 When you name only some of the crates, the release commit names every crate
 whose version changes and tags each of them as `<crate>-<version>` rather than
 with the bare version, so releases of different crates in one repo don't share

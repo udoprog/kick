@@ -139,6 +139,71 @@ impl Git {
         Ok(())
     }
 
+    /// Those of `tags` which exist.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn existing_tags(
+        &self,
+        scope: &Scope,
+        dir: impl AsRef<Path>,
+        tags: &[String],
+    ) -> Result<Vec<String>> {
+        // NB: Without any patterns, git would list every ref.
+        if tags.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let refs = tags
+            .iter()
+            .map(|tag| format!("refs/tags/{tag}"))
+            .collect::<Vec<_>>();
+
+        let mut args = vec!["for-each-ref", "--format=%(refname)"];
+        args.extend(refs.iter().map(String::as_str));
+
+        let output = self.query_checked(scope, dir.as_ref(), &args)?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+
+        // NB: Git also lists the refs below one which is a directory.
+        Ok(tags
+            .iter()
+            .zip(&refs)
+            .filter(|(_, name)| stdout.lines().any(|line| line == name.as_str()))
+            .map(|(tag, _)| tag.clone())
+            .collect())
+    }
+
+    /// The tags of the commit `HEAD` is at.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn head_tags(&self, scope: &Scope, dir: impl AsRef<Path>) -> Result<Vec<String>> {
+        let output = self.query_checked(scope, dir.as_ref(), &["tag", "--points-at", "HEAD"])?;
+
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// The first line of the message of the commit `HEAD` is at, or `None` if
+    /// there is no commit.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn head_subject(
+        &self,
+        scope: &Scope,
+        dir: impl AsRef<Path>,
+    ) -> Result<Option<String>> {
+        let dir = dir.as_ref();
+
+        if !self.rev_exists(scope, dir, "HEAD")? {
+            return Ok(None);
+        }
+
+        self.output_line(
+            scope,
+            dir,
+            &["log", "-1", "--no-show-signature", "--format=%s", "HEAD"],
+        )
+    }
+
     /// Run git with the given arguments in `dir`, capturing its output.
     ///
     /// Errors raised while running the command name the command and the

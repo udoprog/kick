@@ -6,7 +6,7 @@ use nondestructive::toml::{TableMut, Value};
 use semver::{Comparator, Op, Prerelease, Version, VersionReq};
 
 use crate::cargo;
-use crate::changes::{Change, ReleasePackage};
+use crate::changes::{self, Change, ReleasePackage};
 use crate::cli::WithRepos;
 use crate::cli::check;
 use crate::cli::crate_names;
@@ -926,6 +926,8 @@ fn version(
 
             (repo.path().to_owned(), first.version.clone(), packages)
         };
+
+        changes::check_release_tags(scope, cx, &path, &version, &packages)?;
 
         cx.change(Change::ReleaseCommit {
             path,

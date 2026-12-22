@@ -2085,6 +2085,162 @@ fn release_commit_follows_symbolic_links() {
     assert_eq!(last_commit(&project).1, ["Cargo.toml", "actual.rs"]);
 }
 
+#[test]
+fn release_with_existing_tag_changes_nothing() {
+    let project = Project::new();
+    init_git(&project);
+    git(&project.path(""), &["tag", "0.2.0"]);
+
+    let ((), cx) = project.with_cx(|r| crate::cli::version::entry(r, &version(RELEASE)));
+    assert_eq!(failed_repos(&cx), ["proj"]);
+    assert!(cx.changes().is_empty());
+    assert!(pending_files(&project, &cx).is_empty());
+
+    let error = super::check_release_tags(
+        &Recorder::new(),
+        &cx,
+        RelativePath::new("proj"),
+        &semver::Version::new(0, 2, 0),
+        &[],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("since it would make tags which already exist: `0.2.0`"),
+        "{error}"
+    );
+}
+
+/// A tag made after the release was staged stops it before the commit.
+#[test]
+fn release_with_tag_made_since_staged_is_not_committed() {
+    let project = Project::new();
+    init_git(&project);
+    let proj = project.path("");
+
+    let ((), cx) = project.with_cx(|r| crate::cli::version::entry(r, &version(RELEASE)));
+    git(&proj, &["tag", "0.2.0"]);
+
+    for save in [false, true] {
+        let (log, failed) = apply_logged(&cx, save, false);
+        assert_eq!(failed, 1, "{log}");
+        assert!(log.contains("already exist: `0.2.0`"), "{log}");
+        assert_eq!(last_commit(&project).0, "initial");
+    }
+
+    git(&proj, &["tag", "-d", "0.2.0"]);
+
+    let (log, failed) = apply_logged(&cx, true, false);
+    assert_eq!(failed, 0, "{log}");
+    assert_eq!(last_commit(&project).0, "Release 0.2.0");
+    assert_eq!(git_lines(&project, &["tag", "--points-at"]), ["0.2.0"]);
+}
+
+/// The commit is not made again, and neither are the tags which were made.
+#[test]
+fn release_whose_tag_failed_is_resumed() {
+    let project = Project::new();
+    add_sub_crate(&project, "0.3.0");
+    init_git(&project);
+    let proj = project.path("");
+
+    // Git can't make a tag which is a directory of other tags.
+    git(&proj, &["tag", "sub-0.4.0/other"]);
+
+    let changes_file = project.changes_file(false);
+
+    let ((), cx) = project.with_cx(|r| crate::cli::version::entry(r, &version(RELEASE)));
+    let (log, failed) = apply_logged(&cx, true, false);
+    assert_eq!(failed, 1, "{log}");
+    assert_eq!(last_commit(&project).0, "Release proj-0.2.0, sub-0.4.0");
+    assert_eq!(git_lines(&project, &["tag", "--points-at"]), ["proj-0.2.0"]);
+    changes_file
+        .save(&cx.changes(), &cx.overlay.expected())
+        .unwrap();
+    drop(cx);
+
+    let head = git_lines(&project, &["rev-parse", "HEAD"]);
+    git(&proj, &["tag", "-d", "sub-0.4.0/other"]);
+
+    let ((), cx) = project.with_cx(|r| crate::cli::changes::entry(&r.cx, &changes_file));
+
+    let (log, failed) = apply_logged(&cx, false, false);
+    assert_eq!(failed, 0, "{log}");
+    assert!(log.contains("0.4.0` is already made"), "{log}");
+    assert!(log.contains("Would make tag `sub-0.4.0`"), "{log}");
+    assert!(!log.contains("Would make tag `proj-0.2.0`"), "{log}");
+
+    let (log, failed) = apply_logged(&cx, true, false);
+    assert_eq!(failed, 0, "{log}");
+    assert_eq!(git_lines(&project, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        git_lines(&project, &["tag", "--points-at"]),
+        ["proj-0.2.0", "sub-0.4.0"]
+    );
+}
+
+#[test]
+fn release_whose_tag_failed_is_resumed_by_version() {
+    const EXACT: &[&str] = &["--exact", "0.2.0", "--no-check", "--commit"];
+
+    let project = Project::new();
+    init_git(&project);
+    let proj = project.path("");
+    git(&proj, &["tag", "0.2.0/other"]);
+
+    let ((), cx) = project.with_cx(|r| crate::cli::version::entry(r, &version(RELEASE)));
+    let (log, failed) = apply_logged(&cx, true, false);
+    assert_eq!(failed, 1, "{log}");
+    assert_eq!(last_commit(&project).0, "Release 0.2.0");
+    drop(cx);
+
+    git(&proj, &["tag", "-d", "0.2.0/other"]);
+
+    // A tag of another commit is still in the way.
+    git(&proj, &["tag", "0.2.0", "HEAD~"]);
+    let ((), cx) = project.with_cx(|r| crate::cli::version::entry(r, &version(EXACT)));
+    assert_eq!(failed_repos(&cx), ["proj"]);
+    drop(cx);
+    git(&proj, &["tag", "-d", "0.2.0"]);
+
+    let head = git_lines(&project, &["rev-parse", "HEAD"]);
+
+    // Once it is all made there is nothing left to do.
+    for _ in 0..2 {
+        let ((), cx) = project.with_cx(|r| crate::cli::version::entry(r, &version(EXACT)));
+        let (log, failed) = apply_logged(&cx, true, false);
+        assert_eq!(failed, 0, "{log}");
+        assert_eq!(git_lines(&project, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git_lines(&project, &["tag", "--points-at"]), ["0.2.0"]);
+    }
+}
+
+/// A commit which only has the message of the release is not tagged while the
+/// new version is yet to be saved.
+#[test]
+fn release_is_not_resumed_without_its_version() {
+    let project = Project::new();
+    init_git(&project);
+
+    let ((), cx) = project.with_cx(|r| crate::cli::version::entry(r, &version(RELEASE)));
+
+    fs::write(project.path("src/lib.rs"), "// edited\n").unwrap();
+    fs::write(
+        project.path("Cargo.toml"),
+        format!("{}\n", project.read("Cargo.toml")),
+    )
+    .unwrap();
+    git(
+        &project.path(""),
+        &["commit", "-q", "-a", "-m", "Release 0.2.0"],
+    );
+
+    let (log, failed) = apply_logged(&cx, true, true);
+    assert!(failed > 0, "{log}");
+    assert!(log.contains("kick wrote no changes to commit"), "{log}");
+    assert!(git_lines(&project, &["tag"]).is_empty());
+}
+
 /// Without any file written by kick there is nothing to commit, rather than
 /// everything else.
 #[test]

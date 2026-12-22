@@ -371,6 +371,14 @@ pub(super) fn collect_hints(error: &Error) -> Vec<String> {
                     ),
                 );
             }
+            Message::ReleaseTagsExist { .. } => {
+                push_unique(
+                    &mut hints,
+                    String::from(
+                        "release another version, or delete a tag which is left over with `git tag -d <tag>`",
+                    ),
+                );
+            }
             Message::VersionExactWithLevel => {
                 push_unique(
                     &mut hints,
@@ -926,6 +934,14 @@ mod tests {
                     example: s("a"),
                 },
                 "`--patch a`",
+            ),
+            (
+                ReleaseTagsExist {
+                    dir: s("a"),
+                    message: s("b"),
+                    tags: s("c"),
+                },
+                "`git tag -d <tag>`",
             ),
             (VersionExactWithLevel, "`--exact <crate>=<version>`"),
             (

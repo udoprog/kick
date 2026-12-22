@@ -31,7 +31,7 @@ use crate::model::RepoRef;
 use crate::overlay::{self, Expected, PendingWrite};
 use crate::system::Git;
 use crate::tilde::Tilde;
-use crate::workspace::Crates;
+use crate::workspace::{CARGO_TOML, Crates};
 
 use self::actions::{Actions, Cargo, SystemCargo};
 
@@ -1209,7 +1209,7 @@ where
                     .map(|(_, path)| path.clone())
                     .collect::<Vec<_>>();
 
-                preview_action(scope, cx, change, &files)
+                preview_action(scope, cx, &matcher, change, &files)
             });
         }
     }
@@ -1697,7 +1697,13 @@ where
 ///
 /// The `files` are those written by the staged changes to the same repo, which
 /// is what a release commit is made of.
-fn preview_action(scope: &Scope, cx: &Ctxt<'_>, change: &Change, files: &[PathBuf]) -> Result<()> {
+fn preview_action(
+    scope: &Scope,
+    cx: &Ctxt<'_>,
+    matcher: &RepoMatcher,
+    change: &Change,
+    files: &[PathBuf],
+) -> Result<()> {
     match change {
         Change::ReleaseCommit {
             path,
@@ -1706,25 +1712,36 @@ fn preview_action(scope: &Scope, cx: &Ctxt<'_>, change: &Change, files: &[PathBu
         } => {
             let message = release_message(version, packages);
             let dir = cx.display(path);
-            let path = cx.to_path(path);
 
             let release = cx
                 .require_git()
-                .and_then(|git| ReleaseFiles::find(scope, git, &path, files));
+                .and_then(|git| ReleaseFiles::find(scope, git, &cx.to_path(path), files));
 
-            match release {
-                Ok(release) => release.warn_left_out(&dir),
+            let left = match release {
+                Ok(release) => {
+                    release.warn_left_out(&dir);
+                    ReleaseLeft::find(scope, cx, matcher, path, version, packages, &release)?
+                }
                 Err(error) => {
                     tracing::warn!(
                         "{dir}: Could not tell what would be left out of the commit: {}",
                         error.display_chain()
                     );
+
+                    ReleaseLeft {
+                        committed: false,
+                        tags: release_tags(version, packages),
+                    }
                 }
+            };
+
+            if left.committed {
+                tracing::info!("Commit `{message}` is already made");
+            } else {
+                tracing::info!("Would make commit `{message}`");
             }
 
-            tracing::info!("Would make commit `{message}`");
-
-            for tag in release_tags(version, packages) {
+            for tag in left.tags {
                 tracing::info!("Would make tag `{tag}`");
             }
         }
@@ -2233,6 +2250,103 @@ fn release_tags(version: &Version, packages: &[ReleasePackage]) -> Vec<String> {
 
 fn release_tag(package: &ReleasePackage) -> String {
     format!("{}-{}", package.name, package.version)
+}
+
+/// What is left to make of a release.
+#[derive(Debug, PartialEq, Eq)]
+struct ReleaseLeft {
+    /// The release commit is already made, and is what `HEAD` is at.
+    committed: bool,
+    /// The tags which are yet to be made.
+    tags: Vec<String>,
+}
+
+impl ReleaseLeft {
+    /// Find what is left to make of the release in `path`, where `files` are
+    /// those which would be committed.
+    ///
+    /// It is an error if any of the tags exist, except for those of a release
+    /// commit which has already been made. Making the tags of one can fail, and
+    /// is then picked up from there.
+    fn find(
+        scope: &Scope,
+        cx: &Ctxt<'_>,
+        matcher: &RepoMatcher,
+        path: &RelativePath,
+        version: &Version,
+        packages: &[ReleasePackage],
+        files: &ReleaseFiles,
+    ) -> Result<Self> {
+        let git = cx.require_git()?;
+        let dir = cx.to_path(path);
+        let repo = matcher.match_path(&overlay::key(&dir));
+        let message = release_message(version, packages);
+
+        let mut tags = release_tags(version, packages);
+        let mut existing = git.existing_tags(scope, &dir, &tags)?;
+
+        // The version is not in place while a file is yet to be saved, or a
+        // manifest is not as it is in the commit.
+        let in_place = files.commit.is_empty()
+            && !files
+                .left_out
+                .iter()
+                .any(|path| RelativePath::new(path).file_name() == Some(CARGO_TOML))
+            && !cx
+                .overlay
+                .pending()
+                .iter()
+                .any(|w| !w.is_unchanged() && matcher.match_path(&w.path) == repo);
+
+        let committed =
+            in_place && git.head_subject(scope, &dir)?.as_deref() == Some(message.as_str());
+
+        if committed {
+            let made = git.head_tags(scope, &dir)?;
+            tags.retain(|tag| !made.contains(tag));
+            existing.retain(|tag| !made.contains(tag));
+        }
+
+        if !existing.is_empty() {
+            return Err(Error::new(Message::ReleaseTagsExist {
+                dir: label(cx.display(path)),
+                message,
+                tags: existing
+                    .iter()
+                    .map(|tag| format!("`{tag}`"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            }));
+        }
+
+        Ok(Self { committed, tags })
+    }
+}
+
+/// Fail if the release commit can't be tagged, before anything is staged.
+///
+/// This leaves it to making the commit to fail without a git repository.
+pub(crate) fn check_release_tags(
+    scope: &Scope,
+    cx: &Ctxt<'_>,
+    path: &RelativePath,
+    version: &Version,
+    packages: &[ReleasePackage],
+) -> Result<()> {
+    let Some(git) = cx.system.git.first() else {
+        return Ok(());
+    };
+
+    let dir = cx.to_path(path);
+
+    if !git.is_work_tree(scope, &dir)? {
+        return Ok(());
+    }
+
+    let files = ReleaseFiles::find(scope, git, &dir, &[])?;
+    let matcher = RepoMatcher::new(cx);
+    ReleaseLeft::find(scope, cx, &matcher, path, version, packages, &files)?;
+    Ok(())
 }
 
 /// The modified tracked files of a repo a release commit is made in, relative

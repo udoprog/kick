@@ -625,6 +625,14 @@ pub(crate) enum Message {
     ChangeNotAPublish { change: String },
     #[message("{dir}: not making commit `{message}` since kick wrote no changes to commit")]
     ReleaseNoChangesToCommit { dir: String, message: String },
+    #[message(
+        "{dir}: not releasing `{message}` since it would make tags which already exist: {tags}"
+    )]
+    ReleaseTagsExist {
+        dir: String,
+        message: String,
+        tags: String,
+    },
     #[message("{dir}: not publishing `{name}`")]
     PublishNotPublishing { dir: String, name: String },
     #[message("{dir}: failed to restore Cargo.toml")]

@@ -13,8 +13,8 @@ use relative_path::{RelativePath, RelativePathBuf};
 use semver::Version;
 
 use super::{
-    AllowDirty, Change, ChangeWrapper, NoVerify, ReleaseFiles, ReleasePackage, RepoMatcher,
-    log_error, release_message, release_tags,
+    AllowDirty, Change, ChangeWrapper, NoVerify, ReleaseFiles, ReleaseLeft, ReleasePackage,
+    RepoMatcher, log_error, release_message,
 };
 use crate::cli::publish::{self, CargoPublish, CircularDev, ManifestBackup};
 use crate::ctxt::Ctxt;
@@ -586,11 +586,12 @@ where
     ) -> Result<()> {
         let message = release_message(version, packages);
         let dir = self.cx.display(path);
+        let rel = path;
         let path = self.cx.to_path(path);
         let git = self.cx.require_git()?;
         let repo = self.matcher.match_path(&overlay::key(&path));
 
-        step(scope, "committing", |step| {
+        let tags = step(scope, "committing", |step| {
             step.result(format!("`{message}`"));
 
             let files = self
@@ -602,6 +603,21 @@ where
 
             let release = ReleaseFiles::find(step, git, &path, &files)?;
             release.warn_left_out(&dir);
+
+            let left = ReleaseLeft::find(
+                step,
+                self.cx,
+                self.matcher,
+                rel,
+                version,
+                packages,
+                &release,
+            )?;
+
+            if left.committed {
+                step.result(format!("`{message}`, already made"));
+                return Ok(left.tags);
+            }
 
             if release.commit.is_empty() {
                 return Err(Message::ReleaseNoChangesToCommit {
@@ -616,10 +632,10 @@ where
 
             let count = release.commit.len();
             step.result(format!("`{message}`, {}", super::files(count)));
-            Ok(())
+            Ok(left.tags)
         })?;
 
-        for tag in release_tags(version, packages) {
+        for tag in tags {
             step(scope, "tagging", |step| {
                 step.result(format!("`{tag}`"));
                 git.tag(step, &path, &tag)
