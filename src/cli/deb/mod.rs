@@ -1,4 +1,4 @@
-use std::env::consts::EXE_SUFFIX;
+use std::env::consts::{self, EXE_SUFFIX};
 use std::path::Path;
 
 use crate::error::{Context, Message, Result};
@@ -48,7 +48,7 @@ fn deb(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) ->
 
     let package = workspace.primary_package()?.ensure_package()?;
     let name = package.name()?;
-    let arch = deb::Architecture::Amd64;
+    let arch = architecture(consts::ARCH)?;
 
     let mut builder = deb::Builder::new(name, arch);
 
@@ -83,6 +83,18 @@ fn deb(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) ->
         format_args!("{name}-{debian_version}-{arch}.deb"),
         |_, out| builder.write_to(out).context(Message::DebBuild),
     )
+}
+
+/// The Debian architecture of a Rust one, which are the ones packages can be
+/// built for.
+fn architecture(arch: &str) -> Result<deb::Architecture> {
+    match arch {
+        "x86_64" => Ok(deb::Architecture::Amd64),
+        arch => Err(Message::UnsupportedArch {
+            arch: arch.to_owned(),
+        }
+        .into()),
+    }
 }
 
 /// Debian spells the strict relations `<<` and `>>`.
@@ -139,8 +151,20 @@ impl Packager for DebianPackager<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::relation;
+    use kolli::deb;
+
+    use super::{architecture, relation};
     use crate::config::VersionRequirement;
+
+    #[test]
+    fn debian_architectures() {
+        assert_eq!(architecture("x86_64").unwrap(), deb::Architecture::Amd64);
+
+        for arch in ["aarch64", "x86", "arm"] {
+            let error = architecture(arch).unwrap_err();
+            assert_eq!(error.to_string(), format!("Unsupported arch: {arch}"));
+        }
+    }
 
     #[test]
     fn debian_relations() {

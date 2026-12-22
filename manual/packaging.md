@@ -80,6 +80,8 @@ kick deb --output dist --version 1.0.0
 These write `dist/tool-1.0.0-x86_64.rpm` and `dist/tool-1.0.0-amd64.deb`, with
 the same binaries and files as the archives. The package
 metadata, such as its license and description, comes from `Cargo.toml`.
+`kick deb` only builds packages for `amd64`, and fails on any other
+architecture.
 
 Packages often depend on system packages. Declare them per format, with a
 [version requirement](reference/config/package.md#version-requirement) such as
