@@ -59,8 +59,12 @@ repos/beta: Cargo.toml [dependencies] syn = "1.0.50" (latest 3.0.10)
 
 A dependency is outdated when its requirement does not allow the newest
 release. `serde = "1.0.100"` is not reported because it already allows every
-`1.x` release; `cargo update` is enough to update it. Pass a crate name to
-check only that crate.
+`1.x` release; `cargo update` is enough to update it. A requirement which is
+ahead of the newest release isn't outdated either. Pass a crate name to check
+only that crate.
+
+Path and git dependencies are not checked, and neither are those with a
+`registry` of their own, which kick warns about.
 
 Add `--transitive` to check every package locked in `Cargo.lock` as well,
 labelled with what it takes to update it:

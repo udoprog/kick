@@ -1,7 +1,7 @@
 //! A client for cargo registry indexes, either sparse indexes over HTTP or
 //! local directories with the same layout.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -9,12 +9,16 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use crate::error::{Context, Error, Message, Result};
+use futures_util::StreamExt;
 use reqwest::{StatusCode, Url};
 use semver::Version;
 use tokio::sync::OnceCell;
 
 /// The crates.io sparse index.
 pub(crate) const CRATES_IO: &str = "sparse+https://index.crates.io/";
+
+/// How many crates are looked up at the same time.
+const CONCURRENCY: usize = 16;
 
 /// A version published on an index.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,12 +85,17 @@ enum Source {
     Local(PathBuf),
 }
 
-type Cached = Rc<OnceCell<Option<Rc<[Release]>>>>;
+#[derive(Default)]
+struct Cached {
+    releases: OnceCell<Option<Rc<[Release]>>>,
+    /// Whether it was warned that the crate is missing.
+    warned: Cell<bool>,
+}
 
 /// A registry index, looking up each crate at most once.
 pub(crate) struct Index {
     source: Source,
-    cache: RefCell<HashMap<String, Cached>>,
+    cache: RefCell<HashMap<String, Rc<Cached>>>,
     /// Whether to warn about crates missing from the index.
     warn_missing: bool,
 }
@@ -160,7 +169,7 @@ impl Index {
             .cache
             .borrow()
             .iter()
-            .map(|(name, cell)| (name.clone(), matches!(cell.get(), Some(Some(..)))))
+            .map(|(name, c)| (name.clone(), matches!(c.releases.get(), Some(Some(..)))))
             .collect::<Vec<_>>();
         cached.sort();
         cached
@@ -169,26 +178,47 @@ impl Index {
     /// The releases of a crate, or `None` with a warning if the index does
     /// not have it.
     pub(crate) async fn releases(&self, name: &str) -> Result<Option<Rc<[Release]>>> {
-        let cell = self
+        let cached = self.lookup(name).await?;
+        let releases = cached.releases.get().cloned().flatten();
+
+        if releases.is_none() && self.warn_missing && !cached.warned.replace(true) {
+            tracing::warn!("Crate `{name}` was not found on the index");
+        }
+
+        Ok(releases)
+    }
+
+    /// Look up several crates at the same time, so that [`Index::releases`] has
+    /// them. This doesn't warn, which leaves the order of warnings to it.
+    pub(crate) async fn prefetch<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Result<()> {
+        let mut lookups = futures_util::stream::iter(names)
+            .map(|name| self.lookup(name))
+            .buffered(CONCURRENCY);
+
+        while let Some(result) = lookups.next().await {
+            result?;
+        }
+
+        Ok(())
+    }
+
+    async fn lookup(&self, name: &str) -> Result<Rc<Cached>> {
+        let cached = self
             .cache
             .borrow_mut()
             .entry(name.to_ascii_lowercase())
             .or_default()
             .clone();
 
-        let releases = cell
-            .get_or_try_init(async || {
-                let releases = self.fetch(name).await?;
-
-                if releases.is_none() && self.warn_missing {
-                    tracing::warn!("Crate `{name}` was not found on the index");
-                }
-
-                Ok::<_, Error>(releases.map(Rc::from))
-            })
+        cached
+            .releases
+            .get_or_try_init(async || Ok::<_, Error>(self.fetch(name).await?.map(Rc::from)))
             .await?;
 
-        Ok(releases.clone())
+        Ok(cached)
     }
 
     async fn fetch(&self, name: &str) -> Result<Option<Vec<Release>>> {
@@ -326,6 +356,72 @@ mod tests {
             Source::Local(ref path) if path == std::path::Path::new("some/index")
         ));
         assert!(Index::open("https://index.crates.io/").is_err());
+    }
+
+    #[tokio::test]
+    async fn prefetch_is_concurrent_up_to_a_limit() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::thread;
+        use std::time::Duration;
+
+        const EXTRA: usize = 4;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("sparse+http://{}/", listener.local_addr().unwrap());
+
+        let handle = thread::spawn(move || {
+            let answer = |stream: std::net::TcpStream| {
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+
+                while stream.read_line(&mut line).unwrap() > 2 {
+                    line.clear();
+                }
+
+                stream
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 404 Status\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+            };
+
+            // Nothing is answered until as many as allowed are waiting.
+            let waiting = (0..CONCURRENCY)
+                .map(|_| listener.accept().unwrap().0)
+                .collect::<Vec<_>>();
+
+            thread::sleep(Duration::from_millis(100));
+            listener.set_nonblocking(true).unwrap();
+            let above_limit = listener.accept().is_ok();
+            listener.set_nonblocking(false).unwrap();
+
+            waiting.into_iter().for_each(answer);
+
+            for _ in 0..EXTRA {
+                answer(listener.accept().unwrap().0);
+            }
+
+            above_limit
+        });
+
+        let index = Index::open(&url).unwrap();
+        let names = (0..CONCURRENCY + EXTRA)
+            .map(|n| format!("crate-{n}"))
+            .collect::<Vec<_>>();
+
+        let prefetch = index.prefetch(names.iter().map(String::as_str));
+        tokio::time::timeout(Duration::from_secs(60), prefetch)
+            .await
+            .expect("crates are looked up one at a time")
+            .unwrap();
+
+        assert!(!handle.join().unwrap());
+        assert_eq!(index.cached_for_test().len(), names.len());
+
+        // Answered without the server, which is gone.
+        assert!(index.releases("crate-0").await.unwrap().is_none());
     }
 
     #[tokio::test]

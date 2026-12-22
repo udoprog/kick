@@ -40,7 +40,10 @@ pub(crate) struct Opts {
     )]
     spec: Vec<String>,
     /// Only report versioned registry dependencies whose requirement does not
-    /// admit the newest version published on the index.
+    /// admit the newest version published on the index, and is not ahead of it.
+    ///
+    /// Path and git dependencies are left out, and so are those which name
+    /// another registry than crates.io.
     #[arg(long)]
     outdated: bool,
     /// Report crates overridden through `[patch.<source>]` tables or legacy
@@ -569,25 +572,38 @@ async fn transitive<'a>(
 
     let declared = find(crates, None)?
         .into_iter()
+        .filter(|found| found.source.is_none())
         .filter_map(|found| {
             let requirement = VersionReq::parse(found.version?).ok()?;
-            Some((found.package, requirement))
+            Some((found.package, requirement, found.registry.is_some()))
         })
         .collect::<Vec<_>>();
 
-    for package in lock {
-        let selected = spec.is_none_or(|spec| {
-            spec.name == package.name
-                && spec
-                    .selector
-                    .as_ref()
-                    .is_none_or(|selector| selector.matches(&package.version))
-        });
+    let declarations = |package: &'a LockedPackage| {
+        declared
+            .iter()
+            .filter(move |(name, r, _)| *name == package.name && r.matches(&package.version))
+    };
 
-        if !selected {
-            continue;
-        }
+    let selected = lock
+        .iter()
+        .filter(|package| {
+            spec.is_none_or(|spec| {
+                spec.name == package.name
+                    && spec
+                        .selector
+                        .as_ref()
+                        .is_none_or(|selector| selector.matches(&package.version))
+            })
+        })
+        .filter(|&package| !declarations(package).any(|&(_, _, elsewhere)| elsewhere))
+        .collect::<Vec<_>>();
 
+    index
+        .prefetch(selected.iter().map(|package| package.name.as_str()))
+        .await?;
+
+    for package in selected {
         let Some(releases) = index.releases(&package.name).await? else {
             continue;
         };
@@ -603,10 +619,7 @@ async fn transitive<'a>(
         let mut direct = false;
         let mut blocked = false;
 
-        for (_, requirement) in declared
-            .iter()
-            .filter(|(name, r)| *name == package.name && r.matches(&package.version))
-        {
+        for (_, requirement, _) in declarations(package) {
             direct = true;
             blocked |= !requirement.matches(latest);
         }
@@ -624,19 +637,28 @@ async fn transitive<'a>(
     Ok(output)
 }
 
-/// Find every versioned declaration in a workspace whose requirement does not
-/// admit the latest version on the index, together with that version.
+/// Find every versioned registry declaration in a workspace whose requirement
+/// is behind the latest version on the index, together with that version.
 async fn outdated<'a>(
     crates: &'a Crates,
     spec: Option<&Spec>,
     index: &Index,
 ) -> Result<Vec<(Found<'a>, Version)>> {
-    let mut output = Vec::new();
+    let mut candidates = Vec::new();
 
     for found in find(crates, spec)? {
-        let Some(version) = found.version else {
+        let (Some(version), None) = (found.version, found.source) else {
             continue;
         };
+
+        if let Some(registry) = found.registry {
+            tracing::warn!(
+                "{}: Not checking `{}` from the registry `{registry}`",
+                found.manifest,
+                found.package
+            );
+            continue;
+        }
 
         let Ok(requirement) = VersionReq::parse(version) else {
             tracing::warn!(
@@ -647,6 +669,16 @@ async fn outdated<'a>(
             continue;
         };
 
+        candidates.push((found, requirement));
+    }
+
+    index
+        .prefetch(candidates.iter().map(|(found, _)| found.package))
+        .await?;
+
+    let mut output = Vec::new();
+
+    for (found, requirement) in candidates {
         let Some(releases) = index.releases(found.package).await? else {
             continue;
         };
@@ -655,7 +687,9 @@ async fn outdated<'a>(
             continue;
         };
 
-        if !requirement.matches(latest) {
+        // A requirement which only admits versions above the latest one is ahead
+        // of the index.
+        if !requirement.matches(latest) && *latest > lowest(&requirement) {
             let latest = latest.clone();
             output.push((found, latest));
         }
@@ -690,6 +724,8 @@ struct Found<'a> {
     package: &'a str,
     version: Option<&'a str>,
     source: Option<&'static str>,
+    /// The registry it names, if it isn't crates.io.
+    registry: Option<&'a str>,
     /// Source keys with their values, shown in place of `source` when set.
     details: Vec<(&'static str, &'a str)>,
     renamed: bool,
@@ -755,6 +791,7 @@ fn find<'a>(crates: &'a Crates, spec: Option<&Spec>) -> Result<Vec<Found<'a>>> {
                     package,
                     version,
                     source: dep.lookup(DependencyItem::source)?.map(|v| *v),
+                    registry: dep.lookup(DependencyItem::registry)?.map(|v| *v),
                     details: Vec::new(),
                     renamed: dep.key() != package,
                     workspace: dep.is_workspace(),
@@ -811,6 +848,7 @@ fn find_patched<'a>(crates: &'a Crates, spec: Option<&Spec>) -> Result<Vec<Found
                     package,
                     version,
                     source: entry.lookup(DependencyItem::source)?.map(|v| *v),
+                    registry: entry.lookup(DependencyItem::registry)?.map(|v| *v),
                     details,
                     renamed: !replace && entry.key() != package,
                     workspace: false,
@@ -1460,6 +1498,79 @@ mod tests {
         let names = cached.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>();
         assert_eq!(names, ["bytes", "missing", "rand", "serde", "syn"]);
         assert!(cached.contains(&("missing".to_owned(), false)));
+    }
+
+    #[tokio::test]
+    async fn outdated_only_compares_what_the_index_has() {
+        let dir = tempfile::tempdir().unwrap();
+
+        for name in ["member", "shared", "remote", "ahead", "elsewhere", "behind"] {
+            crate::cli::index::write_for_test(
+                dir.path(),
+                name,
+                &[("0.4.0", false), ("0.5.0", false)],
+            );
+        }
+
+        let crates = crates(&[
+            (
+                "Cargo.toml",
+                r#"
+                [workspace]
+                members = ["a"]
+
+                [workspace.dependencies]
+                shared = { path = "shared", version = "0.6.0" }
+                "#,
+            ),
+            (
+                "a/Cargo.toml",
+                r#"
+                [package]
+                name = "a"
+
+                [dependencies]
+                member = { path = "../member", version = "0.4.0" }
+                shared = { workspace = true }
+                remote = { git = "https://example.com/remote", version = "0.4.0" }
+                ahead = "0.6.0"
+                elsewhere = { version = "0.4.0", registry = "other" }
+                behind = { version = "0.4.0", registry = "crates-io" }
+
+                [dev-dependencies]
+                elsewhere = { version = "0.4.0", registry-index = "sparse+https://example.com/" }
+                "#,
+            ),
+        ]);
+
+        let index = Index::open(&dir.path().display().to_string()).unwrap();
+        let expected = "a/Cargo.toml [dependencies] behind = \"0.4.0\" (latest 0.5.0)";
+        assert_eq!(search_outdated(&crates, None, &index).await, [expected]);
+
+        // A path dependency isn't what a package from a registry resolves,
+        // and one from another registry isn't compared either.
+        let lock = parse_lock(
+            r#"
+            [[package]]
+            name = "member"
+            version = "0.4.0"
+            source = "registry+https://github.com/rust-lang/crates.io-index"
+
+            [[package]]
+            name = "elsewhere"
+            version = "0.4.0"
+            source = "registry+https://example.com/index"
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            search_transitive(&crates, &lock, None, &index).await,
+            [
+                format!("requirement: {expected}"),
+                "transitive: member 0.4.0 (latest 0.5.0)".to_owned(),
+            ]
+        );
     }
 
     const LOCK: &str = r#"

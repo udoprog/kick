@@ -38,6 +38,14 @@ impl<'a> DependencyItem<'a> {
             .find(|key| self.get(key).is_some())
     }
 
+    /// The registry of the dependency, by name or index, if it isn't crates.io.
+    pub(crate) fn registry(&self) -> Option<&'a str> {
+        ["registry", "registry-index"]
+            .into_iter()
+            .find_map(|key| self.get(key)?.as_str())
+            .filter(|registry| *registry != "crates-io")
+    }
+
     /// The string-valued source keys of the dependency (`path`, `git`,
     /// `branch`, `tag`, `rev` and `registry`) in that order, with their values.
     pub(crate) fn source_details(&self) -> Vec<(&'static str, &'a str)> {
