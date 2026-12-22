@@ -1534,6 +1534,10 @@ fn load_config<'a>(
         eprint!("{}", crate::config::describe_sources(&loaded.sources));
     }
 
+    for notice in &loaded.notices {
+        tracing::warn!("{notice}");
+    }
+
     if !inspecting {
         return crate::config::finish_load(loaded).context(Message::LoadingKickConfig);
     }

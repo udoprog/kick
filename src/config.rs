@@ -23,7 +23,7 @@ use crate::glob::Glob;
 use crate::global::{self, Global};
 use crate::interpolate;
 use crate::keys::Keys;
-use crate::manifest::{self, ManifestVersion, Table, Value};
+use crate::manifest::{self, Detected, ManifestVersion, Syntax, Table, Value};
 use crate::model::{Repo, RepoParams, RepoRef, RepoSource};
 use crate::overlay::Overlay;
 use crate::packaging::Mode;
@@ -1979,6 +1979,8 @@ pub(crate) struct Loaded<'a> {
     /// of the wrong type. The settings are ignored and the rest of the
     /// configuration is loaded.
     pub(crate) warnings: Vec<Error>,
+    /// What to warn about besides that, where nothing is ignored.
+    pub(crate) notices: Vec<Error>,
 }
 
 /// Context used when parsing configuration.
@@ -1994,6 +1996,8 @@ struct Cx<'a> {
     errors: RefCell<Vec<Error>>,
     /// Problems with settings, which are skipped.
     warnings: RefCell<Vec<Error>>,
+    /// Warnings about settings which are not skipped.
+    notices: RefCell<Vec<Error>>,
     sources: RefCell<Vec<ConfigSource>>,
     /// The layer of the global configuration being loaded, if any.
     global: Option<Global>,
@@ -2013,6 +2017,7 @@ impl<'a> Cx<'a> {
             version: Cell::new(ManifestVersion::default()),
             errors: RefCell::new(Vec::new()),
             warnings: RefCell::new(Vec::new()),
+            notices: RefCell::new(Vec::new()),
             sources: RefCell::new(Vec::new()),
             global: None,
             home: None,
@@ -2282,11 +2287,6 @@ impl<'a> Cx<'a> {
         O::from_str(value.as_str()).map_err(self.map())
     }
 
-    /// Read the template stored at the given path.
-    fn read_template(&self, value: Value) -> Result<String, ErrorMarker> {
-        Ok(self.read_template_at(value)?.1)
-    }
-
     /// Read a template, returning the path it was read from with it.
     fn read_template_at(&self, value: Value) -> Result<(PathBuf, String), ErrorMarker> {
         // NB: Template paths may be absolute, start with `~/`, or be relative
@@ -2315,16 +2315,50 @@ impl<'a> Cx<'a> {
 
     /// Compile a template from a path.
     fn compile_path(&self, value: Value) -> Result<Template, ErrorMarker> {
-        let template = self.read_template(value)?;
-        self.compile_str(template)
+        let (path, template) = self.read_template_at(value)?;
+        let version = self.template_version(&path, &template, Syntax::Text);
+
+        self.templating
+            .compile(version, &template)
+            .map_err(|error| self.capture(error.display_chain()))
+    }
+
+    /// The version to read a template file as.
+    ///
+    /// This is the version of the configuration file, unless the template is
+    /// shared and has been converted along with another one.
+    fn template_version(&self, path: &Path, template: &str, syntax: Syntax) -> ManifestVersion {
+        let version = self.version.get();
+
+        if version >= ManifestVersion::MINIJINJA
+            || manifest::detect(self.templating, template, syntax) != Detected::Minijinja
+        {
+            return version;
+        }
+
+        let notice = Error::from(Message::TemplateNewerThanConfig {
+            template: global::normalize(path),
+            config: self.config_file(),
+            version: ManifestVersion::MINIJINJA,
+        });
+
+        let mut notices = self.notices.borrow_mut();
+        let text = notice.to_string();
+
+        if !notices.iter().any(|n| n.to_string() == text) {
+            notices.push(notice);
+        }
+
+        ManifestVersion::MINIJINJA
     }
 
     /// Compile the template of a workflow from a path.
     fn compile_workflow(&self, value: Value) -> Result<Template, ErrorMarker> {
-        let template = self.read_template(value)?;
+        let (path, template) = self.read_template_at(value)?;
+        let version = self.template_version(&path, &template, Syntax::Workflow);
 
         self.templating
-            .compile_workflow(self.version.get(), &template)
+            .compile_workflow(version, &template)
             .map_err(|error| self.capture(error.display_chain()))
     }
 
@@ -3765,6 +3799,7 @@ pub(crate) fn load_all_with<'a>(
         sources,
         errors: cx.errors.into_inner(),
         warnings: cx.warnings.into_inner(),
+        notices: cx.notices.into_inner(),
     }
 }
 
@@ -5643,6 +5678,47 @@ level = \"standard\"
         );
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(excluded, Some(vec!["dtolnay/rust-toolchain".to_owned()]));
+    }
+
+    /// A shared template which was converted along with another file is read
+    /// as it is written.
+    #[test]
+    fn converted_template_of_outdated_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let templating = Templating::new().unwrap();
+        let defaults = super::defaults();
+
+        let paths = Paths {
+            root: dir.path(),
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+
+        std::fs::write(dir.path().join("Kick.toml"), "readme = \"shared.md\"\n").unwrap();
+
+        for (template, notices) in [
+            ("{% if body %}{{body}}{% endif %}", 1),
+            ("{{#if body}}{{body}}{{/if}}", 0),
+        ] {
+            std::fs::write(dir.path().join("shared.md"), template).unwrap();
+
+            let loaded = super::load_all(paths, &templating, &defaults);
+            assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+            assert_eq!(loaded.notices.len(), notices, "{:?}", loaded.notices);
+
+            for notice in &loaded.notices {
+                let notice = notice.to_string();
+                assert!(notice.contains("shared.md"), "{notice}");
+                assert!(notice.contains("Kick.toml"), "{notice}");
+            }
+
+            let readme = loaded.config.base.readme.as_ref().unwrap();
+            let data = std::collections::BTreeMap::from([("body", "text")]);
+            assert_eq!(readme.render(&data).unwrap(), "text");
+        }
     }
 
     /// Problems with settings are warnings: the settings are skipped and the

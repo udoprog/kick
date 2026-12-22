@@ -64,6 +64,16 @@ pub(crate) enum Message {
     UpdatingManifest(PathBuf),
     #[message("Updating template {}", .0.tilde())]
     UpdatingTemplate(PathBuf),
+    #[message(
+        "{template} already uses the template syntax of version {version}, but {config} does not, run `kick config fix` to update it",
+        template = .template.tilde(),
+        config = .config.tilde()
+    )]
+    TemplateNewerThanConfig {
+        template: PathBuf,
+        config: PathBuf,
+        version: ManifestVersion,
+    },
     #[message("Updating `{key}`")]
     UpdatingSetting { key: String },
     #[message("{count} configuration {what} not be updated", what = if *.count == 1 { "file could" } else { "files could" })]

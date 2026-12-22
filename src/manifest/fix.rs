@@ -11,8 +11,10 @@ use nondestructive::toml::{self, TableMut, ValueMut};
 use crate::error::{Context, Message, Result};
 use crate::global;
 use crate::interpolate;
+use crate::templates::Templating;
+use crate::tilde::Tilde;
 
-use super::{ManifestVersion, Syntax, VERSION_KEY, convert_template, parse};
+use super::{Detected, ManifestVersion, Syntax, VERSION_KEY, convert_template, detect, parse};
 
 /// The settings which are templates.
 const TEMPLATES: &[&str] = &["documentation"];
@@ -47,9 +49,12 @@ pub(crate) fn update(path: &Path, home: Option<&Path>) -> Result<Vec<UpdatedFile
     let mut files = BTreeMap::new();
 
     if version < ManifestVersion::MINIJINJA {
+        let templating = Templating::new()?;
+
         let mut cx = Cx {
             dir: path.parent().unwrap_or(Path::new("")),
             home,
+            templating: &templating,
             templates: &mut files,
         };
 
@@ -134,6 +139,7 @@ struct Cx<'a> {
     /// The directory of the configuration file.
     dir: &'a Path,
     home: Option<&'a Path>,
+    templating: &'a Templating,
     /// The templates which have been converted, `None` if they stay the same.
     templates: &'a mut BTreeMap<PathBuf, Option<String>>,
 }
@@ -196,10 +202,26 @@ impl Cx<'_> {
             return Ok(());
         };
 
-        let converted = convert_template(&source, syntax)
-            .with_context(|| Message::UpdatingTemplate(path.clone()))?;
+        // NB: A shared template might have been converted along with another
+        // configuration file.
+        let converted = match detect(self.templating, &source, syntax) {
+            Detected::Handlebars => {
+                let converted = convert_template(&source, syntax)
+                    .with_context(|| Message::UpdatingTemplate(path.clone()))?;
 
-        let converted = (converted != source).then_some(converted);
+                (converted != source).then_some(converted)
+            }
+            Detected::Minijinja | Detected::Either => None,
+            Detected::Unclear => {
+                tracing::warn!(
+                    "Can't tell if template {} uses the syntax of version {}, leaving it as it is",
+                    path.tilde(),
+                    ManifestVersion::MINIJINJA
+                );
+                None
+            }
+        };
+
         self.templates.insert(path, converted);
         Ok(())
     }
@@ -317,6 +339,87 @@ lib = "./lib.md"
         }
 
         assert_eq!(update(&path, None).unwrap(), []);
+    }
+
+    /// A template which is shared is only converted along with the first file.
+    #[test]
+    fn converts_shared_templates_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let shared = root.join("shared.md");
+        let workflow = root.join("ci.yml");
+
+        fs::write(
+            &shared,
+            "# {{package.name}}\n{{#if body}}\n{{body}}\n{{/if}}\n\\{{a}}\n",
+        )
+        .unwrap();
+        fs::write(&workflow, "a: {{{{raw}}}}{{b}}{{{{/raw}}}}\n").unwrap();
+
+        let source = "readme = \"../shared.md\"\n\
+            [workflows.ci]\ntemplate = \"../ci.yml\"\n";
+
+        for (name, count) in [("a", 3), ("b", 1)] {
+            let path = root.join(name).join("Kick.toml");
+            fs::create_dir(root.join(name)).unwrap();
+            fs::write(&path, source).unwrap();
+
+            let files = update(&path, None).unwrap();
+            assert_eq!(files.len(), count, "{files:?}");
+
+            for file in files {
+                fs::write(file.path, file.content).unwrap();
+            }
+
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                format!("kick = \"1.0\"\n{source}")
+            );
+            assert_eq!(
+                fs::read_to_string(&shared).unwrap(),
+                "# {{package.name}}\n{% if body %}\n{{body}}\n{% endif %}\n{{ \"{{\" }}a}}\n"
+            );
+            assert_eq!(
+                fs::read_to_string(&workflow).unwrap(),
+                "a: {%+ raw +%}{{b}}{%+ endraw +%}\n"
+            );
+        }
+    }
+
+    /// `{{this.body}}` is also valid in the new syntax, but undefined there.
+    #[test]
+    fn converts_shared_this_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let shared = root.join("shared.md");
+        fs::write(&shared, "{{this.body}}\n").unwrap();
+
+        for (name, count) in [("a", 2), ("b", 1)] {
+            let path = root.join(name).join("Kick.toml");
+            fs::create_dir(root.join(name)).unwrap();
+            fs::write(&path, "readme = \"../shared.md\"\n").unwrap();
+
+            let files = update(&path, None).unwrap();
+            assert_eq!(files.len(), count, "{files:?}");
+
+            for file in files {
+                fs::write(file.path, file.content).unwrap();
+            }
+
+            assert_eq!(fs::read_to_string(&shared).unwrap(), "{{body}}\n");
+        }
+    }
+
+    #[test]
+    fn leaves_unclear_templates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Kick.toml");
+        fs::write(&path, "lib = \"lib.md\"\n").unwrap();
+        fs::write(dir.path().join("lib.md"), "{% if body %}\n{{body}}\n").unwrap();
+
+        let files = update(&path, None).unwrap();
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(files[0].path, path);
     }
 
     #[test]

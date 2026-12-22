@@ -2678,6 +2678,24 @@ mod tests {
         assert_eq!(read(&f.config), fixed);
     }
 
+    /// Two outdated files which refer to the same template.
+    #[test]
+    fn fix_converts_shared_templates_once() {
+        let f = Fixture::new();
+        let source = "lib = \"../../lib.md\"\n";
+        let a = f.repo("a", source);
+        let b = f.repo("b", source);
+        let lib = f.dir().join("lib.md");
+        fs::write(&lib, "{{#if body}}{{body}}{{/if}}\n").unwrap();
+
+        f.run(None, Action::Fix { dry_run: false }).unwrap();
+
+        let fixed = format!("kick = \"1.0\"\n{source}");
+        assert_eq!(read(&a), fixed);
+        assert_eq!(read(&b), fixed);
+        assert_eq!(read(&lib), "{% if body %}{{body}}{% endif +%}\n");
+    }
+
     /// The project is found from the current directory, and is not committed.
     #[test]
     fn fix_updates_the_project() {

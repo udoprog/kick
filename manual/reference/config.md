@@ -57,6 +57,11 @@ formatting are kept.
   other change it finds. This is the [`config` lint](./config/toplevel.md#lints-and-lintid),
   and does not include the global configuration.
 
+A template used by several projects is converted along with the first of them,
+and left alone when the others are updated. Until they are, they use it with a
+warning. If kick can't tell whether a template is already converted, it leaves
+the template as it is and warns about it.
+
 A template which can't be converted is reported with its line, and the file
 using it is left as it is.
 

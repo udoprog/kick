@@ -12,9 +12,11 @@ use nondestructive::toml::Document;
 
 use crate::error::{Context, Error, Message, Result};
 
+pub(crate) use self::detect::{Detected, detect};
 pub(crate) use self::handlebars::{Syntax, convert as convert_template};
 pub(crate) use self::value::{Table, Value};
 
+mod detect;
 pub(crate) mod fix;
 mod handlebars;
 mod value;
