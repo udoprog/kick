@@ -331,6 +331,169 @@ fn version_without_check() {
     );
 }
 
+/// Bump the project with the given `Kick.toml` and save it, returning how many
+/// replacements were staged.
+fn save_version(project: &Project, kick_toml: &str, args: &[&str]) -> usize {
+    fs::write(project.path("Kick.toml"), kick_toml).unwrap();
+
+    let mut args = args.to_vec();
+    args.push("--no-check");
+
+    let ((), cx) = project.with_cx(|r| crate::cli::version::entry(r, &version(&args)));
+    let (output, failed) = apply(&cx, true, false);
+    assert_eq!(failed, 0, "{output}");
+
+    cx.changes()
+        .iter()
+        .filter(|c| matches!(c.change, super::Change::Replace { .. }))
+        .count()
+}
+
+#[test]
+fn version_replacement_in_manifest_keeps_new_version() {
+    let project = Project::new();
+    let manifest = project.read("Cargo.toml") + "\n[package.metadata.x]\nnote = \"0.1.0\"\n";
+    fs::write(project.path("Cargo.toml"), &manifest).unwrap();
+
+    let replaced = save_version(
+        &project,
+        "[[version]]\n\
+         paths = [\"Cargo.toml\"]\n\
+         pattern = 'note = \"(?P<version>[^\"]+)\"'\n",
+        &["--minor"],
+    );
+
+    assert_eq!(replaced, 1);
+    assert_eq!(
+        project.read("Cargo.toml"),
+        manifest.replace("0.1.0", "0.2.0")
+    );
+}
+
+#[test]
+fn version_replacement_in_manifest_of_another_crate_is_kept() {
+    let project = Project::new();
+    add_sub_crate(&project, "0.3.0");
+    let manifest = project.read("sub/Cargo.toml") + "\n[package.metadata.x]\nproj = \"0.1.0\"\n";
+    fs::write(project.path("sub/Cargo.toml"), &manifest).unwrap();
+
+    let replaced = save_version(
+        &project,
+        "[[version]]\n\
+         crate = \"proj\"\n\
+         paths = [\"sub/Cargo.toml\"]\n\
+         pattern = 'proj = \"(?P<version>[^\"]+)\"'\n",
+        &["--minor"],
+    );
+
+    assert_eq!(replaced, 1);
+    assert_eq!(
+        project.read("sub/Cargo.toml"),
+        manifest.replace("0.3.0", "0.4.0").replace("0.1.0", "0.2.0")
+    );
+}
+
+/// The new version of `sub` is the old version of `proj`, whose pattern also
+/// matches the dependency on `sub`.
+#[test]
+fn version_replacement_leaves_new_versions_of_other_crates() {
+    let project = Project::new();
+    add_sub_crate(&project, "0.0.9");
+    let manifest = project.read("Cargo.toml")
+        + "\n[dependencies]\nsub = { path = \"sub\", version = \"0.0.9\" }\n";
+    fs::write(project.path("Cargo.toml"), &manifest).unwrap();
+
+    save_version(
+        &project,
+        "[[version]]\n\
+         crate = \"proj\"\n\
+         paths = [\"Cargo.toml\"]\n\
+         pattern = 'version = \"(?P<version>[^\"]+)\"'\n",
+        &["--minor"],
+    );
+
+    assert_eq!(
+        project.read("Cargo.toml"),
+        manifest.replace("0.1.0", "0.2.0").replace("0.0.9", "0.1.0")
+    );
+}
+
+#[test]
+fn version_replacements_in_one_file_are_all_kept() {
+    let project = Project::new();
+    fs::write(
+        project.path("shared.txt"),
+        "first = 0.1.0\nsecond = 0.1.0\nthird = 0.1.0\n",
+    )
+    .unwrap();
+
+    let replaced = save_version(
+        &project,
+        "[[version]]\n\
+         paths = [\"shared.txt\"]\n\
+         pattern = 'first = (?P<version>.+)'\n\
+         \n\
+         [[version]]\n\
+         paths = [\"shared.txt\"]\n\
+         pattern = 'second = (?P<version>.+)'\n",
+        &["--minor"],
+    );
+
+    assert_eq!(replaced, 2);
+    assert_eq!(
+        project.read("shared.txt"),
+        "first = 0.2.0\nsecond = 0.2.0\nthird = 0.1.0\n"
+    );
+}
+
+/// The new version starts with the old one, so the pattern captures the old
+/// version again in what has been replaced.
+#[test]
+fn version_replacement_matching_a_file_twice_is_made_once() {
+    let project = Project::new();
+    fs::write(project.path("shared.txt"), "proj = 0.1.0\n").unwrap();
+
+    let replaced = save_version(
+        &project,
+        "[[version]]\n\
+         paths = [\"shared.txt\", \"*.txt\"]\n\
+         pattern = 'proj = (?P<version>[0-9]+\\.[0-9]+\\.[0-9]+)'\n",
+        &["--exact", "0.1.0-rc.1"],
+    );
+
+    assert_eq!(replaced, 1);
+    assert_eq!(project.read("shared.txt"), "proj = 0.1.0-rc.1\n");
+}
+
+/// The old version starts with the new one, so what is to be replaced also looks
+/// like it starts with the replacement.
+#[test]
+fn version_replacement_with_a_prefix_of_the_old_version_is_made() {
+    for (old, new) in [("1.0.0-rc.1", "1.0.0"), ("0.1.10", "0.1.1")] {
+        let project = Project::new();
+        let manifest = project.read("Cargo.toml").replace("0.1.0", old)
+            + &format!("\n[package.metadata.x]\nnote = \"{old}\"\n");
+        fs::write(project.path("Cargo.toml"), &manifest).unwrap();
+        fs::write(project.path("shared.txt"), format!("proj = {old}\n")).unwrap();
+
+        let replaced = save_version(
+            &project,
+            "[[version]]\n\
+             paths = [\"Cargo.toml\"]\n\
+             pattern = 'note = \"(?P<version>[^\"]+)\"'\n\
+             \n\
+             [[version]]\n\
+             paths = [\"shared.txt\"]\n\
+             pattern = 'proj = (?P<version>.+)'\n",
+            &["--exact", new],
+        );
+
+        assert_eq!(replaced, 2, "{old} -> {new}");
+        assert_eq!(project.read("Cargo.toml"), manifest.replace(old, new));
+        assert_eq!(project.read("shared.txt"), format!("proj = {new}\n"));
+    }
+}
+
 const LOCK: &str = "\
 # This file is automatically @generated by Cargo.
 # It is not intended for manual editing.

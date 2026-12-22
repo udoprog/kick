@@ -828,8 +828,12 @@ pub(crate) struct Replacement {
 }
 
 impl Replacement {
-    /// Find and perform replacements in the given root path, replacing only
-    /// captures of `group` which are exactly `from`.
+    /// Find replacements in the given root path, replacing only captures of
+    /// `group` which are exactly `from`.
+    ///
+    /// Each file with replacements is passed to `stage` before the next one is
+    /// read, so that a file which is matched more than once is read with the
+    /// earlier replacements in it.
     pub(crate) fn replace_in(
         &self,
         overlay: &Overlay,
@@ -837,9 +841,8 @@ impl Replacement {
         group: &str,
         from: &str,
         replacement: &str,
-    ) -> Result<Vec<Replaced>> {
-        let mut output = Vec::new();
-
+        mut stage: impl FnMut(Replaced) -> Result<()>,
+    ) -> Result<()> {
         for path in &self.paths {
             let glob = Glob::new(root, path);
 
@@ -863,7 +866,7 @@ impl Replacement {
                 for cap in self.pattern.captures_iter(&content) {
                     if let Some(m) = cap.name(group)
                         && m.as_bytes() == from.as_bytes()
-                        && m.as_bytes() != replacement.as_bytes()
+                        && !is_replaced(&content, m.start(), from, replacement)
                         && !is_inside_number(&content, m.range())
                     {
                         ranges.push(m.range());
@@ -871,18 +874,30 @@ impl Replacement {
                 }
 
                 if !ranges.is_empty() {
-                    output.push(Replaced {
+                    stage(Replaced {
                         path: output_path,
                         content,
                         replacement: replacement.into(),
                         ranges,
-                    });
+                    })?;
                 }
             }
         }
 
-        Ok(output)
+        Ok(())
     }
+}
+
+/// Test if `content` already has the replacement at `start`, like `0.1.0-rc.1`
+/// where a pattern without prereleases captures the `0.1.0` being replaced.
+///
+/// This is only possible if the replacement starts with `from`. Otherwise
+/// `1.0.0-rc.1` would be taken as already replaced with `1.0.0`.
+fn is_replaced(content: &[u8], start: usize, from: &str, replacement: &str) -> bool {
+    replacement.starts_with(from)
+        && content
+            .get(start..)
+            .is_some_and(|rest| rest.starts_with(replacement.as_bytes()))
 }
 
 /// Test if `range` is part of a longer dotted number, like `0.0.0` is in
@@ -4264,8 +4279,13 @@ mod tests {
         };
 
         let overlay = crate::overlay::Overlay::new();
-        let replaced = replacement
-            .replace_in(&overlay, dir.path(), "version", "0.1.0", "0.2.0")
+        let mut replaced = Vec::new();
+
+        replacement
+            .replace_in(&overlay, dir.path(), "version", "0.1.0", "0.2.0", |r| {
+                replaced.push(r);
+                Ok(())
+            })
             .unwrap();
 
         let [replaced] = &replaced[..] else {

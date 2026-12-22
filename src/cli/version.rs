@@ -758,32 +758,52 @@ fn version(
         workspace: new_workspace_version,
     } = plan;
 
+    // Replacements are made before any version is changed in a manifest, since a
+    // pattern could otherwise capture the new version of one crate as the old
+    // version of another.
+    for manifest in workspace.packages() {
+        let name = manifest.ensure_package()?.name()?;
+
+        let Some(VersionChange { old, new }) = versions.get(name) else {
+            continue;
+        };
+
+        let root = cx.to_path(manifest.dir());
+        let old = old.to_string();
+        let new = new.to_string();
+
+        for replacement in cx.config.version(repo) {
+            if matches!(&replacement.package_name, Some(id) if id != name) {
+                continue;
+            }
+
+            replacement
+                .replace_in(&cx.overlay, &root, "version", &old, &new, |replaced| {
+                    cx.change(Change::Replace { replaced })
+                })
+                .context(Message::VersionReplaceFailed)?;
+        }
+    }
+
     let mut workspace_version_updated = false;
 
     for manifest in workspace.manifests() {
+        // Saving a manifest writes all of it, so it is read again to keep the
+        // replacements made in it.
+        let manifest = cargo::open(cx, manifest.path())?.with_context(|| {
+            Message::WorkspaceMissingManifest {
+                path: manifest.path().to_string(),
+            }
+        })?;
+
         let mut changed_manifest = false;
-        let mut replaced = Vec::new();
         let mut modified = manifest.clone();
 
         if let Some(package) = manifest.as_package() {
             let name = package.name()?;
 
-            if let Some(VersionChange { old, new: version }) = versions.get(name) {
-                let root = cx.to_path(modified.dir());
-                let old_string = old.to_string();
+            if let Some(VersionChange { new: version, .. }) = versions.get(name) {
                 let version_string = version.to_string();
-
-                for replacement in cx.config.version(repo) {
-                    if matches!(&replacement.package_name, Some(id) if id != name) {
-                        continue;
-                    }
-
-                    replaced.extend(
-                        replacement
-                            .replace_in(&cx.overlay, &root, "version", &old_string, &version_string)
-                            .context(Message::VersionReplaceFailed)?,
-                    );
-                }
 
                 let inherited =
                     version_groups::package_version(package, None).is_ok_and(|v| v.is_inherited());
@@ -826,10 +846,6 @@ fn version(
 
         if changed_manifest {
             cx.change(Change::SavePackage { manifest: modified })?;
-        }
-
-        for replaced in replaced {
-            cx.change(Change::Replace { replaced })?;
         }
     }
 
