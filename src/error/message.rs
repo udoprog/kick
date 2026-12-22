@@ -1054,6 +1054,8 @@ pub(crate) enum Message {
     // --- Packaging & small CLI commands ---
     #[message("Stopping due to {missing} error(s)")]
     PackagingErrors { missing: usize },
+    #[message("No files matched `source = \"{pattern}\"` in `[[package.files]]`")]
+    PackageNoFilesMatched { pattern: String },
     #[message("file mode `{raw:o}` contains invalid bits")]
     InvalidFileModeBits { raw: u32 },
     #[message("not an octal mode string `{input}`")]

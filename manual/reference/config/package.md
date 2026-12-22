@@ -63,10 +63,12 @@ not be empty or contain whitespace, `,`, `|`, `(` or `)`.
 Array which defines the files to copy.
 
 An entry in the array supports the following fields:
-* `source` which is the source paths being copied. This can also be a wildcard.
-* `dest` which is the destination path where the file is being copied. If a
-  wildcard is specified as a source, this will always be the directory where the
-  files are placed.
+* `source` which is the source paths being copied. This can also be a wildcard,
+  which has to match at least one file.
+* `dest` which is the destination path where the file is being copied. If this
+  ends with a `/` it is the directory the file is placed in. If a wildcard is
+  specified as a source, this will always be the directory where the files are
+  placed.
 * `mode` which is the file mode being applied, by default this uses the existing
   file mode.
 

@@ -16,6 +16,7 @@ const PACKAGE: &str = "[package]\nname = \"tool\"\nversion = \"0.1.0\"\n";
 #[derive(Default)]
 struct Collected {
     binaries: Vec<(String, PathBuf)>,
+    files: Vec<(PathBuf, String)>,
 }
 
 impl Packager for Collected {
@@ -24,7 +25,8 @@ impl Packager for Collected {
         Ok(())
     }
 
-    fn add_file(&mut self, _: &PackageFile, _: &Path, _: &RelativePath) -> Result<()> {
+    fn add_file(&mut self, _: &PackageFile, path: &Path, dest: &RelativePath) -> Result<()> {
+        self.files.push((path.to_owned(), dest.to_string()));
         Ok(())
     }
 }
@@ -105,4 +107,72 @@ fn binaries_in_another_target_directory() {
         assert_eq!(missing, 1);
         assert!(packager.binaries.is_empty());
     });
+}
+
+/// Where `source` is installed with the given `dest`.
+fn installed(source: &str, dest: &str) -> Result<Vec<String>> {
+    let config = format!("[[repo.app.package.files]]\nsource = \"{source}\"\ndest = \"{dest}\"\n");
+
+    let files = [
+        ("Cargo.toml", PACKAGE),
+        ("helper.sh", ""),
+        ("assets/a.txt", ""),
+        ("assets/b.txt", ""),
+    ];
+
+    with_repo(&config, &files, |cx, repo| {
+        let (packager, _) = collect(cx, repo, |_| unreachable!("no binaries"))?;
+
+        let mut dests = Vec::new();
+
+        for (path, dest) in packager.files {
+            assert!(path.is_file(), "{}", path.display());
+            dests.push(dest);
+        }
+
+        dests.sort();
+        Ok(dests)
+    })
+}
+
+#[test]
+fn dest_is_the_path_of_a_single_file() {
+    for (dest, expected) in [
+        ("usr/share/tool/renamed.sh", "usr/share/tool/renamed.sh"),
+        ("usr/share/tool/", "usr/share/tool/helper.sh"),
+        ("", "helper.sh"),
+        (".", "helper.sh"),
+    ] {
+        assert_eq!(
+            installed("helper.sh", dest).unwrap(),
+            [expected],
+            "{dest:?}"
+        );
+    }
+}
+
+#[test]
+fn dest_is_a_directory_for_a_wildcard() {
+    for dest in ["usr/share/tool", "usr/share/tool/"] {
+        assert_eq!(
+            installed("assets/*", dest).unwrap(),
+            ["usr/share/tool/a.txt", "usr/share/tool/b.txt"]
+        );
+
+        // Even if only one file matches.
+        assert_eq!(
+            installed("assets/a*", dest).unwrap(),
+            ["usr/share/tool/a.txt"]
+        );
+    }
+}
+
+#[test]
+fn wildcard_has_to_match() {
+    let error = installed("assets/*.png", "usr/share/tool/").unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "No files matched `source = \"assets/*.png\"` in `[[package.files]]`"
+    );
 }

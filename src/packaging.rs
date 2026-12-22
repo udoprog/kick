@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use crate::error::{Context, Error, Message, Result};
 use fanfare::Scope;
-use relative_path::RelativePath;
+use relative_path::{RelativePath, RelativePathBuf};
 
 use crate::cargo;
 use crate::config::PackageFile;
@@ -125,7 +125,7 @@ fn collect_files(
 
         let source = RelativePath::new(&file.source);
         let glob = Glob::new(&from, source);
-        let dest = RelativePath::new(&file.dest);
+        let mut matched = false;
 
         for source in glob.matcher() {
             let relative = source.with_context(|| Message::ListingDir(from.clone()))?;
@@ -138,7 +138,7 @@ fn collect_files(
             };
 
             let path = cx.to_path(repo.path().join(&relative));
-            let dest = dest.join(file_name);
+            let dest = file_dest(&file.dest, file_name, glob.has_wildcard());
 
             add(&path, &dest);
 
@@ -147,10 +147,28 @@ fn collect_files(
                 .with_context(|| Message::Path(path.clone()))?;
 
             files = files.saturating_add(1);
+            matched = true;
+        }
+
+        if !matched {
+            return Err(Message::PackageNoFilesMatched {
+                pattern: file.source.to_string(),
+            }
+            .into());
         }
     }
 
     Ok((files, missing))
+}
+
+/// Where a file is installed, which is in the directory `dest` for a wildcard
+/// or if `dest` ends with a `/` or has no file name, and otherwise at `dest`.
+fn file_dest(dest: &RelativePath, file_name: &str, wildcard: bool) -> RelativePathBuf {
+    if wildcard || dest.as_str().ends_with('/') || dest.file_name().is_none() {
+        dest.join(file_name)
+    } else {
+        dest.to_owned()
+    }
 }
 
 #[derive(Default, Clone, Copy)]

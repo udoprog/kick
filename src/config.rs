@@ -722,7 +722,7 @@ impl Actions {
 pub(crate) struct PackageFile {
     /// The source of an rpm file.
     pub(crate) source: RelativePathBuf,
-    /// Destination of an rpm file.
+    /// Destination of the file, which is a directory if it ends with a `/`.
     pub(crate) dest: RelativePathBuf,
     /// The mode of a file.
     pub(crate) mode: Option<Mode>,
@@ -2370,7 +2370,24 @@ impl<'a> Cx<'a> {
     fn relative_path(&self, value: Value) -> Result<RelativePathBuf, ErrorMarker> {
         let value = self.string(value)?;
         let path = self.interpolate_path(&value)?;
+        self.to_relative(&path)
+    }
 
+    /// A relative path which keeps a trailing `/`, since that makes it a
+    /// directory.
+    fn relative_dest(&self, value: Value) -> Result<RelativePathBuf, ErrorMarker> {
+        let value = self.string(value)?;
+        let path = self.interpolate_path(&value)?;
+        let mut dest = self.to_relative(&path)?;
+
+        if path.to_string_lossy().ends_with(std::path::is_separator) {
+            dest.push("");
+        }
+
+        Ok(dest)
+    }
+
+    fn to_relative(&self, path: &Path) -> Result<RelativePathBuf, ErrorMarker> {
         if path.has_root() || path.is_absolute() {
             return Err(self.capture(format_args!(
                 "path must be relative, but got {}",
@@ -2378,7 +2395,7 @@ impl<'a> Cx<'a> {
             )));
         }
 
-        RelativePathBuf::from_path(&path)
+        RelativePathBuf::from_path(path)
             .map_err(|error| self.capture(format_args!("{}: {error}", path.tilde())))
     }
 
@@ -2984,7 +3001,7 @@ impl<'a> Cx<'a> {
     fn package_file(&self, value: Value) -> Result<PackageFile, ErrorMarker> {
         self.with_table(value, |cx, table| {
             let source = cx.require_key(table, "source", Self::relative_path);
-            let dest = cx.require_key(table, "dest", Self::relative_path);
+            let dest = cx.require_key(table, "dest", Self::relative_dest);
             let mode = cx.in_key(table, "mode", Self::parse);
 
             Ok(PackageFile {

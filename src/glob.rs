@@ -30,6 +30,14 @@ impl<'a> Glob<'a> {
         }
     }
 
+    /// Whether the pattern has a wildcard, and so can match any number of
+    /// files.
+    pub(crate) fn has_wildcard(&self) -> bool {
+        self.components
+            .iter()
+            .any(|c| matches!(c, Component::Fragment(..) | Component::StarStar))
+    }
+
     /// Construct a new matcher.
     pub(crate) fn matcher(&self) -> Matcher<'_> {
         Matcher {
