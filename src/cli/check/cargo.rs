@@ -160,7 +160,7 @@ fn cargo_toml_issues(
         };
     }
 
-    if package.as_ref().is_publish() {
+    if package.as_ref().is_publish(crates) {
         check! {
             license,
             insert_license,

@@ -79,7 +79,7 @@ fn find(
         let name = package.name()?;
         unknown.remove(name);
 
-        if package.is_publish() {
+        if package.is_publish(workspace) {
             unpublished.remove(name);
             published.insert(name);
         }

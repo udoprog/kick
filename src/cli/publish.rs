@@ -89,8 +89,11 @@ pub(crate) struct Opts {
     /// already published, which are then skipped: a sparse index URL
     /// (`sparse+https://...`), a `file://` URL or a local directory with the
     /// same layout.
-    #[arg(long, value_name = "URL", default_value = CRATES_IO)]
-    index: String,
+    ///
+    /// By default this is the one of crates.io, which is not checked for
+    /// crates with another registry in their `publish` field.
+    #[arg(long, value_name = "URL")]
+    index: Option<String>,
     /// List of crates to consider when publishing. Naming a crate in a
     /// `[[version_group]]` publishes every publishable crate in the group,
     /// unless `--no-group` is passed.
@@ -112,7 +115,7 @@ pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts)
         opts.no_group,
     )?;
 
-    let index = Index::open(&opts.index)?.without_missing_warning();
+    let index = PublishIndex::open(opts.index.as_deref())?;
 
     with_repos
         .run_async(
@@ -132,7 +135,7 @@ async fn publish(
     cx: &Ctxt<'_>,
     opts: &Opts,
     repo: &Repo,
-    index: &Index,
+    index: &PublishIndex,
 ) -> Result<()> {
     let workspace = repo.workspace(cx)?;
     let no_verify = opts.no_verify.iter().cloned().collect::<HashSet<_>>();
@@ -154,7 +157,7 @@ async fn publish(
             let name = package.name()?;
             known.insert(name);
 
-            if package.is_publish() {
+            if package.is_publish(workspace) {
                 releasable.insert(name);
             }
         }
@@ -411,15 +414,39 @@ fn select<'a>(
     output
 }
 
+/// The index which is checked for versions which are already published.
+struct PublishIndex {
+    index: Index,
+    /// Only crates which are published to crates.io are on the index.
+    is_crates_io: bool,
+}
+
+impl PublishIndex {
+    /// Open the index which was asked for, which is taken to be the one every
+    /// crate is published to, else the one of crates.io.
+    fn open(index: Option<&str>) -> Result<Self> {
+        Ok(Self {
+            index: Index::open(index.unwrap_or(CRATES_IO))?.without_missing_warning(),
+            is_crates_io: index.is_none(),
+        })
+    }
+
+    /// Test if `package` is published to the registry of the index.
+    fn has(&self, workspace: &Crates, package: Package<'_>) -> bool {
+        !self.is_crates_io || package.is_publish_to_crates_io(workspace)
+    }
+}
+
 /// Drop the planned crates whose current version is already on the index,
 /// yanked versions included since cargo cannot publish them again.
 ///
-/// Crates which could not be looked up are kept, leaving it to `cargo publish`
-/// to tell whether they are already published.
+/// Crates which could not be looked up or are published to another registry
+/// are kept, leaving it to `cargo publish` to tell whether they are already
+/// published.
 async fn unpublished<'a>(
     workspace: &Crates,
     planned: Vec<Planned<'a>>,
-    index: &Index,
+    index: &PublishIndex,
 ) -> Result<Vec<Planned<'a>>> {
     let workspace_version = version_groups::workspace_version(workspace)?;
 
@@ -427,10 +454,12 @@ async fn unpublished<'a>(
 
     for p in &planned {
         let version = match p.manifest.as_package() {
-            Some(package) => version_groups::package_version(package, workspace_version.as_ref())?
-                .version()
-                .cloned(),
-            None => None,
+            Some(package) if index.has(workspace, package) => {
+                version_groups::package_version(package, workspace_version.as_ref())?
+                    .version()
+                    .cloned()
+            }
+            _ => None,
         };
 
         versions.push(version);
@@ -441,7 +470,7 @@ async fn unpublished<'a>(
         .zip(&versions)
         .map(|(p, version)| async move {
             let version = version.as_ref()?;
-            Some(index.is_published(p.name, version).await)
+            Some(index.index.is_published(p.name, version).await)
         });
 
     let published = futures_util::future::join_all(lookups).await;
@@ -533,7 +562,7 @@ fn plan(workspace: &Crates) -> Result<Vec<Planned<'_>>> {
             continue;
         };
 
-        if !p.is_publish() {
+        if !p.is_publish(workspace) {
             continue;
         }
 

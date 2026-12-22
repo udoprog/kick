@@ -321,7 +321,7 @@ pub(crate) fn check_crates(
                     continue;
                 };
 
-                if !package.is_publish() {
+                if !package.is_publish(crates) {
                     continue;
                 }
 
@@ -378,7 +378,7 @@ fn version_group_mismatches(
         let name = package.name()?;
         known.insert(name);
 
-        if !package.is_publish() {
+        if !package.is_publish(crates) {
             continue;
         }
 

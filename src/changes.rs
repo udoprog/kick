@@ -1386,7 +1386,7 @@ pub(crate) fn stage(cx: &Ctxt<'_>, change: &Change) -> Result<Vec<(PathBuf, Vec<
 ///
 /// It is set in `[workspace.package]` for packages which inherit it.
 fn with_rust_version(crates: &Crates, version: &RustVersion) -> Result<Vec<Manifest>> {
-    let inherited = rust_version_workspaces(crates, |package| package.is_publish());
+    let inherited = rust_version_workspaces(crates, |package| package.is_publish(crates));
     let mut changed = Vec::new();
 
     for (index, original) in crates.manifests().enumerate() {
@@ -1398,7 +1398,7 @@ fn with_rust_version(crates: &Crates, version: &RustVersion) -> Result<Vec<Manif
         }
 
         if let Some(package) = original.as_package()
-            && package.is_publish()
+            && package.is_publish(crates)
             && !package.inherits("rust-version")
             && package.rust_version(crates) != Some(*version)
         {

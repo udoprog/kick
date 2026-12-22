@@ -123,7 +123,7 @@ fn msrv(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
             continue;
         };
 
-        if !p.is_publish() && !opts.include_no_publish {
+        if !p.is_publish(crates) && !opts.include_no_publish {
             continue;
         }
 
@@ -179,7 +179,7 @@ fn msrv(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
             }
 
             if let Some(mut package) = manifest.as_package_mut() {
-                if !package.as_ref().is_publish() && version < NO_PUBLISH_VERSION_OMIT {
+                if !package.as_ref().is_publish(crates) && version < NO_PUBLISH_VERSION_OMIT {
                     tracing::debug!(
                         "{}: Setting version = \"0.0.0\" (since publish = false and rust-version=\"{version}\" is less than {NO_PUBLISH_VERSION_OMIT})",
                         manifest_path.tilde()

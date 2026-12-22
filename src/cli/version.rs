@@ -738,7 +738,7 @@ fn version(
             version: version_groups::package_version(package, workspace_version.as_ref())?,
         };
 
-        if package.is_publish() {
+        if package.is_publish(workspace) {
             candidates.push(candidate.clone());
         }
 

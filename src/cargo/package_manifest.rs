@@ -108,9 +108,28 @@ impl<'a> Package<'a> {
     }
 
     /// Test if package should or should not be published.
-    #[inline]
-    pub(crate) fn is_publish(&self) -> bool {
-        self.bool("publish").unwrap_or(true)
+    ///
+    /// Like in Cargo, an empty list of registries is the same as `false`.
+    pub(crate) fn is_publish(&self, crates: &'a Crates) -> bool {
+        let Some(publish) = self.resolve(crates, "publish") else {
+            return true;
+        };
+
+        match publish.as_array() {
+            Some(registries) => !registries.is_empty(),
+            None => publish.as_bool().unwrap_or(true),
+        }
+    }
+
+    /// Test if the package is published to crates.io, which it isn't if it
+    /// lists any other registry.
+    pub(crate) fn is_publish_to_crates_io(&self, crates: &'a Crates) -> bool {
+        self.is_publish(crates)
+            && self
+                .array(crates, "publish")
+                .into_iter()
+                .flatten()
+                .all(|registry| registry.as_str() == Some("crates-io"))
     }
 
     /// Get a boolean field.

@@ -341,7 +341,9 @@ interrupted publish picks up where it left off.
 If the index cannot be reached, kick warns and plans the crate anyway, skipping
 it if `cargo publish` reports the version is already uploaded. To publish to
 another registry, pass `--index` with its sparse index URL
-(`sparse+https://...`) or a local directory with the same layout.
+(`sparse+https://...`) or a local directory with the same layout. Without it,
+crates which list another registry in `publish = ["..."]` are planned without
+looking them up, leaving it to cargo in the same way.
 
 A dev-dependency on a crate published later in the same workspace would make
 `cargo publish` fail, because that version is not on the registry yet. kick

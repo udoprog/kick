@@ -13,12 +13,12 @@ use crate::system::Git;
 use crate::version_groups::{ResolvedGroups, VersionGroup};
 use crate::workspace::Crates;
 
-use crate::cli::index::{Index, write_for_test};
+use crate::cli::index::write_for_test;
 
 use super::{
-    CircularDev, ManifestBackup, check_clean_except, check_leftover_backup, copy_wasm,
-    is_already_exists, is_packaged, is_waiting_for_index, plan, select, strip_dev_dependencies,
-    trug_build_args, trug_module_wasm, unpublished, wasm_artifact,
+    CircularDev, ManifestBackup, PublishIndex, check_clean_except, check_leftover_backup,
+    copy_wasm, is_already_exists, is_packaged, is_waiting_for_index, plan, select,
+    strip_dev_dependencies, trug_build_args, trug_module_wasm, unpublished, wasm_artifact,
 };
 
 fn workspace(manifests: &[(&str, &str)]) -> Result<Crates> {
@@ -224,9 +224,12 @@ fn crates_outside_group_unaffected() -> Result<()> {
 /// The crates planned for publishing which are not on `index`, with the crates
 /// each depends on.
 async fn unpublished_names(crates: &Crates, index: &Path) -> Result<Vec<(String, Vec<String>)>> {
-    let index = Index::open(&format!("file://{}", index.display()))?.without_missing_warning();
+    let index = PublishIndex::open(Some(&format!("file://{}", index.display())))?;
+    names(crates, &index).await
+}
 
-    Ok(unpublished(crates, plan(crates)?, &index)
+async fn names(crates: &Crates, index: &PublishIndex) -> Result<Vec<(String, Vec<String>)>> {
+    Ok(unpublished(crates, plan(crates)?, index)
         .await?
         .into_iter()
         .map(|p| (p.name.to_owned(), p.depends_on))
@@ -309,6 +312,101 @@ async fn failed_lookup_is_planned() -> Result<()> {
     assert_eq!(
         unpublished_names(&crates, dir.path()).await?,
         [(String::from("b"), vec![])]
+    );
+    Ok(())
+}
+
+const REGISTRIES_ROOT: &str = r#"
+[workspace]
+members = ["*"]
+
+[workspace.package]
+publish = false
+"#;
+
+/// A crate named `name` with the given `publish` field.
+fn with_publish(name: &str, publish: &str) -> String {
+    format!("{}{publish}\n", simple(name, true))
+}
+
+#[test]
+fn only_publishable_crates_are_planned() -> Result<()> {
+    let forms = [
+        ("absent", ""),
+        ("yes", "publish = true"),
+        ("no", "publish = false"),
+        ("empty", "publish = []"),
+        ("one", "publish = [\"internal\"]"),
+        ("inherited", "publish.workspace = true"),
+    ];
+
+    let plan_with = |root: &str| -> Result<Vec<String>> {
+        let mut manifests = vec![Manifest::parse_for_test("Cargo.toml", root)?];
+
+        for (name, publish) in forms {
+            let toml = with_publish(name, publish);
+            manifests.push(Manifest::parse_for_test(
+                &format!("{name}/Cargo.toml"),
+                &toml,
+            )?);
+        }
+
+        let crates = Crates::from_manifests_for_test(manifests);
+        Ok(plan(&crates)?
+            .into_iter()
+            .map(|p| p.name.to_owned())
+            .collect())
+    };
+
+    assert_eq!(plan_with(REGISTRIES_ROOT)?, ["absent", "yes", "one"]);
+    assert_eq!(
+        plan_with(&REGISTRIES_ROOT.replace("false", "[]"))?,
+        ["absent", "yes", "one"]
+    );
+    assert_eq!(
+        plan_with(&REGISTRIES_ROOT.replace("false", "[\"internal\"]"))?,
+        ["absent", "yes", "one", "inherited"]
+    );
+    Ok(())
+}
+
+/// A crate of the same name on crates.io says nothing about whether one for
+/// another registry is published.
+#[tokio::test]
+async fn other_registries_are_not_looked_up_on_crates_io() -> Result<()> {
+    let forms = [
+        ("absent", ""),
+        ("cratesio", "publish = [\"crates-io\"]"),
+        ("internal", "publish = [\"internal\"]"),
+        ("several", "publish = [\"crates-io\", \"internal\"]"),
+        ("inherited", "publish.workspace = true"),
+    ];
+
+    let root = REGISTRIES_ROOT.replace("false", "[\"internal\"]");
+    let mut manifests = vec![Manifest::parse_for_test("Cargo.toml", &root)?];
+    let dir = tempfile::tempdir()?;
+
+    for (name, publish) in forms {
+        let toml = with_publish(name, publish);
+        manifests.push(Manifest::parse_for_test(
+            &format!("{name}/Cargo.toml"),
+            &toml,
+        )?);
+        write_for_test(dir.path(), name, &[("0.1.0", false)]);
+    }
+
+    let crates = Crates::from_manifests_for_test(manifests);
+
+    let mut index = PublishIndex::open(Some(&dir.path().display().to_string()))?;
+    // An index which is asked for is the one of the registry.
+    assert!(names(&crates, &index).await?.is_empty());
+
+    index.is_crates_io = true;
+    let planned = names(&crates, &index).await?;
+    let planned = planned.iter().map(|(name, _)| name.as_str());
+    assert_eq!(
+        planned.collect::<Vec<_>>(),
+        ["internal", "several", "inherited"]
     );
     Ok(())
 }
