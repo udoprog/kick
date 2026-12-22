@@ -84,8 +84,14 @@ ended with exit code 101
 
 With `--verbose` (`-V`) it is always shown, along with the commands run by
 actions. With `-VV` each command is shown as it is run on your system, including
-its environment and the script which contains the step. Secrets are shown as
-`***` unless `--exposed` is given.
+its environment and the script which contains the step.
+
+Secrets which kick knows of are shown as `***`, both in commands and in what
+they print, and are recorded like that for `kick execution show`. These are the
+GitHub token and the password git has for GitHub. Each line of a secret with
+several lines is hidden by itself if it has at least four characters. Give
+`--exposed` to see and record them as they are. With `--interactive` a command
+writes straight to your terminal, so kick can't hide what it prints.
 
 ![Running a matrix job on Windows and on Linux through WSL](../images/wsl.png)
 

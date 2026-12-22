@@ -667,6 +667,9 @@ pub(crate) enum Message {
     ReportedStepStatus { name: String, status: String },
     #[message("{detail}")]
     ReportedCommandError { detail: String },
+    /// An error whose causes are left out, since they had secrets in them.
+    #[message("{detail}")]
+    Redacted { detail: String },
     #[message(
         "Failed to order packages for publishing, since they have cyclic dependencies which are not dev-dependencies:\nPending: {pending}\nOrdered: {ordered}"
     )]

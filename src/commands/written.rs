@@ -40,7 +40,7 @@ pub(super) fn parse_key_values(
 
         if key.is_empty() {
             return Err(Message::InvalidKeyValueLine {
-                line: secrets.redact(line).to_string(),
+                line: secrets.hide(line).into_owned(),
             }
             .into());
         }
@@ -71,7 +71,7 @@ fn until<'a>(
 
         let Some(line) = next_line(rest, crlf) else {
             return Err(Message::MissingDelimiter {
-                delimiter: secrets.redact(delimiter).to_string(),
+                delimiter: secrets.hide(delimiter).into_owned(),
             }
             .into());
         };

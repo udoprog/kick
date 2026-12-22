@@ -379,7 +379,8 @@ pass `--verbose` (`-V`) when the output is what you are after, as above. Each
 repo's command and output are printed together once it is done, so output from
 parallel repos never interleaves. All of this is written to stderr, so use
 `2>&1` to pipe it to `less` or `grep`. With `--interactive` a command writes
-straight to your terminal, on the streams it chooses.
+straight to your terminal, on the streams it chooses, and secrets in what it
+prints aren't replaced with `***` as they otherwise are.
 
 Commands run with stdin closed, so a tool that prompts for input gets end of
 input instead of stalling the run, and with `PAGER` and `GIT_PAGER` set to

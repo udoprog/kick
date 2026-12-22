@@ -42,6 +42,120 @@ fn secrets_are_redacted_wherever_they_occur() {
     }
 }
 
+fn secrets(secrets: &[&str]) -> Secrets {
+    let mut out = Secrets::default();
+
+    for secret in secrets {
+        out.insert(secret);
+    }
+
+    out
+}
+
+#[test]
+fn hidden_secrets_leave_everything_else_alone() {
+    let secrets = secrets(&["hunter2", "hunter", "ter2go", "aa", "sn\u{f6}", " "]);
+
+    for (value, expected) in [
+        (&b""[..], &b""[..]),
+        (b"nothing\r\n", b"nothing\r\n"),
+        (b"a hunter2, hunter3\nand hunter2", b"a ***, ***3\nand ***"),
+        (b"hunter2go hunter2 go", b"*** *** go"),
+        (b"hunter2hunter2", b"******"),
+        (b"baaab", b"b***b"),
+        (b"sn\xc3\xb6 sn\xc3 sn", b"*** sn\xc3 sn"),
+        (b"\xff\0hunter2\xfe", b"\xff\0***\xfe"),
+        (b"\x1b[31mhunter2\x1b[0m\n", b"\x1b[31m***\x1b[0m\n"),
+    ] {
+        assert_eq!(secrets.hide_bytes(value), expected, "{value:?}");
+    }
+
+    assert!(matches!(secrets.hide("nothing"), Cow::Borrowed("nothing")));
+    assert_eq!(secrets.hide("a hunter2"), "a ***");
+    assert_eq!(Secrets::default().hide("hunter2"), "hunter2");
+}
+
+#[test]
+fn every_line_of_a_secret_is_hidden() {
+    let secrets = secrets(&["{\n  \"key\": \"hunter2\",\r\n\n  abc\n}\n"]);
+
+    for (value, expected) in [
+        ("{\n  \"key\": \"hunter2\",\r\n\n  abc\n}\n", "***\n"),
+        ("> \"key\": \"hunter2\",\n> abc\n> }", "> ***\n> abc\n> }"),
+        (r#"{"a": "\"key\": \"hunter2\","}"#, r#"{"a": "***"}"#),
+        (
+            r#"["{\n  \"key\": \"hunter2\",\r\n\n  abc\n}\n"]"#,
+            r#"["***\n"]"#,
+        ),
+    ] {
+        assert_eq!(secrets.hide(value), expected);
+    }
+}
+
+#[test]
+fn short_secrets_are_hidden_if_they_are_all_there_is() {
+    assert_eq!(secrets(&["abc\n"]).hide("abcd"), "***d");
+}
+
+#[test]
+fn escaped_secrets_are_hidden() {
+    let secrets = secrets(&["a\"b\\c\u{7}"]);
+    assert_eq!(secrets.hide("a\"b\\c\u{7}"), "***");
+    assert_eq!(secrets.hide(r#""a\"b\\c\u0007""#), r#""***""#);
+}
+
+#[test]
+fn secrets_are_hidden_however_they_are_split() {
+    let secrets = secrets(&["hunter2", "hunter", "ter2go", "aa", "one line\nand two"]);
+
+    let value = b"a hunter2go, hunter3 aaa \xffhunt one line\nand one line\nand two hunter2";
+    let expected = b"a ***, ***3 *** \xffhunt ***\nand *** ***";
+    assert_eq!(secrets.hide_bytes(value), expected);
+
+    for (at, _) in value.iter().enumerate() {
+        let (first, second) = value.split_at(at);
+        let mut redactor = secrets.redactor();
+        let mut out = redactor.push(first);
+        out.extend(redactor.push(second));
+        out.extend(redactor.finish());
+        assert_eq!(out, expected, "split at {at}");
+    }
+
+    for len in 1..8 {
+        let mut redactor = secrets.redactor();
+        let mut out = Vec::new();
+
+        for piece in value.chunks(len) {
+            out.extend(redactor.push(piece));
+        }
+
+        out.extend(redactor.finish());
+        assert_eq!(out, expected, "in pieces of {len}");
+    }
+}
+
+#[test]
+fn only_what_could_be_a_secret_is_held_back() {
+    let mut redactor = secrets(&["hunter2", "hunter2go"]).redactor();
+
+    for (piece, expected) in [
+        ("Password: ", "Password: "),
+        ("a hu", "a "),
+        ("n", ""),
+        ("d", "hund"),
+        ("hhunt", "h"),
+        ("er2", "***"),
+        ("g", ""),
+        ("!", "g!"),
+        ("hunt", ""),
+    ] {
+        assert_eq!(redactor.push(piece.as_bytes()), expected.as_bytes());
+    }
+
+    assert_eq!(redactor.finish(), b"hunt");
+    assert_eq!(redactor.finish(), b"");
+}
+
 #[test]
 fn test_eq() {
     let mut a = RString::new();

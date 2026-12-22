@@ -263,18 +263,7 @@ impl<'a> Ctxt<'a> {
 
     /// Get every secret which is known, and not only the one which is used.
     pub(crate) fn secrets(&self) -> Secrets {
-        let mut secrets = Secrets::default();
-
-        for token in &self.env.github_tokens {
-            secrets.insert(token.secret.as_secret());
-        }
-
-        if let Some(credentials) = self.git_credentials {
-            secrets.insert(credentials.get().as_secret());
-            secrets.insert(credentials.password().unwrap_or_default());
-        }
-
-        secrets
+        secrets(self.env, self.git_credentials.as_ref())
     }
 
     /// Grab an octokit client optionally configured with a token.
@@ -432,6 +421,22 @@ impl<'a> Ctxt<'a> {
             .iter()
             .any(|c| !c.written)
     }
+}
+
+/// Get every secret in the environment and the git credentials.
+pub(crate) fn secrets(env: &Env, git_credentials: Option<&system::git::Credentials>) -> Secrets {
+    let mut secrets = Secrets::default();
+
+    for token in &env.github_tokens {
+        secrets.insert(token.secret.as_secret());
+    }
+
+    if let Some(credentials) = git_credentials {
+        secrets.insert(credentials.get().as_secret());
+        secrets.insert(credentials.password().unwrap_or_default());
+    }
+
+    secrets
 }
 
 /// Minor version from rustc.

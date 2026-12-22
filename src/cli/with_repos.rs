@@ -425,6 +425,14 @@ impl<'repo> WithRepos<'repo> {
         )
     }
 
+    /// Hide secrets in what is run, since it might be a command which was given
+    /// one.
+    fn hide(&self, what: impl fmt::Display, hint: impl fmt::Display) -> (String, String) {
+        let secrets = self.cx.secrets();
+        let hide = |text: String| secrets.hide(&text).into_owned();
+        (hide(what.to_string()), hide(hint.to_string()))
+    }
+
     #[inline]
     pub(crate) async fn run_direct_async(
         &mut self,
@@ -432,6 +440,7 @@ impl<'repo> WithRepos<'repo> {
         hint: impl fmt::Display,
         f: impl AsyncFnMut(&Scope, &Ctxt<'repo>, &'repo Repo) -> Result<()>,
     ) -> Result<()> {
+        let (what, hint) = self.hide(what, hint);
         with_repos_direct_async(&self.scope, &self.cx, self.sets, what, hint, f).await
     }
 
@@ -443,6 +452,8 @@ impl<'repo> WithRepos<'repo> {
         f: impl AsyncFn(&Scope, &Ctxt<'repo>, &'repo Repo) -> Result<T>,
         report: impl FnMut(T) -> Result<()>,
     ) -> Result<()> {
+        let (what, hint) = self.hide(what, hint);
+
         with_repos_async(
             &self.scope,
             &self.cx,

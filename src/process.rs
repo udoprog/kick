@@ -14,7 +14,7 @@ use fanfare::Scope;
 
 use crate::error::{Context, Message, Result};
 
-use crate::rstr::{RStr, RString};
+use crate::rstr::{RStr, RString, Redactor, Secrets};
 use crate::shell::Shell;
 use crate::terminal;
 use crate::tilde::{self, Tilde};
@@ -177,6 +177,7 @@ pub(crate) struct Command {
     pub(crate) env_remove: Vec<OsString>,
     shown: Shown,
     secret_output: bool,
+    secrets: Secrets,
 }
 
 impl Command {
@@ -195,6 +196,7 @@ impl Command {
             env_remove: Vec::new(),
             shown: Shown::default(),
             secret_output: false,
+            secrets: Secrets::default(),
         }
     }
 
@@ -215,6 +217,13 @@ impl Command {
     /// Never show what the command prints, since it contains secrets.
     pub(crate) fn secret_output(&mut self) -> &mut Self {
         self.secret_output = true;
+        self
+    }
+
+    /// Hide `secrets` in the command itself where it is shown, such as in errors
+    /// and logs. What it prints is left alone.
+    pub(crate) fn hide(&mut self, secrets: &Secrets) -> &mut Self {
+        self.secrets = secrets.clone();
         self
     }
 
@@ -291,6 +300,7 @@ impl Command {
             env_remove: self.env_remove.clone(),
             shown: self.shown,
             secret_output: self.secret_output,
+            secrets: self.secrets.clone(),
         }
     }
 
@@ -611,7 +621,8 @@ impl Command {
 
     /// Current dir representation.
     fn current_dir_repr(&self) -> Option<Cow<'_, str>> {
-        Some(Cow::Owned(self.current_dir.as_ref()?.tilde().to_string()))
+        let dir = self.current_dir.as_ref()?.tilde().to_string();
+        Some(Cow::Owned(self.secrets.hide(&dir).into_owned()))
     }
 }
 
@@ -742,7 +753,9 @@ impl<'a> Display<'a> {
 
 impl fmt::Display for Display<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let secrets = &self.inner.secrets;
         let lossy = self.inner.command.to_string_lossy();
+        let lossy = secrets.hide(&lossy);
 
         let lossy = if self.abbreviate {
             tilde::abbreviate_str(lossy.as_ref())
@@ -762,6 +775,7 @@ impl fmt::Display for Display<'_> {
             f.write_char(' ')?;
 
             let lossy = arg.to_string_lossy();
+            let lossy = secrets.hide(&lossy);
 
             if self.abbreviate && (lossy.len() > ABBREVIATE_LEN || lossy.contains('\n')) {
                 match self.label {
@@ -880,6 +894,7 @@ impl CommandLog {
     pub(crate) fn output(&self) -> CommandOutput {
         CommandOutput {
             log: self.clone(),
+            redactor: None,
             partial: Vec::new(),
         }
     }
@@ -919,12 +934,19 @@ fn command_line(host: Option<&str>, command: &str) -> String {
 /// [`CommandLog::output`].
 pub(crate) struct CommandOutput {
     log: CommandLog,
+    redactor: Option<Redactor>,
     /// What is written after the last whole line.
     partial: Vec<u8>,
 }
 
-impl io::Write for CommandOutput {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+impl CommandOutput {
+    /// Hide `secrets` in what is written.
+    pub(crate) fn hide(mut self, secrets: &Secrets) -> Self {
+        self.redactor = Some(secrets.redactor());
+        self
+    }
+
+    fn show(&mut self, bytes: &[u8]) {
         if let Some(log) = &self.log.inner {
             self.partial.extend_from_slice(bytes);
 
@@ -932,6 +954,18 @@ impl io::Write for CommandOutput {
                 let rest = self.partial.split_off(end.saturating_add(1));
                 log.scope.output(std::mem::replace(&mut self.partial, rest));
             }
+        }
+    }
+}
+
+impl io::Write for CommandOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match &mut self.redactor {
+            Some(redactor) => {
+                let redacted = redactor.push(bytes);
+                self.show(&redacted);
+            }
+            None => self.show(bytes),
         }
 
         Ok(bytes.len())
@@ -944,6 +978,11 @@ impl io::Write for CommandOutput {
 
 impl Drop for CommandOutput {
     fn drop(&mut self) {
+        if let Some(redactor) = &mut self.redactor {
+            let rest = redactor.finish();
+            self.show(&rest);
+        }
+
         if let Some(log) = &self.log.inner
             && !self.partial.is_empty()
         {
@@ -1061,7 +1100,7 @@ mod tests {
     use super::{Command, CommandLog, read_tee};
     #[cfg(unix)]
     use super::{MergedOutput, merged_pipe, read_merged};
-    use crate::rstr::RString;
+    use crate::rstr::{RString, Secrets};
     use crate::shell::Shell;
     use crate::terminal;
 
@@ -1098,6 +1137,48 @@ mod tests {
             String::from_utf8_lossy(output),
             "host$ cargo build\ncompiling\npartial\nended with exit code 0\n$ cargo\n"
         );
+    }
+
+    #[test]
+    fn secrets_in_output_are_hidden_as_it_comes() {
+        let mut secrets = Secrets::default();
+        secrets.insert("hunter2");
+
+        let ((), shown) = terminal::capture(1, |scope| {
+            let task = scope.step("a");
+            let log = CommandLog::start(&task, None, "env");
+            let mut output = log.output().hide(&secrets);
+
+            for piece in [&b"a hun"[..], b"ter2\nb hunter2", b"\nc hunt"] {
+                output.write_all(piece).unwrap();
+            }
+
+            drop(output);
+            log.end("exit code 0");
+            task.ok();
+        });
+
+        let output = shown.group("a").task("a").output();
+
+        assert_eq!(
+            String::from_utf8_lossy(output),
+            "$ env\na ***\nb ***\nc hunt\nended with exit code 0\n"
+        );
+    }
+
+    #[test]
+    fn secrets_in_errors_and_logs_are_hidden() {
+        let mut secrets = Secrets::default();
+        secrets.insert("sn\u{f6}storm");
+
+        let mut command = Command::new("curl");
+        command.arg("sn\u{f6}storm").current_dir("/sn\u{f6}storm");
+        assert!(command.display().to_string().contains("storm"));
+
+        command.hide(&secrets);
+        let command = command.clone_config();
+        assert_eq!(command.display().abbreviated().to_string(), "curl '***'");
+        assert_eq!(command.current_dir_repr().as_deref(), Some("/***"));
     }
 
     #[test]

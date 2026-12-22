@@ -279,6 +279,7 @@ async fn run_plan<'repo>(
 
     let mut found = Found::default();
     let label = progress_label(opts);
+    let label = with_repos.cx().secrets().hide(&label).into_owned();
 
     let mut owned_execution = if existing.is_none() && repo_count > 0 {
         let root = with_repos.cx().paths.root();

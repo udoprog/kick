@@ -14,7 +14,7 @@ use crate::config::Distribution;
 use crate::config::Os;
 use crate::error::{Context, Error, Message, Result};
 use crate::process::{self, Command, CommandLog, MergedOutput, OsArg};
-use crate::rstr::{RStr, RString};
+use crate::rstr::{RStr, RString, Secrets};
 use crate::shell::Shell;
 use crate::workflows::{Matrix, Step};
 
@@ -155,7 +155,7 @@ impl Batch {
             // NB: Boxed since every task and step which a future is part of
             // makes it several times larger.
             let mut commands = async |scope: &Scope| {
-                Box::pin(self.commit_on(
+                let result = Box::pin(self.commit_on(
                     scope,
                     record,
                     c,
@@ -164,7 +164,9 @@ impl Batch {
                     run_on,
                     multiple_runners,
                 ))
-                .await
+                .await;
+
+                result.map_err(|error| hide_error(c, error))
             };
 
             match self.job_name(run_on, &os, multiple_runners) {
@@ -172,7 +174,7 @@ impl Batch {
                     let is_command = matches!(self.kind, BatchKind::Command);
 
                     scope
-                        .step(name)
+                        .step(c.secrets.hide(&name))
                         .run_async(async |step| {
                             let tally = commands(&step).await?;
 
@@ -223,6 +225,8 @@ impl Batch {
             let run = match next {
                 Next::Run(run) => run,
                 Next::Skipped { name, reason } => {
+                    let name = c.secrets.hide(&name);
+                    let reason = c.secrets.hide(&reason);
                     record.skip(scope, &name, &reason);
                     tally.skipped = tally.skipped.saturating_add(1);
                     continue;
@@ -234,15 +238,15 @@ impl Batch {
             // What a skipped step needs might not be available, so this comes
             // before setting it up.
             if let Some(reason) = skip_reason(c, &run, run_on) {
-                let name = step_label(name, &skipped_summary(c, &run));
-                record.skip(scope, &name, &reason);
+                let name = step_label(&c.secrets, name, &skipped_summary(c, &run));
+                record.skip(scope, &name, &c.secrets.hide(&reason));
                 tally.skipped = tally.skipped.saturating_add(1);
                 continue;
             }
 
             let command = setup(c, session, scheduler, &run, run_on)?;
             let summary = command.summary(c);
-            let name = step_label(name, &summary);
+            let name = step_label(&c.secrets, name, &summary);
 
             if c.dry_run {
                 let presented = command.present(c);
@@ -294,8 +298,10 @@ impl Batch {
                     .run_async(async |step| {
                         let status =
                             execute(&step, record, c, session, command, &run, show, Some(&name))
-                                .await?;
-                        incorporate(c, &*session.host, scheduler, &run, run_on)?;
+                                .await
+                                .map_err(|error| hide_error(c, error))?;
+                        incorporate(c, &*session.host, scheduler, &run, run_on)
+                            .map_err(|error| hide_error(c, error))?;
                         step.result(process::describe_status(status));
                         Ok::<_, Error>(())
                     })
@@ -403,7 +409,7 @@ impl Prepared<'_> {
     /// The command without what surrounds it.
     fn summary(&self, c: &SessionConfig<'_, '_>) -> String {
         match &self.source {
-            Some((source, _)) => report::text(source, c.exposed),
+            Some((source, _)) => report::text(c, source),
             None => {
                 let command = self.inner.as_ref().unwrap_or(&self.command);
                 report::command_line(c, command, false)
@@ -424,13 +430,13 @@ impl Prepared<'_> {
                 .source
                 .as_ref()
                 .zip(self.script.as_ref())
-                .map(|((_, shell), (_, script))| (*shell, report::text(script, c.exposed)));
+                .map(|((_, shell), (_, script))| (*shell, report::text(c, script)));
 
             return presented;
         }
 
         let mut presented = match &self.source {
-            Some((source, _)) => Presented::script(&report::text(source, c.exposed)),
+            Some((source, _)) => Presented::script(&report::text(c, source)),
             None => {
                 let command = self.inner.as_ref().unwrap_or(&self.command);
                 let full = c.verbose >= 1;
@@ -464,7 +470,7 @@ fn skip_reason<'run>(
 /// What a skipped run would have done, without looking for what it needs.
 fn skipped_summary(c: &SessionConfig<'_, '_>, run: &Run) -> String {
     let command = match &run.run {
-        RunKind::Shell { script, .. } => return report::text(script, c.exposed),
+        RunKind::Shell { script, .. } => return report::text(c, script),
         RunKind::Command { command, args } => {
             let mut c = Command::new(command);
             c.args(args.as_ref());
@@ -619,6 +625,10 @@ fn setup<'run>(
     set_interactive(&mut command, c.interactive);
     command.shown_by_caller();
 
+    if !c.exposed {
+        command.hide(&c.secrets);
+    }
+
     Ok(Prepared {
         command,
         run_on,
@@ -693,7 +703,15 @@ async fn execute(
             output: Vec::new(),
         })
     } else if c.alone {
-        let tee = (log.is_shown() && show.output).then(|| log.output());
+        let tee = (log.is_shown() && show.output).then(|| {
+            let output = log.output();
+
+            if c.exposed {
+                output
+            } else {
+                output.hide(&c.secrets)
+            }
+        });
 
         // The command might ask for something on the terminal even though it
         // has no stdin, such as `sudo` and `ssh`. There is still something to
@@ -713,6 +731,8 @@ async fn execute(
     let MergedOutput { status, output } = match result {
         Ok(merged) => merged,
         Err(error) => {
+            let error = hide_error(c, error);
+
             if show.buffered {
                 let verbose_cmd = show
                     .verbose_command
@@ -728,6 +748,12 @@ async fn execute(
             log.not_started(error.root_cause());
             return Err(error);
         }
+    };
+
+    let output = if c.exposed {
+        output
+    } else {
+        c.secrets.hide_bytes(&output)
     };
 
     let shown = if show.output || !status.success() {
@@ -765,6 +791,27 @@ async fn execute(
     }
 
     Ok(status)
+}
+
+/// Hide secrets in an error, which is kept as it is if it has none.
+fn hide_error(c: &SessionConfig<'_, '_>, error: Error) -> Error {
+    if c.exposed {
+        return error;
+    }
+
+    let chain = error.display_chain().to_string();
+
+    let Cow::Owned(detail) = c.secrets.hide(&chain) else {
+        return error;
+    };
+
+    let message = if error.is_reported() {
+        Message::ReportedCommandError { detail }
+    } else {
+        Message::Redacted { detail }
+    };
+
+    message.into()
 }
 
 /// Take over what a command left behind for the commands which follow.
@@ -806,7 +853,17 @@ fn incorporate(
         }
     }
 
-    tracing::debug!(?new_env, ?new_outputs, new_paths = new_paths.len());
+    // NB: The values are left out, since they might be secret.
+    let names = |values: &[(String, RString)]| {
+        let names = values.iter().map(|(name, _)| name.clone());
+        names.collect::<Vec<_>>()
+    };
+
+    tracing::debug!(
+        new_env = ?names(&new_env),
+        new_outputs = ?names(&new_outputs),
+        new_paths = new_paths.len()
+    );
 
     for (key, value) in new_env {
         scheduler.env_mut().insert(key, value);
@@ -1102,9 +1159,9 @@ fn translate_path_to_windows(path: &str) -> Result<String> {
     Ok(out)
 }
 
-fn step_label(name: Option<RString>, command: &str) -> String {
+fn step_label(secrets: &Secrets, name: Option<RString>, command: &str) -> String {
     if let Some(name) = name {
-        return name.to_string();
+        return secrets.hide(&name.to_string()).into_owned();
     }
 
     let first_line = command
@@ -1209,15 +1266,19 @@ mod tests {
     #[test]
     fn step_label_falls_back_to_truncated_command() {
         assert_eq!(
-            step_label(Some(RString::from("Build".to_owned())), "cargo build"),
+            step_label(
+                &Secrets::default(),
+                Some(RString::from("Build".to_owned())),
+                "cargo build"
+            ),
             "Build"
         );
         assert_eq!(
-            step_label(None, "\n  cargo test --workspace\n"),
+            step_label(&Secrets::default(), None, "\n  cargo test --workspace\n"),
             "cargo test --workspace"
         );
         let long = "a".repeat(80);
-        let label = step_label(None, &long);
+        let label = step_label(&Secrets::default(), None, &long);
         assert_eq!(label.chars().count(), 60);
         assert!(label.ends_with('…'));
     }

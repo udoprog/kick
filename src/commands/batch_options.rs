@@ -29,9 +29,10 @@ pub(crate) struct BatchOptions {
     /// the full command as run from the host operating system.
     #[arg(skip)]
     pub(crate) verbose: u8,
-    /// When printing diagnostics output, exposed secrets.
+    /// Show secrets in commands and in what they print.
     ///
-    /// If this is not specified, secrets will be printed as ***.
+    /// If this is not specified, secrets which kick knows of, such as the GitHub
+    /// token, are shown and recorded as ***.
     #[arg(long)]
     pub(super) exposed: bool,
     /// Don't actually run any commands, just print what would be done.
@@ -42,6 +43,9 @@ pub(crate) struct BatchOptions {
     /// By default commands are run with stdin closed, so a tool which prompts
     /// for input (such as a credential prompt or a y/N question) sees end of
     /// input instead of stalling a run over many repos.
+    ///
+    /// The commands write straight to the terminal, so secrets which they print
+    /// are not redacted.
     #[arg(long)]
     pub(super) interactive: bool,
     /// If there are any system remediations that have to be performed before

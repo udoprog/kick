@@ -45,7 +45,7 @@ pub(crate) struct SessionConfig<'a, 'cx> {
     pub(super) keep: bool,
     pub(super) github_server: Option<String>,
     pub(super) github_token: Option<Box<RStr>>,
-    /// What is redacted in what steps write.
+    /// What is redacted in everything which is shown or recorded.
     pub(super) secrets: Secrets,
     /// What expressions have read but kick doesn't set.
     pub(super) unset: Unset,

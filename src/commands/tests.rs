@@ -39,7 +39,7 @@ use super::{
 /// the order they are run.
 #[derive(Default)]
 struct Fake {
-    results: Mutex<VecDeque<(i32, &'static str)>>,
+    results: Mutex<VecDeque<(i32, &'static [u8])>>,
     /// The scripts which were written and the programs which were run.
     ran: Mutex<Vec<String>>,
     /// The scripts as they were written, with what kick adds to them.
@@ -80,8 +80,16 @@ impl Fake {
         writes: &[(&'static str, FileKind, &'static str)],
     ) -> Arc<Self> {
         Arc::new(Self {
-            results: Mutex::new(results.iter().copied().collect()),
+            results: Mutex::new(results.iter().map(|&(c, o)| (c, o.as_bytes())).collect()),
             writes: writes.to_vec(),
+            ..Self::default()
+        })
+    }
+
+    /// Commands which print what isn't necessarily text.
+    fn with_bytes(results: &[(i32, &'static [u8])]) -> Arc<Self> {
+        Arc::new(Self {
+            results: Mutex::new(results.iter().copied().collect()),
             ..Self::default()
         })
     }
@@ -98,7 +106,7 @@ impl Fake {
 
         MergedOutput {
             status: ExitStatus::from_raw(code << 8),
-            output: output.as_bytes().to_vec(),
+            output: output.to_vec(),
         }
     }
 }
@@ -157,7 +165,10 @@ impl Host for Fake {
         let output = self.run(command);
 
         if let Some(mut tee) = tee {
-            tee.write_all(&output.output).unwrap();
+            // NB: What is printed can be split anywhere.
+            for piece in output.output.chunks(3) {
+                tee.write_all(piece).unwrap();
+            }
         }
 
         Ok(output)
@@ -531,7 +542,7 @@ async fn run_repos(
     };
 
     result.unwrap();
-    String::from_utf8(recorded).unwrap()
+    String::from_utf8_lossy(&recorded).into_owned()
 }
 
 fn command(args: &'static [&'static str]) -> impl Fn(&SessionConfig<'_, '_>) -> Batch {
@@ -941,6 +952,110 @@ fn secrets_are_redacted_unless_exposed() {
                 assert_eq!(script.contains("TOKEN=hunter2"), exposed, "{script}");
             }
         }
+    }
+}
+
+#[test]
+fn secrets_in_what_is_printed_are_redacted_unless_exposed() {
+    const PRINTED: &[u8] = b"\x1b[1mhunter2\x1b[0m \xff hunter\nhunter2";
+    const REDACTED: &str = "\x1b[1m***\x1b[0m \u{fffd} hunter\n***";
+
+    let steps = || vec![step(None, "print it")];
+
+    for verbose in 0..=2 {
+        for exposed in [false, true] {
+            for code in [0, 1] {
+                for repos in [&["."][..], &["a", "b"]] {
+                    let configure = |c: &mut SessionConfig<'_, '_>| c.exposed = exposed;
+                    let printed = String::from_utf8_lossy(PRINTED).into_owned();
+                    let expected = if exposed { &*printed } else { REDACTED };
+
+                    let results = [(code, PRINTED); 2];
+                    let host = Fake::with_bytes(&results);
+                    let (job, job_recorded) = run(verbose, repos, &host, configure, job(steps));
+
+                    let host = Fake::with_bytes(&results);
+                    let (command, command_recorded) =
+                        run(verbose, repos, &host, configure, command(&["show"]));
+
+                    // What a step prints is only shown if asked for or if it
+                    // fails.
+                    let is_shown = verbose > 0 || code != 0;
+                    let is_command_shown = is_shown || repos.len() == 1;
+
+                    for (shown, recorded, is_shown, is_recorded) in [
+                        (job.to_string(), job_recorded, is_shown, is_shown),
+                        (
+                            command.to_string(),
+                            command_recorded,
+                            is_command_shown,
+                            true,
+                        ),
+                    ] {
+                        assert_eq!(recorded.contains(expected), is_recorded, "{recorded}");
+                        assert!(exposed || !recorded.contains("hunter2"), "{recorded}");
+                        assert!(exposed || !shown.contains("hunter2"), "{shown}");
+
+                        if is_shown {
+                            let last = if exposed { "hunter2" } else { "***" };
+                            assert!(shown.contains(last), "{shown}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn secrets_which_cannot_be_encoded_are_redacted() {
+    const SOURCE: &str = "
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - run: write it
+    - run: login ${{ env.A }}
+      name: As ${{ env.A }}
+    - run: login ${{ env.A }}
+      if: false
+";
+
+    let writes = [("write it", FileKind::Env, "A=sn\u{f6}storm\n")];
+
+    for verbose in 0..=2 {
+        for code in [0, 1] {
+            let configure = |c: &mut SessionConfig<'_, '_>| c.secrets.insert("sn\u{f6}storm");
+            let results = [(0, ""), (code, "got sn\u{f6}storm\n")];
+            let host = Fake::with_writes(&results, &writes);
+            let batch = workflow(SOURCE);
+            let (shown, recorded) = run(verbose, &["nonexistent"], &host, configure, batch);
+            let shown = shown.to_string();
+
+            assert!(shown.contains("As ***"), "{shown}");
+            assert!(!shown.contains("storm"), "{shown}");
+            assert!(!recorded.contains("storm"), "{recorded}");
+            assert!(!host.errors.lock().unwrap().concat().contains("storm"));
+            assert_eq!(host.ran.lock().unwrap()[2], "login sn\u{f6}storm");
+        }
+    }
+}
+
+#[test]
+fn secrets_in_errors_are_redacted_unless_exposed() {
+    let steps = || vec![uses("hunter2", None)];
+
+    for exposed in [false, true] {
+        let configure = |c: &mut SessionConfig<'_, '_>| c.exposed = exposed;
+        let host = Fake::new(&[]);
+        let (shown, recorded) = run(0, &["."], &host, configure, job(steps));
+        let shown = shown.to_string();
+        let errors = host.errors.lock().unwrap().concat();
+
+        assert_eq!(errors.contains("hunter2"), exposed, "{errors}");
+        assert_eq!(errors.contains("***"), !exposed, "{errors}");
+        assert!(exposed || !shown.contains("hunter2"), "{shown}");
+        assert!(exposed || !recorded.contains("hunter2"), "{recorded}");
     }
 }
 

@@ -4,9 +4,14 @@ use std::path::Path;
 use clap::{Parser, Subcommand};
 use termcolor::{Color, ColorSpec, StandardStream, WriteColor};
 
+use crate::GITHUB_TOKEN;
 use crate::cli::WithRepos;
+use crate::env::read_secret_string;
 use crate::error::{Context, Message, Result};
-use crate::execution::{Execution, ExecutionSpec, ExecutionStore, ItemStatus, gc_all};
+use crate::execution::{
+    Execution, ExecutionItem, ExecutionSpec, ExecutionStore, ItemStatus, gc_all,
+};
+use crate::rstr::Secrets;
 use crate::terminal;
 use crate::tilde::Tilde;
 
@@ -89,16 +94,34 @@ pub(crate) enum Action {
 
 /// Handle read-only / store-only `kick execution` subcommands (`ls`, `show`,
 /// `gc`).
+///
+/// Redacts what `secrets` returns, which is only called if anything is shown.
 pub(crate) fn entry_store(
     opts: &Opts,
     store: &ExecutionStore,
     state_base: Option<&Path>,
     verbose: u8,
+    secrets: impl FnOnce() -> Result<Secrets>,
 ) -> Result<()> {
     match &opts.action {
-        None | Some(Action::Ls) => list_executions(store),
+        None | Some(Action::Ls) => list_executions(store, &secrets()?),
         Some(Action::Show { id, all_output }) => {
-            let exec = store.load_or_latest(id.as_deref())?;
+            let mut exec = store.load_or_latest(id.as_deref())?;
+
+            if !is_exposed(&exec.spec) {
+                let mut secrets = secrets()?;
+
+                if let Some(token) = read_secret_string(exec.root.join(GITHUB_TOKEN))? {
+                    secrets.insert(token.as_secret());
+                }
+
+                exec.label = secrets.hide(&exec.label).into_owned();
+
+                for item in &mut exec.items {
+                    hide_secrets(item, &secrets);
+                }
+            }
+
             show_execution(&exec, *all_output || verbose > 0)
         }
         Some(Action::Gc) => {
@@ -148,7 +171,27 @@ pub(crate) async fn continue_execution<'repo>(
     }
 }
 
-fn list_executions(store: &ExecutionStore) -> Result<()> {
+/// Whether secrets were asked for with `--exposed`.
+fn is_exposed(spec: &ExecutionSpec) -> bool {
+    match spec {
+        ExecutionSpec::Run(spec) => spec.batch.exposed,
+        ExecutionSpec::GithubAction(spec) => spec.batch.exposed,
+        ExecutionSpec::Sync(..) => false,
+    }
+}
+
+/// Hide secrets in what is recorded for a repo, which older versions of kick
+/// recorded as it was printed.
+fn hide_secrets(item: &mut ExecutionItem, secrets: &Secrets) {
+    item.stdout = secrets.hide_bytes(&item.stdout);
+    item.stderr = secrets.hide_bytes(&item.stderr);
+
+    if let Some(error) = &mut item.error {
+        *error = secrets.hide(error).into_owned();
+    }
+}
+
+fn list_executions(store: &ExecutionStore, secrets: &Secrets) -> Result<()> {
     let summaries = store.list()?;
 
     if summaries.is_empty() {
@@ -202,7 +245,7 @@ fn list_executions(store: &ExecutionStore) -> Result<()> {
                 o.reset()?;
             }
 
-            writeln!(o, "  {}", summary.label)?;
+            writeln!(o, "  {}", secrets.hide(&summary.label))?;
         }
 
         Ok(())
@@ -362,7 +405,25 @@ fn write_indented(o: &mut StandardStream, bytes: &[u8]) -> io::Result<()> {
 mod tests {
     use clap::Parser;
 
-    use super::{Action, Opts};
+    use super::{Action, Opts, hide_secrets};
+    use crate::execution::ExecutionItem;
+    use crate::rstr::Secrets;
+
+    #[test]
+    fn secrets_recorded_by_older_versions_are_hidden() {
+        let mut secrets = Secrets::default();
+        secrets.insert("hunter2");
+
+        let mut item = ExecutionItem::pending("a".into(), String::from("a"));
+        item.stdout = b"\xff hunter2\n".to_vec();
+        item.stderr = b"hunter2".to_vec();
+        item.error = Some(String::from("got `hunter2`"));
+        hide_secrets(&mut item, &secrets);
+
+        assert_eq!(item.stdout, b"\xff ***\n");
+        assert_eq!(item.stderr, b"***");
+        assert_eq!(item.error.as_deref(), Some("got `***`"));
+    }
 
     #[test]
     fn parse_execution_subcommands_and_continue_flag() {

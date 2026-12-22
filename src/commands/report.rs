@@ -216,11 +216,11 @@ fn script_lines(script: &str) -> Vec<String> {
 }
 
 /// The text of something which may contain secrets.
-pub(super) fn text(value: &RStr, exposed: bool) -> String {
-    if exposed {
+pub(super) fn text(c: &SessionConfig<'_, '_>, value: &RStr) -> String {
+    if c.exposed {
         value.to_exposed().into_owned()
     } else {
-        value.to_string()
+        c.secrets.hide(&value.to_string()).into_owned()
     }
 }
 
@@ -231,7 +231,8 @@ pub(super) fn command_line(c: &SessionConfig<'_, '_>, command: &Command, full: b
         if c.exposed {
             OsArg::from(arg.to_exposed_lossy().into_owned())
         } else {
-            arg.clone()
+            // NB: Before it is quoted, which might change how a secret looks.
+            OsArg::from(c.secrets.hide(&arg.to_string_lossy()).into_owned())
         }
     };
 
@@ -255,5 +256,5 @@ pub(super) fn command_line(c: &SessionConfig<'_, '_>, command: &Command, full: b
     }
 
     // What isn't kept as text which can be redacted, such as directories.
-    c.secrets.redact(&line).to_string()
+    c.secrets.hide(&line).into_owned()
 }

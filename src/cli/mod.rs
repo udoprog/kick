@@ -54,17 +54,18 @@ use termcolor::StandardStream;
 
 use crate::config::{Config, Distribution, Os};
 use crate::ctxt::Paths;
-use crate::env::{Env, SecretString};
+use crate::env::{Env, GithubToken, SecretString};
 use crate::error::{Context, Error, Message, Result};
 use crate::execution::{Execution, ExecutionWorktree};
 use crate::git_cache::GitCache;
 use crate::glob::Fragment;
 use crate::model::{Repo, RepoSource, State, load_from_git};
 use crate::repo_sets::{RepoSet, SpecialSet, is_expression_char};
+use crate::rstr::Secrets;
 use crate::tilde::Tilde;
 use crate::{GITHUB_TOKEN, KICK_TOML, PARALLELISM, VERSION};
 use crate::{
-    ctxt, env, fs, global, model, overlay, repo_sets, system, templates, terminal, tilde, worktree,
+    ctxt, fs, global, model, overlay, repo_sets, system, templates, terminal, tilde, worktree,
 };
 
 #[derive(Subcommand)]
@@ -741,6 +742,43 @@ fn update_removed() -> Error {
     Error::new(Message::UpdateCommandRemoved)
 }
 
+/// The credentials git has for GitHub, if any.
+fn git_credentials(scope: &Scope, system: &system::System) -> Option<system::git::Credentials> {
+    let git = system.git.first()?;
+
+    match git.get_credentials(scope, "github.com", "https") {
+        Ok(credentials) => {
+            tracing::trace!("Using git credentials for github.com");
+            Some(credentials)
+        }
+        Err(e) => {
+            tracing::trace!("Failed to get git credentials: {e}");
+            None
+        }
+    }
+}
+
+/// Every secret which is known without a project.
+fn known_secrets(scope: &Scope, shared: &SharedOptions, config: Option<&Path>) -> Result<Secrets> {
+    let mut env = Env::new();
+
+    if let Some(token) = &shared.github_token {
+        env.github_tokens.push(GithubToken::cli(token.clone()));
+    }
+
+    if let Some(path) = config.map(|p| p.join(GITHUB_TOKEN))
+        && let Some(secret) = crate::env::read_secret_string(&path)?
+    {
+        env.github_tokens.push(GithubToken::path(&path, secret));
+    }
+
+    env.update_from_env();
+
+    let system = system::detect(scope)?;
+    let credentials = git_credentials(scope, &system);
+    Ok(ctxt::secrets(&env, credentials.as_ref()))
+}
+
 pub(crate) async fn entry(
     scope: &Scope,
     opts: Opts,
@@ -841,6 +879,10 @@ pub(crate) async fn entry(
                     &execution_store,
                     state_base,
                     exec_opts.shared.verbose,
+                    || {
+                        let config = project_dirs.as_ref().map(|p| p.config_dir());
+                        known_secrets(scope, shared, config)
+                    },
                 )?;
                 return Ok(ExitCode::SUCCESS);
             }
@@ -950,7 +992,7 @@ pub(crate) async fn entry(
 
     if let Some(github_token) = &shared.github_token {
         env.github_tokens
-            .push(env::GithubToken::cli(github_token.clone()));
+            .push(GithubToken::cli(github_token.clone()));
     }
 
     for p in paths
@@ -960,7 +1002,7 @@ pub(crate) async fn entry(
         .chain((!global_repos).then(|| root.join(GITHUB_TOKEN)))
     {
         if let Some(secret) = crate::env::read_secret_string(&p)? {
-            env.github_tokens.push(env::GithubToken::path(&p, secret));
+            env.github_tokens.push(GithubToken::path(&p, secret));
         }
 
         let issues = fs::test_secure(&p);
@@ -1191,19 +1233,7 @@ pub(crate) async fn entry(
         &state_dir,
     );
 
-    let git_credentials = match system.git.first() {
-        Some(git) => match git.get_credentials(scope, "github.com", "https") {
-            Ok(credentials) => {
-                tracing::trace!("Using git credentials for github.com");
-                Some(credentials)
-            }
-            Err(e) => {
-                tracing::trace!("Failed to get git credentials: {e}");
-                None
-            }
-        },
-        None => None,
-    };
+    let git_credentials = git_credentials(scope, &system);
 
     if let Command::Check(check) = &opts.action {
         config.apply_lint_overrides(&check.action.lints)?;
