@@ -13,7 +13,7 @@ mod unset;
 pub(crate) use self::unset::Unset;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::mem::take;
@@ -129,34 +129,38 @@ impl std::error::Error for ExprError {
 pub(crate) struct WorkflowManifests<'a, 'cx> {
     cx: &'a Ctxt<'cx>,
     path: RelativePathBuf,
-    ids: BTreeSet<String>,
+    files: BTreeMap<String, String>,
 }
 
 impl<'a, 'cx> WorkflowManifests<'a, 'cx> {
     /// Open the workflows directory in the specified repo.
     pub(crate) fn new(cx: &'a Ctxt<'cx>, repo: &Repo) -> Result<Self> {
-        let path = repo.path().join(".github").join("workflows");
-        let ids = list_workflow_ids(cx, &path)?;
-        Ok(Self { cx, path, ids })
+        let path = workflows_dir(repo);
+        let files = workflow_files(cx, repo)?;
+        Ok(Self { cx, path, files })
     }
 
     /// Get ids of existing workflows.
-    pub(crate) fn workflows(&self) -> impl Iterator<Item = Result<WorkflowManifest<'a, 'cx>>> + '_ {
-        self.ids
-            .iter()
-            .flat_map(|s| self.open(s.as_str()).transpose())
+    pub(crate) fn ids(&self) -> impl Iterator<Item = &str> {
+        self.files.keys().map(String::as_str)
     }
 
-    /// Return the expected workflow path.
+    /// Open existing workflows.
+    pub(crate) fn workflows(&self) -> impl Iterator<Item = Result<WorkflowManifest<'a, 'cx>>> + '_ {
+        self.ids().flat_map(|id| self.open(id).transpose())
+    }
+
+    /// Return the path of a workflow, which for one that doesn't exist is where
+    /// it is expected to be.
     pub(crate) fn path(&self, id: &str) -> RelativePathBuf {
-        let mut path = self.path.clone();
-        path.push(id);
-        path.set_extension("yml");
-        path
+        match self.files.get(id) {
+            Some(name) => self.path.join(name),
+            None => self.path.join(format!("{id}.yml")),
+        }
     }
 
     /// Open a workflow by id.
-    fn open(&self, id: &str) -> Result<Option<WorkflowManifest<'a, 'cx>>> {
+    pub(crate) fn open(&self, id: &str) -> Result<Option<WorkflowManifest<'a, 'cx>>> {
         let path = self.path(id);
         let p = self.cx.to_path(&path);
 
@@ -185,45 +189,22 @@ pub(crate) fn build_job(
     let tree = eval.tree().clone().with_own_unset();
     let eval = Eval::new(&tree);
 
-    let runs_on = value
-        .get("runs-on")
-        .and_then(|value| value.as_str())
-        .context(Message::WorkflowMissingRunsOn)?;
-
     let name = value.get("name").and_then(|v| v.as_str());
 
-    let mut matrices = Vec::new();
-
-    for matrix in build_matrices(&value, ignore, filter, eval)? {
-        let tree = eval.tree().with_prefix(["matrix"], matrix.matrix.clone());
-        let tree = tree.with_own_unset();
-        let eval = Eval::new(&tree);
-
-        let (steps, step_mappings, tree) = load_steps(&value, eval)?;
-        let eval = Eval::new(&tree);
-
-        let steps = Steps {
-            runs_on: eval
-                .eval(runs_on)
-                .context(Message::WorkflowEvalExpr)?
-                .into_owned(),
-            name: name
-                .map(|name| eval.eval(name).context(Message::WorkflowEvalExpr))
-                .transpose()?
-                .map(Cow::into_owned),
-            env: tree.children(["env"]),
-            unset: tree.unset.clone().unwrap_or_default(),
-            steps,
-            step_mappings,
-        };
-
-        matrices.push((matrix, steps));
-    }
-
-    let steps_id = value
-        .get("steps")
-        .and_then(|steps| steps.as_sequence())
-        .map(|steps| steps.id());
+    let kind = match value.get("uses").and_then(|v| Some((v.id(), v.as_str()?))) {
+        Some((uses_id, uses)) => JobKind::Reusable {
+            uses: uses.to_owned(),
+            uses_id,
+            matrices: build_matrices(&value, ignore, filter, eval)?,
+        },
+        None => JobKind::Steps {
+            steps_id: value
+                .get("steps")
+                .and_then(|steps| steps.as_sequence())
+                .map(|steps| steps.id()),
+            matrices: build_steps(&value, name, ignore, filter, eval)?,
+        },
+    };
 
     let mut matrix_sequences = BTreeMap::new();
 
@@ -243,10 +224,102 @@ pub(crate) fn build_job(
     Ok(Job {
         id: id.to_owned(),
         name: name.map(str::to_owned),
-        steps_id,
         matrix_sequences,
-        matrices,
+        kind,
     })
+}
+
+/// Build the steps of a job for each of its matrices.
+fn build_steps(
+    value: &yaml::Mapping<'_>,
+    name: Option<&str>,
+    ignore: &HashSet<String>,
+    filter: &[(String, String)],
+    eval: &Eval,
+) -> Result<Vec<(Matrix, Steps)>> {
+    let runs_on = value
+        .get("runs-on")
+        .filter(|runs_on| !runs_on.is_null())
+        .context(Message::WorkflowMissingRunsOn)?;
+
+    let mut matrices = Vec::new();
+
+    for matrix in build_matrices(value, ignore, filter, eval)? {
+        let tree = eval.tree().with_prefix(["matrix"], matrix.matrix.clone());
+        let tree = tree.with_own_unset();
+        let eval = Eval::new(&tree);
+
+        let (steps, step_mappings, tree) = load_steps(value, eval)?;
+        let eval = Eval::new(&tree);
+
+        let steps = Steps {
+            runs_on: build_runs_on(eval, runs_on).context(Message::WorkflowKey {
+                name: String::from("runs-on"),
+            })?,
+            name: name
+                .map(|name| eval.eval(name).context(Message::WorkflowEvalExpr))
+                .transpose()?
+                .map(Cow::into_owned),
+            env: tree.children(["env"]),
+            unset: tree.unset.clone().unwrap_or_default(),
+            steps,
+            step_mappings,
+        };
+
+        matrices.push((matrix, steps));
+    }
+
+    Ok(matrices)
+}
+
+/// Build `runs-on`, which is a label, a list of them, or a mapping with a
+/// `group` and `labels`.
+fn build_runs_on(eval: &Eval, value: yaml::Value<'_>) -> Result<RunsOn> {
+    let value = value.resolve_alias().unwrap_or(value);
+
+    let Some(mapping) = value.as_mapping() else {
+        return Ok(RunsOn {
+            group: None,
+            labels: build_labels(eval, value)?,
+        });
+    };
+
+    let key = |name: &str| Message::WorkflowKey {
+        name: name.to_owned(),
+    };
+
+    let group = match get_text(&mapping, "group")? {
+        Some(group) => {
+            let group = eval.eval(&group).context(Message::WorkflowEvalExpr);
+            Some(group.with_context(|| key("group"))?.into_owned())
+        }
+        None => None,
+    };
+
+    let labels = match mapping.get("labels") {
+        Some(labels) => build_labels(eval, labels).with_context(|| key("labels"))?,
+        None => Vec::new(),
+    };
+
+    Ok(RunsOn { group, labels })
+}
+
+fn build_labels(eval: &Eval, value: yaml::Value<'_>) -> Result<Vec<RString>> {
+    let value = value.resolve_alias().unwrap_or(value);
+    let mut labels = Vec::new();
+
+    if let Some(sequence) = value.as_sequence() {
+        for value in sequence {
+            if let Some(label) = value_to_text(value)? {
+                let label = eval.eval(&label).context(Message::WorkflowEvalExpr)?;
+                labels.push(label.into_owned());
+            }
+        }
+    } else if let Some(label) = value_to_text(value)? {
+        labels = eval.eval_list(&label).context(Message::WorkflowEvalExpr)?;
+    }
+
+    Ok(labels)
 }
 
 /// Load steps from the given YAML value.
@@ -659,7 +732,7 @@ impl WorkflowManifest<'_, '_> {
         filter: &[(String, String)],
     ) -> Result<Vec<Job>> {
         let Some(mapping) = self.doc.as_ref().as_mapping() else {
-            return Err(Message::WorkflowRootNotMapping(self.cx.to_path(&self.path)).into());
+            return Err(Message::WorkflowRootNotMapping.into());
         };
 
         let mut tree = context.clone().with_own_unset();
@@ -671,8 +744,7 @@ impl WorkflowManifest<'_, '_> {
             tree.insert(["secrets", "GITHUB_TOKEN"], &owned);
         }
 
-        let new_env = extract_env(Eval::new(&tree), &mapping)
-            .with_context(|| Message::Path(self.cx.to_path(&self.path)))?;
+        let new_env = extract_env(Eval::new(&tree), &mapping)?;
         tree.insert_prefix(["env"], new_env);
 
         let eval = Eval::new(&tree);
@@ -687,12 +759,10 @@ impl WorkflowManifest<'_, '_> {
         let mut outputs = Vec::new();
 
         for (name, job) in jobs {
-            let name = str::from_utf8(name)
-                .with_context(|| Message::WorkflowDecodingJobName(self.cx.to_path(&self.path)))?;
+            let name = str::from_utf8(name).context(Message::WorkflowDecodingJobName)?;
 
             outputs.push(build_job(name, job, ignore, filter, eval).with_context(|| {
                 Message::WorkflowBuildingJob {
-                    path: self.cx.to_path(&self.path),
                     name: name.to_owned(),
                 }
             })?);
@@ -706,22 +776,86 @@ pub(crate) struct Job {
     pub(crate) id: String,
     #[allow(unused)]
     pub(crate) name: Option<String>,
-    pub(crate) steps_id: Option<yaml::Id>,
     pub(crate) matrix_sequences: BTreeMap<String, yaml::Id>,
-    pub(crate) matrices: Vec<(Matrix, Steps)>,
+    pub(crate) kind: JobKind,
+}
+
+pub(crate) enum JobKind {
+    /// A job which runs steps, for each of its matrices.
+    Steps {
+        steps_id: Option<yaml::Id>,
+        matrices: Vec<(Matrix, Steps)>,
+    },
+    /// A job which calls a reusable workflow.
+    Reusable {
+        uses: String,
+        uses_id: yaml::Id,
+        matrices: Vec<Matrix>,
+    },
 }
 
 impl Job {
+    /// The steps of each matrix, of which a job calling a reusable workflow has
+    /// none.
+    pub(crate) fn steps(&self) -> &[(Matrix, Steps)] {
+        match &self.kind {
+            JobKind::Steps { matrices, .. } => matrices,
+            JobKind::Reusable { .. } => &[],
+        }
+    }
+
+    pub(crate) fn steps_id(&self) -> Option<yaml::Id> {
+        match self.kind {
+            JobKind::Steps { steps_id, .. } => steps_id,
+            JobKind::Reusable { .. } => None,
+        }
+    }
+
+    pub(crate) fn matrices(&self) -> impl Iterator<Item = &Matrix> {
+        let reusable: &[_] = match &self.kind {
+            JobKind::Steps { .. } => &[],
+            JobKind::Reusable { matrices, .. } => matrices.as_slice(),
+        };
+
+        let steps = self.steps().iter().map(|(matrix, _)| matrix);
+        steps.chain(reusable)
+    }
+
     /// Returns `true` if this job defines a `strategy.matrix`.
     pub(crate) fn has_matrix(&self) -> bool {
         !self.matrix_sequences.is_empty()
-            || self.matrices.len() > 1
-            || self.matrices.iter().any(|(m, _)| !m.matrix.is_empty())
+            || self.matrices().count() > 1
+            || self.matrices().any(|matrix| !matrix.is_empty())
+    }
+}
+
+/// The runner which a job asks for.
+#[derive(Debug)]
+pub(crate) struct RunsOn {
+    pub(crate) group: Option<RString>,
+    pub(crate) labels: Vec<RString>,
+}
+
+impl fmt::Display for RunsOn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut separator = "";
+
+        if let Some(group) = &self.group {
+            write!(f, "group {group}")?;
+            separator = ", ";
+        }
+
+        for label in &self.labels {
+            write!(f, "{separator}{label}")?;
+            separator = ", ";
+        }
+
+        Ok(())
     }
 }
 
 pub(crate) struct Steps {
-    pub(crate) runs_on: RString,
+    pub(crate) runs_on: RunsOn,
     pub(crate) name: Option<RString>,
     /// The environment which the workflow and the job give every step.
     pub(crate) env: BTreeMap<String, RString>,
@@ -1068,6 +1202,23 @@ impl Eval {
         }
     }
 
+    /// Evaluate text which might be nothing but an expression that gives a
+    /// list, such as `${{ fromJSON('["a", "b"]') }}`.
+    fn eval_list(&self, source: &str) -> Result<Vec<RString>, ExprError> {
+        let expr = source.trim().strip_prefix("${{");
+        let expr = expr.and_then(|expr| expr.strip_suffix("}}"));
+        let expr = expr.filter(|expr| !expr.contains("${{"));
+
+        if let Some(expr) = expr
+            && let Expr::Array(values) = self.expr(expr)?
+        {
+            let values = values.iter().filter_map(Expr::as_str);
+            return Ok(values.map(RStr::to_owned).collect());
+        }
+
+        Ok(vec![self.eval(source)?.into_owned()])
+    }
+
     fn expr<'expr>(&'expr self, source: &'expr str) -> Result<Expr<'expr>, ExprError> {
         let mut p = parsing::Parser::new(source);
         grammar::root(&mut p)?;
@@ -1226,17 +1377,8 @@ fn list_workflow_paths(cx: &Ctxt<'_>, path: &RelativePath) -> Result<Vec<PathBuf
     Ok(paths)
 }
 
-/// List existing workflow identifiers.
-fn list_workflow_ids(cx: &Ctxt<'_>, path: &RelativePath) -> Result<BTreeSet<String>> {
-    let mut ids = BTreeSet::new();
-
-    for path in list_workflow_paths(cx, path)? {
-        if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
-            ids.insert(id.to_owned());
-        }
-    }
-
-    Ok(ids)
+fn workflows_dir(repo: &Repo) -> RelativePathBuf {
+    repo.path().join(".github").join("workflows")
 }
 
 /// List the workflow files in the `.github/workflows` directory of a repo,
@@ -1246,8 +1388,8 @@ fn list_workflow_ids(cx: &Ctxt<'_>, path: &RelativePath) -> Result<BTreeSet<Stri
 /// Only files with a `.yml` or `.yaml` extension count as workflows. Should
 /// both exist for one identifier, the `.yml` file is used.
 pub(crate) fn workflow_files(cx: &Ctxt<'_>, repo: &Repo) -> Result<BTreeMap<String, String>> {
-    let path = repo.path().join(".github").join("workflows");
-    Ok(workflow_file_names(list_workflow_paths(cx, &path)?))
+    let paths = list_workflow_paths(cx, &workflows_dir(repo))?;
+    Ok(workflow_file_names(paths))
 }
 
 /// Map workflow identifiers to file names among the given paths, as

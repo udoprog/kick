@@ -4,8 +4,9 @@ use std::mem::take;
 use std::ops::Range;
 use std::str::CharIndices;
 
-use crate::error::{Context, Message, Result};
+use crate::error::{Context, Error, Message, Result};
 use nondestructive::yaml::{self, Id};
+use relative_path::RelativePathBuf;
 
 use crate::actions::latest::LatestVersions;
 use crate::actions::{self, Actions};
@@ -18,7 +19,7 @@ use crate::keys::Keys;
 use crate::lints::{self, LintLevel};
 use crate::model::Repo;
 use crate::workflows::{
-    Eval, Job, Step, StepMapping, Tree, WorkflowManifest, WorkflowManifests, value_to_text,
+    Eval, Job, JobKind, Step, StepMapping, Tree, WorkflowManifest, WorkflowManifests, value_to_text,
 };
 use crate::workspace::Crates;
 
@@ -192,15 +193,18 @@ pub(crate) fn build(
 
     let mut configs = cx.config.workflows(ci.repo)?;
 
-    for workflow in workflows.workflows() {
-        let workflow = workflow?;
-        let config = configs.remove(workflow.id()).unwrap_or_default();
+    for id in workflows.ids() {
+        let config = configs.remove(id).unwrap_or_default();
 
         if config.disable {
             continue;
         }
 
-        validate_workflow(cx, &mut ci, &workflow, &config)?;
+        match workflows.open(id) {
+            Ok(Some(workflow)) => validate_workflow(cx, &mut ci, &workflow, &config)?,
+            Ok(None) => {}
+            Err(error) => not_understood(cx, workflows.path(id), &error),
+        }
     }
 
     for (id, _) in configs {
@@ -214,6 +218,15 @@ pub(crate) fn build(
     Ok(())
 }
 
+/// Report a workflow which kick can't make sense of, which leaves the rest of
+/// the repo to be checked.
+fn not_understood(cx: &Ctxt<'_>, path: RelativePathBuf, error: &Error) {
+    cx.warning(Warning::WorkflowNotUnderstood {
+        path,
+        error: error.display_chain().to_string(),
+    });
+}
+
 /// Validate the current model.
 fn validate_workflow(
     cx: &Ctxt<'_>,
@@ -222,26 +235,13 @@ fn validate_workflow(
     w: &WorkflowManifest<'_, '_>,
     config: &WorkflowConfig,
 ) -> Result<()> {
-    let name = w
-        .doc
-        .as_ref()
-        .as_mapping()
-        .and_then(|m| m.get("name")?.as_str())
-        .with_context(|| Message::WorkflowMissingName {
-            path: w.path.to_string(),
-        })?;
-
-    if let Some(expected) = &config.name
-        && name != expected
-    {
-        cx.warning(Warning::WrongWorkflowName {
-            path: w.path.clone(),
-            actual: name.to_owned(),
-            expected: expected.clone(),
-        });
+    if let Some(expected) = &config.name {
+        validate_name(cx, ci, w, expected);
     }
 
-    validate_jobs(cx, ci, w, config)?;
+    if let Err(error) = validate_jobs(cx, ci, w, config) {
+        not_understood(cx, w.path.clone(), &error);
+    }
 
     if !ci.edits.is_empty() || !ci.errors.is_empty() {
         cx.change(Change::BadWorkflow {
@@ -255,6 +255,36 @@ fn validate_workflow(
     Ok(())
 }
 
+/// Validate that the workflow has the expected name, which is set if it has
+/// none.
+fn validate_name(cx: &Ctxt<'_>, ci: &mut Ci<'_>, w: &WorkflowManifest<'_, '_>, expected: &str) {
+    let Some(table) = w.doc.as_ref().as_mapping() else {
+        return;
+    };
+
+    let mut edits = ci.edits.for_lint(lints::CI);
+    let reason = format!("name: expected `{expected}`");
+
+    let Some(value) = table.get("name") else {
+        let first = table.iter().next();
+        let first = first.map(|(key, _)| key.to_string()).unwrap_or_default();
+        edits.insert_before(table.id(), first, reason, "name".into(), expected.into());
+        return;
+    };
+
+    match value_to_text(value) {
+        Ok(Some(name)) if name == expected => {}
+        Ok(Some(name)) => {
+            cx.warning(Warning::WrongWorkflowName {
+                path: w.path.clone(),
+                actual: name,
+                expected: expected.to_owned(),
+            });
+        }
+        Ok(None) | Err(..) => edits.set(value.id(), reason, expected),
+    }
+}
+
 /// Validate that jobs are modern.
 fn validate_jobs(
     cx: &Ctxt<'_>,
@@ -263,13 +293,14 @@ fn validate_jobs(
     w: &WorkflowManifest<'_, '_>,
     config: &WorkflowConfig,
 ) -> Result<()> {
-    let Some(table) = w.doc.as_ref().as_mapping() else {
-        return Ok(());
-    };
+    let table = w.doc.as_ref().as_mapping();
+    let table = table.context(Message::WorkflowRootNotMapping)?;
 
     if let Some(value) = table.get("on") {
         validate_on(cx, ci, w, config, value);
     }
+
+    let jobs = w.jobs(&Tree::new(), &HashSet::new(), &[])?;
 
     // Missing features reported for this workflow, so that each is reported
     // at most once even if it appears in multiple jobs or matrix entries.
@@ -296,7 +327,7 @@ fn validate_jobs(
         .as_package()
         .and_then(|p| p.rust_version(ci.crates));
 
-    for job in w.jobs(&Tree::new(), &HashSet::new(), &[])? {
+    for job in jobs {
         JobChecks {
             doc: &w.doc,
             actions: &ci.actions,
@@ -312,7 +343,7 @@ fn validate_jobs(
 
         if layout.checkout_uses.is_none() {
             layout.checkout_uses = job
-                .matrices
+                .steps()
                 .iter()
                 .flat_map(|(_, steps)| steps.steps.iter())
                 .filter_map(|step| step.uses.as_deref())
@@ -374,6 +405,13 @@ struct JobChecks<'a> {
 impl JobChecks<'_> {
     fn check(&mut self, job: &Job) -> Result<()> {
         self.check_strategy_rust_version(job);
+
+        if let JobKind::Reusable { uses, uses_id, .. } = &job.kind
+            && let Some((base, _)) = uses.split_once('@')
+        {
+            self.check_uses(*uses_id, uses, base);
+        }
+
         self.check_actions(job)
     }
 
@@ -395,7 +433,7 @@ impl JobChecks<'_> {
         let mut seen_uses = HashSet::new();
         let mut seen_conditions = HashSet::new();
 
-        for (_, steps) in &job.matrices {
+        for (_, steps) in job.steps() {
             for (step, mapping) in steps.steps.iter().zip(&steps.step_mappings) {
                 if let (Some(value), Some(uses)) = (&step.uses, mapping.uses) {
                     let name = value.to_exposed();
@@ -427,9 +465,22 @@ impl JobChecks<'_> {
         name: &str,
         base: &str,
     ) -> Result<()> {
-        let is_expression = self.is_expression(at);
+        self.check_uses(at, name, base);
 
-        if !is_expression && let Some((reason, uses)) = self.actions.outdated(name) {
+        if let Some(check) = self.actions.get_check(base) {
+            let uses = (!self.is_expression(at)).then_some(at);
+            check.check(name, step, mapping, uses, self.edits, self.errors)?;
+        }
+
+        Ok(())
+    }
+
+    /// Check the version of an action or a reusable workflow, and that it isn't
+    /// denied.
+    fn check_uses(&mut self, at: Id, name: &str, base: &str) {
+        if !self.is_expression(at)
+            && let Some((reason, uses)) = self.actions.outdated(name)
+        {
             self.edits
                 .for_lint(lints::CI_ACTION_VERSIONS)
                 .set(at, reason, uses);
@@ -446,13 +497,6 @@ impl JobChecks<'_> {
                 reason,
             });
         }
-
-        if let Some(check) = self.actions.get_check(base) {
-            let uses = (!is_expression).then_some(at);
-            check.check(name, step, mapping, uses, self.edits, self.errors)?;
-        }
-
-        Ok(())
     }
 
     fn check_uses_rust_version(
@@ -527,7 +571,7 @@ impl JobChecks<'_> {
         let mut outdated = Vec::new();
         let mut seen = HashSet::new();
 
-        for (matrix, _) in &job.matrices {
+        for matrix in job.matrices() {
             let Some((value, id)) = matrix.get_with_id("rust") else {
                 continue;
             };
@@ -673,22 +717,6 @@ fn validate_on(
     config: &WorkflowConfig,
     value: yaml::Value<'_>,
 ) {
-    let mut keys = Keys::default();
-
-    let Some(m) = value.as_mapping() else {
-        cx.warning(Warning::ActionMissingKey {
-            path: w.path.clone(),
-            key: Box::from("on"),
-            expected: ActionExpected::Mapping,
-            doc: w.doc.clone(),
-            actual: Some(value.id()),
-        });
-
-        return;
-    };
-
-    keys.field("on");
-
     let mut edits = Vec::new();
 
     if let Some(branch) = &config.branch {
@@ -717,6 +745,37 @@ fn validate_on(
         ));
     }
 
+    let Some(m) = value.as_mapping() else {
+        let Some(events) = event_names(value) else {
+            cx.warning(Warning::ActionMissingKey {
+                path: w.path.clone(),
+                key: Box::from("on"),
+                expected: ActionExpected::Mapping,
+                doc: w.doc.clone(),
+                actual: Some(value.id()),
+            });
+
+            return;
+        };
+
+        // Only a mapping has a place for the configuration of an event.
+        if !edits.is_empty() {
+            for event in events {
+                if edits.iter().all(|(key, _)| *key != event) {
+                    edits.push((event, edits::Value::Mapping(Vec::new())));
+                }
+            }
+
+            ci.edits.for_lint(lints::CI).set(
+                value.id(),
+                "on: expected mapping with the configuration of each event",
+                edits,
+            );
+        }
+
+        return;
+    };
+
     if let Some(m) = m.get("pull_request").and_then(|v| v.as_mapping())
         && !m.is_empty()
     {
@@ -727,10 +786,24 @@ fn validate_on(
     }
 
     if !edits.is_empty() {
+        let mut keys = Keys::default();
+        keys.field("on");
+
         ci.edits
             .for_lint(lints::CI)
             .edit_mapping(&mut keys, m, edits);
     }
+}
+
+/// The events of a workflow whose `on` is a single one or a list of them.
+fn event_names(value: yaml::Value<'_>) -> Option<Vec<String>> {
+    if let Some(event) = value.as_str() {
+        return Some(vec![event.to_owned()]);
+    }
+
+    let events = value.as_sequence()?;
+    let events = events.iter().map(|event| Some(event.as_str()?.to_owned()));
+    events.collect()
 }
 
 #[derive(Debug, Clone)]
@@ -869,7 +942,7 @@ fn collect_job_cargos(
     let feature_set = features.unwrap_or(&empty_features);
     let has_matrix = job.has_matrix();
 
-    for (matrix, steps) in &job.matrices {
+    for (matrix, steps) in job.steps() {
         let is_msrv = is_msrv_entry(job, matrix, steps);
 
         for (step, mapping) in steps.steps.iter().zip(&steps.step_mappings) {
@@ -884,7 +957,7 @@ fn collect_job_cargos(
 
                     if let RunIdentity::Cargo(mut cargo) = identity {
                         cargo.job_id.clone_from(&job.id);
-                        cargo.steps_id = job.steps_id;
+                        cargo.steps_id = job.steps_id();
                         cargo.step_id = Some(mapping.id);
                         cargo.run_id = mapping.run;
                         cargo.msrv = is_msrv;
@@ -898,7 +971,7 @@ fn collect_job_cargos(
                         if !cargo.msrv && cargo.is_lib_build() {
                             if !has_matrix
                                 && layout.lib_job_steps.is_none()
-                                && let Some(steps_id) = job.steps_id
+                                && let Some(steps_id) = job.steps_id()
                             {
                                 let verb = if cargo.kind == CargoKind::Build {
                                     "build"
@@ -920,17 +993,14 @@ fn collect_job_cargos(
                             && opts.feature_exists
                             && !cargo.missing_features.is_empty()
                         {
-                            let fixed = opts.feature_exists_fix
-                                && try_fix_missing_features(
-                                    ci,
-                                    job,
-                                    matrix,
-                                    &cargo,
-                                    edited_ids,
-                                    rewritten_runs,
-                                );
+                            let fix = missing_features_fix(&w.doc, job, matrix, &cargo);
+                            let is_fixable = fix.is_some();
 
-                            if !fixed {
+                            if opts.feature_exists_fix
+                                && let Some(fix) = fix
+                            {
+                                fix.apply(ci, &cargo, edited_ids, rewritten_runs);
+                            } else {
                                 for feature in &cargo.missing_features {
                                     if !reported.insert(feature.clone()) {
                                         continue;
@@ -939,6 +1009,7 @@ fn collect_job_cargos(
                                     cx.warning(Warning::MissingFeature {
                                         path: w.path.clone(),
                                         feature: feature.clone(),
+                                        is_fixable,
                                     });
                                 }
                             }
@@ -952,83 +1023,138 @@ fn collect_job_cargos(
     }
 }
 
-fn try_fix_missing_features(
-    ci: &mut Ci<'_>,
+/// An edit which removes unknown features from a workflow.
+#[derive(Debug, PartialEq, Eq)]
+enum FeatureFix {
+    Set {
+        at: Id,
+        reason: String,
+        value: String,
+    },
+    RemoveItem {
+        sequence: Id,
+        item: Id,
+        reason: String,
+    },
+}
+
+impl FeatureFix {
+    /// Stage the edit, unless something else is already edited there.
+    fn apply(
+        self,
+        ci: &mut Ci<'_>,
+        cargo: &Cargo,
+        edited_ids: &mut HashSet<yaml::Id>,
+        rewritten_runs: &mut HashMap<yaml::Id, String>,
+    ) {
+        let mut edits = ci.edits.for_lint(lints::CI_FEATURE_EXISTS_FIX);
+
+        match self {
+            FeatureFix::Set { at, reason, value } => {
+                if edited_ids.insert(at) {
+                    edits.set(at, reason, value.as_str());
+
+                    if cargo.run_id == Some(at) {
+                        rewritten_runs.insert(at, value);
+                    }
+                }
+            }
+            FeatureFix::RemoveItem {
+                sequence,
+                item,
+                reason,
+            } => {
+                if edited_ids.insert(item) {
+                    edits.remove_item(sequence, item, reason);
+                }
+            }
+        }
+    }
+}
+
+/// Find how to remove the unknown features which a command uses, if they are
+/// somewhere they can be removed from.
+fn missing_features_fix(
+    doc: &yaml::Document,
     job: &Job,
     matrix: &crate::workflows::Matrix,
     cargo: &Cargo,
-    edited_ids: &mut HashSet<yaml::Id>,
-    rewritten_runs: &mut HashMap<yaml::Id, String>,
-) -> bool {
+) -> Option<FeatureFix> {
     let missing_set: HashSet<&str> = cargo.missing_features.iter().map(String::as_str).collect();
-    let mut edits = ci.edits.for_lint(lints::CI_FEATURE_EXISTS_FIX);
 
     if cargo.single_literal_run {
-        if let Some(run_id) = cargo.run_id
-            && let Some(rewritten) = remove_missing_features_from_cmd(&cargo.raw, &missing_set)
-        {
-            if edited_ids.insert(run_id) {
-                edits.set(
-                    run_id,
-                    format_args!("remove unknown feature(s) from `{}`", cargo.raw),
-                    rewritten.as_str(),
-                );
-                rewritten_runs.insert(run_id, rewritten);
-            }
-            return true;
-        }
-        return false;
+        return Some(FeatureFix::Set {
+            at: cargo.run_id?,
+            reason: format!("remove unknown feature(s) from `{}`", cargo.raw),
+            value: remove_missing_features_from_cmd(&cargo.raw, &missing_set)?,
+        });
     }
 
     // Matrix-driven feature or args entry.
-    for (key, &seq_id) in &job.matrix_sequences {
-        let Some((val, item_id)) = matrix.get_with_id(key) else {
+    for (key, &sequence) in &job.matrix_sequences {
+        if !reads_matrix(&cargo.raw, key) {
+            continue;
+        }
+
+        let Some((val, item)) = matrix.get_with_id(key) else {
             continue;
         };
 
         let val = val.to_exposed();
         let val = val.as_ref();
 
+        // The value might be that of an `include` instead.
+        let items = doc.value(sequence).as_sequence();
+        let is_item = items.is_some_and(|items| items.iter().any(|v| v.id() == item));
+
         if missing_set.contains(val) {
-            if edited_ids.insert(item_id) {
-                edits.remove_item(
-                    seq_id,
-                    item_id,
-                    format_args!("remove unknown feature `{val}` from matrix.{key}"),
-                );
+            if !is_item {
+                continue;
             }
-            return true;
+
+            return Some(FeatureFix::RemoveItem {
+                sequence,
+                item,
+                reason: format!("remove unknown feature `{val}` from matrix.{key}"),
+            });
         }
 
-        if let Some(rewritten) = remove_missing_features_from_cmd(val, &missing_set) {
-            let duplicate = job.matrices.iter().any(|(other, _)| {
+        if let Some(value) = remove_missing_features_from_cmd(val, &missing_set) {
+            let duplicate = job.matrices().any(|other| {
                 other.get_with_id(key).is_some_and(|(other_val, other_id)| {
-                    other_id != item_id && other_val.to_exposed().as_ref() == rewritten
+                    other_id != item && other_val.to_exposed().as_ref() == value
                 })
             });
 
-            if edited_ids.insert(item_id) {
-                if duplicate {
-                    edits.remove_item(
-                        seq_id,
-                        item_id,
-                        format_args!(
-                            "remove matrix.{key} entry `{val}` (duplicates `{rewritten}` after removing unknown feature)"
-                        ),
-                    );
-                } else {
-                    edits.set(
-                        item_id,
-                        format_args!("remove unknown feature(s) from matrix.{key} entry `{val}`"),
-                        rewritten,
-                    );
-                }
+            if duplicate && is_item {
+                return Some(FeatureFix::RemoveItem {
+                    sequence,
+                    item,
+                    reason: format!(
+                        "remove matrix.{key} entry `{val}` (duplicates `{value}` after removing unknown feature)"
+                    ),
+                });
             }
-            return true;
+
+            return Some(FeatureFix::Set {
+                at: item,
+                reason: format!("remove unknown feature(s) from matrix.{key} entry `{val}`"),
+                value,
+            });
         }
     }
 
-    false
+    None
+}
+
+/// Test if a command has an expression which reads the matrix variable `key`.
+fn reads_matrix(command: &str, key: &str) -> bool {
+    let is_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+
+    command.split("matrix.").skip(1).any(|rest| {
+        let rest = rest.strip_prefix(key);
+        rest.is_some_and(|rest| !rest.starts_with(is_name))
+    })
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -4048,7 +4174,15 @@ mod tests {
     /// Check a job called `test` with the given lines in a package with
     /// `rust-version = "1.90"`, returning the edited lines and what is reported.
     fn check_job(lines: &str) -> (String, Vec<String>) {
-        const HEAD: &str = "jobs:\n  test:\n    runs-on: ubuntu-latest\n";
+        const RUNS_ON: &str = "    runs-on: ubuntu-latest\n";
+
+        let (updated, reported) = check_job_with(&format!("{RUNS_ON}{lines}"));
+        (updated.strip_prefix(RUNS_ON).unwrap().to_owned(), reported)
+    }
+
+    /// Like [`check_job`], but for the lines of the whole job.
+    fn check_job_with(lines: &str) -> (String, Vec<String>) {
+        const HEAD: &str = "jobs:\n  test:\n";
 
         let doc = nondestructive::yaml::from_slice(format!("{HEAD}{lines}")).unwrap();
         let jobs = doc.as_ref().as_mapping().unwrap().get("jobs").unwrap();
@@ -4059,6 +4193,7 @@ mod tests {
         let mut actions = Actions::default();
         actions.check("actions-rs/toolchain", &ActionsRsToolchainActionsCheck);
         actions.latest("actions/checkout", "v5");
+        actions.latest("owner/repo/.github/workflows/test.yml", "v2");
         actions.deny("bad/action", Some("it is bad"));
 
         let mut edits = edits::Edits::default();
@@ -4149,6 +4284,31 @@ mod tests {
             let job = |matrix| format!("    strategy:\n      matrix:\n        {matrix}\n");
             assert_eq!(check_job(&job(matrix)).0, job(expected), "{matrix}");
         }
+    }
+
+    #[test]
+    fn reusable_workflows_are_checked() {
+        let strategy = |rust| format!("    strategy:\n      matrix:\n        rust: ['{rust}']\n");
+
+        let (updated, reported) = check_job_with(&format!(
+            "    uses: owner/repo/.github/workflows/test.yml@v1\n{}",
+            strategy("1.80")
+        ));
+
+        assert_eq!(
+            updated,
+            format!(
+                "    uses: owner/repo/.github/workflows/test.yml@v2\n{}",
+                strategy("1.90")
+            )
+        );
+        assert_eq!(reported.len(), 2, "{reported:?}");
+
+        let (_, reported) = check_job_with("    uses: bad/action@v1\n");
+        assert_eq!(reported, ["bad/action@v1: it is bad"]);
+
+        let local = "    uses: ./.github/workflows/test.yml\n";
+        assert_eq!(check_job_with(local), (local.to_owned(), Vec::new()));
     }
 
     #[test]

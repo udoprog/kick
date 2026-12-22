@@ -373,6 +373,15 @@ async fn run_with(
                         continue;
                     }
 
+                    if let Some(uses) = job.uses() {
+                        tracing::warn!(
+                            "{} / {}: Skipped, running the reusable workflow `{uses}` isn't supported",
+                            workflow.id(),
+                            job.id(),
+                        );
+                        continue;
+                    }
+
                     for matrix in job.matrices() {
                         match matrix.build(None, opts.same_os, &cx.os) {
                             Ok(batch) => {
@@ -437,6 +446,13 @@ fn list_jobs(
         let mut entries = Vec::new();
         for job in workflow.jobs() {
             let job_id = job.id().to_owned();
+
+            if let Some(uses) = job.uses() {
+                let name = format!("not supported, uses {uses}");
+                entries.push((job_id, Some(name), None));
+                continue;
+            }
+
             for matrix in job.matrices() {
                 let name = matrix
                     .name()

@@ -681,6 +681,15 @@ where
                 format_args!("{}", path.tilde()),
             )?;
         }
+        Warning::WorkflowNotUnderstood { path, error } => {
+            let path = cx.to_path(path);
+            write_warning_head(
+                o,
+                format_args!("workflow isn't understood, so its jobs aren't checked"),
+                format_args!("{}", path.tilde()),
+            )?;
+            write_snippet(o, error)?;
+        }
         Warning::ToplevelHeadings { path, .. } => {
             let (line, column, string) = loc.unwrap();
             let path = cx.to_path(path);
@@ -701,7 +710,11 @@ where
             )?;
             write_snippet(o, string)?;
         }
-        Warning::MissingFeature { path, feature } => {
+        Warning::MissingFeature {
+            path,
+            feature,
+            is_fixable,
+        } => {
             let path = cx.to_path(path);
             write_warning_head(
                 o,
@@ -710,12 +723,17 @@ where
                 ),
                 format_args!("{}", path.tilde()),
             )?;
-            write_help(
-                o,
-                format_args!(
-                    "remove `{feature}` from the workflow, or run `kick check -L ci-feature-exists-fix`"
-                ),
-            )?;
+
+            if *is_fixable {
+                write_help(
+                    o,
+                    format_args!(
+                        "remove `{feature}` from the workflow, or run `kick check -L ci-feature-exists-fix`"
+                    ),
+                )?;
+            } else {
+                write_help(o, format_args!("remove `{feature}` from the workflow"))?;
+            }
         }
         Warning::NoFeatures { path } => {
             let path = cx.to_path(path);
@@ -1968,6 +1986,10 @@ pub(crate) enum Warning {
         actual: String,
         expected: String,
     },
+    WorkflowNotUnderstood {
+        path: RelativePathBuf,
+        error: String,
+    },
     ToplevelHeadings {
         path: RelativePathBuf,
         file: Arc<File>,
@@ -1983,6 +2005,8 @@ pub(crate) enum Warning {
     MissingFeature {
         path: RelativePathBuf,
         feature: String,
+        /// If `ci-feature-exists-fix` removes the feature.
+        is_fixable: bool,
     },
     NoFeatures {
         path: RelativePathBuf,
@@ -2039,6 +2063,7 @@ impl Warning {
         match self {
             Warning::MissingReadme { path }
             | Warning::WrongWorkflowName { path, .. }
+            | Warning::WorkflowNotUnderstood { path, .. }
             | Warning::ToplevelHeadings { path, .. }
             | Warning::MissingPreceedingBr { path, .. }
             | Warning::MissingFeature { path, .. }
@@ -2063,6 +2088,7 @@ impl Warning {
             | Warning::ToplevelHeadings { .. }
             | Warning::MissingPreceedingBr { .. } => lints::README,
             Warning::WrongWorkflowName { .. }
+            | Warning::WorkflowNotUnderstood { .. }
             | Warning::ActionMissingKey { .. }
             | Warning::ActionExpectedEmptyMapping { .. } => lints::CI,
             Warning::MissingFeature { .. } | Warning::NoFeatures { .. } => lints::CI_FEATURE_EXISTS,

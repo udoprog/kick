@@ -549,12 +549,12 @@ pub(crate) enum Message {
     WorkflowKey { name: String },
     #[message("Expected text, a number or a boolean, but found {found}")]
     WorkflowExpectedScalar { found: &'static str },
-    #[message("{}: Root is not a mapping", .0.display())]
-    WorkflowRootNotMapping(PathBuf),
-    #[message("{}: Decoding job name", .0.display())]
-    WorkflowDecodingJobName(PathBuf),
-    #[message("{}: Building job `{name}`", .path.display())]
-    WorkflowBuildingJob { path: PathBuf, name: String },
+    #[message("Root is not a mapping")]
+    WorkflowRootNotMapping,
+    #[message("Decoding job name")]
+    WorkflowDecodingJobName,
+    #[message("Building job `{name}`")]
+    WorkflowBuildingJob { name: String },
     #[message("Multiple action yml files: {existing} and {path}")]
     MultipleActionYml { existing: String, path: String },
     #[message("Reading {0}")]
@@ -811,8 +811,6 @@ pub(crate) enum Message {
     // --- Check (ci, readme, cargo) ---
     #[message("ci change")]
     CiChange,
-    #[message("{path}: missing .name")]
-    WorkflowMissingName { path: String },
     #[message("{dir}: missing existing entrypoint")]
     ReadmeMissingEntrypoint { dir: String },
     #[message("{path}: readme change")]

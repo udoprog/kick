@@ -58,6 +58,8 @@ const CACHE_VERSION: u32 = 1;
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Tally {
     pub(crate) actions: BTreeMap<String, BTreeSet<String>>,
+    /// The errors of workflows which couldn't be read.
+    pub(crate) unread: Vec<String>,
 }
 
 impl Tally {
@@ -78,7 +80,12 @@ impl Tally {
             let workflows = WorkflowManifests::new(cx, repo)?;
 
             for workflow in workflows.workflows() {
-                tally.add_workflow_excluding(&workflow?.doc, &excluded);
+                match workflow {
+                    Ok(workflow) => tally.add_workflow_excluding(&workflow.doc, &excluded),
+                    // Callers decide how to report it, since a check does so by
+                    // itself.
+                    Err(error) => tally.unread.push(error.display_chain().to_string()),
+                }
             }
         }
 

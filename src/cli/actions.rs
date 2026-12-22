@@ -39,6 +39,10 @@ fn latest(with_repos: &mut WithRepos<'_>, opts: &LatestOpts) -> Result<()> {
     let cx = &with_repos.cx;
     let versions = latest::latest_versions(with_repos.scope(), cx, cx.repos(), opts.refresh)?;
 
+    for error in &versions.tally.unread {
+        tracing::warn!("{error}");
+    }
+
     let mut o = io::stdout().lock();
 
     let mut write = || -> io::Result<()> {

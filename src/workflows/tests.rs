@@ -293,6 +293,65 @@ fn job_has_matrix_detection() {
     assert!(matrix_include.has_matrix());
 }
 
+/// Build a job from the given lines.
+fn job(src: &str) -> Result<Job> {
+    let doc = nondestructive::yaml::from_slice(src).unwrap();
+    let mapping = doc.as_ref().as_mapping().unwrap();
+    build_job("build", mapping, &HashSet::new(), &[], Eval::empty())
+}
+
+#[test]
+fn runs_on_takes_every_form() {
+    for (runs_on, group, labels) in [
+        ("ubuntu-latest", None, &["ubuntu-latest"][..]),
+        ("[self-hosted, linux]", None, &["self-hosted", "linux"]),
+        ("\n- self-hosted\n- linux", None, &["self-hosted", "linux"]),
+        ("{group: big}", Some("big"), &[]),
+        ("{group: big, labels: gpu}", Some("big"), &["gpu"]),
+        ("{labels: [gpu, linux]}", None, &["gpu", "linux"]),
+        (
+            "${{ fromJSON('[\"self-hosted\", \"linux\"]') }}",
+            None,
+            &["self-hosted", "linux"],
+        ),
+        ("${{ 'ubuntu' }}-${{ 'latest' }}", None, &["ubuntu-latest"]),
+        ("[\"${{ 'linux' }}\"]", None, &["linux"]),
+    ] {
+        let job = job(&format!("runs-on: {runs_on}\nsteps: []\n")).unwrap();
+        let [(_, steps)] = job.steps() else {
+            panic!("{runs_on}: expected one matrix");
+        };
+
+        let found = steps.runs_on.labels.iter().map(|label| label.to_string());
+        assert_eq!(found.collect::<Vec<_>>(), labels, "{runs_on}");
+
+        let found = steps.runs_on.group.as_ref().map(|group| group.to_string());
+        assert_eq!(found.as_deref(), group, "{runs_on}");
+    }
+
+    for src in ["steps: []\n", "runs-on:\nsteps: []\n"] {
+        let error = job(src).err().unwrap();
+        assert_eq!(error.display_chain().to_string(), "Missing runs-on");
+    }
+}
+
+#[test]
+fn reusable_workflow_has_no_steps() {
+    let job = job(
+        "uses: owner/repo/.github/workflows/x.yml@v1\nstrategy: {matrix: {os: [a, b]}}\nwith: {os: '${{ matrix.os }}'}\n",
+    )
+    .unwrap();
+
+    let JobKind::Reusable { uses, .. } = &job.kind else {
+        panic!("expected a reusable workflow");
+    };
+
+    assert_eq!(uses, "owner/repo/.github/workflows/x.yml@v1");
+    assert!(job.steps().is_empty());
+    assert_eq!(job.matrices().count(), 2);
+    assert!(job.has_matrix());
+}
+
 #[test]
 fn condition_which_is_a_boolean() {
     let src = "steps:\n  - if: false\n    run: a\n  - if: true\n    run: b\n  - run: c\n";

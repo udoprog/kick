@@ -5,7 +5,7 @@ the actions your workflows use up to date, trigger workflows on GitHub, and use
 kick inside GitHub Actions.
 
 Waiting for CI to tell you that `cargo fmt` fails is slow. kick reads your
-`.github/workflows/*.yml` files and runs their steps locally, so you find out
+`.github/workflows/*.yml` and `*.yaml` files and runs their steps locally, so you find out
 before you push.
 
 ## Run a job
@@ -133,7 +133,11 @@ A few things to know about how jobs run:
 * `runs-on` decides where a job runs. A job for your own operating system runs
   directly; on Windows, a Linux job can run under WSL (Windows Subsystem for
   Linux). A job kick can't run on your machine is skipped with a warning, such
-  as the `windows-latest` half of `test` on Linux.
+  as the `windows-latest` half of `test` on Linux. In a list of labels such as
+  `[self-hosted, linux]`, the first one which names a system counts.
+* A job which calls a reusable workflow with `uses:` isn't supported, and is
+  skipped with a warning. `kick check` still keeps the version of the workflow it
+  calls up to date.
 * `--same-os` ignores `runs-on` and runs every job on the current system.
 * `--matrix-filter os=ubuntu-latest` only runs the matrix combinations with
   that value, and `--matrix-ignore <key>` drops a matrix variable.

@@ -450,12 +450,14 @@ async fn url_checks(scope: &Scope, paths: Paths<'_>, urls: Urls) -> Result<usize
 #[cfg(test)]
 mod tests {
     use fanfare::testing::Recorder;
+    use nondestructive::yaml;
+    use std::collections::BTreeMap;
     use std::fs;
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    use crate::changes::Change;
+    use crate::changes::{Change, Warning};
     use crate::config::{self, Distribution, Os};
     use crate::ctxt::{Ctxt, Paths};
     use crate::env::Env;
@@ -676,6 +678,202 @@ jobs:
                 reported.iter().any(|reason| reason == expected),
                 "{package}: {reported:?}"
             );
+        }
+    }
+
+    /// Check a repo with the given `Kick.toml` and workflows, returning what
+    /// is warned about and the workflows as they are changed.
+    fn checked_workflows(
+        kick: &str,
+        workflows: &[(&str, &str)],
+    ) -> (Vec<String>, BTreeMap<String, String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("name");
+        let path = root.join(".github/workflows");
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(&path).unwrap();
+        fs::write(root.join("src/lib.rs"), "").unwrap();
+        fs::write(root.join("Kick.toml"), format!("kick = \"1.0\"\n{kick}")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"name\"\nversion = \"0.1.0\"\nrust-version = \"1.70\"\n\n[features]\na = []\n",
+        )
+        .unwrap();
+
+        for (name, content) in workflows {
+            fs::write(path.join(name), content).unwrap();
+        }
+
+        git(dir.path(), &["init", "-q", root.to_str().unwrap()]);
+
+        let mut warnings = Vec::new();
+        let mut changed = BTreeMap::new();
+
+        with_repo(&root, |cx, repo| {
+            super::check(&Recorder::new(), cx, repo, &mut Urls::default(), None).unwrap();
+
+            for warning in cx.warnings().iter() {
+                let path = warning.path().file_name().unwrap_or_default();
+
+                warnings.push(match warning {
+                    Warning::WorkflowNotUnderstood { error, .. } => format!("{path}: {error}"),
+                    Warning::WrongWorkflowName { actual, .. } => format!("{path}: name {actual}"),
+                    Warning::ActionMissingKey { key, .. } => format!("{path}: key {key}"),
+                    Warning::MissingFeature {
+                        feature,
+                        is_fixable,
+                        ..
+                    } => format!("{path}: feature {feature}, fixable: {is_fixable}"),
+                    _ => continue,
+                });
+            }
+
+            for change in cx.changes().iter() {
+                match &change.change {
+                    Change::MissingWorkflow { id, .. } => warnings.push(format!("missing {id}")),
+                    Change::BadWorkflow { path, .. } => {
+                        let content = cx.read_path_to_string(&cx.to_path(path)).unwrap();
+                        let name = path.file_name().unwrap().to_owned();
+                        changed.insert(name, content.unwrap());
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        (warnings, changed)
+    }
+
+    const OUTDATED: &str = "on: push
+jobs:
+  test:
+    runs-on: [self-hosted, linux]
+    steps:
+    - uses: dtolnay/rust-toolchain@1.60
+";
+
+    #[test]
+    fn workflow_which_is_not_understood_leaves_the_rest_to_be_checked() {
+        let (warnings, changed) = checked_workflows(
+            "[workflows.ci]\nbranch = \"main\"\n[workflows.off]\ndisable = true\n",
+            &[
+                ("a.yml", "on: push\njobs:\n  test:\n    steps: []\n"),
+                ("b.yml", "- not\n- a workflow\n"),
+                ("c.yml", "jobs: [\n"),
+                ("ci.yaml", OUTDATED),
+                ("off.yml", "jobs: [\n"),
+            ],
+        );
+
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert_eq!(warnings[0], "a.yml: Building job `test`: Missing runs-on");
+        assert_eq!(warnings[1], "b.yml: Root is not a mapping");
+        assert!(warnings[2].contains("Reading YAML file"), "{warnings:?}");
+
+        assert_eq!(changed.keys().collect::<Vec<_>>(), ["ci.yaml"]);
+        let ci = &changed["ci.yaml"];
+        assert!(ci.contains("rust-toolchain@1.70"), "{ci}");
+        assert!(ci.contains("branches"), "{ci}");
+    }
+
+    #[test]
+    fn name_of_a_workflow_is_only_required_if_it_is_configured() {
+        let ci = |name: &str| format!("{name}on: push\njobs: {{}}\n");
+
+        assert_eq!(
+            checked_workflows("", &[("ci.yml", &ci(""))]),
+            (Vec::new(), BTreeMap::new())
+        );
+
+        let kick = "[workflows.ci]\nname = \"CI\"\n";
+
+        for (name, expected) in [
+            ("", Some("name: CI\n")),
+            ("name:\n", Some("name: CI\n")),
+            ("name: CI\n", None),
+        ] {
+            let (warnings, changed) = checked_workflows(kick, &[("ci.yml", &ci(name))]);
+            assert_eq!(warnings, [""; 0]);
+            assert_eq!(changed.get("ci.yml").cloned(), expected.map(ci), "{name}");
+        }
+
+        let (warnings, changed) = checked_workflows(kick, &[("ci.yml", &ci("name: Test\n"))]);
+        assert_eq!(warnings, ["ci.yml: name Test"]);
+        assert!(changed.is_empty());
+    }
+
+    #[test]
+    fn events_are_only_changed_to_configure_them() {
+        let ci = |on: &str| format!("on: {on}\njobs: {{}}\n");
+
+        for on in ["push", "[push, pull_request]", "\n  - push"] {
+            assert_eq!(
+                checked_workflows("", &[("ci.yml", &ci(on))]),
+                (Vec::new(), BTreeMap::new())
+            );
+        }
+
+        let (warnings, _) = checked_workflows("", &[("ci.yml", &ci("1"))]);
+        assert_eq!(warnings, ["ci.yml: key on"]);
+
+        let kick = "[workflows.ci]\nbranch = \"main\"\n";
+
+        for (on, others) in [
+            ("push", &[][..]),
+            ("[pull_request, push]", &["pull_request"]),
+            ("workflow_dispatch", &["workflow_dispatch"]),
+        ] {
+            let (warnings, changed) = checked_workflows(kick, &[("ci.yml", &ci(on))]);
+            assert_eq!(warnings, [""; 0]);
+
+            let doc = yaml::from_slice(&changed["ci.yml"]).unwrap();
+            let root = doc.as_ref().as_mapping().unwrap();
+            let on = root.get("on").unwrap().as_mapping().unwrap();
+            assert_eq!(on.len(), others.len() + 1, "{changed:?}");
+
+            let push = on.get("push").unwrap().as_mapping().unwrap();
+            let branches = push.get("branches").unwrap().as_sequence().unwrap();
+            assert_eq!(branches.get(0).unwrap().as_str(), Some("main"));
+
+            for other in others {
+                assert!(on.get(other).unwrap().is_null(), "{changed:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_features_are_only_fixable_where_they_can_be_removed() {
+        for (steps, is_fixable) in [
+            ("    - run: cargo check -F bad\n", true),
+            (
+                "    - run: |\n        cargo check -F bad\n        true\n",
+                false,
+            ),
+            ("    - run: cargo check -F ${{ matrix.one }}\n", true),
+            ("    - run: cargo check -F ${{ matrix.several }}\n", false),
+            ("    - run: cargo check ${{ matrix.args }}\n", true),
+        ] {
+            let ci = format!(
+                "on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        {}
+    steps:
+{steps}",
+                match steps {
+                    s if s.contains("one") => "one: [bad]",
+                    s if s.contains("several") => "several: ['a,bad']",
+                    _ => "args: [-F bad]",
+                }
+            );
+
+            let (warnings, _) = checked_workflows("", &[("ci.yml", &ci)]);
+            let expected = format!("ci.yml: feature bad, fixable: {is_fixable}");
+            assert_eq!(warnings, [expected], "{steps}");
         }
     }
 

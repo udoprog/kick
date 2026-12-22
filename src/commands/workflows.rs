@@ -5,7 +5,7 @@ use crate::error::{Message, Result};
 
 use crate::config::{Distribution, Os};
 use crate::rstr::RStr;
-use crate::workflows::{Job, Matrix, Steps, WorkflowManifest};
+use crate::workflows::{Job, JobKind, Matrix, RunsOn, Steps, WorkflowManifest};
 
 use super::{Batch, RunOn, SessionConfig, StepEnv, build_steps};
 
@@ -46,12 +46,20 @@ impl<'cx> LoadedJob<'_, 'cx> {
         &self.job.id
     }
 
+    /// The reusable workflow called by the job, which has no matrices to build.
+    pub(crate) fn uses(&self) -> Option<&str> {
+        match &self.job.kind {
+            JobKind::Reusable { uses, .. } => Some(uses),
+            JobKind::Steps { .. } => None,
+        }
+    }
+
     /// Iterate over all matrices of the current job.
     pub(crate) fn matrices(&self) -> impl Iterator<Item = LoadedJobMatrix<'_, 'cx>> + '_ {
         let workflow_id = self.workflow_id;
         let job_id = self.job.id.as_str();
         self.job
-            .matrices
+            .steps()
             .iter()
             .map(move |(matrix, steps)| LoadedJobMatrix {
                 workflows: self.workflows,
@@ -138,23 +146,16 @@ impl<'a, 'cx> LoadedWorkflows<'a, 'cx> {
         same_os: bool,
         current_os: &Os,
     ) -> Result<Batch> {
-        let runs_on = steps.runs_on.to_exposed();
-
-        let (os, dist) = match runs_on.split_once('-').map(|(os, _)| os) {
-            Some("ubuntu") => (Os::Linux, Distribution::Ubuntu),
-            Some("windows") => (Os::Windows, Distribution::Other),
-            Some("macos") => (Os::Mac, Distribution::Other),
-            _ => {
+        let (run_on, os) = if same_os {
+            (RunOn::Same, current_os.clone())
+        } else {
+            let Some((os, dist)) = system(&steps.runs_on) else {
                 return Err(Message::UnsupportedRunsOn {
                     runs_on: steps.runs_on.to_string(),
                 }
                 .into());
-            }
-        };
+            };
 
-        let (run_on, os) = if same_os {
-            (RunOn::Same, current_os.clone())
-        } else {
             (RunOn::from_os(self.batch, &os, dist)?, os)
         };
 
@@ -183,5 +184,49 @@ impl<'a, 'cx> LoadedWorkflows<'a, 'cx> {
             },
             label,
         ))
+    }
+}
+
+/// The system asked for by the first label which names one, like those of the
+/// runners hosted by GitHub, and `linux` which self-hosted runners have.
+fn system(runs_on: &RunsOn) -> Option<(Os, Distribution)> {
+    runs_on.labels.iter().find_map(|label| {
+        let label = label.to_exposed();
+        let name = label.split('-').next()?.to_ascii_lowercase();
+
+        match name.as_str() {
+            "ubuntu" | "linux" => Some((Os::Linux, Distribution::Ubuntu)),
+            "windows" => Some((Os::Windows, Distribution::Other)),
+            "macos" => Some((Os::Mac, Distribution::Other)),
+            _ => None,
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::config::Os;
+    use crate::rstr::RString;
+    use crate::workflows::RunsOn;
+
+    #[test]
+    fn system_is_that_of_the_first_label_which_names_one() {
+        for (labels, expected) in [
+            (&["ubuntu-latest"][..], Some(Os::Linux)),
+            (&["windows-2025"], Some(Os::Windows)),
+            (&["macos-latest"], Some(Os::Mac)),
+            (&["self-hosted", "linux", "x64"], Some(Os::Linux)),
+            (&["self-hosted", "macOS", "ARM64"], Some(Os::Mac)),
+            (&["self-hosted", "gpu"], None),
+            (&[], None),
+        ] {
+            let runs_on = RunsOn {
+                group: None,
+                labels: labels.iter().map(|&label| RString::from(label)).collect(),
+            };
+
+            let system = super::system(&runs_on).map(|(os, _)| os);
+            assert_eq!(system, expected, "{labels:?}");
+        }
     }
 }

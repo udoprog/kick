@@ -215,11 +215,9 @@ impl<'a, 'cx> SessionConfig<'a, 'cx> {
         for workflow in wfs.workflows() {
             let workflow = workflow?;
 
-            let mut jobs = Vec::new();
-
-            for job in workflow.jobs(&context, &self.matrix_ignore, &self.matrix_filter)? {
-                jobs.push(job);
-            }
+            let jobs = workflow
+                .jobs(&context, &self.matrix_ignore, &self.matrix_filter)
+                .with_context(|| Message::Path(self.cx.to_path(&workflow.path)))?;
 
             workflows.push((workflow, jobs));
         }
