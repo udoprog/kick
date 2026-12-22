@@ -161,6 +161,8 @@ A few things to know about how jobs run:
 * `--same-os` ignores `runs-on` and runs every job on the current system.
 * The matrix of a job is expanded the way GitHub does it, with `exclude` and
   `include`. A value which is a mapping is read as `matrix.<key>.<name>`.
+  Booleans and numbers stay what they are, so a step with `if: matrix.flag` is
+  skipped where `flag` is `false`, and `3.10` is `3.1` unless it is quoted.
 * `--matrix-filter os=ubuntu-latest` only runs the matrix combinations with
   that value, and `--matrix-ignore <key>` drops a matrix variable. Jobs whose
   matrix has no such variable aren't filtered.

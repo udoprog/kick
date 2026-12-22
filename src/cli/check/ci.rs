@@ -4346,6 +4346,10 @@ mod tests {
             ("rust: ['1.80', 1.90]", "rust: ['1.90', 1.90]"),
             ("rust: [stable, beta]", "rust: [stable, beta]"),
             (
+                "{rust: ['1.80', 1.90], v: [3.10, 0x10], flag: [False, ~], include: [{v: 1.0}]}",
+                "{rust: ['1.90', 1.90], v: [3.10, 0x10], flag: [False, ~], include: [{v: 1.0}]}",
+            ),
+            (
                 "rust: ['${{ env.MSRV || 1.80 }}', stable]",
                 "rust: ['${{ env.MSRV || 1.80 }}', stable]",
             ),

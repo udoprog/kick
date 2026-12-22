@@ -1458,6 +1458,25 @@ fn workflow(source: &str) -> impl Fn(&SessionConfig<'_, '_>) -> Batch {
     }
 }
 
+#[test]
+fn step_is_skipped_if_a_matrix_value_is_false() {
+    const SOURCE: &str = "
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy: {matrix: {flag: [false], v: [3.10]}}
+    steps:
+    - run: echo flag
+      if: matrix.flag
+    - run: echo no flag ${{ matrix.v }}
+      if: ${{ !matrix.flag }}
+";
+
+    let host = Fake::new(&[(0, "")]);
+    run(0, &["repo"], &host, |_| {}, workflow(SOURCE));
+    assert_eq!(*host.ran.lock().unwrap(), ["echo no flag 3.1", "bash"]);
+}
+
 const ENV_OF_EVERY_LEVEL: &str = "
 env: {WORKFLOW: 1, JOB: workflow, STEP: workflow, WHO: workflow}
 jobs:

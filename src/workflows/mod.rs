@@ -535,9 +535,9 @@ fn build_matrices(
 
     combinations.retain(|matrix| {
         filter.iter().all(|(key, _)| {
-            let value = matrix.get_with_id(key);
+            let value = matrix.values.get(key);
             let mut expected = filter.iter().filter(|(k, _)| k == key);
-            value.is_some_and(|(value, _)| expected.any(|(_, v)| value.str_eq(v)))
+            value.is_some_and(|(value, _)| expected.any(|(_, v)| value.is_named(v)))
         })
     });
 
@@ -626,29 +626,30 @@ fn matrix_value(eval: &Eval, value: yaml::Value<'_>) -> Result<MatrixValue> {
         return Ok(MatrixValue::Mapping(values));
     }
 
-    if value.is_null() {
-        return Ok(MatrixValue::Text(RString::new()));
-    }
-
-    let text = value_as_string(eval, value)?.context(Message::WorkflowExpectedScalar {
-        found: "something else",
-    })?;
-
-    Ok(MatrixValue::Text(text))
-}
-
-fn value_as_string(eval: &Eval, value: yaml::Value<'_>) -> Result<Option<RString>> {
     match value.as_any() {
-        yaml::Any::Bool(b) => Ok(Some(RString::from(if b { "true" } else { "false" }))),
-        yaml::Any::Number(n) => Ok(Some(RString::from(
-            n.as_raw().to_str().context(Message::WorkflowDecodeUtf8)?,
-        ))),
-        yaml::Any::String(value) => Ok(Some(
-            eval.eval(value.to_str().context(Message::WorkflowDecodeUtf8)?)
-                .context(Message::WorkflowEvalExpr)?
-                .into_owned(),
-        )),
-        _ => Ok(None),
+        yaml::Any::Null => Ok(MatrixValue::from(Scalar::Null)),
+        yaml::Any::Bool(b) => Ok(MatrixValue::from(Scalar::Bool(b))),
+        yaml::Any::Number(n) => {
+            let written = n.as_raw().to_str().context(Message::WorkflowDecodeUtf8)?;
+            let written = RString::from(written);
+
+            Ok(match n.as_f64() {
+                Some(n) => MatrixValue::Scalar {
+                    value: Scalar::Number(n),
+                    written: Some(written),
+                },
+                None => MatrixValue::from(Scalar::Text(written)),
+            })
+        }
+        yaml::Any::String(source) => {
+            let source = source.to_str().context(Message::WorkflowDecodeUtf8)?;
+            let value = eval.eval_value(source).context(Message::WorkflowEvalExpr)?;
+            Ok(MatrixValue::from(&value))
+        }
+        _ => Err(Message::WorkflowExpectedScalar {
+            found: "something else",
+        }
+        .into()),
     }
 }
 
@@ -945,9 +946,40 @@ pub(crate) struct Step {
     pub(crate) shell: Option<String>,
 }
 
+/// A value which is neither a list nor a mapping.
+#[derive(Clone)]
+pub(crate) enum Scalar {
+    Null,
+    Bool(bool),
+    Number(f64),
+    Text(RString),
+}
+
+impl Scalar {
+    fn to_expr(&self) -> Expr<'_> {
+        match self {
+            Self::Null => Expr::Null,
+            Self::Bool(b) => Expr::Bool(*b),
+            Self::Number(n) => Expr::Float(*n),
+            Self::Text(text) => Expr::String(Cow::Borrowed(text)),
+        }
+    }
+
+    /// Get the text which GitHub turns the value into.
+    fn to_text(&self) -> Cow<'_, RStr> {
+        Cow::Borrowed(match self {
+            Self::Null => RStr::new(""),
+            Self::Bool(true) => RStr::new("true"),
+            Self::Bool(false) => RStr::new("false"),
+            Self::Number(n) => return Cow::Owned(RString::from(number_to_text(*n))),
+            Self::Text(text) => text,
+        })
+    }
+}
+
 #[derive(Default, Clone)]
 struct Node {
-    value: Option<RString>,
+    value: Option<Scalar>,
     children: BTreeMap<String, Node>,
     /// The items, if this is a list.
     items: Option<Vec<Node>>,
@@ -968,7 +1000,7 @@ impl From<&MatrixValue> for Node {
         let mut node = Node::new();
 
         match value {
-            MatrixValue::Text(value) => node.value = Some(value.clone()),
+            MatrixValue::Scalar { value, .. } => node.value = Some(value.clone()),
             MatrixValue::List(values) => {
                 node.items = Some(values.iter().map(Node::from).collect());
             }
@@ -1113,7 +1145,8 @@ impl Tree {
 
         for (key, value) in vars {
             let key = String::from(key);
-            current.children.entry(key).or_default().value = Some(RString::from(value));
+            let value = Scalar::Text(RString::from(value));
+            current.children.entry(key).or_default().value = Some(value);
         }
     }
 
@@ -1130,7 +1163,7 @@ impl Tree {
             current = current.children.entry(key.to_owned()).or_default();
         }
 
-        current.value = Some(value.as_ref().to_owned());
+        current.value = Some(Scalar::Text(value.as_ref().to_owned()));
     }
 
     /// Get every value directly under the given key.
@@ -1148,7 +1181,10 @@ impl Tree {
         let children = current.children.iter();
 
         children
-            .filter_map(|(key, node)| Some((key.clone(), node.value.clone()?)))
+            .filter_map(|(key, node)| {
+                let value = node.value.as_ref()?;
+                Some((key.clone(), value.to_text().into_owned()))
+            })
             .collect()
     }
 
@@ -1160,7 +1196,10 @@ impl Tree {
             current = current.children.get(key.as_ref())?;
         }
 
-        current.value.as_deref()
+        match current.value.as_ref()? {
+            Scalar::Text(text) => Some(text),
+            _ => None,
+        }
     }
 }
 
@@ -1255,20 +1294,25 @@ impl Eval {
         }
     }
 
+    /// Evaluate text, which is whatever its expression gives if there is
+    /// nothing else in it.
+    fn eval_value<'s>(&'s self, source: &'s str) -> Result<Expr<'s>, ExprError> {
+        let expr = source.trim().strip_prefix("${{");
+
+        if let Some((expr, "")) = expr.and_then(split_expression) {
+            return self.expr(expr);
+        }
+
+        Ok(Expr::String(self.eval(source)?))
+    }
+
     /// Evaluate text which might be nothing but an expression that gives a
     /// list, such as `${{ fromJSON('["a", "b"]') }}`.
     fn eval_list<'s>(&'s self, source: &'s str) -> Result<Vec<Expr<'s>>, ExprError> {
-        let expr = source.trim().strip_prefix("${{");
-        let expr = expr.and_then(split_expression);
-
-        if let Some((expr, "")) = expr {
-            return Ok(match self.expr(expr)? {
-                Expr::Array(values) => values.into_vec(),
-                value => vec![value],
-            });
-        }
-
-        Ok(vec![Expr::String(self.eval(source)?)])
+        Ok(match self.eval_value(source)? {
+            Expr::Array(values) => values.into_vec(),
+            value => vec![value],
+        })
     }
 
     fn expr<'expr>(&'expr self, source: &'expr str) -> Result<Expr<'expr>, ExprError> {
@@ -1338,9 +1382,23 @@ fn split_expression(source: &str) -> Option<(&str, &str)> {
 /// The value of a matrix variable.
 #[derive(Clone)]
 pub(crate) enum MatrixValue {
-    Text(RString),
+    Scalar {
+        value: Scalar,
+        /// How a number is written in the workflow, such as `3.10` for what is
+        /// shown as `3.1`.
+        written: Option<RString>,
+    },
     List(Vec<MatrixValue>),
     Mapping(BTreeMap<String, MatrixValue>),
+}
+
+impl From<Scalar> for MatrixValue {
+    fn from(value: Scalar) -> Self {
+        Self::Scalar {
+            value,
+            written: None,
+        }
+    }
 }
 
 impl From<&Expr<'_>> for MatrixValue {
@@ -1352,7 +1410,10 @@ impl From<&Expr<'_>> for MatrixValue {
                 let values = values.map(|(k, v)| (k.to_string_lossy().into_owned(), Self::from(v)));
                 Self::Mapping(values.collect())
             }
-            value => Self::Text(value.to_text().into_owned()),
+            Expr::String(value) => Self::from(Scalar::Text(value.clone().into_owned())),
+            Expr::Float(n) => Self::from(Scalar::Number(*n)),
+            Expr::Bool(b) => Self::from(Scalar::Bool(*b)),
+            Expr::Null => Self::from(Scalar::Null),
         }
     }
 }
@@ -1362,7 +1423,9 @@ impl MatrixValue {
     /// has to have the keys to match.
     fn matches(&self, pattern: &Self) -> bool {
         match (self, pattern) {
-            (Self::Text(value), Self::Text(pattern)) => value.exposed_eq(pattern),
+            (Self::Scalar { value, .. }, Self::Scalar { value: pattern, .. }) => {
+                value.to_text().exposed_eq(&pattern.to_text())
+            }
             (Self::List(values), Self::List(patterns)) => {
                 let mut pairs = values.iter().zip(patterns);
                 values.len() == patterns.len() && pairs.all(|(v, p)| v.matches(p))
@@ -1377,12 +1440,27 @@ impl MatrixValue {
     fn is_same(&self, other: &Self) -> bool {
         self.matches(other) && other.matches(self)
     }
+
+    /// Test if this is what `text` stands for, which for a number is also how
+    /// it is written in the workflow.
+    fn is_named(&self, text: &str) -> bool {
+        let Self::Scalar { value, written } = self else {
+            return false;
+        };
+
+        let written = written.as_ref();
+        value.to_text().str_eq(text) || written.is_some_and(|written| written.str_eq(text))
+    }
 }
 
 impl fmt::Debug for MatrixValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Text(value) => value.fmt(f),
+            Self::Scalar {
+                value: Scalar::Text(value),
+                ..
+            } => value.fmt(f),
+            Self::Scalar { value, .. } => write!(f, "{}", value.to_text()),
             Self::List(values) => values.fmt(f),
             Self::Mapping(values) => values.fmt(f),
         }
@@ -1392,7 +1470,8 @@ impl fmt::Debug for MatrixValue {
 impl fmt::Display for MatrixValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Text(value) => {
+            Self::Scalar { value, .. } => {
+                let value = value.to_text();
                 let value = value.to_string_lossy();
                 write!(f, "{}", Shell::Bash.escape(value.as_ref()))
             }
@@ -1439,12 +1518,15 @@ impl Matrix {
         }
     }
 
-    /// Get a value from the matrix which is text.
-    pub(crate) fn get_with_id(&self, key: &str) -> Option<(&RStr, yaml::Id)> {
-        match self.values.get(key)? {
-            (MatrixValue::Text(value), id) => Some((value, *id)),
-            _ => None,
-        }
+    /// Get a value from the matrix which is neither a list nor a mapping, where
+    /// a number is as it is written in the workflow.
+    pub(crate) fn get_with_id(&self, key: &str) -> Option<(Cow<'_, RStr>, yaml::Id)> {
+        let (MatrixValue::Scalar { value, written }, id) = self.values.get(key)? else {
+            return None;
+        };
+
+        let written = written.as_deref().map(Cow::Borrowed);
+        Some((written.unwrap_or_else(|| value.to_text()), *id))
     }
 
     fn insert(&mut self, key: &str, value: MatrixValue, id: yaml::Id) {

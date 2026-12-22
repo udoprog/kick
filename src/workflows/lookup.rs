@@ -108,7 +108,7 @@ impl<'m> Place<'m> {
 
 fn node_to_expr(node: &Node) -> Expr<'_> {
     if let Some(value) = &node.value {
-        return Expr::String(Cow::Borrowed(value));
+        return value.to_expr();
     }
 
     if let Some(items) = &node.items {

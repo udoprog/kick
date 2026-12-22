@@ -440,7 +440,7 @@ steps: []
 
 #[test]
 fn lists_in_a_matrix_are_arrays() {
-    let value = |value: &str| MatrixValue::Text(RString::from(value));
+    let value = |value: &str| MatrixValue::from(Scalar::Text(RString::from(value)));
     let doc = nondestructive::yaml::from_slice("a").unwrap();
 
     let mut matrix = Matrix::new();
@@ -758,6 +758,120 @@ fn expressions_end_outside_of_strings() {
     }
 
     assert!(eval.eval("${{ 'a }}").is_err());
+}
+
+#[test]
+fn matrix_values_keep_their_type() {
+    // Written as YAML, given by an expression for each, and all at once.
+    let of_expressions = r#"
+    flag: ["${{ fromJSON('false') }}"]
+    n: ["${{ fromJSON('1') }}"]
+    v: ["${{ fromJSON('3.10') }}"]
+    none: ["${{ fromJSON('null') }}"]
+    text: ["${{ 'false' }}"]
+"#;
+
+    let of_lists = r#"
+    flag: "${{ fromJSON('[false]') }}"
+    n: "${{ fromJSON('[1]') }}"
+    v: "${{ fromJSON('[3.10]') }}"
+    none: "${{ fromJSON('[null]') }}"
+    text: "${{ fromJSON('[\"false\"]') }}"
+"#;
+
+    for matrix in [
+        "{flag: [false], n: [1], v: [3.10], none: [~], text: ['false']}",
+        "{include: [{flag: false, n: 1, v: 3.10, none: null, text: 'false'}]}",
+        of_expressions,
+        of_lists,
+    ] {
+        let src = format!("runs-on: a\nstrategy:\n  matrix: {matrix}\n");
+        let job = job(&src).unwrap();
+        let matrices = job.matrices().collect::<Vec<_>>();
+        let [found] = matrices[..] else {
+            panic!("expected one combination: {matrices:?}");
+        };
+
+        assert_eq!(
+            found.display().to_string(),
+            "{flag=false, n=1, none='', text=false, v=3.1}"
+        );
+
+        let tree = Tree::new().with_matrix(found);
+        let eval = Eval::new(&tree);
+
+        for (condition, expected) in [
+            ("matrix.flag", false),
+            ("${{ matrix.flag }}", false),
+            ("${{ !matrix.flag }}", true),
+            ("matrix.flag == false", true),
+            ("matrix.flag == 'false'", false),
+            ("matrix.n == 1", true),
+            ("matrix.n == '1'", true),
+            ("matrix.v == 3.1", true),
+            ("matrix.none", false),
+            ("matrix.none == ''", true),
+            ("matrix.text", true),
+            ("matrix.text == 'false'", true),
+            ("matrix.text == false", false),
+        ] {
+            assert_eq!(eval.test(condition), Ok(expected), "{matrix}: {condition}");
+        }
+
+        assert_texts(
+            &tree,
+            &[
+                (
+                    "toJSON(matrix)",
+                    "{\n  \"flag\": false,\n  \"n\": 1,\n  \"none\": null,\n  \
+                     \"text\": \"false\",\n  \"v\": 3.1\n}",
+                ),
+                (
+                    "format('{0} {1} {2} {3}', matrix.flag, matrix.n, matrix.v, matrix.none)",
+                    "false 1 3.1 ",
+                ),
+            ],
+        );
+    }
+}
+
+#[test]
+fn matrix_values_which_some_combinations_lack_do_not_hold() {
+    let job = job("
+runs-on: a
+strategy:
+  matrix:
+    os: [linux, mac]
+    include: [{os: mac, experimental: true}]
+")
+    .unwrap();
+
+    let holds = job.matrices().map(|matrix| {
+        let tree = Tree::new().with_matrix(matrix);
+        let test = |source: &str| Eval::new(&tree).test(source).unwrap();
+        (test("matrix.experimental"), test("!matrix.experimental"))
+    });
+
+    assert_eq!(holds.collect::<Vec<_>>(), [(false, true), (true, false)]);
+}
+
+#[test]
+fn matrix_values_match_as_they_are_shown() {
+    let matrix = "{flag: [true, false], n: [1, 2], exclude: [{flag: true}, {n: '2'}]}";
+    assert_eq!(combinations(matrix, &[], &[]), ["{flag=false, n=1}"]);
+
+    let matrix = "{v: [3.10, 3.2], include: [{v: 3.1, x: a}]}";
+    assert_eq!(combinations(matrix, &[], &[]), ["{v=3.1, x=a}", "{v=3.2}"]);
+
+    let matrix = "{flag: [true, false], n: [1, 2], v: [3.10]}";
+    let expected = ["{flag=false, n=1, v=3.1}"];
+
+    for v in ["3.1", "3.10"] {
+        let filter = [("flag", "false"), ("n", "1"), ("v", v)];
+        assert_eq!(combinations(matrix, &[], &filter), expected, "{v}");
+    }
+
+    assert_eq!(combinations(matrix, &[], &[("v", "3.100")]), [""; 0]);
 }
 
 #[test]
