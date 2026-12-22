@@ -104,9 +104,17 @@ deployment:
 ✓   0.0s moore › installing /usr/local/bin/tool · changed
 ✗   0.2s moore › running post_install · exit code 1
 no such table: users
-Hint: the next `kick deploy` reloads systemd, runs post_install and restarts tool, even if no file has changed
+Hint: tool is stopped; the next `kick deploy` reloads systemd, runs post_install and restarts tool, even if no file has changed
 ✗   2.8s kick deploy . · failed
 ```
+
+If the service had been stopped to replace its binary, it stays stopped until
+another deployment starts it, and the hint begins with that. The same goes for the
+service and its socket when the [socket unit](#socket-units) changed. `kick`
+doesn't start it again, since that could run the new binary against something
+`post_install` didn't get to prepare, such as a database which hasn't been
+migrated. If the connection is lost, `kick` only knows the last step which was
+reported, so the hint says that the service might be stopped.
 
 The files are already in place by then, so the next deployment might find
 [nothing which differs](#only-what-changed). So that it still does the rest,

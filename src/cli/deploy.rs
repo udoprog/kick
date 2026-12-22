@@ -4694,7 +4694,7 @@ files = [{ source = "conf/a.conf", dest = "/units/track.service" }]
             assert_eq!(
                 running.hints(),
                 [
-                    "the next `kick deploy` reloads systemd, runs post_install and restarts track, even if no file has changed"
+                    "track is stopped; the next `kick deploy` reloads systemd, runs post_install and restarts track, even if no file has changed"
                 ]
             );
 

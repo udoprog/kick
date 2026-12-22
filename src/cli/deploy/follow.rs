@@ -461,7 +461,12 @@ impl<'a> Script<'a> {
 
         command_failed(scope, &status, printed);
 
-        if let Some(hint) = &step.hint {
+        let hint = match ended {
+            Ended::Lost => step.lost.as_ref().or(step.hint.as_ref()),
+            _ => step.hint.as_ref(),
+        };
+
+        if let Some(hint) = hint {
             scope.hint(hint);
         }
 
@@ -643,6 +648,7 @@ mod tests {
             commands: commands.iter().map(|c| c.to_string()).collect(),
             on_failure: None,
             hint: None,
+            lost: None,
         };
 
         Steps {
@@ -944,6 +950,37 @@ ended with exit code 0
         assert_eq!(
             error.as_deref(),
             Some("Failed on `moore` while uploading 1 file: cut short, exit code 255")
+        );
+    }
+
+    /// What is told if the connection is lost isn't as certain as if a command
+    /// fails.
+    #[test]
+    fn hint_for_a_lost_connection() {
+        let mut steps = steps();
+        steps.steps[1].hint = Some(String::from("is"));
+        steps.steps[1].lost = Some(String::from("might be"));
+        steps.steps[2].hint = Some(String::from("either way"));
+
+        let hints = |name: &str, streams: &[&[&str]]| {
+            let (_, shown) =
+                terminal::capture(0, |scope| follow_steps(scope, &steps, receive(streams)));
+            moore(&shown).step(name).hints().join("\n")
+        };
+
+        let lost = &["*exit 255"];
+        let failed = &["@ start 1 0\n@ exit 1\n", "*exit 1"];
+        let early = &["@ start 1 0\n@ exit 0\n", "*exit 0"];
+
+        assert_eq!(hints(INSTALLING, &[UPLOADED, failed]), "is");
+        assert_eq!(hints(INSTALLING, &[UPLOADED, early]), "is");
+        assert_eq!(
+            hints(INSTALLING, &[UPLOADED, &["@ start 1 0\n"], lost]),
+            "might be"
+        );
+        assert_eq!(
+            hints(RUNNING, &[UPLOADED, INSTALLED, &["@ start 2 0\n"], lost]),
+            "either way"
         );
     }
 

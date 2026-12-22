@@ -294,9 +294,12 @@ pub(super) struct Step {
     /// A command line which tells more about why the last command failed. It is
     /// reported on as the command which comes after it.
     pub(super) on_failure: Option<String>,
-    /// What to tell if the step fails about what the next deployment does, since
-    /// it finds every file in place.
+    /// What to tell if the step fails about the state the machine is left in,
+    /// and about what the next deployment does.
     pub(super) hint: Option<String>,
+    /// What to tell instead if the connection is lost, in which case the script
+    /// might have got further than the last step it reported.
+    pub(super) lost: Option<String>,
 }
 
 impl Step {
@@ -306,6 +309,7 @@ impl Step {
             commands: commands.into_iter().collect(),
             on_failure: None,
             hint: None,
+            lost: None,
         }
     }
 }
@@ -662,6 +666,7 @@ impl<'a> Install<'a> {
         // NB: With nothing to compare, every deployment does everything.
         if !items.is_empty() {
             self.hints(&mut steps, marked, users_missing);
+            self.stopped(&mut steps);
         }
 
         let installed = changed.iter().map(|item| item.name.to_owned()).collect();
@@ -892,6 +897,54 @@ impl<'a> Install<'a> {
         for (step, hint) in steps.iter_mut().skip(first).zip(hints) {
             if !matches!(step.action, Action::Cleanup) {
                 step.hint = hint;
+            }
+        }
+    }
+
+    /// Say that the service is down if a step fails after it has been stopped
+    /// and before it has been started again.
+    ///
+    /// The marker is always there by then, since stopping the service comes with
+    /// restarting it.
+    fn stopped(&self, steps: &mut [Step]) {
+        let Some(service) = self.service() else {
+            return;
+        };
+
+        if !steps
+            .iter()
+            .any(|s| matches!(s.action, Action::Stop { .. }))
+        {
+            return;
+        }
+
+        let resumed = self.resumed();
+        let mut socket = self.socket;
+        let mut stopped = false;
+
+        for step in steps {
+            // NB: Nothing is stopped until everything has arrived.
+            if let Action::Upload { .. } = step.action {
+                continue;
+            }
+
+            let (units, are) = match socket {
+                Some(socket) => (format!("{service} and {socket}"), "are"),
+                None => (service.to_owned(), "is"),
+            };
+
+            if stopped {
+                step.hint = Some(format!("{units} {are} stopped; {resumed}"));
+            }
+
+            step.lost = Some(format!("{units} might be stopped; {resumed}"));
+
+            match step.action {
+                Action::Stop { .. } => stopped = true,
+                // NB: This is what starts the socket.
+                Action::Enable { .. } => socket = None,
+                Action::Restart { .. } => return,
+                _ => {}
             }
         }
     }
@@ -2354,6 +2407,9 @@ changed 1 of 3 files, track restarted
         let hint = Some(
             "the next `kick deploy` reloads systemd, runs post_install, restarts track and runs post_start, even if no file has changed",
         );
+        let stopped = Some(
+            "track is stopped; the next `kick deploy` reloads systemd, runs post_install, restarts track and runs post_start, even if no file has changed",
+        );
 
         assert_hints(
             &first(&install),
@@ -2361,13 +2417,13 @@ changed 1 of 3 files, track restarted
                 ("uploading 2 files", None),
                 ("leaving a marker until everything is done", None),
                 ("stopping track", None),
-                ("installing /usr/local/bin/track", None),
-                ("installing /etc/systemd/system/track.service", None),
-                ("reloading systemd", hint),
-                ("running post_install", hint),
-                ("running post_install", hint),
-                ("enabling track", hint),
-                ("restarting track", hint),
+                ("installing /usr/local/bin/track", stopped),
+                ("installing /etc/systemd/system/track.service", stopped),
+                ("reloading systemd", stopped),
+                ("running post_install", stopped),
+                ("running post_install", stopped),
+                ("enabling track", stopped),
+                ("restarting track", stopped),
                 ("checking that track is active", hint),
                 ("running post_start", hint),
                 ("removing the marker", hint),
@@ -2407,6 +2463,130 @@ changed 1 of 3 files, track restarted
                 ..track(&opts, &config)
             }),
             "the next `kick deploy` runs post_install and runs post_start, even if no file has changed"
+        );
+    }
+
+    /// Whether each step says that something is down, if it fails and if the
+    /// connection is lost.
+    fn down(steps: &Steps) -> Vec<(String, Option<&str>, Option<&str>)> {
+        fn down(hint: &Option<String>) -> Option<&str> {
+            let (down, rest) = hint.as_deref()?.split_once("; ")?;
+            assert!(rest.starts_with("the next `kick deploy` "), "{rest}");
+            Some(down)
+        }
+
+        steps
+            .steps
+            .iter()
+            .map(|step| (step.action.to_string(), down(&step.hint), down(&step.lost)))
+            .collect()
+    }
+
+    #[track_caller]
+    fn assert_down(steps: &Steps, expected: &[(&str, Option<&str>, Option<&str>)]) {
+        let actual = down(steps);
+        let actual = actual
+            .iter()
+            .map(|(action, failed, lost)| (action.as_str(), *failed, *lost))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+    }
+
+    /// A failure tells that the service is down from when it is stopped until it
+    /// has been started again.
+    #[test]
+    fn hints_tell_that_the_service_is_stopped() {
+        let (opts, config) = (Common::default(), Deploy::default());
+        let install = track(&opts, &config);
+
+        let is = Some("track is stopped");
+        let might = Some("track might be stopped");
+
+        assert_down(
+            &first(&install),
+            &[
+                ("uploading 2 files", None, None),
+                ("leaving a marker until everything is done", None, might),
+                ("stopping track", None, might),
+                ("installing /usr/local/bin/track", is, might),
+                ("installing /etc/systemd/system/track.service", is, might),
+                ("reloading systemd", is, might),
+                ("enabling track", is, might),
+                ("restarting track", is, might),
+                ("checking that track is active", None, None),
+                ("removing the marker", None, None),
+                ("cleaning up the uploaded files", None, None),
+            ],
+        );
+
+        // Only the unit changed, so the service keeps running.
+        let mut state = up_to_date(&install);
+        state.files[1] = file("old", 0o644);
+        let steps = decide(&install, &state);
+        assert!(actions(&steps).contains(&String::from("restarting track")));
+        assert!(
+            down(&steps)
+                .iter()
+                .all(|(_, f, l)| (f, l) == (&None, &None))
+        );
+
+        // The service is left alone.
+        let opts = Common {
+            no_restart: true,
+            ..Common::default()
+        };
+        let steps = first(&track(&opts, &config));
+        assert!(
+            down(&steps)
+                .iter()
+                .all(|(_, f, l)| (f, l) == (&None, &None))
+        );
+    }
+
+    /// The socket is stopped along with the service, and is back once it has
+    /// been enabled.
+    #[test]
+    fn hints_tell_that_the_socket_is_stopped() {
+        let (opts, config) = (Common::default(), Deploy::default());
+        let install = Install {
+            socket: Some("track.socket"),
+            ..track(&opts, &config)
+        };
+
+        let mut state = up_to_date(&install);
+        state.files[2] = file("old", 0o644);
+
+        let are = Some("track and track.socket are stopped");
+        let might = Some("track and track.socket might be stopped");
+
+        assert_down(
+            &decide(&install, &state),
+            &[
+                ("uploading 1 file", None, None),
+                ("leaving a marker until everything is done", None, might),
+                ("stopping track", None, might),
+                ("installing /etc/systemd/system/track.socket", are, might),
+                ("reloading systemd", are, might),
+                ("enabling track.socket", are, might),
+                (
+                    "restarting track",
+                    Some("track is stopped"),
+                    Some("track might be stopped"),
+                ),
+                ("checking that track is active", None, None),
+                ("removing the marker", None, None),
+                ("cleaning up the uploaded files", None, None),
+            ],
+        );
+
+        // A binary is replaced while the socket keeps listening.
+        let mut state = up_to_date(&install);
+        state.files[0] = file("old", 0o755);
+        let steps = decide(&install, &state);
+        assert!(
+            down(&steps)
+                .iter()
+                .all(|(_, f, l)| (f, l) == (&None, &None))
         );
     }
 
