@@ -198,7 +198,12 @@ async fn run(
     }
 
     let release = if let Some(release) = release {
-        if release.draft != opts.draft || release.prerelease != prerelease {
+        let new_body = opts
+            .body
+            .as_deref()
+            .is_some_and(|body| body != release.body.as_deref().unwrap_or_default());
+
+        if release.draft != opts.draft || release.prerelease != prerelease || new_body {
             scope
                 .step("updating the release")
                 .run_async(|_| {
@@ -361,7 +366,22 @@ async fn tag(
         return Ok("created");
     };
 
-    if existing.object.sha == sha {
+    let mut object = existing.object;
+
+    // An annotated tag is an object of its own, which has the commit or yet
+    // another tag.
+    while object.sha != sha && object.kind == "tag" {
+        object = client
+            .git_tag_get(path.owner, path.name, &object.sha)
+            .await
+            .and_then(|tag| tag.context(Message::GhMissingTagObject { sha: object.sha }))
+            .with_context(|| Message::GhGettingTag {
+                git_ref: r#ref.clone(),
+            })?
+            .object;
+    }
+
+    if object.sha == sha {
         return Ok("up to date");
     }
 

@@ -33,8 +33,9 @@ enum Command {
     Status(self::status::Opts),
     /// Print the logs of jobs in the latest run of each workflow.
     ///
-    /// By default only the logs of failed jobs are printed, each preceded by a
-    /// header naming its repo, workflow, job, conclusion and url.
+    /// By default only the logs of jobs which failed or timed out are printed,
+    /// each preceded by a header naming its repo, workflow, job, conclusion and
+    /// url.
     Logs(self::logs::Opts),
     /// Modify workflows.
     Workflows(self::workflows::Opts),
@@ -105,6 +106,31 @@ fn confirm(
     };
 
     dangerous.check(allow)
+}
+
+/// How a workflow run or one of its jobs went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// It ended without anything to look into, such as by being skipped.
+    Ok,
+    Failed,
+    Cancelled,
+    /// It waits for someone to approve it.
+    ActionRequired,
+    /// It has not ended.
+    Pending,
+}
+
+impl Verdict {
+    fn new(conclusion: Option<&str>) -> Self {
+        match conclusion {
+            Some("failure" | "timed_out" | "startup_failure") => Self::Failed,
+            Some("cancelled") => Self::Cancelled,
+            Some("action_required") => Self::ActionRequired,
+            Some(..) => Self::Ok,
+            None => Self::Pending,
+        }
+    }
 }
 
 /// Every workflow of a repo, mapping its identifier to the file name the

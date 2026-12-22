@@ -556,7 +556,9 @@ repos/beta: https://github.com/example/beta
 ```
 
 A workflow which has never run is listed as `no runs`. The list goes to stdout,
-without colors, and the command fails if a latest run did.
+without colors, and the command fails if a latest run did, or if it timed out.
+One which was cancelled or waits for approval is shown as such without failing
+the command.
 
 When one fails, `kick gh logs` prints the logs of the failed jobs of the latest
 run. Only the last 100 lines of each are shown: `--tail <N>` shows the last

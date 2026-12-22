@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 use std::thread::{self, JoinHandle};
 
 use clap::Parser;
-use fanfare::testing::Outcome;
+use fanfare::testing::{Described, Outcome};
 
 use crate::cli::WithRepos;
 use crate::config::{self, Distribution, Os};
@@ -72,6 +72,8 @@ fn run_in(
         )
         .unwrap();
         fs::write(path.join("a.zip"), [7; 20_000]).unwrap();
+        fs::create_dir_all(path.join(".github/workflows")).unwrap();
+        fs::write(path.join(".github/workflows/ci.yml"), "on: push\n").unwrap();
     }
 
     let templating = Templating::new().unwrap();
@@ -126,7 +128,10 @@ fn run_in(
             }
             Command::Trigger(opts) => super::trigger::entry(opts, &mut with_repos, &client).await,
             Command::Release(opts) => super::release::entry(opts, &mut with_repos, &client).await,
-            _ => panic!("not a command which changes anything"),
+            Command::Status(opts) => {
+                super::status::entry(scope, opts, &mut with_repos, &client).await
+            }
+            Command::Logs(opts) => super::logs::entry(scope, opts, &mut with_repos, &client).await,
         }
     })
 }
@@ -137,21 +142,27 @@ struct Request {
     body: Vec<u8>,
 }
 
-/// Answers each request with the next of the given responses.
+/// Answers each request with the next of the given responses, where `{url}` is
+/// the URL of the server.
 struct Server {
     url: String,
     handle: JoinHandle<Vec<Request>>,
 }
 
 impl Server {
-    fn new(responses: &'static [(u16, &'static str)]) -> Self {
+    fn new(responses: &[(u16, &str)]) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
+
+        let responses = responses
+            .iter()
+            .map(|&(status, body)| (status, body.replace("{url}", &url)))
+            .collect::<Vec<_>>();
 
         let handle = thread::spawn(move || {
             responses
                 .iter()
-                .map(|&(status, body)| respond(&listener, status, body))
+                .map(|(status, body)| respond(&listener, *status, body))
                 .collect()
         });
 
@@ -319,6 +330,215 @@ fn changed_release_is_updated() {
     let expected = "PATCH /repos/example/alpha/releases/1 ";
     assert!(update.line.starts_with(expected), "{}", update.line);
     assert_release_request(update);
+}
+
+/// How a command went for the repo `alpha`.
+fn outcome<'a>(shown: &'a Described, command: &str) -> Outcome<'a> {
+    shown.group(command).task("~/alpha").outcome()
+}
+
+#[test]
+fn new_body_updates_release() {
+    let releases = RELEASES.replace("\"id\": 1", "\"id\": 1, \"body\": \"old\"");
+    let tag = r#"{"object": {"sha": "abc", "type": "commit"}}"#;
+
+    let repos = [github("alpha")];
+
+    let release = |body, server: &Server| {
+        let args = ["release", "--sha", "abc", "--body", body];
+        let (result, shown) =
+            terminal::capture(0, |scope| run_in(scope, &repos, &args, Some(server)));
+        result.unwrap();
+        assert_eq!(outcome(&shown, "gh release"), Outcome::Ok);
+    };
+
+    let server = Server::new(&[(200, tag), (200, &releases)]);
+    release("old", &server);
+    server.requests();
+
+    // A release without a body has none to tell apart from an empty one.
+    let server = Server::new(&[(200, tag), (200, RELEASES)]);
+    release("", &server);
+    server.requests();
+
+    let server = Server::new(&[(200, tag), (200, &releases), (200, RELEASE)]);
+    release("new", &server);
+
+    let requests = server.requests();
+    let update = &requests[2];
+    let expected = "PATCH /repos/example/alpha/releases/1 ";
+    assert!(update.line.starts_with(expected), "{}", update.line);
+
+    let body: serde_json::Value = serde_json::from_slice(&update.body).unwrap();
+    assert_eq!(body["body"], "new");
+}
+
+/// Release `abc` where the tag is what `responses` say, returning what was done
+/// to it and the requests which were made.
+fn tag(responses: &[(u16, &str)]) -> (Option<String>, Vec<String>) {
+    let server = Server::new(&[responses, &[(200, RELEASES)]].concat());
+
+    let repos = [github("alpha")];
+    let args = ["release", "--sha", "abc"];
+    let (result, shown) = terminal::capture(0, |scope| run_in(scope, &repos, &args, Some(&server)));
+    result.unwrap();
+
+    let task = shown.group("gh release").task("~/alpha");
+    let result = task.step("tagging 0.1.0").result().map(str::to_owned);
+    let requests = server.requests().into_iter().map(|r| r.line).collect();
+    (result, requests)
+}
+
+#[test]
+fn annotated_tag_of_the_commit_is_left_alone() {
+    let (result, requests) = tag(&[
+        (200, r#"{"object": {"sha": "outer", "type": "tag"}}"#),
+        (200, r#"{"object": {"sha": "inner", "type": "tag"}}"#),
+        (200, r#"{"object": {"sha": "abc", "type": "commit"}}"#),
+    ]);
+
+    assert_eq!(result.as_deref(), Some("up to date"));
+    assert_eq!(
+        requests,
+        [
+            "GET /repos/example/alpha/git/refs/tags%2F0.1.0 0",
+            "GET /repos/example/alpha/git/tags/outer 0",
+            "GET /repos/example/alpha/git/tags/inner 0",
+            "GET /repos/example/alpha/releases 0",
+        ]
+    );
+}
+
+#[test]
+fn annotated_tag_of_another_commit_is_moved() {
+    let (result, requests) = tag(&[
+        (200, r#"{"object": {"sha": "outer", "type": "tag"}}"#),
+        (200, r#"{"object": {"sha": "def", "type": "commit"}}"#),
+        (200, r#"{"object": {"sha": "abc", "type": "commit"}}"#),
+    ]);
+
+    assert_eq!(result.as_deref(), Some("moved"));
+    let expected = "PATCH /repos/example/alpha/git/refs/tags%2F0.1.0 ";
+    assert!(requests[2].starts_with(expected), "{requests:?}");
+}
+
+/// The latest run of a workflow, which has the given conclusion.
+fn latest_run(conclusion: &str) -> String {
+    serde_json::json!({
+        "workflow_runs": [{
+            "status": "completed",
+            "conclusion": conclusion,
+            "head_branch": "main",
+            "head_sha": "0123456789abcdef",
+            "updated_at": "2024-01-01T00:00:00Z",
+            "jobs_url": "{url}/jobs",
+            "html_url": "https://example.com/run/1",
+        }]
+    })
+    .to_string()
+}
+
+/// A page of jobs with the given names and conclusions.
+fn jobs(jobs: impl IntoIterator<Item = (String, &'static str)>) -> String {
+    let jobs = jobs
+        .into_iter()
+        .map(|(name, conclusion)| {
+            serde_json::json!({
+                "id": 7,
+                "name": name,
+                "status": "completed",
+                "conclusion": conclusion,
+                "started_at": null,
+                "completed_at": null,
+                "html_url": "https://example.com/job/7",
+            })
+        })
+        .collect::<Vec<_>>();
+
+    serde_json::json!({ "jobs": jobs }).to_string()
+}
+
+#[test]
+fn status_finds_the_failed_job_on_a_later_page() {
+    let server = Server::new(&[
+        (200, &latest_run("timed_out")),
+        (
+            200,
+            &jobs((0..100).map(|n| (format!("test {n}"), "success"))),
+        ),
+        (200, &jobs([("slow".to_owned(), "timed_out")])),
+    ]);
+
+    let repos = [github("alpha")];
+    let (result, shown) =
+        terminal::capture(0, |scope| run_in(scope, &repos, &["status"], Some(&server)));
+
+    result.unwrap();
+    assert_eq!(outcome(&shown, "gh status"), Outcome::Failed);
+    assert_eq!(
+        shown.list().items(),
+        [
+            "~/alpha: failed (1 workflows, 1 failed)",
+            "  failed ci: slow https://example.com/job/7",
+        ]
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests[1].line, "GET /jobs?per_page=100&page=1 0");
+    assert_eq!(requests[2].line, "GET /jobs?per_page=100&page=2 0");
+}
+
+#[test]
+fn status_does_not_fail_for_a_cancelled_run() {
+    let server = Server::new(&[(200, &latest_run("cancelled"))]);
+
+    let repos = [github("alpha")];
+    let (result, shown) =
+        terminal::capture(0, |scope| run_in(scope, &repos, &["status"], Some(&server)));
+
+    result.unwrap();
+    assert_eq!(outcome(&shown, "gh status"), Outcome::Ok);
+    assert_eq!(
+        shown.list().items(),
+        [
+            "~/alpha: cancelled (1 workflows, 1 cancelled)",
+            "  cancelled ci: https://example.com/run/1",
+        ]
+    );
+    server.requests();
+}
+
+#[test]
+fn logs_include_jobs_which_timed_out() {
+    let names = [
+        ("lint", "success"),
+        ("stopped", "cancelled"),
+        ("slow", "timed_out"),
+    ];
+
+    let server = Server::new(&[
+        (200, &latest_run("timed_out")),
+        (
+            200,
+            &jobs(names.map(|(name, conclusion)| (name.to_owned(), conclusion))),
+        ),
+        (200, "still going\n"),
+    ]);
+
+    let repos = [github("alpha")];
+    let (result, shown) =
+        terminal::capture(0, |scope| run_in(scope, &repos, &["logs"], Some(&server)));
+
+    result.unwrap();
+    assert_eq!(outcome(&shown, "gh logs"), Outcome::Ok);
+    assert_eq!(
+        shown.list().items(),
+        [
+            "==> ~/alpha: workflow `ci` job `slow` (timed_out): https://example.com/job/7",
+            "still going",
+        ]
+    );
+    server.requests();
 }
 
 #[test]

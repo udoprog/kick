@@ -12,6 +12,8 @@ use crate::ctxt::Ctxt;
 use crate::model::{Repo, RepoPath};
 use crate::octokit;
 
+use super::Verdict;
+
 #[derive(Debug, Default, Parser)]
 pub(super) struct Opts {
     /// Show per-workflow details instead of the compact summary.
@@ -109,24 +111,11 @@ async fn status(
         return Ok(None);
     };
 
-    let failure = run.conclusion.as_deref() == Some("failure");
-
-    let jobs = 'jobs: {
-        if !(opts.jobs || failure) {
-            break 'jobs Vec::new();
-        }
-
-        let Some(jobs_url) = &run.jobs_url else {
-            break 'jobs Vec::new();
-        };
-
+    let jobs = if opts.jobs || Verdict::new(run.conclusion.as_deref()) == Verdict::Failed {
         scope.activity(format!("fetching the jobs of {file}"));
-
-        let Some(jobs) = client.get::<octokit::Jobs>(jobs_url).await? else {
-            break 'jobs Vec::new();
-        };
-
-        jobs.jobs
+        client.jobs(&run).await?
+    } else {
+        Vec::new()
     };
 
     Ok(Some(Run { run, jobs }))
@@ -187,6 +176,12 @@ struct Run {
     jobs: Vec<octokit::Job>,
 }
 
+impl Run {
+    fn verdict(&self) -> Verdict {
+        Verdict::new(self.run.conclusion.as_deref())
+    }
+}
+
 struct Outcome {
     url: Option<String>,
     path: String,
@@ -230,16 +225,21 @@ where
     let success_color = color(Color::Green);
     let warn_color = color(Color::Yellow);
 
-    let failed = outcome
-        .conclusions
-        .iter()
-        .filter(|c| {
-            c.run
-                .as_ref()
-                .is_some_and(|r| r.run.conclusion.as_deref() == Some("failure"))
-        })
-        .count();
+    let color_of = |verdict| match verdict {
+        Verdict::Ok => &success_color,
+        Verdict::Failed => &failure_color,
+        Verdict::Cancelled | Verdict::ActionRequired | Verdict::Pending => &warn_color,
+    };
 
+    let count = |verdict| {
+        outcome
+            .conclusions
+            .iter()
+            .filter(|c| c.run.as_ref().is_some_and(|r| r.verdict() == verdict))
+            .count()
+    };
+
+    let failed = count(Verdict::Failed);
     let ok = failed == 0;
 
     if !verbose {
@@ -259,16 +259,22 @@ where
             .filter(|c| c.run.is_none())
             .count();
 
-        write!(o, "{}: ", outcome.path)?;
+        let cancelled = count(Verdict::Cancelled);
+        let action_required = count(Verdict::ActionRequired);
 
-        if ok {
-            o.set_color(&success_color)?;
-            write!(o, "ok")?;
+        let (verdict, summary) = if failed > 0 {
+            (Verdict::Failed, "failed")
+        } else if action_required > 0 {
+            (Verdict::ActionRequired, "action required")
+        } else if cancelled > 0 {
+            (Verdict::Cancelled, "cancelled")
         } else {
-            o.set_color(&failure_color)?;
-            write!(o, "failed")?;
-        }
+            (Verdict::Ok, "ok")
+        };
 
+        write!(o, "{}: ", outcome.path)?;
+        o.set_color(color_of(verdict))?;
+        write!(o, "{summary}")?;
         o.reset()?;
 
         let total = outcome.conclusions.len();
@@ -276,6 +282,14 @@ where
 
         if failed > 0 {
             extra.push(format!("{failed} failed"));
+        }
+
+        if action_required > 0 {
+            extra.push(format!("{action_required} action required"));
+        }
+
+        if cancelled > 0 {
+            extra.push(format!("{cancelled} cancelled"));
         }
 
         if running > 0 {
@@ -295,36 +309,43 @@ where
         writeln!(o, ")")?;
 
         for Conclusion { id, run } in &outcome.conclusions {
-            let Some(Run { run, jobs }) = run else {
+            let Some(run) = run else {
                 continue;
             };
 
-            if run.conclusion.as_deref() != Some("failure") {
-                continue;
-            }
+            let verdict = run.verdict();
+
+            let label = match verdict {
+                Verdict::Failed => "failed",
+                Verdict::ActionRequired => "action required",
+                Verdict::Cancelled => "cancelled",
+                Verdict::Ok | Verdict::Pending => continue,
+            };
 
             let mut any = false;
 
-            for job in jobs {
-                if job.conclusion.as_deref() != Some("failure") {
+            for job in &run.jobs {
+                if verdict != Verdict::Failed
+                    || Verdict::new(job.conclusion.as_deref()) != Verdict::Failed
+                {
                     continue;
                 }
 
                 any = true;
                 write!(o, "  ")?;
-                o.set_color(&failure_color)?;
-                write!(o, "failed")?;
+                o.set_color(color_of(verdict))?;
+                write!(o, "{label}")?;
                 o.reset()?;
                 writeln!(o, " {id}: {} {}", job.name, job.html_url)?;
             }
 
             if !any {
                 write!(o, "  ")?;
-                o.set_color(&failure_color)?;
-                write!(o, "failed")?;
+                o.set_color(color_of(verdict))?;
+                write!(o, "{label}")?;
                 o.reset()?;
 
-                match &run.html_url {
+                match &run.run.html_url {
                     Some(url) => writeln!(o, " {id}: {url}")?,
                     None => writeln!(o, " {id}")?,
                 }
@@ -345,13 +366,12 @@ where
             continue;
         };
 
-        let failure = run.conclusion.as_deref() == Some("failure");
-
         let octokit::WorkflowRun {
             head_sha,
             head_branch,
             updated_at,
             status,
+            conclusion,
             ..
         } = run;
 
@@ -366,19 +386,11 @@ where
             ""
         };
 
-        let status = run.conclusion.as_deref().unwrap_or(&status);
+        let verdict = Verdict::new(conclusion.as_deref());
+        let status = conclusion.as_deref().unwrap_or(&status);
 
         write!(o, "  Workflow `{id}` (")?;
-
-        let c = if failure {
-            &failure_color
-        } else if run.conclusion.is_some() {
-            &success_color
-        } else {
-            &warn_color
-        };
-
-        o.set_color(c)?;
+        o.set_color(color_of(verdict))?;
         write!(o, "{status}")?;
         o.reset()?;
 
@@ -401,7 +413,7 @@ where
                 ..
             } = job;
 
-            let failure = conclusion.as_deref() == Some("failure");
+            let verdict = Verdict::new(conclusion.as_deref());
             let status = conclusion.as_deref().unwrap_or(&status);
             let started = FormatTime::new(
                 *today.get_or_init(Local::now),
@@ -414,11 +426,7 @@ where
 
             write!(o, "    Job `{name}` (")?;
 
-            o.set_color(if failure {
-                &failure_color
-            } else {
-                &success_color
-            })?;
+            o.set_color(color_of(verdict))?;
             write!(o, "{status}")?;
             o.reset()?;
 
@@ -529,6 +537,81 @@ mod tests {
         );
 
         assert!(out.ends_with("  failed ci: https://example.com/run/1\n"));
+    }
+
+    #[test]
+    fn every_kind_of_failure_fails() {
+        for conclusion in ["failure", "timed_out", "startup_failure"] {
+            let outcome = |jobs| {
+                outcome(vec![Conclusion {
+                    id: "ci".into(),
+                    run: run(Some(conclusion), "completed", jobs),
+                }])
+            };
+
+            let (out, ok) = render(
+                outcome(vec![job("build", conclusion), job("lint", "cancelled")]),
+                false,
+            );
+
+            assert!(!ok);
+            assert_eq!(
+                out,
+                "repos/foo: failed (1 workflows, 1 failed)\n  failed ci: build https://example.com/job/1\n"
+            );
+
+            let (out, ok) = render(outcome(Vec::new()), true);
+            assert!(!ok);
+            assert!(
+                out.contains(&format!("Workflow `ci` ({conclusion}):")),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn cancelled_and_waiting_runs_are_shown_without_failing() {
+        let conclusion = |id: &str, conclusion| Conclusion {
+            id: id.into(),
+            run: run(Some(conclusion), "completed", Vec::new()),
+        };
+
+        let (out, ok) = render(
+            outcome(vec![
+                conclusion("ci", "success"),
+                conclusion("site", "cancelled"),
+            ]),
+            false,
+        );
+
+        assert!(ok);
+        assert_eq!(
+            out,
+            "repos/foo: cancelled (2 workflows, 1 cancelled)\n  cancelled site: https://example.com/run/1\n"
+        );
+
+        let all = || {
+            outcome(vec![
+                conclusion("ci", "action_required"),
+                conclusion("site", "cancelled"),
+                conclusion("weekly", "skipped"),
+            ])
+        };
+
+        let (out, ok) = render(all(), false);
+
+        assert!(ok);
+        assert_eq!(
+            out,
+            "repos/foo: action required (3 workflows, 1 action required, 1 cancelled)\n  \
+             action required ci: https://example.com/run/1\n  \
+             cancelled site: https://example.com/run/1\n"
+        );
+
+        let (out, ok) = render(all(), true);
+        assert!(ok);
+        assert!(out.contains("Workflow `ci` (action_required):"), "{out}");
+        assert!(out.contains("Workflow `site` (cancelled):"), "{out}");
     }
 
     #[test]

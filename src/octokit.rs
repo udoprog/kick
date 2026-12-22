@@ -20,6 +20,9 @@ use crate::error::{Context, Error, Message, Result};
 
 const UPLOADS_URL: &str = "https://uploads.github.com";
 const API_URL: &str = "https://api.github.com";
+/// The number of jobs to request per page of a run's jobs, which is the most
+/// GitHub gives.
+const JOBS_PER_PAGE: usize = 100;
 /// How often the progress of an upload is reported.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 static ACCEPT: header::HeaderValue = header::HeaderValue::from_static("application/json");
@@ -267,6 +270,35 @@ impl Client {
         Ok(Some(PagedWorkflowRuns::new(url, initial)))
     }
 
+    /// Get every job of a workflow run.
+    pub(crate) async fn jobs(&self, run: &WorkflowRun) -> Result<Vec<Job>> {
+        let mut output = Vec::new();
+
+        let Some(jobs_url) = &run.jobs_url else {
+            return Ok(output);
+        };
+
+        for page in 1..=u32::MAX {
+            let mut url = jobs_url.clone();
+            url.query_pairs_mut()
+                .append_pair("per_page", &JOBS_PER_PAGE.to_string())
+                .append_pair("page", &page.to_string());
+
+            let Some(Jobs { jobs }) = self.get(&url).await? else {
+                break;
+            };
+
+            let is_last = jobs.len() < JOBS_PER_PAGE;
+            output.extend(jobs);
+
+            if is_last {
+                break;
+            }
+        }
+
+        Ok(output)
+    }
+
     /// Download the plain text log of a workflow job.
     ///
     /// The API answers with a redirect to the log, which is followed.
@@ -322,6 +354,18 @@ impl Client {
 
         let res = ensure(res).await?;
         Ok(Some(decode_json(res).await?))
+    }
+
+    /// Get the annotated tag with the given sha, which is that of the tag
+    /// rather than of what it points to.
+    pub(crate) async fn git_tag_get(
+        &self,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+    ) -> Result<Option<Reference>> {
+        let url = url_path(&self.url, &["repos", owner, repo, "git", "tags", sha])?;
+        self.get(&url).await
     }
 
     /// Update a git reference.
@@ -671,6 +715,8 @@ pub(crate) struct Release {
     pub(crate) draft: bool,
     pub(crate) prerelease: bool,
     #[serde(default)]
+    pub(crate) body: Option<String>,
+    #[serde(default)]
     pub(crate) assets: Vec<Asset>,
 }
 
@@ -682,6 +728,9 @@ pub(crate) struct Repository {
 #[derive(Debug, Deserialize)]
 pub(crate) struct Object {
     pub(crate) sha: String,
+    /// What it is, such as `commit`, or `tag` for an annotated tag.
+    #[serde(default, rename = "type")]
+    pub(crate) kind: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -721,8 +770,8 @@ pub(crate) struct Job {
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct Jobs {
-    pub(crate) jobs: Vec<Job>,
+struct Jobs {
+    jobs: Vec<Job>,
 }
 
 pub(crate) trait Paginate {

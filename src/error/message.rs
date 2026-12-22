@@ -1036,6 +1036,8 @@ pub(crate) enum Message {
     GhUploadingAsset(PathBuf),
     #[message("Getting tag '{git_ref}'")]
     GhGettingTag { git_ref: String },
+    #[message("GitHub has no tag object `{sha}`")]
+    GhMissingTagObject { sha: String },
     #[message("Creating tag '{git_ref}'")]
     GhCreatingTag { git_ref: String },
     #[message("Updating tag '{git_ref}'")]

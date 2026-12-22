@@ -9,8 +9,7 @@ use crate::ctxt::{Ctxt, DisplayPath};
 use crate::model::{Repo, RepoPath};
 use crate::octokit;
 
-/// The number of jobs to request per page of a run's jobs.
-const JOBS_PER_PAGE: &str = "100";
+use super::Verdict;
 
 /// The number of lines printed from the end of each log unless `--tail` or
 /// `--full` says otherwise.
@@ -52,7 +51,7 @@ impl Opts {
     }
 
     fn includes_job(&self, job: &octokit::Job) -> bool {
-        if !self.all_jobs && job.conclusion.as_deref() != Some("failure") {
+        if !self.all_jobs && Verdict::new(job.conclusion.as_deref()) != Verdict::Failed {
             return false;
         }
 
@@ -139,27 +138,11 @@ async fn workflow_logs(
 
     let status = run.conclusion.clone().unwrap_or_else(|| run.status.clone());
 
-    let jobs = match &run.jobs_url {
-        Some(jobs_url) => {
-            scope.activity(format!("fetching the jobs of {file}"));
-
-            let mut jobs_url = jobs_url.clone();
-            jobs_url
-                .query_pairs_mut()
-                .append_pair("per_page", JOBS_PER_PAGE);
-
-            client
-                .get::<octokit::Jobs>(&jobs_url)
-                .await?
-                .map(|jobs| jobs.jobs)
-                .unwrap_or_default()
-        }
-        None => Vec::new(),
-    };
+    scope.activity(format!("fetching the jobs of {file}"));
 
     let mut logs = Vec::new();
 
-    for job in jobs {
+    for job in client.jobs(&run).await? {
         if !opts.includes_job(&job) {
             continue;
         }
