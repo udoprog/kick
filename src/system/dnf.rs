@@ -21,32 +21,51 @@ impl Dnf {
 
     /// Set up a command.
     pub(crate) fn list_installed(&self, scope: &Scope) -> Result<Vec<String>> {
-        let mut out = Vec::new();
-
         let mut dnf = Command::new(&self.path);
         dnf.args(["list", "--installed"]).lookup();
         dnf.stdout(Stdio::piped());
 
-        let output = dnf.output(scope)?.stdout;
+        parse_installed(&dnf.output(scope)?.stdout)
+    }
+}
 
-        for line in output.byte_lines().skip(1) {
-            let mut line = line.context(Message::DnfReadOutput)?;
+/// Parse the names out of `dnf list --installed`, which are followed by an
+/// architecture and may have dots of their own.
+fn parse_installed(output: &[u8]) -> Result<Vec<String>> {
+    let mut out = Vec::new();
 
-            if line.is_empty() {
-                continue;
-            }
+    for line in output.byte_lines().skip(1) {
+        let line = line.context(Message::DnfReadOutput)?;
 
-            let mut it = line.split_str(" ");
-            let name = it.next().context(Message::DnfExpectedPackageName)?;
-
-            let (name, _) = name
-                .split_once_str(".")
-                .context(Message::DnfIllegalPackageName)?;
-
-            line.resize(name.len(), b' ');
-            out.push(String::from_utf8(line).context(Message::DnfDecodeOutput)?);
+        if line.is_empty() {
+            continue;
         }
 
-        Ok(out)
+        let mut it = line.split_str(" ");
+        let name = it.next().context(Message::DnfExpectedPackageName)?;
+
+        let (name, _) = name
+            .rsplit_once_str(".")
+            .context(Message::DnfIllegalPackageName)?;
+
+        out.push(String::from_utf8(name.to_vec()).context(Message::DnfDecodeOutput)?);
     }
+
+    Ok(out)
+}
+
+#[test]
+fn installed_names() {
+    let output = b"Installed packages\n\
+        aspnetcore-runtime-10.0.x86_64 10.0.1-1.fc45 updates\n\
+        cairomm1.16.x86_64             1.18.0-15.fc45 fedora\n\
+        \n\
+        gcc.x86_64                     16.0.1-1.fc45 updates\n\
+        tzdata.noarch                  2026a-1.fc45  updates\n";
+
+    assert_eq!(
+        parse_installed(output).unwrap(),
+        ["aspnetcore-runtime-10.0", "cairomm1.16", "gcc", "tzdata"]
+    );
+    assert!(parse_installed(b"Installed packages\ngcc 1.0 updates\n").is_err());
 }

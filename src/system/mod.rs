@@ -279,9 +279,14 @@ impl System {
             Some(installed) => installed,
             None => {
                 let mut set = BTreeSet::new();
-                dpkg_query_list_installed(scope, dpkg_query.command(), |package| {
-                    set.insert(package.to_owned());
-                })?;
+                dpkg_query_list_installed(
+                    scope,
+                    dpkg_query.command(),
+                    DPKG_QUERY_FORMAT,
+                    |package| {
+                        set.insert(package.to_owned());
+                    },
+                )?;
                 cache.insert(set)
             }
         };
@@ -289,15 +294,7 @@ impl System {
         wanted.retain(|package| !installed.contains(package));
 
         if !wanted.is_empty() {
-            let packages = wanted.into_iter().collect::<Vec<_>>();
-            let packages = packages.join(" ");
-
-            let mut command = sudo.command();
-            command.arg("--");
-            command.arg(&apt.path);
-            command.args(["install", "--yes"]);
-            command.arg(&packages);
-
+            let command = install_command(sudo, &apt.path, "--yes", wanted);
             suggestions.command(format_args!("Some packages in {what} are missing"), command);
         }
 
@@ -327,7 +324,7 @@ impl System {
         let mut command = wsl.shell(path, dist);
         command.args(["dpkg-query"]);
 
-        dpkg_query_list_installed(scope, command, |package| {
+        dpkg_query_list_installed(scope, command, DPKG_QUERY_FORMAT_WSL, |package| {
             wanted.remove(package);
         })?;
 
@@ -383,15 +380,7 @@ impl System {
         wanted.retain(|package| !installed.contains(package));
 
         if !wanted.is_empty() {
-            let packages = wanted.into_iter().collect::<Vec<_>>();
-            let packages = packages.join(" ");
-
-            let mut command = sudo.command();
-            command.arg("--");
-            command.arg(&dnf.path);
-            command.args(["install", "--assumeyes"]);
-            command.arg(&packages);
-
+            let command = install_command(sudo, &dnf.path, "--assumeyes", wanted);
             suggestions.command(format_args!("Some packages in {what} are missing"), command);
         }
 
@@ -664,14 +653,37 @@ fn probe_with_out(
     }
 }
 
+/// What `dpkg-query` prints for each package, see [`parse_dpkg_query`].
+const DPKG_QUERY_FORMAT: &str = "${db:Status-Status} ${Package}\n";
+
+/// The same through WSL, where a shell expands the arguments.
+const DPKG_QUERY_FORMAT_WSL: &str = "\\${db:Status-Status} \\${Package}\n";
+
+/// The command which has the package manager at `manager` install `packages`,
+/// with `yes` being its option for not asking.
+fn install_command(
+    sudo: &Generic,
+    manager: &Path,
+    yes: &str,
+    packages: impl IntoIterator<Item = String>,
+) -> Command {
+    let mut command = sudo.command();
+    command.arg("--");
+    command.arg(manager);
+    command.args(["install", yes]);
+    command.args(packages);
+    command
+}
+
 fn dpkg_query_list_installed(
     scope: &Scope,
     mut command: Command,
-    mut visit: impl FnMut(&str),
+    format: &str,
+    visit: impl FnMut(&str),
 ) -> Result<()> {
     let output = command
         .lookup()
-        .args(["-W", "-f", "\\${db:Status-Status} \\${Package}\n"])
+        .args(["-W", "-f", format])
         .stdout(Stdio::piped())
         .output(scope)?;
 
@@ -679,17 +691,18 @@ fn dpkg_query_list_installed(
         return Err(Error::from(Message::DpkgQueryFailed(output.status)));
     }
 
-    for line in output.stdout.split(|&b| b == b'\n') {
-        let Ok(line) = str::from_utf8(line) else {
-            continue;
-        };
-
-        if let Some(("installed", package)) = line.split_once(' ') {
-            visit(package);
-        }
-    }
-
+    parse_dpkg_query(&output.stdout).for_each(visit);
     Ok(())
+}
+
+/// The packages which are installed according to lines of `<status> <package>`.
+fn parse_dpkg_query(output: &[u8]) -> impl Iterator<Item = &str> {
+    output.split(|&b| b == b'\n').filter_map(|line| {
+        match str::from_utf8(line).ok()?.split_once(' ')? {
+            ("installed", package) => Some(package),
+            _ => None,
+        }
+    })
 }
 
 #[cfg(test)]
@@ -700,8 +713,42 @@ mod tests {
 
     use fanfare::Scope;
 
-    use super::{missing, probe, probe_with_out};
+    use super::{
+        DPKG_QUERY_FORMAT, DPKG_QUERY_FORMAT_WSL, Generic, install_command, missing,
+        parse_dpkg_query, probe, probe_with_out,
+    };
     use crate::terminal;
+
+    #[test]
+    fn installed_debian_packages() {
+        let output = b"installed gcc\nconfig-files make\nnot-installed vim\ninstalled libssl-dev\n";
+
+        assert_eq!(
+            parse_dpkg_query(output).collect::<Vec<_>>(),
+            ["gcc", "libssl-dev"]
+        );
+    }
+
+    #[test]
+    fn dpkg_query_formats_are_the_same_past_a_shell() {
+        assert!(!DPKG_QUERY_FORMAT.contains('\\'));
+        assert_eq!(DPKG_QUERY_FORMAT_WSL.replace("\\$", "$"), DPKG_QUERY_FORMAT);
+    }
+
+    #[test]
+    fn each_package_is_an_argument() {
+        let sudo = Generic::new("sudo".into());
+        let packages = ["gcc", "pkg-config"].map(String::from);
+        let command = install_command(&sudo, Path::new("apt"), "--yes", packages);
+
+        assert_eq!(command.command.to_string_lossy(), "sudo");
+
+        let args = command.args.iter().map(|arg| arg.to_string_lossy());
+        assert_eq!(
+            args.collect::<Vec<_>>(),
+            ["--", "apt", "install", "--yes", "gcc", "pkg-config"]
+        );
+    }
 
     /// Probe with `--verbose` given twice, returning what is shown of the
     /// commands it runs.
