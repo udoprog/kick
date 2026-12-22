@@ -870,6 +870,12 @@ pub(crate) enum Message {
         first: PathBuf,
         second: PathBuf,
     },
+    #[message("Multiple files would be installed as `{dest}`: {first} and {second}")]
+    DeployDuplicateDestination {
+        dest: String,
+        first: String,
+        second: String,
+    },
     #[message("The systemd unit and {path} would both be staged as `{file_name}`", path = .path.tilde())]
     DeployUnitStageConflict { path: PathBuf, file_name: String },
     #[message("The systemd socket unit and {path} would both be staged as `{file_name}`", path = .path.tilde())]

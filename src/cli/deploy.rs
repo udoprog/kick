@@ -18,7 +18,7 @@ use crate::cargo::{self, BinTarget, Manifest};
 use crate::cli::WithRepos;
 use crate::cli::dangerous::{Affected, Dangerous};
 use crate::cli::with_repos::repo_label;
-use crate::config::{Build, ConfigCommand, Deploy, DeployKind, Section, SystemdScope};
+use crate::config::{Build, ConfigCommand, Deploy, DeployFile, DeployKind, Section, SystemdScope};
 use crate::ctxt::Ctxt;
 use crate::glob::Glob;
 use crate::manifest::{Table, Value};
@@ -655,6 +655,24 @@ pub(crate) fn deploy(
     let root = cx.to_path(repo.path());
     let manifest_dir = manifest_dir(cx, repo);
 
+    let unit_name = plan.unit_name(binary);
+    let socket_name = plan.socket_name(unit_name.as_deref());
+    let sysusers_file = plan.sysusers_file(unit_name.as_deref());
+
+    let generated = generated_destinations(
+        plan,
+        &binaries,
+        unit_name.as_deref(),
+        socket_name.as_deref(),
+        sysusers_file.as_deref(),
+    );
+
+    // NB: What a wildcard matches can change with the build, so this is checked
+    // again once everything has been built.
+    let mut destinations = generated.clone();
+    destinations.extend(configured_destinations(cx, repo, plan, &root));
+    check_destinations(targets, &homes, &destinations)?;
+
     if !opts.no_build {
         build_project(scope, o, opts, plan, &root, &manifest_dir)?;
     }
@@ -672,15 +690,23 @@ pub(crate) fn deploy(
 
     let files = collect_files(cx, repo, plan, &root, &installed)?;
 
-    let unit_name = plan.unit_name(binary);
-    let socket_name = plan.socket_name(unit_name.as_deref());
-    let sysusers_file = plan.sysusers_file(unit_name.as_deref());
     check_staged(
         &files.uploads,
         unit_name.as_deref(),
         socket_name.as_deref(),
         sysusers_file.as_deref(),
     )?;
+
+    let mut destinations = generated;
+    destinations.extend(
+        files
+            .uploads
+            .iter()
+            .skip(installed.len())
+            .zip(&files.installs)
+            .map(|((path, _), (_, dest, _))| (path.tilde().to_string(), dest.clone())),
+    );
+    check_destinations(targets, &homes, &destinations)?;
 
     // The unit file is generated locally into a temporary directory so that it
     // can be uploaded under its expected name. Each host gets its own
@@ -1158,11 +1184,7 @@ fn collect_files(
 
             let path = cx.to_path(repo.path().join(&relative));
 
-            let dest = if file.dest.ends_with('/') {
-                format!("{}{file_name}", file.dest)
-            } else {
-                file.dest.clone()
-            };
+            let dest = file_dest(file, file_name);
 
             let mode = match file.mode {
                 Some(mode) => mode,
@@ -1193,6 +1215,128 @@ fn collect_files(
     }
 
     Ok(Files { uploads, installs })
+}
+
+/// Where a file matched by an entry in `files` is installed.
+fn file_dest(file: &DeployFile, file_name: &str) -> String {
+    if file.dest.ends_with('/') {
+        format!("{}{file_name}", file.dest)
+    } else {
+        file.dest.clone()
+    }
+}
+
+/// The configured files which exist, as `(what is installed, destination)`.
+///
+/// Anything which is wrong with them is left to [`collect_files`], since they
+/// might not have been built yet.
+fn configured_destinations(
+    cx: &Ctxt<'_>,
+    repo: &Repo,
+    plan: &Plan,
+    root: &Path,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+
+    for file in &plan.config.files {
+        let glob = Glob::new(root, &file.source);
+
+        for relative in glob.matcher().filter_map(Result::ok) {
+            if let Some(file_name) = relative.file_name() {
+                let path = cx.to_path(repo.path().join(&relative));
+                out.push((path.tilde().to_string(), file_dest(file, file_name)));
+            }
+        }
+    }
+
+    out
+}
+
+/// Everything which is installed other than the configured files, as `(what is
+/// installed, destination)`.
+fn generated_destinations(
+    plan: &Plan,
+    binaries: &[String],
+    unit_name: Option<&str>,
+    socket_name: Option<&str>,
+    sysusers_file: Option<&str>,
+) -> Vec<(String, String)> {
+    let dirs = &plan.dirs;
+    let mut out = Vec::new();
+
+    if !plan.custom {
+        for binary in binaries {
+            out.push((
+                format!("the binary `{binary}`"),
+                plan::exec(&dirs.bin_dir, binary),
+            ));
+        }
+    }
+
+    for (what, name, kind) in [
+        ("the systemd unit", unit_name, UnitKind::Service),
+        ("the systemd socket unit", socket_name, UnitKind::Socket),
+    ] {
+        if let Some(name) = name {
+            let file_name = plan::unit_file(name, kind);
+            out.push((what.to_owned(), format!("{}/{file_name}", dirs.unit_dir)));
+        }
+    }
+
+    if let Some(file_name) = sysusers_file {
+        out.push((
+            String::from("the sysusers.d file"),
+            format!("{}/{file_name}", dirs.sysusers_dir),
+        ));
+    }
+
+    out
+}
+
+/// Check that no two files would be installed to the same path on any of the
+/// hosts, given everything which is as `(what is installed, destination)`.
+///
+/// They would otherwise replace each other on every deployment.
+fn check_destinations(
+    targets: &[Target],
+    homes: &[Option<String>],
+    destinations: &[(String, String)],
+) -> Result<()> {
+    for (target, home) in targets.iter().zip(homes) {
+        let mut installed = HashMap::new();
+
+        for (what, dest) in destinations {
+            let dest = plan::expand_or_keep(dest, home.as_deref())
+                .map_err(|value| missing_home(target, &value))?;
+            let dest = normalize_dest(&dest);
+
+            if let Some(first) = installed.insert(dest.clone(), what) {
+                return Err(ErrorMessage::DeployDuplicateDestination {
+                    dest,
+                    first: first.clone(),
+                    second: what.clone(),
+                }
+                .into());
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Spell a destination in one way, without `.` and repeated slashes.
+///
+/// `..` is left alone, since what it refers to depends on the symlinks of the
+/// host.
+fn normalize_dest(dest: &str) -> String {
+    let root = if dest.starts_with('/') { "/" } else { "" };
+
+    let parts = dest
+        .split('/')
+        .filter(|part| !matches!(*part, "" | "."))
+        .collect::<Vec<_>>();
+
+    format!("{root}{}", parts.join("/"))
 }
 
 /// Check that no two files would be staged under the same name, including the
@@ -3289,6 +3433,74 @@ mod tests {
         assert_eq!(expand_home("~/x", None), Err(()));
     }
 
+    /// Everything which is generated is compared, with the home directory of
+    /// each host.
+    #[test]
+    fn compares_generated_destinations() {
+        let config = Deploy {
+            bin_dir: Some(String::from("~/bin")),
+            unit_dir: Some(String::from("/units")),
+            ..Deploy::default()
+        };
+
+        let plan = Plan::new(
+            Section::Deploy,
+            &config,
+            config.clone(),
+            None,
+            &Build::default(),
+            &Common::default(),
+        );
+
+        let generated = super::generated_destinations(
+            &plan,
+            &[String::from("track")],
+            Some("track"),
+            Some("track-api"),
+            Some("track.conf"),
+        );
+
+        let targets = [Target::new(None, "moore"), Target::new(None, "dahl")];
+        let homes = [Some(String::from("/root")), Some(String::from("/home/me"))];
+
+        let check = |dest: &str| {
+            let mut all = generated.clone();
+            all.push((String::from("x"), dest.to_owned()));
+            super::check_destinations(&targets, &homes, &all).map_err(|e| e.to_string())
+        };
+
+        check("/etc/track.conf").unwrap();
+        check("/track").unwrap();
+
+        for (dest, expected, what) in [
+            (
+                "/home/me//bin/track",
+                "/home/me/bin/track",
+                "the binary `track`",
+            ),
+            (
+                "/units/track.service",
+                "/units/track.service",
+                "the systemd unit",
+            ),
+            (
+                "/units/./track-api.socket",
+                "/units/track-api.socket",
+                "the systemd socket unit",
+            ),
+            (
+                "//etc/sysusers.d/track.conf",
+                "/etc/sysusers.d/track.conf",
+                "the sysusers.d file",
+            ),
+        ] {
+            assert_eq!(
+                check(dest).unwrap_err(),
+                format!("Multiple files would be installed as `{expected}`: {what} and x")
+            );
+        }
+    }
+
     /// Render the service and sysusers.d file of a deployment of `track`.
     fn render_sysusers(
         systemd: &str,
@@ -3713,6 +3925,90 @@ systemd = { scope = "user", sysusers = {} }
                     assert!(!built.exists());
                 }
             });
+        }
+
+        /// The error of deploying a repo with `conf/a.conf` and `conf/b.conf`,
+        /// which has to come before anything is built.
+        #[track_caller]
+        fn destination_error(config: &str) -> String {
+            let config = format!("build.pre_build = [\"touch built\"]\n{config}\n[repo.alpha]\n");
+
+            with_repos(&repos(&["alpha"]), &config, true, |repos| {
+                let opts = opts(&["--no-check"]);
+                let (scope, cx) = (repos.scope(), repos.cx());
+                let repo = cx.repos().next().unwrap();
+                let root = cx.to_path(repo.path());
+
+                std::fs::create_dir(root.join("conf")).unwrap();
+
+                for name in ["a.conf", "b.conf"] {
+                    std::fs::write(root.join("conf").join(name), name).unwrap();
+                }
+
+                let planned = plan_repos(scope, cx, &opts).remove(repo.path());
+                let planned = planned.unwrap().unwrap();
+                let mut o = termcolor::NoColor::new(Vec::new());
+
+                let error =
+                    super::super::deploy(scope, &mut o, cx, &opts, repo, &planned).unwrap_err();
+
+                assert!(!root.join("built").exists());
+                error.to_string()
+            })
+        }
+
+        /// Files which would replace each other are refused, whatever installs
+        /// them.
+        #[test]
+        fn duplicate_destinations() {
+            // A wildcard. The order of what it matches isn't defined.
+            let error = destination_error(
+                r#"
+build.binary = "track"
+[deploy]
+kind = "local"
+systemd = false
+files = [{ source = "conf/*.conf", dest = "/etc/svc.conf" }]
+"#,
+            );
+            assert!(
+                error.starts_with("Multiple files would be installed as `/etc/svc.conf`: "),
+                "{error}"
+            );
+            assert!(error.contains("a.conf"), "{error}");
+            assert!(error.contains("b.conf"), "{error}");
+
+            // Two entries, which spell it differently.
+            let error = destination_error(
+                r#"
+build.binary = "track"
+[deploy]
+kind = "local"
+systemd = false
+files = [
+    { source = "conf/a.conf", dest = "/etc/b.conf" },
+    { source = "conf/b.conf", dest = "/etc//./" },
+]
+"#,
+            );
+            assert!(error.contains("installed as `/etc/b.conf`: "), "{error}");
+            assert!(error.ends_with("b.conf"), "{error}");
+
+            // The path of the generated unit.
+            let error = destination_error(
+                r#"
+build.binary = "track"
+[deploy]
+kind = "local"
+unit_dir = "/units/"
+files = [{ source = "conf/a.conf", dest = "/units/track.service" }]
+"#,
+            );
+            assert!(
+                error.contains("installed as `/units/track.service`: the systemd unit and "),
+                "{error}"
+            );
+            assert!(error.ends_with("a.conf"), "{error}");
         }
 
         #[test]

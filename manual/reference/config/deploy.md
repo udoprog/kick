@@ -558,6 +558,11 @@ An entry in the array supports the following fields:
 Note that files are staged by their file name, so two sources which have the
 same file name cannot be deployed at the same time.
 
+Nor can two files be installed to the same path, such as when a wildcard which
+matches several files has a `dest` without a trailing `/`, or when `dest` is the
+path of the binary or a generated unit. The deployment fails before anything is
+built, or before anything is uploaded if it is the build which creates the files.
+
 <br>
 
 #### Examples
