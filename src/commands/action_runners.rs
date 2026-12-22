@@ -99,6 +99,11 @@ impl ActionRunners {
         self.runners.insert(key, runner);
     }
 
+    /// Get the runner of an action which has been loaded.
+    pub(super) fn get(&self, key: &str) -> Option<&ActionRunner> {
+        self.runners.get(key)
+    }
+
     /// Build the run configurations of an action.
     pub(super) fn build(
         &self,
@@ -107,7 +112,7 @@ impl ActionRunners {
     ) -> Result<RunnerSteps> {
         let exposed = c.action_name().to_exposed();
 
-        let Some(action) = self.runners.get(&*exposed) else {
+        let Some(action) = self.get(&exposed) else {
             return Err(Message::MissingActionRunner {
                 action: c.action_name().to_string(),
             }

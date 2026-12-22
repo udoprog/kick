@@ -51,6 +51,9 @@ use self::schedule::{
 mod scheduler;
 use self::scheduler::Scheduler;
 
+mod uses;
+use self::uses::{ActionName, Uses};
+
 mod workflows;
 pub(crate) use self::workflows::LoadedWorkflows;
 

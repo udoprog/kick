@@ -38,14 +38,25 @@ pub(super) enum ActionKind {
     },
 }
 
-/// Load action context from the given repository.
+/// The names of the file which describes an action, in the order they are
+/// looked for.
+const MANIFESTS: [&str; 2] = ["action.yml", "action.yaml"];
+
+/// Load the action in the directory `dir` of the given repository.
+///
+/// Every file of the repository is a part of the action, since it might use
+/// those outside of its directory.
 pub(super) fn load<'repo>(
     repo: &'repo Repository,
     eval: &Eval,
     id: ObjectId,
+    dir: &RelativePath,
     files: &mut Vec<(RelativePathBuf, StringObjectId)>,
 ) -> Result<(ActionRunnerKind, ActionContext<'repo>)> {
-    let mut cx = ActionContext::default();
+    let mut cx = ActionContext {
+        dir: dir.to_owned(),
+        ..ActionContext::default()
+    };
 
     let mut queue = VecDeque::new();
 
@@ -55,45 +66,29 @@ pub(super) fn load<'repo>(
         RelativePathBuf::default(),
     ));
 
-    while let Some((tree, mut path)) = queue.pop_front() {
+    while let Some((tree, parent)) = queue.pop_front() {
         for entry in tree.iter() {
             let entry = entry.context(Message::ActionGitObject)?;
             let id = entry.id();
-            let header = id.header().context(Message::ActionGitObject)?;
 
             let filename = str::from_utf8(entry.filename()).context(Message::WorkflowDecodeUtf8)?;
-            path.push(filename);
+            let path = parent.join(filename);
+
+            // The commit of a submodule is in another repository, so all there
+            // is of it is an empty directory.
+            if entry.mode().is_commit() {
+                tracing::trace!(?path, "submodule");
+                cx.dirs.push((path, entry.mode()));
+                continue;
+            }
+
+            let header = id.header().context(Message::ActionGitObject)?;
 
             match header.kind() {
                 Kind::Blob => {
                     tracing::trace!(?path, "blob");
-
-                    if let (Some("action"), Some("yml" | "yaml")) =
-                        (path.file_stem(), path.extension())
-                    {
-                        tracing::trace!(?path, "Processing action manifest");
-
-                        if let Some(existing) = &cx.action_yml {
-                            return Err(Message::MultipleActionYml {
-                                existing: existing.to_string(),
-                                path: path.to_string(),
-                            }
-                            .into());
-                        }
-
-                        let object = id.object().context(Message::ActionGitObject)?;
-
-                        let action_yml = yaml::from_slice(&object.data)
-                            .with_context(|| Message::ReadingActionPath(path.to_string()))?;
-
-                        cx.process_actions_yml(&action_yml, eval)
-                            .with_context(|| Message::ProcessingActionPath(path.to_string()))?;
-
-                        cx.action_yml = Some(path.to_owned());
-                    }
-
                     files.push((path.clone(), StringObjectId(ObjectId::from(id))));
-                    cx.paths.insert(path.clone(), (id, entry.mode()));
+                    cx.paths.insert(path, (id, entry.mode()));
                 }
                 Kind::Tree => {
                     tracing::trace!(?path, "tree");
@@ -102,7 +97,7 @@ pub(super) fn load<'repo>(
                     let object = id.object().context(Message::ActionGitObject)?;
                     queue.push_back((
                         object.peel_to_tree().context(Message::ActionGitObject)?,
-                        path.clone(),
+                        path,
                     ));
                 }
                 kind => {
@@ -112,10 +107,31 @@ pub(super) fn load<'repo>(
                     .into());
                 }
             }
-
-            path.pop();
         }
     }
+
+    let manifests = MANIFESTS.map(|name| dir.join(name));
+
+    let manifest = manifests
+        .iter()
+        .find_map(|path| Some((path, cx.paths.get(path)?.0)));
+
+    let Some((path, id)) = manifest else {
+        return Err(Message::ActionMissingManifest {
+            path: manifests.map(|path| path.to_string()).join(" or "),
+        }
+        .into());
+    };
+
+    tracing::trace!(?path, "Processing action manifest");
+
+    let object = id.object().context(Message::ActionGitObject)?;
+
+    let action_yml = yaml::from_slice(&object.data)
+        .with_context(|| Message::ReadingActionPath(path.to_string()))?;
+
+    cx.process_actions_yml(&action_yml, eval)
+        .with_context(|| Message::ProcessingActionPath(path.to_string()))?;
 
     let kind = cx.kind.take().context(Message::ActionUnknownRunnerKind)?;
     Ok((kind, cx))
@@ -132,7 +148,8 @@ pub(super) enum ActionRunnerKind {
 #[derive(Default)]
 pub(super) struct ActionContext<'repo> {
     kind: Option<ActionRunnerKind>,
-    action_yml: Option<RelativePathBuf>,
+    /// The directory of the action in the repository.
+    dir: RelativePathBuf,
     main: Option<RelativePathBuf>,
     pre: Option<RelativePathBuf>,
     pre_if: Option<String>,
@@ -204,7 +221,7 @@ impl<'repo> ActionContext<'repo> {
             return Ok(None);
         };
 
-        let relative_path = relative_path.normalize();
+        let relative_path = self.dir.join(relative_path).normalize();
 
         if !self.paths.contains_key(&relative_path) {
             return Err(Message::ActionMissingScript {
@@ -375,6 +392,8 @@ mod tests {
     use std::process::Command;
 
     use gix::ObjectId;
+    use gix::objs::tree::EntryKind;
+    use relative_path::RelativePath;
 
     use super::ActionKind;
     use crate::workflows::Eval;
@@ -408,6 +427,97 @@ mod tests {
         assert_eq!(cx.defaults["float"], "3.1");
         assert_eq!(cx.defaults["no"], "false");
         assert_eq!(cx.outputs["one"], "1");
+    }
+
+    /// Load the action in `dir` of a repository with the given files, where
+    /// `None` is a submodule.
+    fn load_from(
+        dir: &str,
+        files: &[(&str, Option<&str>)],
+    ) -> Result<(super::Action, Vec<String>), String> {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = gix::init_bare(tmp.path()).unwrap();
+        let mut tree = repo.empty_tree().edit().unwrap();
+
+        for &(path, contents) in files {
+            let (kind, id) = match contents {
+                Some(contents) => (EntryKind::Blob, repo.write_blob(contents).unwrap().detach()),
+                None => (EntryKind::Commit, ObjectId::from([1; 20])),
+            };
+
+            tree.upsert(path, kind, id).unwrap();
+        }
+
+        let id = tree.write().unwrap().detach();
+        let mut files = Vec::new();
+        let dir = RelativePath::new(dir);
+
+        let (kind, cx) = super::load(&repo, Eval::empty(), id, dir, &mut files)
+            .map_err(|error| error.display_chain().to_string())?;
+
+        let action = cx.load(kind, Path::new("/work"), false);
+        let action = action.map_err(|error| error.display_chain().to_string())?;
+        let files = files.iter().map(|(path, _)| path.to_string()).collect();
+        Ok((action, files))
+    }
+
+    fn main_of(action: &super::Action) -> &Path {
+        match &action.kind {
+            ActionKind::Node { main, .. } => main,
+            kind => panic!("expected a node action, got {kind:?}"),
+        }
+    }
+
+    const NODE: &str = "runs:\n  using: node20\n  main: dist/index.js\n";
+    const RESTORE: &str = "runs:\n  using: node20\n  main: ../dist/restore.js\n";
+    const DOCKER: &str = "runs:\n  using: docker\n";
+
+    #[test]
+    fn only_the_manifest_of_the_action_is_used() {
+        let files = [
+            ("action.yml", Some(NODE)),
+            ("dist/index.js", Some("")),
+            ("dist/restore.js", Some("")),
+            ("restore/action.yaml", Some(RESTORE)),
+            ("tests/bad/action.yml", Some(DOCKER)),
+            ("tests/both/action.yaml", Some(DOCKER)),
+            ("tests/both/action.yml", Some(RESTORE)),
+        ];
+
+        let (action, found) = load_from("", &files).unwrap();
+        assert_eq!(main_of(&action), Path::new("/work/dist/index.js"));
+        assert_eq!(found.len(), files.len());
+
+        let (action, found) = load_from("restore", &files).unwrap();
+        assert_eq!(main_of(&action), Path::new("/work/dist/restore.js"));
+        assert_eq!(found.len(), files.len());
+
+        for (dir, expected) in [
+            (
+                "tests/bad",
+                "Processing tests/bad/action.yml: Unsupported .runs.using: docker",
+            ),
+            (
+                "tests/both",
+                "Missing main script in repo: tests/dist/restore.js",
+            ),
+            ("tests", "There is no tests/action.yml or tests/action.yaml"),
+        ] {
+            assert_eq!(load_from(dir, &files).err().as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn submodules_are_left_out() {
+        let files = [
+            ("action.yml", Some(NODE)),
+            ("dist/index.js", Some("")),
+            ("vendor/module", None),
+        ];
+
+        let (action, found) = load_from("", &files).unwrap();
+        assert_eq!(main_of(&action), Path::new("/work/dist/index.js"));
+        assert_eq!(found, ["action.yml", "dist/index.js"]);
     }
 
     /// A node action whose main script imports a code-split sibling chunk, as
@@ -450,7 +560,8 @@ mod tests {
 
         let repo = gix::open(&src).unwrap();
         let mut files = Vec::new();
-        let (kind, cx) = super::load(&repo, Eval::empty(), id, &mut files).unwrap();
+        let (kind, cx) =
+            super::load(&repo, Eval::empty(), id, RelativePath::new(""), &mut files).unwrap();
         let action = cx.load(kind, &work, true).unwrap();
 
         let ActionKind::Node {

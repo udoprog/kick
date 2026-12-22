@@ -555,14 +555,14 @@ pub(crate) enum Message {
     WorkflowDecodingJobName,
     #[message("Building job `{name}`")]
     WorkflowBuildingJob { name: String },
-    #[message("Multiple action yml files: {existing} and {path}")]
-    MultipleActionYml { existing: String, path: String },
     #[message("Reading {0}")]
     ReadingActionPath(String),
     #[message("Processing {0}")]
     ProcessingActionPath(String),
     #[message("Unsupported object: {kind}")]
     UnsupportedGitObject { kind: String },
+    #[message("There is no {path}")]
+    ActionMissingManifest { path: String },
     #[message("Could not determine runner kind")]
     ActionUnknownRunnerKind,
     #[message("Invalid node runner version `{node}`")]
@@ -725,7 +725,7 @@ pub(crate) enum Message {
     CreatingKickMeta(PathBuf),
     #[message("{}: Failed to write kick meta", .0.tilde())]
     WritingKickMeta(PathBuf),
-    #[message("Expected <repo>/<name>@<version>")]
+    #[message("Expected <owner>/<repo>@<version> or <owner>/<repo>/<path>@<version>")]
     ExpectedActionFormat,
     #[message("Command worker panicked")]
     CommandWorkerPanicked,

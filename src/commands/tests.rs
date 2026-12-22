@@ -273,6 +273,7 @@ fn actions() -> ActionRunners {
             "me/hash@v1",
             composite(vec![step(None, "echo ${{ inputs.hash }}")]),
         ),
+        ("me/repo/sub@v1", composite(vec![step(None, "echo sub")])),
         ("me/unknown@v1", composite(vec![step(None, "echo unknown")])),
         (
             "me/paths@v1",
@@ -1063,7 +1064,8 @@ fn step_which_is_not_skipped_fails_without_what_it_needs() {
         (uses("me/docker@v1", None), UNUSABLE),
         (
             uses("./path", Some("true")),
-            "Bad action `./path`: Expected <repo>/<name>@<version>",
+            "Bad action `./path`: Expected <owner>/<repo>@<version> or \
+             <owner>/<repo>/<path>@<version>",
         ),
     ] {
         let (_, host) = run_before_another(|| first.clone());
@@ -1877,6 +1879,17 @@ fn single_action_gets_its_inputs() {
 
     assert_eq!(shown.matches("INPUT_WHO=you ").count(), 3, "{shown}");
     assert_eq!(*host.ran.lock().unwrap(), ["node", "node", "node"]);
+}
+
+#[test]
+fn single_action_in_a_directory_knows_its_repo() {
+    let host = Fake::new(&[(0, "")]);
+    let (shown, _) = run(2, &["."], &host, |_| {}, action("me/repo/sub@v1", &[]));
+    let shown = shown.to_string();
+
+    let repo = " GITHUB_ACTION_REPOSITORY=me/repo ";
+    assert!(shown.contains(repo), "{shown}");
+    assert_eq!(host.ran.lock().unwrap()[0], "echo sub");
 }
 
 #[test]

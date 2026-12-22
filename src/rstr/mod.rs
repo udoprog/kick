@@ -157,45 +157,6 @@ impl RStr {
         Some((Self::new(a), Self::new(b)))
     }
 
-    /// Find the first occurrence of the given character in the redacted string.
-    ///
-    /// Characters inside redacted spans are matched by their decoded value.
-    ///
-    /// The returned offset is a byte offset into the raw string (as returned
-    /// by [`RStr::as_raw`]), so it can be used to slice it. Redacted spans
-    /// before the match are counted by their encoded length, including the tag
-    /// markers. For a match inside a redacted span the offset points at the
-    /// encoded character.
-    pub(crate) fn find(&self, c: char) -> Option<usize> {
-        let mut n = 0;
-
-        for chunk in self.chunks() {
-            if let Some(i) = chunk.public().find(c) {
-                return Some(n + i);
-            }
-
-            n += chunk.public().len();
-
-            let redacted = chunk.redacted();
-
-            if !redacted.is_empty() {
-                n += TAG_START.len();
-
-                for (a, len) in redacted.with_raw_len() {
-                    if a == c {
-                        return Some(n);
-                    }
-
-                    n += len;
-                }
-
-                n += TAG_END.len();
-            }
-        }
-
-        None
-    }
-
     /// Trim any non-redacted whitespace from the string.
     pub(crate) fn trim(&self) -> &Self {
         Self::new(self.0.trim())

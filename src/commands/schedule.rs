@@ -14,6 +14,7 @@ use crate::workflows::{Eval, Step, Tree, Unset};
 use super::env::eval_step;
 use super::{
     ActionConfig, ActionRunner, ActionRunners, Env, Run, RunOn, Session, SessionConfig, StepEnv,
+    Uses,
 };
 
 /// Schedule outputs.
@@ -68,9 +69,16 @@ impl Schedule {
     pub(super) fn prepare(&self, session: &mut Session) {
         match self {
             Schedule::Use(u) => {
-                if let Err(error) = session.actions_mut().insert_action(u.uses()) {
-                    let key = u.uses().to_exposed().into_owned();
-                    session.runners.insert_error(key, error);
+                let uses = Uses::parse(u.uses()).with_context(|| Message::BadActionUse {
+                    id: u.uses().to_exposed().into_owned(),
+                });
+
+                match uses {
+                    Ok(uses) => session.actions_mut().insert_action(uses.to_action()),
+                    Err(error) => {
+                        let key = u.uses().to_exposed().into_owned();
+                        session.runners.insert_error(key, error);
+                    }
                 }
             }
             Schedule::Group(g) => {
@@ -395,22 +403,30 @@ fn skip_reason(
         .then(|| format!("if: {condition}")))
 }
 
-/// Why a use should be skipped, if it should.
-fn should_skip_use(uses: &str) -> Option<&'static str> {
-    const UNSUPPORTED: &str = "not an action like `owner/repo@version`";
+/// How kick goes about an action.
+enum UseKind {
+    /// The action is fetched and run.
+    Run,
+    /// The action is never run, and why.
+    Skip(&'static str),
+    /// `dtolnay/rust-toolchain`, which kick does itself.
+    DtolnayToolchain,
+    /// `actions-rs/toolchain`, which kick does itself.
+    ActionsRsToolchain,
+}
 
-    let Some((head, _)) = uses.split_once('@') else {
-        return Some(UNSUPPORTED);
-    };
+impl UseKind {
+    fn new(uses: &Uses<'_>) -> Self {
+        let repository = uses.repository();
 
-    let Some((_, what)) = head.split_once('/') else {
-        return Some(UNSUPPORTED);
-    };
-
-    match what {
-        "checkout" => Some("already in the checkout"),
-        "rust-toolchain" => Some("the installed toolchain is used"),
-        _ => None,
+        match (&*repository.to_exposed(), &*uses.repo.to_exposed()) {
+            _ if uses.is_in_directory() => Self::Run,
+            ("dtolnay/rust-toolchain", _) => Self::DtolnayToolchain,
+            ("actions-rs/toolchain", _) => Self::ActionsRsToolchain,
+            (_, "checkout") => Self::Skip("already in the checkout"),
+            (_, "rust-toolchain") => Self::Skip("the installed toolchain is used"),
+            _ => Self::Run,
+        }
     }
 }
 
@@ -491,26 +507,17 @@ impl ScheduleUse {
 
         with.extend(self.inputs);
 
-        if let Some(written) = builtin_action(
-            &self.uses,
-            id,
-            &with,
-            skipped.as_deref(),
-            &env.step_env,
-            &mut main,
-        )? {
-            return Ok(RunGroup {
-                main,
-                pre,
-                post,
-                skipped: None,
-                written,
-            });
-        }
+        let uses = Uses::parse(&self.uses)?;
+        let kind = UseKind::new(&uses);
+        let mut skipped_use = None;
+        let mut written = BTreeMap::new();
 
-        let skipped_use = should_skip_use(uses_exposed.as_ref());
-
-        if skipped_use.is_none() {
+        if let UseKind::Skip(reason) = kind {
+            skipped_use = Some(Cow::Borrowed(reason));
+        } else if let Some(toolchain) = rust_toolchain(&kind, uses.version, &with) {
+            let env = env.step_env.clone();
+            written = install_toolchain(&toolchain, id, skipped, env, &mut main);
+        } else {
             let c = ActionConfig::new(os, self.uses.as_ref())
                 .repo_from_name()
                 .with_run_on(run_on)
@@ -530,8 +537,8 @@ impl ScheduleUse {
             main,
             pre,
             post,
-            skipped: skipped_use.map(Cow::Borrowed),
-            written: BTreeMap::new(),
+            skipped: skipped_use,
+            written,
         })
     }
 }
@@ -554,120 +561,84 @@ struct RustToolchain<'a> {
     targets: Option<&'a RStr>,
 }
 
-/// Schedule an action which kick runs itself, if `uses` is one.
+/// Schedule the installation of a toolchain.
 ///
 /// Returns the environment variables it sets for the later steps of the job.
-fn builtin_action(
-    uses: &RStr,
+fn install_toolchain(
+    toolchain: &RustToolchain<'_>,
     id: Option<&Rc<RStr>>,
-    with: &BTreeMap<String, RString>,
-    skipped: Option<&str>,
-    env: &Rc<StepEnv>,
+    skipped: Option<String>,
+    env: Rc<StepEnv>,
     main: &mut Vec<Schedule>,
-) -> Result<Option<BTreeMap<String, RString>>> {
-    let Some((head, version)) = uses.split_once('@') else {
-        return Ok(None);
-    };
+) -> BTreeMap<String, RString> {
+    // NB: The toolchain is selected for the later steps of the job through
+    // their environment rather than with `rustup default`, which would change
+    // the default toolchain of the machine for good.
+    let mut written = BTreeMap::new();
 
-    let Some((user, repo)) = head.split_once('/') else {
-        return Ok(None);
-    };
-
-    if let Some(rust_toolchain) = rust_toolchain(user, repo, version, with)? {
-        let mut args = vec![
-            RString::from("toolchain"),
-            RString::from("install"),
-            rust_toolchain.version.to_owned(),
-        ];
-
-        if let Some(c) = rust_toolchain.components.as_deref() {
-            args.push(RString::from("-c"));
-            args.push(RString::from(c));
-        }
-
-        if let Some(t) = rust_toolchain.targets {
-            args.push(RString::from("-t"));
-            args.push(RString::from(t));
-        }
-
-        args.extend([
-            RString::from("--profile"),
-            RString::from("minimal"),
-            RString::from("--no-self-update"),
-        ]);
-
-        let group = [Schedule::StaticSetup(ScheduleStaticSetup::new(
-            "rustup",
-            "install toolchain",
-            args,
-            skipped.map(str::to_owned),
-            env.clone(),
-        ))];
-
-        main.push(Schedule::Group(ScheduleGroup::new(
-            Some(RStr::new("rust toolchain (builtin)").as_rc()),
-            id.cloned(),
-            Rc::from(group),
-        )));
-
-        // NB: The toolchain is selected for the later steps of the job through
-        // their environment rather than with `rustup default`, which would
-        // change the default toolchain of the machine for good.
-        let mut written = BTreeMap::new();
-
-        if skipped.is_none() {
-            written.insert(
-                String::from("RUSTUP_TOOLCHAIN"),
-                rust_toolchain.version.to_owned(),
-            );
-        }
-
-        return Ok(Some(written));
+    if skipped.is_none() {
+        written.insert(
+            String::from("RUSTUP_TOOLCHAIN"),
+            toolchain.version.to_owned(),
+        );
     }
 
-    Ok(None)
+    let mut args = vec![
+        RString::from("toolchain"),
+        RString::from("install"),
+        toolchain.version.to_owned(),
+    ];
+
+    if let Some(c) = toolchain.components.as_deref() {
+        args.push(RString::from("-c"));
+        args.push(RString::from(c));
+    }
+
+    if let Some(t) = toolchain.targets {
+        args.push(RString::from("-t"));
+        args.push(RString::from(t));
+    }
+
+    args.extend([
+        RString::from("--profile"),
+        RString::from("minimal"),
+        RString::from("--no-self-update"),
+    ]);
+
+    let group = [Schedule::StaticSetup(ScheduleStaticSetup::new(
+        "rustup",
+        "install toolchain",
+        args,
+        skipped,
+        env,
+    ))];
+
+    main.push(Schedule::Group(ScheduleGroup::new(
+        Some(RStr::new("rust toolchain (builtin)").as_rc()),
+        id.cloned(),
+        Rc::from(group),
+    )));
+
+    written
 }
 
-/// Extract a rust version from a `rust-toolchain` job.
+/// What an action which installs a toolchain is asked for.
 fn rust_toolchain<'a>(
-    user: &'a RStr,
-    repo: &'a RStr,
+    kind: &UseKind,
     version: &'a RStr,
     with: &'a BTreeMap<String, RString>,
-) -> Result<Option<RustToolchain<'a>>> {
-    if user.str_eq("dtolnay") && repo.str_eq("rust-toolchain") {
-        let version = with
-            .get("toolchain")
-            .map(RString::as_rstr)
-            .unwrap_or(version);
+) -> Option<RustToolchain<'a>> {
+    let (version, targets) = match kind {
+        UseKind::DtolnayToolchain => (version, "targets"),
+        UseKind::ActionsRsToolchain => (RStr::new("stable"), "target"),
+        UseKind::Run | UseKind::Skip(..) => return None,
+    };
 
-        let components = with.get("components").map(|v| split_join(v, ',', ','));
-        let targets = with.get("targets").map(RString::as_rstr);
-
-        return Ok(Some(RustToolchain {
-            version,
-            components,
-            targets,
-        }));
-    }
-
-    if user.str_eq("actions-rs") && repo.str_eq("toolchain") {
-        let version = with
-            .get("toolchain")
-            .map(RString::as_rstr)
-            .unwrap_or(RStr::new("stable"));
-
-        let components = with.get("components").map(|v| split_join(v, ',', ','));
-        let target = with.get("target").map(RString::as_rstr);
-
-        return Ok(Some(RustToolchain {
-            version,
-            components,
-            targets: target,
-        }));
-    }
-
-    Ok(None)
+    Some(RustToolchain {
+        version: with.get("toolchain").map_or(version, RString::as_rstr),
+        components: with.get("components").map(|v| split_join(v, ',', ',')),
+        targets: with.get(targets).map(RString::as_rstr),
+    })
 }
 
 fn split_join(value: &RStr, split: char, join: char) -> Cow<'_, RStr> {

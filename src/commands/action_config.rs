@@ -6,7 +6,7 @@ use crate::error::Result;
 use crate::config::Os;
 use crate::rstr::{RStr, RString};
 
-use super::{Batch, RunOn, SessionConfig, StepEnv};
+use super::{Batch, RunOn, SessionConfig, StepEnv, Uses};
 
 /// An actions configuration.
 pub(crate) struct ActionConfig<'a> {
@@ -17,7 +17,8 @@ pub(crate) struct ActionConfig<'a> {
     skipped: Option<String>,
     inputs: BTreeMap<String, RString>,
     env: StepEnv,
-    pub(super) repo: Option<&'a RStr>,
+    /// The repo which the action is in, like `owner/repo`.
+    pub(super) repo: Option<RString>,
 }
 
 impl<'a> ActionConfig<'a> {
@@ -35,15 +36,12 @@ impl<'a> ActionConfig<'a> {
         }
     }
 
-    /// Get the repo from the name of the name of the action, if it matches the
-    /// pattern `<user>/<repo>@<version>`.
+    /// Get the repo from the name of the action, if it is one which is in a
+    /// repo.
     pub(crate) fn repo_from_name(mut self) -> Self {
-        if let Some((repo, _)) = self.action_name.split_once('@')
-            && repo.find('/').is_some()
-        {
-            self.repo = Some(repo);
-        }
-
+        self.repo = Uses::parse(self.action_name)
+            .ok()
+            .map(|uses| uses.repository());
         self
     }
 

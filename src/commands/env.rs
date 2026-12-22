@@ -179,8 +179,8 @@ impl Env {
         }
 
         if let Some(c) = c {
-            if let Some(repo) = c.repo {
-                env.insert(String::from("GITHUB_ACTION_REPOSITORY"), repo.to_owned());
+            if let Some(repo) = &c.repo {
+                env.insert(String::from("GITHUB_ACTION_REPOSITORY"), repo.clone());
             }
 
             runner_os = c.os();

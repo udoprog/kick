@@ -18,10 +18,9 @@ use tracing::Level;
 
 use crate::action::ActionKind;
 use crate::ctxt::Ctxt;
-use crate::rstr::RStr;
 use crate::workflows::Eval;
 
-use super::{ActionError, ActionRunner, ActionRunners};
+use super::{ActionError, ActionName, ActionRunner, ActionRunners};
 
 const GITHUB_BASE: &str = "https://github.com";
 const WORKDIR: &str = "workdir";
@@ -82,30 +81,16 @@ struct KickMetaRef<'a> {
 /// Loaded uses.
 #[derive(Default)]
 pub(crate) struct Actions {
-    actions: BTreeSet<(String, String, String)>,
-    changed: Vec<(String, String, String)>,
+    actions: BTreeSet<ActionName>,
+    changed: Vec<ActionName>,
     pub(crate) found_node_versions: BTreeSet<Version>,
 }
 
 impl Actions {
-    /// Add an action by id.
-    pub(super) fn insert_action(&mut self, id: impl AsRef<RStr>) -> Result<()> {
-        let id = id.as_ref().to_exposed();
-        let u = Use::parse(id.as_ref())
-            .with_context(|| Message::BadActionUse { id: id.to_string() })?;
-
-        match u {
-            Use::Github(repo, name, version) => {
-                let inserted = self
-                    .actions
-                    .insert((repo.clone(), name.clone(), version.clone()));
-
-                if inserted {
-                    self.changed.push((repo, name, version));
-                }
-
-                Ok(())
-            }
+    /// Add an action to synchronize.
+    pub(super) fn insert_action(&mut self, action: ActionName) {
+        if self.actions.insert(action.clone()) {
+            self.changed.push(action);
         }
     }
 
@@ -125,7 +110,7 @@ impl Actions {
         let pending = self
             .changed
             .drain(..)
-            .filter(|(repo, name, version)| !runners.contains(&format!("{repo}/{name}@{version}")))
+            .filter(|action| !runners.contains(&action.to_string()))
             .collect::<Vec<_>>();
 
         if pending.is_empty() {
@@ -135,28 +120,7 @@ impl Actions {
         let cache_dir = cx.paths.cache.context(Message::MissingProjectDirs)?;
 
         let actions_dir = cache_dir.join("actions");
-
-        // Group entries by repo, so that a single fetch covers every version
-        // of it and no two fetches write the same bare git dir at once.
-        let mut groups = Vec::<RepoGroup<'_>>::new();
-        let mut group_index = HashMap::<(&str, &str), usize>::new();
-
-        for (repo, name, version) in &pending {
-            let index = *group_index
-                .entry((repo.as_str(), name.as_str()))
-                .or_insert_with(|| {
-                    groups.push(RepoGroup {
-                        repo,
-                        name,
-                        repo_dir: actions_dir.join(repo).join(name),
-                        versions: Vec::new(),
-                    });
-
-                    groups.len() - 1
-                });
-
-            groups[index].versions.push(version);
-        }
+        let (groups, order) = group_by_repo(&actions_dir, &pending);
 
         let mut opened = Vec::with_capacity(groups.len());
 
@@ -168,8 +132,8 @@ impl Actions {
                         Err::<(), _>(error).context(group.context()).unwrap_err(),
                     );
 
-                    for key in group.keys() {
-                        runners.insert_error(key, error.clone());
+                    for action in &group.actions {
+                        runners.insert_error(action.to_string(), error.clone());
                     }
 
                     opened.push(None);
@@ -180,10 +144,10 @@ impl Actions {
         let fetched = fetch_all(scope, &groups, &opened);
 
         // Load, export and register in a deterministic order.
-        for (repo, name, version) in &pending {
-            let index = group_index[&(repo.as_str(), name.as_str())];
-
-            let (Some((r, _)), Some(remotes)) = (&opened[index], &fetched[index]) else {
+        for (index, action) in order {
+            let (Some(group), Some(Some((r, _))), Some(Some(remotes))) =
+                (groups.get(index), opened.get(index), fetched.get(index))
+            else {
                 continue;
             };
 
@@ -191,16 +155,14 @@ impl Actions {
                 runners,
                 eval,
                 &r.to_thread_local(),
-                &groups[index].repo_dir,
-                repo,
-                name,
-                version,
+                &group.repo_dir,
+                action,
                 remotes.as_deref(),
                 &mut self.found_node_versions,
             );
 
             if let Err(error) = result {
-                let key = format!("{repo}/{name}@{version}");
+                let key = action.to_string();
                 let error = Err::<(), _>(error)
                     .context(Message::SyncingGithubAction {
                         action: key.clone(),
@@ -214,6 +176,44 @@ impl Actions {
     }
 }
 
+/// Group actions by repo, so that a single fetch covers every version of it and
+/// no two fetches write the same bare git dir at once.
+///
+/// Also returns every action in order, with the index of its group.
+fn group_by_repo<'a>(
+    actions_dir: &Path,
+    actions: &'a [ActionName],
+) -> (Vec<RepoGroup<'a>>, Vec<(usize, &'a ActionName)>) {
+    let mut groups = Vec::<RepoGroup<'_>>::new();
+    let mut order = Vec::with_capacity(actions.len());
+
+    for action in actions {
+        let of_repo = |g: &RepoGroup<'_>| g.owner == action.owner && g.repo == action.repo;
+
+        let index = match groups.iter().position(of_repo) {
+            Some(index) => index,
+            None => {
+                groups.push(RepoGroup {
+                    owner: &action.owner,
+                    repo: &action.repo,
+                    repo_dir: actions_dir.join(&action.owner).join(&action.repo),
+                    actions: Vec::new(),
+                });
+
+                groups.len().saturating_sub(1)
+            }
+        };
+
+        if let Some(group) = groups.get_mut(index) {
+            group.actions.push(action);
+        }
+
+        order.push((index, action));
+    }
+
+    (groups, order)
+}
+
 /// Maximum number of repos fetched at once.
 const MAX_CONCURRENT_FETCHES: usize = 4;
 
@@ -221,12 +221,12 @@ const MAX_CONCURRENT_FETCHES: usize = 4;
 /// processes fetching or exporting the same action.
 const LOCK: &str = ".kick.lock";
 
-/// Every pending version of one action repo.
+/// Every pending action of one repo.
 struct RepoGroup<'a> {
+    owner: &'a str,
     repo: &'a str,
-    name: &'a str,
     repo_dir: PathBuf,
-    versions: Vec<&'a str>,
+    actions: Vec<&'a ActionName>,
 }
 
 impl RepoGroup<'_> {
@@ -236,14 +236,15 @@ impl RepoGroup<'_> {
         }
     }
 
-    /// Every pending action of the group, like `owner/name@v1, owner/name@v2`.
+    /// Every pending action of the group, like `owner/repo@v1, owner/repo@v2`.
     fn label(&self) -> String {
-        self.keys().collect::<Vec<_>>().join(", ")
+        let actions = self.actions.iter().map(ToString::to_string);
+        actions.collect::<Vec<_>>().join(", ")
     }
 
-    fn keys(&self) -> impl Iterator<Item = String> {
-        let versions = self.versions.iter();
-        versions.map(|version| format!("{}/{}@{version}", self.repo, self.name))
+    /// The versions of the actions, which several of them can share.
+    fn versions(&self) -> BTreeSet<&str> {
+        self.actions.iter().map(|a| a.version.as_str()).collect()
     }
 
     /// Refspecs fetching every version into a local ref of the same name, so
@@ -252,7 +253,7 @@ impl RepoGroup<'_> {
     fn refspecs(&self) -> Vec<BString> {
         let mut refspecs = Vec::new();
 
-        for version in &self.versions {
+        for version in self.versions() {
             for name in version_refs(version) {
                 refspecs.push(BString::from(format!("+{name}:{name}")));
             }
@@ -399,9 +400,9 @@ fn fetch(
     r: &gix::ThreadSafeRepository,
     open: bool,
 ) -> Option<Vec<(BString, ObjectId)>> {
-    let url = format!("{GITHUB_BASE}/{}/{}", group.repo, group.name);
+    let url = format!("{GITHUB_BASE}/{}/{}", group.owner, group.repo);
 
-    let span = tracing::span!(Level::DEBUG, "fetch_action", ?url, versions = ?group.versions);
+    let span = tracing::span!(Level::DEBUG, "fetch_action", ?url, versions = ?group.versions());
     let _enter = span.enter();
 
     let _lock = match lock_repo(&group.repo_dir) {
@@ -441,19 +442,18 @@ fn fetch(
 /// If `remotes` is `None` or contains no action for `version`, the action is
 /// loaded from the id recorded in its cached workdir. Without one, this fails
 /// with why it couldn't be loaded from `remotes`.
-#[allow(clippy::too_many_arguments)]
 fn load_action(
     runners: &mut ActionRunners,
     eval: &Eval,
     r: &gix::Repository,
     repo_dir: &Path,
-    repo: &str,
-    name: &str,
-    version: &str,
+    action: &ActionName,
     remotes: Option<&[(BString, ObjectId)]>,
     node_versions: &mut BTreeSet<Version>,
 ) -> Result<()> {
-    let key = format!("{repo}/{name}@{version}");
+    let key = action.to_string();
+    let version = action.version.as_str();
+    let dir = &action.path;
 
     let work_dir = repo_dir.join(WORKDIR).join(version);
     let meta_path = work_dir.join(KICK_META_JSON);
@@ -476,7 +476,7 @@ fn load_action(
 
         let mut files = Vec::new();
 
-        let (kind, action) = match crate::action::load(r, eval, *id, &mut files) {
+        let (kind, action) = match crate::action::load(r, eval, *id, dir, &mut files) {
             Ok(found) => found,
             Err(error) => {
                 tracing::debug!(?remote_name, ?id, ?error, "Not an action");
@@ -521,7 +521,7 @@ fn load_action(
 
         // Load an action runner directly out of a repository without checking it out.
         let mut files = Vec::new();
-        let (kind, action) = crate::action::load(r, eval, meta.id.0, &mut files)?;
+        let (kind, action) = crate::action::load(r, eval, meta.id.0, dir, &mut files)?;
         found = Some((kind, action, files, meta));
     }
 
@@ -591,7 +591,7 @@ fn load_action(
         action.kind,
         action.defaults,
         action.outputs,
-        Rc::from(work_dir),
+        Rc::from(dir.to_path(work_dir)),
         Rc::from(repo_dir),
     );
 
@@ -640,28 +640,11 @@ fn write_meta(path: &Path, value: KickMetaRef<'_>) -> Result<()> {
     Ok(())
 }
 
-enum Use {
-    Github(String, String, String),
-}
-
-impl Use {
-    fn parse(uses: &str) -> Result<Self> {
-        let ((repo, name), version) = uses
-            .split_once('@')
-            .and_then(|(k, v)| Some((k.split_once('/')?, v)))
-            .context(Message::ExpectedActionFormat)?;
-
-        Ok(Self::Github(
-            repo.to_owned(),
-            name.to_owned(),
-            version.to_owned(),
-        ))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::Uses;
+    use crate::rstr::RStr;
 
     const DOCKER: &str = "runs:\n  using: docker\n";
     const COMPOSITE: &str = "runs:\n  using: composite\n  steps: []\n";
@@ -669,33 +652,118 @@ mod tests {
     /// Load `me/action@v1` from a repository where the given refs each contain
     /// an `action.yml`, or which can't be fetched.
     fn load(repo_dir: &Path, refs: Option<&[(&str, &str)]>) -> Result<(), String> {
+        let refs = refs.map(|refs| {
+            let refs = refs.iter();
+            refs.map(|&(name, manifest)| (name, vec![("action.yml", manifest)]))
+                .collect::<Vec<_>>()
+        });
+
+        let mut runners = ActionRunners::default();
+        load_named(&mut runners, repo_dir, "me/action@v1", refs.as_deref())
+    }
+
+    /// Load an action from a repository where the given refs each contain some
+    /// files.
+    fn load_named(
+        runners: &mut ActionRunners,
+        repo_dir: &Path,
+        name: &str,
+        refs: Option<&[(&str, Vec<(&str, &str)>)]>,
+    ) -> Result<(), String> {
         let (r, _) = open_repo(repo_dir).unwrap();
         let r = r.to_thread_local();
 
         let remotes = refs.map(|refs| {
-            let refs = refs.iter().map(|&(name, action_yml)| {
-                let blob = r.write_blob(action_yml).unwrap();
+            let refs = refs.iter().map(|(name, files)| {
                 let mut tree = r.empty_tree().edit().unwrap();
                 let kind = gix::objs::tree::EntryKind::Blob;
-                tree.upsert("action.yml", kind, blob).unwrap();
-                (BString::from(name), tree.write().unwrap().detach())
+
+                for &(path, contents) in files {
+                    let blob = r.write_blob(contents).unwrap();
+                    tree.upsert(path, kind, blob).unwrap();
+                }
+
+                (BString::from(*name), tree.write().unwrap().detach())
             });
 
             refs.collect::<Vec<_>>()
         });
 
         load_action(
-            &mut ActionRunners::default(),
+            runners,
             Eval::empty(),
             &r,
             repo_dir,
-            "me",
-            "action",
-            "v1",
+            &action(name),
             remotes.as_deref(),
             &mut BTreeSet::new(),
         )
         .map_err(|error| error.display_chain().to_string())
+    }
+
+    fn action(name: &str) -> ActionName {
+        Uses::parse(RStr::new(name)).unwrap().to_action()
+    }
+
+    #[test]
+    fn actions_of_a_repo_share_what_is_fetched() {
+        let names = [
+            "actions/cache@v4",
+            "me/action@v1",
+            "actions/cache/restore@v4",
+            "actions/cache/save@v3",
+        ];
+
+        let actions = names.map(action);
+        let (groups, order) = group_by_repo(Path::new("/cache"), &actions);
+        let dirs = groups.iter().map(|group| group.repo_dir.as_path());
+
+        assert!(dirs.eq([
+            Path::new("/cache/actions/cache"),
+            Path::new("/cache/me/action")
+        ]));
+
+        assert_eq!(
+            groups[0].refspecs(),
+            [
+                "+refs/heads/v3:refs/heads/v3",
+                "+refs/tags/v3:refs/tags/v3",
+                "+refs/heads/v4:refs/heads/v4",
+                "+refs/tags/v4:refs/tags/v4",
+            ]
+        );
+
+        let order = order
+            .iter()
+            .map(|(index, action)| (*index, action.to_string()));
+        assert!(order.eq([0, 1, 0, 0].into_iter().zip(names.map(str::to_owned))));
+    }
+
+    #[test]
+    fn action_in_a_directory_is_loaded_beside_the_one_in_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let who = |who: &str| format!("inputs: {{who: {{default: {who}}}}}\n{COMPOSITE}");
+        let (root, sub) = (who("root"), who("sub"));
+        let files = vec![("action.yml", &*root), ("a/b/action.yml", &*sub)];
+        let refs = [("refs/tags/v1", files)];
+        let work_dir = dir.path().join("workdir/v1");
+
+        // The second time around it is only in the cache.
+        for refs in [Some(&refs[..]), None] {
+            let mut runners = ActionRunners::default();
+
+            for (name, action_path, who) in [
+                ("me/action@v1", work_dir.clone(), "root"),
+                ("me/action/a/b@v1", work_dir.join("a/b"), "sub"),
+            ] {
+                load_named(&mut runners, dir.path(), name, refs).unwrap();
+                let runner = runners.get(name).unwrap();
+                assert_eq!(runner.action_path(), action_path);
+                assert_eq!(runner.repo_dir(), dir.path());
+                assert!(runner.defaults().eq([("who", who)]));
+                assert!(runner.action_path().join("action.yml").is_file());
+            }
+        }
     }
 
     #[test]

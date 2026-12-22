@@ -97,7 +97,8 @@ A few things to know about how jobs run:
   default toolchain is left as it is. Other `rust-toolchain` actions are
   skipped, and the Rust toolchain you have is used.
 * Other `uses:` steps are real actions. kick downloads them, caches them and
-  runs them with the `env:` of the step.
+  runs them with the `env:` of the step. An action can also be in a directory of
+  its repository, such as `actions/cache/restore@v4`.
 * Every step gets the `env:` of the workflow and of the job, also those which are
   actions. The closest one wins: a step over its job, and a job over the
   workflow. What a step writes to `$GITHUB_ENV` is for every step after it, and
