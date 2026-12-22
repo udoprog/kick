@@ -424,9 +424,14 @@ struct RepoOptions {
     ///
     /// In case an operation is cancelled, or for repos where the operation
     /// fails, this will cause the remaining repos to be saved to the set of the
-    /// specified names.
-    #[arg(long)]
+    /// specified names, which can contain a-z, A-Z, 0-9 and _.
+    #[arg(long, value_parser = new_set_name)]
     set_remaining: Vec<String>,
+}
+
+fn new_set_name(name: &str) -> Result<String> {
+    repo_sets::validate_new_name(name)?;
+    Ok(name.to_owned())
 }
 
 impl RepoOptions {
@@ -1695,10 +1700,22 @@ impl LoadedPaths<'_, '_> {
     }
 }
 
+/// The named sets which are referred to but do not exist, each only once.
+fn missing_sets<'a>(ops: &'a [SetOperations], sets: &repo_sets::RepoSets) -> BTreeSet<&'a str> {
+    ops.iter()
+        .flat_map(|s| s.sets.iter())
+        .filter_map(|(_, s)| match s {
+            Set::Named(name) if !sets.contains(name) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Evaluate set expressions into the set of repo paths they select.
 ///
 /// If `strict` is set, referring to a named set which does not exist is an
-/// error instead of being treated as empty. An unknown `@<group>` is always an
+/// error instead of being warned about and treated as empty, which it is before
+/// the first run saves a set such as `bad`. An unknown `@<group>` is always an
 /// error.
 fn evaluate_sets(
     ops: &[SetOperations],
@@ -1728,6 +1745,14 @@ fn evaluate_sets(
                 builtin: list(&mut SpecialSet::ALL.into_iter().map(SpecialSet::name)),
                 groups: list(&mut groups.iter().copied()),
             }));
+        }
+    }
+
+    if !strict {
+        for name in missing_sets(ops, sets) {
+            tracing::warn!(
+                "Set `{name}` does not exist and is treated as empty, list available sets with `kick set ls`"
+            );
         }
     }
 
@@ -2646,6 +2671,46 @@ mod tests {
             remaining.iter().collect::<Vec<_>>(),
             ["failed", "unvisited"]
         );
+    }
+
+    #[test]
+    fn finds_missing_sets() {
+        use super::{SetOperations, missing_sets};
+        use crate::repo_sets::{RepoSet, RepoSets};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut sets =
+            RepoSets::new(dir.path().join("persistent"), dir.path().join("temporary")).unwrap();
+        sets.create_persistent("core", &[], false).unwrap();
+        sets.save_temporary("good", RepoSet::default(), "test");
+        sets.commit().unwrap();
+
+        for (expr, expected) in [
+            ("core + good - @dirty", &[][..]),
+            ("bad", &["bad"]),
+            ("@all - my-set + my & core", &["my", "set"]),
+        ] {
+            let ops = [expr.parse::<SetOperations>().unwrap()];
+            let missing = missing_sets(&ops, &sets).into_iter().collect::<Vec<_>>();
+            assert_eq!(missing, expected, "{expr}");
+        }
+    }
+
+    #[test]
+    fn set_remaining_takes_names_for_expressions() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Opts {
+            #[command(flatten)]
+            repo: super::RepoOptions,
+        }
+
+        let opts = Opts::try_parse_from(["kick", "--set-remaining", "my_set"]).unwrap();
+        assert_eq!(opts.repo.set_remaining, ["my_set"]);
+
+        let error = Opts::try_parse_from(["kick", "--set-remaining", "my-set"]);
+        assert!(error.is_err_and(|e| e.to_string().contains("my-set")));
     }
 
     #[test]

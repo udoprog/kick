@@ -129,12 +129,26 @@ pub(crate) fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validate the name of a set which is to be created, which set expressions
+/// have to be able to refer to.
+pub(crate) fn validate_new_name(name: &str) -> Result<()> {
+    validate_name(name)?;
+
+    if !name.chars().all(is_expression_char) {
+        return Err(Error::from(Message::UnusableSetName {
+            name: name.to_owned(),
+        }));
+    }
+
+    Ok(())
+}
+
 /// Check whether a set name is reserved for temporary runs.
 pub(crate) fn is_reserved_name(name: &str) -> bool {
     matches!(name, "good" | "bad")
 }
 
-/// Validate a name for a persistent set.
+/// Validate a name for a persistent set, which might already exist.
 pub(crate) fn validate_persistent_name(name: &str) -> Result<()> {
     validate_name(name)?;
 
@@ -279,6 +293,27 @@ impl RepoSets {
         Ok(())
     }
 
+    /// Test if there is a set with the given name.
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.persistent.contains_key(id) || self.temporary.contains_key(id)
+    }
+
+    /// Find the file of a persistent set, whatever its name.
+    fn find_persistent(&self, name: &str) -> Option<PathBuf> {
+        if let Some(path) = self.persistent.get(name) {
+            return Some(path.clone());
+        }
+
+        // NB: Hidden files are not sets, but it used to be possible to create
+        // sets with such names.
+        if !name.starts_with('.') || validate_name(name).is_err() {
+            return None;
+        }
+
+        let path = self.persistent_dir.join(name);
+        path.is_file().then_some(path)
+    }
+
     /// List all available persistent and temporary sets.
     pub(crate) fn list(&self) -> Result<Vec<SetSummary>> {
         let mut summaries = Vec::new();
@@ -344,6 +379,7 @@ impl RepoSets {
         force: bool,
     ) -> Result<PathBuf> {
         validate_persistent_name(name)?;
+        validate_new_name(name)?;
 
         let path = self.persistent_dir.join(name);
 
@@ -379,6 +415,8 @@ impl RepoSets {
         validate_persistent_name(name)?;
 
         let Some(path) = self.persistent.get(name).cloned() else {
+            validate_new_name(name)?;
+
             if create {
                 let mut seen = HashSet::new();
                 let count = repos
@@ -454,10 +492,9 @@ impl RepoSets {
     /// Delete a persistent or temporary set. If both exist with the same name,
     /// the persistent set is deleted (matching lookup precedence).
     pub(crate) fn delete(&mut self, name: &str) -> Result<SetKind> {
-        validate_name(name)?;
-
-        if let Some(path) = self.persistent.remove(name) {
+        if let Some(path) = self.find_persistent(name) {
             remove_if_exists(&path)?;
+            self.persistent.remove(name);
             return Ok(SetKind::Persistent);
         }
 
@@ -474,17 +511,22 @@ impl RepoSets {
             return Ok(SetKind::Temporary);
         }
 
+        validate_name(name)?;
+
         Err(Error::from(Message::SetNotFound {
             name: name.to_owned(),
         }))
     }
 
-    /// Rename a persistent set.
+    /// Rename a persistent set. Any existing name can be renamed, so that sets
+    /// which can't be referred to can be given one which can.
     pub(crate) fn rename_persistent(&mut self, old: &str, new: &str) -> Result<PathBuf> {
-        validate_persistent_name(old)?;
         validate_persistent_name(new)?;
+        validate_new_name(new)?;
 
-        let Some(old_path) = self.persistent.get(old).cloned() else {
+        let Some(old_path) = self.find_persistent(old) else {
+            validate_name(old)?;
+
             if self.temporary.contains_key(old) {
                 return Err(Error::from(Message::CannotRenameTemporarySet {
                     old: old.to_owned(),
@@ -520,6 +562,10 @@ impl RepoSets {
     /// persistent sets directory if needed.
     pub(crate) fn persistent_path_for_edit(&mut self, name: &str) -> Result<PathBuf> {
         validate_persistent_name(name)?;
+
+        if !self.persistent.contains_key(name) {
+            validate_new_name(name)?;
+        }
 
         if !self.persistent_dir.is_dir() {
             fs::create_dir_all(&self.persistent_dir)
@@ -751,7 +797,8 @@ mod tests {
     use relative_path::RelativePathBuf;
 
     use super::{
-        RepoSet, RepoSets, SetKind, is_reserved_name, validate_name, validate_persistent_name,
+        RepoSet, RepoSets, SetKind, is_reserved_name, validate_name, validate_new_name,
+        validate_persistent_name,
     };
 
     #[test]
@@ -898,6 +945,61 @@ mod tests {
             fs::read_to_string(persistent_dir.join("core")).unwrap(),
             "# Core repositories\n\n# keep this note\nrepos/beta\nrepos/gamma\n"
         );
+    }
+
+    #[test]
+    fn new_names_can_be_used_in_expressions() {
+        for name in ["core", "my_set_1", "good", "A"] {
+            validate_new_name(name).unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let persistent_dir = dir.path().join("persistent");
+        let mut sets = RepoSets::new(&persistent_dir, dir.path().join("temporary")).unwrap();
+        sets.create_persistent("core", &[], false).unwrap();
+
+        for name in ["", "my-set", "a b", "x+y", ".foo", "@a", "å"] {
+            assert!(validate_new_name(name).is_err(), "{name}");
+            assert!(sets.create_persistent(name, &[], false).is_err(), "{name}");
+            assert!(sets.create_persistent(name, &[], true).is_err(), "{name}");
+            assert!(sets.add_persistent(name, &[], true).is_err(), "{name}");
+            assert!(sets.rename_persistent("core", name).is_err(), "{name}");
+            assert!(sets.persistent_path_for_edit(name).is_err(), "{name}");
+        }
+
+        assert_eq!(fs::read_dir(&persistent_dir).unwrap().count(), 1);
+    }
+
+    /// Sets which were created before their names were checked.
+    #[test]
+    fn existing_names_can_be_renamed_and_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let persistent_dir = dir.path().join("persistent");
+        fs::create_dir(&persistent_dir).unwrap();
+
+        for name in ["my-set", "x+y", ".foo", ".bar", "bad"] {
+            fs::write(persistent_dir.join(name), "repos/a\n").unwrap();
+        }
+
+        let mut sets = RepoSets::new(&persistent_dir, dir.path().join("temporary")).unwrap();
+
+        let repo = RelativePathBuf::from("repos/b");
+        assert_eq!(sets.add_persistent("my-set", &[repo], false).unwrap().0, 1);
+        sets.persistent_path_for_edit("my-set").unwrap();
+
+        for (old, new) in [("my-set", "my_set"), (".foo", "foo"), ("bad", "failed")] {
+            sets.rename_persistent(old, new).unwrap();
+            assert!(sets.load(new).unwrap().is_some(), "{new}");
+            assert!(sets.rename_persistent(old, "other").is_err(), "{old}");
+        }
+
+        for name in ["x+y", ".bar"] {
+            assert_eq!(sets.delete(name).unwrap(), SetKind::Persistent);
+            assert!(sets.delete(name).is_err(), "{name}");
+        }
+
+        assert!(sets.delete("../persistent/foo").is_err());
+        assert_eq!(fs::read_dir(&persistent_dir).unwrap().count(), 3);
     }
 
     #[test]

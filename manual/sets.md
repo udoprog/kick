@@ -73,6 +73,9 @@ kick set mv core primary
 kick set rm retry
 ```
 
+The name of a set can contain `a-z`, `A-Z`, `0-9` and `_`. Anything else, such as
+the `-` in `my-set`, would be read as part of a [set expression](#set-expressions).
+
 Persistent and temporary sets share one namespace, and a persistent set wins
 over a temporary one with the same name. `good` and `bad` are reserved for
 runs.
@@ -129,6 +132,9 @@ A name which is neither a built-in set nor a configured group is an error.
 kick check --set '@all - core'            # everything but the core repos
 kick run --set 'bad - @dirty' cargo test   # retry failures you haven't touched yet
 ```
+
+A set which doesn't exist is empty, and is warned about. This is the case for
+`bad` before the first run.
 
 Note that `--set` implies `--all`. Inside a project with its own `Kick.toml`,
 that selects from your *global* repos if any are declared. Run set expressions

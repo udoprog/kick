@@ -204,6 +204,10 @@ pub(crate) enum Message {
     SetNameStartsWithAt { name: String },
     #[message("Invalid set name `{name}`")]
     InvalidSetName { name: String },
+    #[message(
+        "Set name `{name}` can't be used in a set expression, it may only contain a-z, A-Z, 0-9 and _"
+    )]
+    UnusableSetName { name: String },
     #[message("Set name `{name}` is reserved for temporary runs")]
     ReservedSetName { name: String },
     #[message("Persistent set `{name}` already exists")]
