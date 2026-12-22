@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::mem::take;
+use std::ops::Range;
+use std::str::CharIndices;
 
 use crate::error::{Context, Message, Result};
 use nondestructive::yaml::{self, Id};
@@ -770,7 +772,7 @@ fn collect_job_cargos(
 
                             if layout.feature_matrix_seq.is_none()
                                 && let Some(var) = extract_matrix_feature_var(&command)
-                                && let Some(&seq_id) = job.matrix_sequences.get(var)
+                                && let Some(&seq_id) = job.matrix_sequences.get(&var)
                             {
                                 layout.feature_matrix_seq = Some(seq_id);
                             }
@@ -1757,57 +1759,34 @@ fn has_manual_deny_warnings(args: &[Option<String>]) -> bool {
 /// `--` when no other arguments remain after it.
 fn remove_manual_deny_warnings(cmd: &str) -> Option<String> {
     let (cmd, rest) = split_redirects(cmd)?;
-    let mut before = Vec::new();
-    let mut after = Vec::new();
-    let mut it = split_args(cmd).into_iter();
-    let mut saw_sep = false;
-
-    for arg in it.by_ref() {
-        if arg == "--" {
-            saw_sep = true;
-            break;
-        }
-        before.push(arg);
-    }
-
-    if !saw_sep {
-        return None;
-    }
-
-    let mut removed = false;
+    let mut it = split_args(cmd)?.into_iter();
+    let sep = it.find(|arg| arg.value == "--")?;
+    let mut edits = Vec::new();
+    let mut kept = false;
 
     while let Some(arg) = it.next() {
-        let unquoted = arg.trim_matches(|c| matches!(c, '\'' | '"'));
-        match unquoted {
-            "-Dwarnings" | "--deny=warnings" => {
-                removed = true;
-            }
-            "-D" | "--deny" => {
-                if let Some(next) = it.next() {
-                    if next.trim_matches(|c| matches!(c, '\'' | '"')) == "warnings" {
-                        removed = true;
-                    } else {
-                        after.push(arg);
-                        after.push(next);
-                    }
-                } else {
-                    after.push(arg);
+        match arg.value.as_str() {
+            "-Dwarnings" | "--deny=warnings" => edits.push(arg.removal()),
+            "-D" | "--deny" => match it.next() {
+                Some(next) if next.value == "warnings" => {
+                    edits.push(arg.removal());
+                    edits.push(next.removal());
                 }
-            }
-            _ => after.push(arg),
+                _ => kept = true,
+            },
+            _ => kept = true,
         }
     }
 
-    if !removed {
+    if edits.is_empty() {
         return None;
     }
 
-    if !after.is_empty() {
-        before.push("--");
-        before.extend(after);
+    if !kept {
+        edits.insert(0, sep.removal());
     }
 
-    Some(format!("{}{rest}", before.join(" ")))
+    Some(format!("{}{rest}", edit_args(cmd, &edits)?))
 }
 
 /// Split a command ahead of its first unquoted pipe, redirect, `&`, or comment,
@@ -1890,299 +1869,424 @@ fn split_redirects(cmd: &str) -> Option<(&str, &str)> {
 
 /// Add `flag` to the arguments of cargo, unless it's already one of them.
 fn insert_cargo_flag(cmd: &str, flag: &str) -> String {
-    let Some((cmd, rest)) = split_redirects(cmd) else {
-        return cmd.to_owned();
-    };
+    try_insert_cargo_flag(cmd, flag).unwrap_or_else(|| cmd.to_owned())
+}
 
-    let present = split_args(cmd)
-        .into_iter()
-        .take_while(|arg| *arg != "--")
-        .any(|arg| arg.trim_matches(['"', '\'']) == flag);
+fn try_insert_cargo_flag(cmd: &str, flag: &str) -> Option<String> {
+    let (args, rest) = split_redirects(cmd)?;
 
-    if present {
-        format!("{cmd}{rest}")
-    } else if let Some((before, after)) = cmd.split_once(" -- ") {
-        format!("{before} {flag} -- {after}{rest}")
-    } else if let Some(before) = cmd.strip_suffix(" --") {
-        format!("{before} {flag} --{rest}")
-    } else {
-        format!("{cmd} {flag}{rest}")
+    for arg in split_args(args)? {
+        if arg.value == flag {
+            return Some(cmd.to_owned());
+        }
+
+        if arg.value == "--" {
+            let (before, after) = args.split_at_checked(arg.range.start)?;
+            return Some(format!("{before}{flag} {after}{rest}"));
+        }
     }
+
+    Some(format!("{args} {flag}{rest}"))
 }
 
 /// Replace every target selection with a single `--lib`.
 fn replace_targets_with_lib(cmd: &str) -> String {
-    let Some((cmd, rest)) = split_redirects(cmd) else {
-        return cmd.to_owned();
-    };
+    try_replace_targets_with_lib(cmd).unwrap_or_else(|| cmd.to_owned())
+}
 
-    let mut out = Vec::new();
-    let mut it = split_args(cmd).into_iter();
+fn try_replace_targets_with_lib(cmd: &str) -> Option<String> {
+    let (cmd, rest) = split_redirects(cmd)?;
+    let mut edits = Vec::new();
+    let mut it = split_args(cmd)?.into_iter();
 
     while let Some(arg) = it.next() {
-        match arg.trim_matches(['"', '\'']) {
-            "--" => {
-                out.push(arg);
-                out.extend(it);
-                break;
+        match arg.value.as_str() {
+            "--" => break,
+            "--lib" | "--all-targets" | "--bins" | "--examples" | "--tests" | "--benches" => {
+                edits.push(arg.removal());
             }
-            "--lib" | "--all-targets" | "--bins" | "--examples" | "--tests" | "--benches" => {}
             "--bin" | "--example" | "--test" | "--bench" => {
-                it.next();
+                edits.push(arg.removal());
+                edits.extend(it.next().map(|name| name.removal()));
             }
             selector
                 if selector.starts_with("--bin=")
                     || selector.starts_with("--example=")
                     || selector.starts_with("--test=")
-                    || selector.starts_with("--bench=") => {}
-            _ => out.push(arg),
+                    || selector.starts_with("--bench=") =>
+            {
+                edits.push(arg.removal());
+            }
+            _ => {}
         }
     }
 
-    let args = insert_cargo_flag(&out.join(" "), "--lib");
-    format!("{args}{rest}")
+    let args = try_insert_cargo_flag(&edit_args(cmd, &edits)?, "--lib")?;
+    Some(format!("{args}{rest}"))
 }
 
+/// Replace every feature selection with a single `--all-features`.
 fn replace_feature_flags_with_all(cmd: &str) -> String {
-    let Some((cmd, rest)) = split_redirects(cmd) else {
-        return cmd.to_owned();
-    };
+    try_replace_feature_flags_with_all(cmd).unwrap_or_else(|| cmd.to_owned())
+}
 
-    let mut out = Vec::new();
-    let mut it = split_args(cmd).into_iter();
-    let mut after_sep = false;
+fn try_replace_feature_flags_with_all(cmd: &str) -> Option<String> {
+    let (cmd, rest) = split_redirects(cmd)?;
+    let mut edits = Vec::new();
+    let mut it = split_args(cmd)?.into_iter();
 
     while let Some(arg) = it.next() {
-        if after_sep {
-            out.push(arg);
-            continue;
-        }
-
-        if arg == "--" {
-            after_sep = true;
-            out.push(arg);
-            continue;
-        }
-
-        match arg {
-            "--no-default-features" | "--all-features" => {}
+        match arg.value.as_str() {
+            "--" => break,
+            "--no-default-features" | "--all-features" => edits.push(arg.removal()),
             "--features" | "-F" => {
-                it.next();
+                edits.push(arg.removal());
+                edits.extend(it.next().map(|list| list.removal()));
             }
-            arg if arg.starts_with("--features=") || arg.starts_with("-F=") => {}
-            _ => out.push(arg),
+            value if value.starts_with("--features=") || value.starts_with("-F=") => {
+                edits.push(arg.removal());
+            }
+            _ => {}
         }
     }
 
-    let args = insert_cargo_flag(&out.join(" "), "--all-features");
-    format!("{args}{rest}")
+    let args = try_insert_cargo_flag(&edit_args(cmd, &edits)?, "--all-features")?;
+    Some(format!("{args}{rest}"))
 }
 
+/// Remove missing features from the feature lists of a command, along with the
+/// flag of a list which ends up empty.
+///
+/// Returns `None` if there is nothing to remove, or the command can't be edited.
 fn remove_missing_features_from_cmd(cmd: &str, missing: &HashSet<&str>) -> Option<String> {
     let (cmd, rest) = split_redirects(cmd)?;
-    let mut out: Vec<String> = Vec::new();
-    let mut it = split_args(cmd).into_iter();
-    let mut after_sep = false;
-    let mut changed = false;
-
-    let filter_list = |raw: &str, changed: &mut bool| -> String {
-        let kept: Vec<&str> = raw
-            .split(',')
-            .filter(|part| {
-                let trimmed = part.trim();
-                if missing.contains(trimmed) {
-                    *changed = true;
-                    false
-                } else {
-                    !trimmed.is_empty()
-                }
-            })
-            .collect();
-        kept.join(",")
-    };
+    let mut edits = Vec::new();
+    let mut it = split_args(cmd)?.into_iter();
 
     while let Some(arg) = it.next() {
-        if after_sep {
-            out.push(arg.to_owned());
-            continue;
-        }
-
-        if arg == "--" {
-            after_sep = true;
-            out.push(arg.to_owned());
-            continue;
-        }
-
-        match arg {
+        let (flag, prefix, list) = match arg.value.as_str() {
+            "--" => break,
             "--features" | "-F" => {
-                if let Some(val) = it.next() {
-                    let filtered = filter_list(val, &mut changed);
-                    if !filtered.is_empty() {
-                        out.push(arg.to_owned());
-                        out.push(filtered);
-                    }
-                }
+                let Some(list) = it.next() else {
+                    break;
+                };
+
+                (Some(arg), "", list)
             }
-            arg if let Some(val) = arg.strip_prefix("--features=") => {
-                let filtered = filter_list(val, &mut changed);
-                if !filtered.is_empty() {
-                    out.push(format!("--features={filtered}"));
-                }
-            }
-            arg if let Some(val) = arg.strip_prefix("-F=") => {
-                let filtered = filter_list(val, &mut changed);
-                if !filtered.is_empty() {
-                    out.push(format!("-F={filtered}"));
-                }
-            }
-            _ => out.push(arg.to_owned()),
+            value if value.starts_with("--features=") => (None, "--features=", arg),
+            value if value.starts_with("-F=") => (None, "-F=", arg),
+            _ => continue,
+        };
+
+        let features = list.value.strip_prefix(prefix)?;
+
+        let Some(kept) = remove_from_feature_list(features, missing) else {
+            continue;
+        };
+
+        if kept.is_empty() {
+            edits.extend(flag.map(|flag| flag.removal()));
+            edits.push(list.removal());
+        } else {
+            let quote = list.rewrite_quote(&kept)?;
+            edits.push((list.range, format!("{prefix}{quote}{kept}{quote}")));
         }
     }
 
-    changed.then(|| format!("{}{rest}", out.join(" ")))
+    if edits.is_empty() {
+        return None;
+    }
+
+    Some(format!("{}{rest}", edit_args(cmd, &edits)?))
 }
 
-fn extract_matrix_feature_var(cmd: &str) -> Option<&str> {
+/// Remove missing features from a list separated by commas or whitespace,
+/// keeping the separators between the ones which remain.
+///
+/// Returns `None` if none of them are in the list.
+fn remove_from_feature_list(list: &str, missing: &HashSet<&str>) -> Option<String> {
+    let mut out = String::new();
+    let mut separator = String::new();
+    let mut removed = false;
+    let mut after_removed = false;
+
+    for part in list.split_inclusive(is_feature_separator) {
+        let feature = part.trim_end_matches(is_feature_separator);
+
+        if missing.contains(feature) {
+            removed = true;
+            after_removed = true;
+            continue;
+        }
+
+        if !feature.is_empty() {
+            if !out.is_empty() {
+                out.push_str(&separator);
+            }
+
+            out.push_str(feature);
+            separator.clear();
+            after_removed = false;
+        }
+
+        if !after_removed {
+            separator.push_str(part.strip_prefix(feature).unwrap_or_default());
+        }
+    }
+
+    removed.then_some(out)
+}
+
+/// Cargo separates features by commas and whitespace.
+fn is_feature_separator(c: char) -> bool {
+    c == ',' || c.is_whitespace()
+}
+
+fn extract_matrix_feature_var(cmd: &str) -> Option<String> {
     let (cmd, _) = split_redirects(cmd)?;
-    let mut it = split_args(cmd).into_iter();
+    let mut it = split_args(cmd)?.into_iter().map(|arg| arg.value);
 
     while let Some(arg) = it.next() {
         if arg == "--" {
             break;
         }
 
-        let val = match arg {
+        let val = match arg.as_str() {
             "--features" | "-F" => it.next(),
             arg => arg
                 .strip_prefix("--features=")
-                .or_else(|| arg.strip_prefix("-F=")),
+                .or_else(|| arg.strip_prefix("-F="))
+                .map(str::to_owned),
         };
 
-        if let Some(val) = val {
-            let trimmed = val.trim_matches(|c| matches!(c, '\'' | '"'));
-            if let Some(inner) = trimmed
-                .strip_prefix("${{")
-                .and_then(|s| s.strip_suffix("}}"))
-                && let Some(var) = inner.trim().strip_prefix("matrix.")
-                && !var.is_empty()
-                && !var.contains('.')
-            {
-                return Some(var);
-            }
+        if let Some(val) = val
+            && let Some(inner) = val.strip_prefix("${{").and_then(|s| s.strip_suffix("}}"))
+            && let Some(var) = inner.trim().strip_prefix("matrix.")
+            && !var.is_empty()
+            && !var.contains('.')
+        {
+            return Some(var.to_owned());
         }
     }
 
     None
 }
 
-/// Split a `run:` script into individual commands on newlines and `&&`,
-/// joining backslash-newline continuations and keeping `${{ ... }}`
-/// expressions intact.
+/// Split a `run:` script into individual commands on newlines, `;` and `&&`,
+/// joining backslash-newline continuations and keeping quotes, comments and
+/// `${{ ... }}` expressions intact.
 fn split_commands(run: &str) -> Vec<String> {
-    let joined = run.replace("\\\r\n", " ").replace("\\\n", " ");
     let mut commands = Vec::new();
-    let mut start = 0;
-    let mut in_expr = false;
+    let mut command = String::new();
     let mut quote = None;
-    let mut it = joined.char_indices().peekable();
+    let mut in_word = false;
+    let mut it = run.char_indices();
 
-    let push_command = |commands: &mut Vec<String>, slice: &str| {
-        let trimmed = slice.trim();
+    let push_command = |commands: &mut Vec<String>, command: &mut String| {
+        let trimmed = command.trim();
+
         if !trimmed.is_empty() && !trimmed.starts_with('#') {
             commands.push(trimmed.to_owned());
         }
+
+        command.clear();
     };
 
     while let Some((i, c)) = it.next() {
-        if in_expr {
-            if c == '}' && joined.get(i..).is_some_and(|s| s.starts_with("}}")) {
-                it.next();
-                in_expr = false;
-            }
+        let tail = run.get(i..).unwrap_or_default();
+
+        if tail.starts_with("${{") {
+            command.push_str(take_expression(&mut it, tail));
+            in_word = true;
             continue;
         }
 
-        if let Some(q) = quote {
-            if c == q {
+        match (quote, c) {
+            (Some(q), c) if c == q => {
                 quote = None;
+                command.push(c);
             }
-            continue;
-        }
-
-        if joined.get(i..).is_some_and(|s| s.starts_with("${{")) {
-            it.next();
-            it.next();
-            in_expr = true;
-            continue;
-        }
-
-        match c {
-            '\'' | '"' => quote = Some(c),
-            '\n' | ';' => {
-                if let Some(slice) = joined.get(start..i) {
-                    push_command(&mut commands, slice);
+            (Some('\''), c) => command.push(c),
+            (_, '\\') => {
+                if tail.starts_with("\\\n") || tail.starts_with("\\\r\n") {
+                    it.by_ref().find(|(_, c)| *c == '\n');
+                    command.push(' ');
+                    in_word &= quote.is_some();
+                } else {
+                    command.push(c);
+                    command.extend(it.next().map(|(_, c)| c));
+                    in_word = true;
                 }
-                start = i + c.len_utf8();
             }
-            '&' if joined.get(i..).is_some_and(|s| s.starts_with("&&")) => {
-                if let Some(slice) = joined.get(start..i) {
-                    push_command(&mut commands, slice);
+            (Some(_), c) => command.push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                command.push(c);
+                in_word = true;
+            }
+            (None, '#') if !in_word => {
+                let comment = tail.split('\n').next().unwrap_or_default();
+                command.push_str(comment);
+
+                while tail.len().saturating_sub(it.as_str().len()) < comment.len() {
+                    it.next();
                 }
+            }
+            (None, '\n' | ';') => {
+                push_command(&mut commands, &mut command);
+                in_word = false;
+            }
+            (None, '&') if tail.starts_with("&&") => {
                 it.next();
-                start = i + 2;
+                push_command(&mut commands, &mut command);
+                in_word = false;
             }
-            _ => {}
+            (None, c) => {
+                command.push(c);
+                in_word = !c.is_whitespace() && !matches!(c, '&' | '|' | '(' | ')');
+            }
         }
     }
 
-    if let Some(slice) = joined.get(start..) {
-        push_command(&mut commands, slice);
-    }
+    push_command(&mut commands, &mut command);
     commands
 }
 
-/// Split a run command into whitespace-separated arguments, keeping GitHub
-/// expressions like `${{ matrix.feature }}` within a single argument.
-fn split_args(command: &str) -> Vec<&str> {
+/// Advance past the expression at the start of `tail`, the first character of
+/// which has been consumed, and return it. An unterminated expression extends to
+/// the end.
+fn take_expression<'a>(it: &mut CharIndices<'_>, tail: &'a str) -> &'a str {
+    let after = tail.split_once("}}").map_or("", |(_, after)| after);
+
+    while it.as_str().len() > after.len() {
+        it.next();
+    }
+
+    tail.strip_suffix(after).unwrap_or(tail)
+}
+
+/// An argument of a command.
+#[derive(Debug)]
+struct Arg<'a> {
+    /// The argument as written.
+    source: &'a str,
+    /// The argument with quotes and escapes removed, but expressions kept.
+    value: String,
+    /// The range of the argument in the command.
+    range: Range<usize>,
+    /// Where the previous argument ends.
+    previous_end: usize,
+}
+
+impl Arg<'_> {
+    /// An edit which removes the argument and the whitespace ahead of it.
+    fn removal(&self) -> (Range<usize>, String) {
+        (self.previous_end..self.range.end, String::new())
+    }
+
+    /// The quote to put around a value replacing part of this argument, which is
+    /// empty if the argument isn't quoted.
+    ///
+    /// Returns `None` if the value might not mean the same in those quotes.
+    fn rewrite_quote(&self, value: &str) -> Option<&'static str> {
+        if self.source.contains('\\') || value.contains(['\'', '"']) {
+            return None;
+        }
+
+        match (self.source.contains('\''), self.source.contains('"')) {
+            (false, false) => Some(""),
+            (true, false) => Some("'"),
+            (false, true) => Some("\""),
+            (true, true) => None,
+        }
+    }
+}
+
+/// Apply edits, which must be in order, to the arguments of a command.
+fn edit_args(cmd: &str, edits: &[(Range<usize>, String)]) -> Option<String> {
+    let mut out = String::with_capacity(cmd.len());
+    let mut last = 0;
+
+    for (range, replacement) in edits {
+        out.push_str(cmd.get(last..range.start)?);
+        out.push_str(replacement);
+        last = range.end;
+    }
+
+    out.push_str(cmd.get(last..)?);
+    Some(out.trim_start().to_owned())
+}
+
+/// Split a command into arguments like a shell does, keeping GitHub expressions
+/// like `${{ matrix.feature }}` within a single argument.
+///
+/// Returns `None` if a quote is unbalanced.
+fn split_args(command: &str) -> Option<Vec<Arg<'_>>> {
     let mut args = Vec::new();
-    let mut start = None;
-    let mut in_expr = false;
-    let mut it = command.char_indices().peekable();
+    let mut word: Option<(usize, String)> = None;
+    let mut quote = None;
+    let mut previous_end = 0;
+    let mut it = command.char_indices();
+
+    let mut push_arg = |start: usize, end: usize, value: String| {
+        args.push(Arg {
+            source: command.get(start..end)?,
+            value,
+            range: start..end,
+            previous_end,
+        });
+
+        previous_end = end;
+        Some(())
+    };
 
     while let Some((i, c)) = it.next() {
-        if in_expr {
-            if c == '}' && command[i..].starts_with("}}") {
-                it.next();
-                in_expr = false;
+        if quote.is_none() && c.is_whitespace() {
+            if let Some((start, value)) = word.take() {
+                push_arg(start, i, value)?;
             }
 
             continue;
         }
 
-        if c.is_whitespace() {
-            if let Some(s) = start.take() {
-                args.push(&command[s..i]);
-            }
+        let (_, value) = word.get_or_insert_with(|| (i, String::new()));
+        let tail = command.get(i..)?;
 
+        // Expressions are expanded before the shell sees them.
+        if tail.starts_with("${{") {
+            value.push_str(take_expression(&mut it, tail));
             continue;
         }
 
-        if start.is_none() {
-            start = Some(i);
-        }
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some('\''), c) => value.push(c),
+            (_, '\\') => match it.next() {
+                Some((_, '\n')) => {}
+                Some((_, c)) => {
+                    // Only some characters can be escaped in double quotes.
+                    if quote.is_some() && !matches!(c, '$' | '`' | '"' | '\\') {
+                        value.push('\\');
+                    }
 
-        if command[i..].starts_with("${{") {
-            it.next();
-            it.next();
-            in_expr = true;
+                    value.push(c);
+                }
+                None => value.push('\\'),
+            },
+            (None, '\'' | '"') => quote = Some(c),
+            (_, c) => value.push(c),
         }
     }
 
-    if let Some(s) = start {
-        args.push(&command[s..]);
+    if quote.is_some() {
+        return None;
     }
 
-    args
+    if let Some((start, value)) = word {
+        push_arg(start, command.len(), value)?;
+    }
+
+    Some(args)
 }
 
 /// Split the arguments of a run command, up to any pipe or redirect, and
@@ -2190,50 +2294,32 @@ fn split_args(command: &str) -> Vec<&str> {
 /// its matrix.
 ///
 /// An argument with an expression which cannot be evaluated to a non-empty
-/// value is `None`, since nothing can be said about its value.
+/// value is `None`, since nothing can be said about its value. A command which
+/// can't be split has no arguments.
 fn evaluate_args(eval: &Eval, command: &str) -> Vec<Option<String>> {
     let mut out = Vec::new();
     let command = split_redirects(command).map_or(command, |(args, _)| args);
 
-    for arg in split_args(command) {
-        let (quoted, inner) = if let Some(inner) = arg
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .or_else(|| arg.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-        {
-            (true, inner)
-        } else {
-            (false, arg)
-        };
-
-        if !inner.contains("${{") {
-            out.push(Some(inner.to_owned()));
+    for arg in split_args(command).unwrap_or_default() {
+        if !arg.source.contains("${{") {
+            out.push(Some(arg.value));
             continue;
         }
 
-        let Some(value) = eval.eval(inner).ok() else {
+        let value = eval.eval(arg.source).ok();
+        let value = value.as_ref().map(|value| value.to_exposed());
+
+        // The shell sees the expanded value, so it might be several arguments.
+        let expanded = value
+            .as_deref()
+            .filter(|value| !value.contains("${{"))
+            .and_then(split_args)
+            .unwrap_or_default();
+
+        if expanded.iter().all(|arg| arg.value.is_empty()) {
             out.push(None);
-            continue;
-        };
-
-        let value = value.to_exposed();
-
-        if value.is_empty() || value.contains("${{") {
-            out.push(None);
-            continue;
-        }
-
-        if quoted {
-            out.push(Some(value.into_owned()));
         } else {
-            let mut parts = value.split_whitespace().peekable();
-            if parts.peek().is_none() {
-                out.push(None);
-            } else {
-                for part in parts {
-                    out.push(Some(part.to_owned()));
-                }
-            }
+            out.extend(expanded.into_iter().map(|arg| Some(arg.value)));
         }
     }
 
@@ -2305,10 +2391,7 @@ fn process_features<'a>(
     let mut features_list = Vec::new();
 
     let mut parse_feature_list = |arg: &str| {
-        for feature in arg
-            .split(|c: char| c == ',' || c.is_whitespace())
-            .filter(|s| !s.is_empty())
-        {
+        for feature in arg.split(is_feature_separator).filter(|s| !s.is_empty()) {
             // `default` always exists, but is not included in
             // the set of features of the manifest.
             if feature != "default" && !features.contains(feature) {
@@ -2398,8 +2481,8 @@ mod tests {
         Cargo, FeatureCheckOptions, FeatureComboReport, RunIdentity, check_env_deny_warnings,
         check_feature_combos, evaluate_args, flags_deny_warnings, has_manual_deny_warnings,
         identify_command, insert_cargo_flag, remove_manual_deny_warnings,
-        replace_feature_flags_with_all, replace_targets_with_lib, split_args, split_commands,
-        split_redirects, stage_msrv_edits, stage_non_lib_combo_edits,
+        remove_missing_features_from_cmd, replace_feature_flags_with_all, replace_targets_with_lib,
+        split_args, split_commands, split_redirects, stage_msrv_edits, stage_non_lib_combo_edits,
     };
 
     fn parse_cargos(commands: &[&str], features: &HashSet<String>) -> Vec<Cargo> {
@@ -2429,10 +2512,20 @@ mod tests {
         }
     }
 
+    fn sources(command: &str) -> Vec<&str> {
+        let args = split_args(command).unwrap();
+        args.into_iter().map(|arg| arg.source).collect()
+    }
+
+    fn values(command: &str) -> Vec<String> {
+        let args = split_args(command).unwrap();
+        args.into_iter().map(|arg| arg.value).collect()
+    }
+
     #[test]
     fn split_args_keeps_expressions() {
         assert_eq!(
-            split_args("cargo check  --features ${{ matrix.feature }} --lib"),
+            sources("cargo check  --features ${{ matrix.feature }} --lib"),
             [
                 "cargo",
                 "check",
@@ -2442,11 +2535,207 @@ mod tests {
             ]
         );
         assert_eq!(
-            split_args("cargo test -F a,${{ matrix.x }}"),
+            sources("cargo test -F a,${{ matrix.x }}"),
             ["cargo", "test", "-F", "a,${{ matrix.x }}"]
         );
-        assert_eq!(split_args("cargo ${{ a }}"), ["cargo", "${{ a }}"]);
-        assert_eq!(split_args("  "), Vec::<&str>::new());
+        assert_eq!(
+            values("cargo \"${{ matrix.a || 'b' }}\""),
+            ["cargo", "${{ matrix.a || 'b' }}"]
+        );
+        assert_eq!(sources("cargo ${{ a }}"), ["cargo", "${{ a }}"]);
+        assert_eq!(sources("  "), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn split_args_follows_quotes_and_escapes() {
+        let command = r#"cargo  --features "a b" --features='a b' a\ b "\"\d" '\' "" x'y'"z""#;
+
+        assert_eq!(
+            sources(command),
+            [
+                "cargo",
+                "--features",
+                "\"a b\"",
+                "--features='a b'",
+                "a\\ b",
+                r#""\"\d""#,
+                r"'\'",
+                "\"\"",
+                "x'y'\"z\"",
+            ]
+        );
+        assert_eq!(
+            values(command),
+            [
+                "cargo",
+                "--features",
+                "a b",
+                "--features=a b",
+                "a b",
+                r#""\d"#,
+                r"\",
+                "",
+                "xyz",
+            ]
+        );
+
+        for arg in split_args(command).unwrap() {
+            assert_eq!(&command[arg.range], arg.source);
+        }
+
+        assert!(split_args("cargo build \"a").is_none());
+        assert!(split_args("cargo build don't").is_none());
+    }
+
+    #[test]
+    fn split_commands_skips_comments() {
+        for (run, expected) in [
+            (
+                "# don't forget this\ncargo test --features nope\n",
+                &["cargo test --features nope"][..],
+            ),
+            (
+                "cargo test # don't; stop && here\ncargo build",
+                &["cargo test # don't; stop && here", "cargo build"],
+            ),
+            ("# not continued \\\ncargo test", &["cargo test"]),
+            ("true;# don't\ncargo test", &["true", "cargo test"]),
+            (
+                "echo a#b's c' && cargo test",
+                &["echo a#b's c'", "cargo test"],
+            ),
+            (
+                "echo '# a' \"# b\" \\# && cargo test",
+                &["echo '# a' \"# b\" \\#", "cargo test"],
+            ),
+            (
+                "echo \\\" \"\\\"\" && cargo test",
+                &["echo \\\" \"\\\"\"", "cargo test"],
+            ),
+            (
+                "cargo test \\\n--lib \\\r\n--all-features",
+                &["cargo test  --lib  --all-features"],
+            ),
+            (
+                "cargo test ${{ matrix.a && 'b;c' }}; cargo build",
+                &["cargo test ${{ matrix.a && 'b;c' }}", "cargo build"],
+            ),
+        ] {
+            assert_eq!(split_commands(run), expected, "{run}");
+        }
+
+        let cargos = parse_cargos(
+            &["# don't forget this\ncargo test --features nope\n"],
+            &features(),
+        );
+        assert_eq!(cargos.len(), 1);
+        assert_eq!(cargos[0].missing_features, ["nope"]);
+    }
+
+    #[test]
+    fn quoted_features_are_separated_by_commas_and_whitespace() {
+        let eval = Eval::empty();
+
+        for command in [
+            "cargo check --features \"std nope\"",
+            "cargo check --features 'std nope'",
+            "cargo check --features='std nope'",
+            "cargo check \"--features=std, nope\"",
+            "cargo check -F std\\ nope",
+        ] {
+            assert_eq!(missing(eval, command), ["nope"], "{command}");
+        }
+
+        let mut tree = Tree::new();
+        tree.insert(["matrix", "args"], "--features \"std nope\"");
+        tree.insert(["matrix", "features"], "std nope");
+
+        for command in [
+            "cargo check ${{ matrix.args }}",
+            "cargo check --features \"${{ matrix.features }}\"",
+        ] {
+            assert_eq!(missing(Eval::new(&tree), command), ["nope"], "{command}");
+        }
+    }
+
+    #[test]
+    fn unknown_features_are_removed_from_quoted_lists() {
+        let unknown = HashSet::from(["nope"]);
+
+        for (command, expected) in [
+            (
+                "cargo check --lib --features \"std nope\"",
+                "cargo check --lib --features \"std\"",
+            ),
+            (
+                "cargo check --features 'nope std yaml'  --lib",
+                "cargo check --features 'std yaml'  --lib",
+            ),
+            (
+                "cargo check --features='std nope yaml'",
+                "cargo check --features='std yaml'",
+            ),
+            (
+                "cargo check \"--features=std, nope, yaml\"",
+                "cargo check --features=\"std, yaml\"",
+            ),
+            (
+                "cargo check -F=nope,std -- \"a  b\"",
+                "cargo check -F=std -- \"a  b\"",
+            ),
+            ("cargo check --features \"nope\" --lib", "cargo check --lib"),
+            ("--features 'nope' --lib", "--lib"),
+        ] {
+            assert_eq!(
+                remove_missing_features_from_cmd(command, &unknown).as_deref(),
+                Some(expected),
+                "{command}"
+            );
+        }
+
+        for command in [
+            "cargo check --features \"std nope",
+            "cargo check --features \"std yaml\"",
+            "cargo check --features std\\ nope\\ yaml",
+        ] {
+            assert_eq!(remove_missing_features_from_cmd(command, &unknown), None);
+        }
+    }
+
+    #[test]
+    fn quoted_arguments_are_rewritten_whole() {
+        for command in [
+            "cargo build --features \"a b\"",
+            "cargo build --features 'a b'",
+            "cargo build --features='a b'",
+            "cargo build \"--features=a b\"",
+            "cargo build -F a\\ b",
+        ] {
+            let (updated, fixed) = fix_job(
+                &[command],
+                &HashSet::from(["a".to_owned(), "b".to_owned()]),
+                true,
+            );
+            assert_eq!(
+                updated,
+                job(&["cargo build --lib --all-features"]),
+                "{command}"
+            );
+            assert!(fixed.contains(command), "{command}");
+        }
+
+        assert_eq!(
+            replace_targets_with_lib("cargo build --bin 'a b' --config  'x = \"a  b\"'"),
+            "cargo build --config  'x = \"a  b\"' --lib"
+        );
+        assert_eq!(
+            insert_cargo_flag("cargo build --config 'a -- b' -- c", "--lib"),
+            "cargo build --config 'a -- b' --lib -- c"
+        );
+        assert_eq!(
+            remove_manual_deny_warnings("cargo clippy --config 'a  b' -- '-D' \"warnings\""),
+            Some("cargo clippy --config 'a  b'".into())
+        );
     }
 
     #[test]
@@ -2789,7 +3078,11 @@ mod tests {
 
         assert_eq!(
             extract_matrix_feature_var("cargo check --lib --features ${{ matrix.feature }}"),
-            Some("feature")
+            Some("feature".into())
+        );
+        assert_eq!(
+            extract_matrix_feature_var("cargo check --lib --features=\"${{ matrix.feature }}\""),
+            Some("feature".into())
         );
         assert_eq!(
             extract_matrix_feature_var("cargo check --lib --features=std"),
