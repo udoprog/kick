@@ -89,7 +89,8 @@ its environment and the script which contains the step. Secrets are shown as
 
 A few things to know about how jobs run:
 
-* `actions/checkout` steps are skipped: you are already in the checkout.
+* `actions/checkout` steps are skipped: you are already in the checkout. Neither
+  it nor the toolchain actions below are downloaded.
 * `dtolnay/rust-toolchain` and `actions-rs/toolchain` steps install the
   toolchain they ask for with `rustup toolchain install`, with its components
   and targets, and select it for the steps after them in the job by setting

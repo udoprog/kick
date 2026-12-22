@@ -606,8 +606,14 @@ fn load_meta(path: &Path) -> Result<Option<KickMeta>> {
         Err(e) => return Err(e).with_context(|| Message::Path(path.to_owned())),
     };
 
-    let value: serde_json::Value =
-        serde_json::from_slice(&bytes).with_context(|| Message::ParsingJson(path.to_owned()))?;
+    // One which is cut off or damaged is made again, like one which is missing.
+    let value = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(?error, ?path, "Failed to parse kick meta");
+            return Ok(None);
+        }
+    };
 
     let Some(version) = value.get("version").and_then(|version| version.as_str()) else {
         _ = fs::remove_file(path);
@@ -631,11 +637,20 @@ fn load_meta(path: &Path) -> Result<Option<KickMeta>> {
     }
 }
 
+/// Write the meta file atomically, so that it is never left cut off.
 fn write_meta(path: &Path, value: KickMetaRef<'_>) -> Result<()> {
-    let w = File::create(path).with_context(|| Message::CreatingKickMeta(path.to_owned()))?;
+    let dir = path
+        .parent()
+        .with_context(|| Message::MissingParentDir(path.to_owned()))?;
 
-    serde_json::to_writer_pretty(w, &value)
+    let mut file = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| Message::CreatingKickMeta(path.to_owned()))?;
+
+    serde_json::to_writer_pretty(&mut file, &value)
         .with_context(|| Message::WritingKickMeta(path.to_owned()))?;
+
+    file.persist(path)
+        .with_context(|| Message::PersistingFile(path.to_owned()))?;
 
     Ok(())
 }
@@ -703,6 +718,22 @@ mod tests {
 
     fn action(name: &str) -> ActionName {
         Uses::parse(RStr::new(name)).unwrap().to_action()
+    }
+
+    #[test]
+    fn meta_which_is_cut_off_is_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let refs = [("refs/tags/v1", COMPOSITE)];
+        let meta = dir.path().join("workdir/v1").join(KICK_META_JSON);
+
+        for contents in ["", "{\"version\": \"v2\", \"id\":"] {
+            assert_eq!(load(dir.path(), Some(&refs)), Ok(()));
+            fs::write(&meta, contents).unwrap();
+
+            assert_eq!(load(dir.path(), Some(&refs)), Ok(()));
+            assert!(load_meta(&meta).unwrap().is_some_and(|meta| meta.current));
+            assert_eq!(load(dir.path(), None), Ok(()));
+        }
     }
 
     #[test]

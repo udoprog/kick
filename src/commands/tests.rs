@@ -200,7 +200,6 @@ fn actions() -> ActionRunners {
 
     let actions = [
         ("me/node@v1", node(None, None)),
-        ("dtolnay/rust-toolchain@stable", node(None, None)),
         ("me/picky@v1", node(Some("false"), Some("failure()"))),
         (
             "me/composite@v1",
@@ -1663,6 +1662,68 @@ jobs:
     assert!(rustup.ends_with(install), "{rustup}");
     assert!(!rustup.contains(" default "), "{rustup}");
     assert!(after.contains(" RUSTUP_TOOLCHAIN=1.77.0 "), "{after}");
+}
+
+#[test]
+fn toolchain_action_installs_components_and_targets() {
+    const SOURCE: &str = "
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: dtolnay/rust-toolchain@stable
+      with: {components: 'clippy, rustfmt', targets: 'a, b ,c'}
+    - uses: actions-rs/toolchain@v1
+      with: {target: ' a, b'}
+    - uses: dtolnay/rust-toolchain@stable
+      with: {targets: ' a '}
+";
+
+    let (_, commands) = run_with_writes(SOURCE, &[], |_| {});
+
+    for (command, expected) in commands.iter().zip([
+        " install stable -c clippy,rustfmt -t a,b,c --profile ",
+        " install stable -t a,b --profile ",
+        " install stable -t a --profile ",
+    ]) {
+        assert!(command.contains(expected), "{expected}: {command}");
+    }
+
+    assert_eq!(commands.len(), 3);
+}
+
+#[test]
+fn actions_which_are_never_run_are_not_fetched() {
+    const SOURCE: &str = "
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: me/rust-toolchain@v1
+    - uses: dtolnay/rust-toolchain@1.80
+    - uses: actions-rs/toolchain@v1
+    - run: echo after
+    - uses: actions/missing@v1
+";
+
+    // NB: The cache can't be written, so nothing can be fetched.
+    let host = Fake::new(&[(0, ""); 3]);
+    let (shown, _) = run(0, &["."], &host, |_| {}, workflow(SOURCE));
+
+    let job = ran_job(&shown);
+    let told = told(&job);
+    let checkout = Outcome::Skipped("already in the checkout");
+    let toolchain = Outcome::Skipped("the installed toolchain is used");
+    assert_eq!(told[0], ("actions/checkout@v4", checkout, None));
+    assert_eq!(told[1], ("me/rust-toolchain@v1", toolchain, None));
+
+    let ran = host.ran.lock().unwrap();
+    assert_eq!(*ran, ["rustup", "rustup", "echo after", "bash"]);
+
+    let errors = host.errors.lock().unwrap();
+    let expected = "Failed to sync GitHub action actions/missing@v1: ";
+    assert!(errors[0].starts_with(expected), "{errors:?}");
 }
 
 #[test]

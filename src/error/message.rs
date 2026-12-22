@@ -719,8 +719,6 @@ pub(crate) enum Message {
     ActionNotFetchedOrCached,
     #[message("No action found")]
     NoActionFound,
-    #[message("{}: Failed to parse JSON", .0.tilde())]
-    ParsingJson(PathBuf),
     #[message("{}: Failed to create kick meta", .0.tilde())]
     CreatingKickMeta(PathBuf),
     #[message("{}: Failed to write kick meta", .0.tilde())]

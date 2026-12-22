@@ -74,7 +74,11 @@ impl Schedule {
                 });
 
                 match uses {
-                    Ok(uses) => session.actions_mut().insert_action(uses.to_action()),
+                    Ok(uses) => {
+                        if let UseKind::Run = UseKind::new(&uses) {
+                            session.actions_mut().insert_action(uses.to_action());
+                        }
+                    }
                     Err(error) => {
                         let key = u.uses().to_exposed().into_owned();
                         session.runners.insert_error(key, error);
@@ -558,7 +562,7 @@ pub(super) struct RunGroup {
 struct RustToolchain<'a> {
     version: &'a RStr,
     components: Option<Cow<'a, RStr>>,
-    targets: Option<&'a RStr>,
+    targets: Option<Cow<'a, RStr>>,
 }
 
 /// Schedule the installation of a toolchain.
@@ -594,7 +598,7 @@ fn install_toolchain(
         args.push(RString::from(c));
     }
 
-    if let Some(t) = toolchain.targets {
+    if let Some(t) = toolchain.targets.as_deref() {
         args.push(RString::from("-t"));
         args.push(RString::from(t));
     }
@@ -637,13 +641,13 @@ fn rust_toolchain<'a>(
     Some(RustToolchain {
         version: with.get("toolchain").map_or(version, RString::as_rstr),
         components: with.get("components").map(|v| split_join(v, ',', ',')),
-        targets: with.get(targets).map(RString::as_rstr),
+        targets: with.get(targets).map(|v| split_join(v, ',', ',')),
     })
 }
 
 fn split_join(value: &RStr, split: char, join: char) -> Cow<'_, RStr> {
     let Some((head, tail)) = value.split_once(split) else {
-        return Cow::Borrowed(value);
+        return Cow::Borrowed(value.trim());
     };
 
     let mut out = RString::with_capacity(value.len());
