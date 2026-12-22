@@ -456,7 +456,7 @@ fn validate(cx: &Ctxt<'_>, rm: &mut Readme<'_, '_>) -> Result<()> {
 
     let readme_badges = render_badges(cx.config.readme_badges(rm.repo.path()), rm.params)?;
 
-    let comments = rewrite_links(cx, rm, &file, &comments)?;
+    let comments = rewrite_links(cx, rm, &comments)?;
 
     let readme_from_lib_rs =
         readme_from_lib_rs(cx, rm, &comments, wordmark.as_ref(), &readme_badges)?;
@@ -610,13 +610,34 @@ struct ReadmeParams<'a> {
     params: &'a RepoParams<'a>,
 }
 
+/// The documentation of the crate which goes into the README.
+struct Comments {
+    file: File,
+    /// The line of the entrypoint which each line of `file` comes from.
+    lines: Vec<usize>,
+}
+
+impl Comments {
+    fn new() -> Self {
+        Self {
+            file: File::new(),
+            lines: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, index: usize, line: &str) {
+        self.file.line(line);
+        self.lines.push(index);
+    }
+}
+
 /// Process the lib rs.
 fn process_lib_rs(
     cx: &Ctxt<'_>,
     rm: &Readme<'_, '_>,
     wordmark: Option<&WordmarkParams>,
     badges: &[BadgeParams],
-) -> Result<(Arc<File>, Arc<File>, File)> {
+) -> Result<(Arc<File>, Arc<File>, Comments)> {
     let path = cx.to_path(rm.entry);
 
     let source = cx
@@ -624,75 +645,475 @@ fn process_lib_rs(
         .with_context(|| Message::MissingFile(path))?;
 
     let source = File::from_string(source);
-    let mut lib_rs = File::new();
 
-    let mut source_lines = source.lines().peekable();
-    let mut header_marker = None;
+    let (lib_rs, comments) = if let Some(lib) = cx.config.lib(rm.repo) {
+        let template = LibTemplate {
+            render: |body: Option<&str>, header_marker: Option<&str>| {
+                lib.render(&TemplateParams {
+                    wordmark,
+                    badges,
+                    params: rm.params,
+                    header_marker,
+                    body,
+                })
+            },
+            wordmark: wordmark.is_some(),
+            badges: badges.iter().any(|b| b.markdown.is_some()),
+        };
 
-    let comments = if let Some(lib) = cx.config.lib(rm.repo) {
-        while let Some(line) = source_lines.peek().and_then(|line| line.as_rust_comment()) {
-            if line.starts_with('#') {
-                break;
-            }
-
-            if line == HEADER_MARKER {
-                header_marker = Some(HEADER_MARKER);
-                source_lines.next();
-                break;
-            }
-
-            source_lines.next();
-        }
-
-        let raw: File = source_lines.collect();
-
-        let comments: File = raw
-            .lines()
-            .flat_map(|line| line.as_rust_comment())
-            .collect();
-
-        let lib = lib.render(&TemplateParams {
-            wordmark,
-            badges,
-            params: rm.params,
-            header_marker,
-            body: comments.as_non_empty_str(),
-        })?;
-
-        for string in lib.trim().lines() {
-            if string.is_empty() {
-                lib_rs.line("//!");
-            } else {
-                lib_rs.line(format_args!("//! {string}"));
-            }
-        }
-
-        for line in raw.lines() {
-            if line.as_rust_comment().is_some() {
-                continue;
-            }
-
-            lib_rs.line(line);
-        }
-
-        comments
+        template_lib_rs(&source, &template)?
     } else {
-        let mut comments = File::new();
-        write_header(&mut lib_rs, &mut source_lines, wordmark, badges);
-
-        for line in source_lines {
-            lib_rs.line(line.as_ref().trim_end());
-
-            if let Some(line) = line.as_rust_comment() {
-                comments.line(line.trim_end());
-            }
-        }
-
-        comments
+        default_lib_rs(&source, wordmark, badges)
     };
 
-    lib_rs.ensure_trailing_newline();
-    Ok((Arc::new(source), Arc::new(lib_rs), comments))
+    Ok((
+        Arc::new(source),
+        Arc::new(File::from_string(lib_rs)),
+        comments,
+    ))
+}
+
+/// The crate documentation in the `//!` comments ahead of the first item.
+#[derive(Default)]
+struct Docs<'a> {
+    /// The byte range of the leading comment, the first run of `//!` lines.
+    range: Range<usize>,
+    /// The index and text of each line in the leading comment.
+    leading: Vec<(usize, &'a str)>,
+    /// The ones which follow it, such as after an attribute.
+    trailing: Vec<(usize, &'a str)>,
+}
+
+/// Find the crate documentation. This stops at the first line of code, so that
+/// a `//!` line inside of a string literal is never taken for documentation.
+fn find_docs(source: &File) -> Docs<'_> {
+    let mut docs = Docs::default();
+    let mut block_comment = false;
+    let mut attribute = AttributeScan::default();
+    let mut end = 0usize;
+
+    let lines = source.as_str().split_inclusive('\n').zip(source.lines());
+
+    for (index, (raw, line)) in lines.enumerate() {
+        let start = end;
+        end = end.saturating_add(raw.len());
+
+        if block_comment {
+            block_comment = !raw.contains("*/");
+            continue;
+        }
+
+        if attribute.is_open() {
+            attribute.line(raw);
+            continue;
+        }
+
+        if let Some(text) = line.as_rust_comment() {
+            if docs.leading.is_empty() {
+                docs.range = start..end;
+                docs.leading.push((index, text));
+            } else if docs.range.end == start {
+                docs.range.end = end;
+                docs.leading.push((index, text));
+            } else {
+                docs.trailing.push((index, text));
+            }
+
+            continue;
+        }
+
+        let line = raw.trim();
+
+        if line.starts_with("#![") {
+            attribute.line(line);
+        } else if line.starts_with("/*") {
+            block_comment = !line.contains("*/");
+        } else if !line.is_empty() && !line.starts_with("//") {
+            break;
+        }
+    }
+
+    docs
+}
+
+/// Finds the end of an attribute which can span several lines.
+#[derive(Default)]
+struct AttributeScan {
+    depth: usize,
+    string: bool,
+}
+
+impl AttributeScan {
+    fn is_open(&self) -> bool {
+        self.string || self.depth > 0
+    }
+
+    fn line(&mut self, line: &str) {
+        let mut chars = line.chars();
+
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' if self.string => {
+                    chars.next();
+                }
+                '"' => self.string = !self.string,
+                '[' if !self.string => self.depth = self.depth.saturating_add(1),
+                ']' if !self.string => self.depth = self.depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Replace the leading comment of `source`, keeping everything around it.
+fn replace_docs(source: &File, range: &Range<usize>, comment: &str) -> String {
+    let source = source.as_str();
+    let before = source.get(..range.start).unwrap_or_default();
+    let after = source.get(range.end..).unwrap_or_default();
+
+    let mut out = String::with_capacity(source.len().saturating_add(comment.len()));
+    out.push_str(before);
+    out.push_str(comment);
+
+    if after.is_empty() {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push_str(newline(source));
+        }
+    } else {
+        out.push_str(after);
+    }
+
+    out
+}
+
+/// The line ending which is used in `source`.
+fn newline(source: &str) -> &'static str {
+    match source.split_inclusive('\n').next() {
+        Some(line) if line.ends_with("\r\n") => "\r\n",
+        _ => "\n",
+    }
+}
+
+/// Update the generated header of an entrypoint without a template.
+fn default_lib_rs(
+    source: &File,
+    wordmark: Option<&WordmarkParams>,
+    badges: &[BadgeParams],
+) -> (String, Comments) {
+    let docs = find_docs(source);
+
+    let leading = source.as_str().get(docs.range.clone()).unwrap_or_default();
+    let leading_file = File::from_string(leading.to_owned());
+    let mut lines = leading_file.lines().peekable();
+
+    let mut header = File::new();
+    write_header(&mut header, &mut lines, wordmark, badges);
+    let skipped = docs.leading.len().saturating_sub(lines.count());
+
+    let mut comment = String::new();
+
+    for line in header.lines() {
+        comment.push_str(line.as_ref());
+        comment.push_str(newline(source.as_str()));
+    }
+
+    comment.extend(leading.split_inclusive('\n').skip(skipped));
+
+    let mut comments = Comments::new();
+
+    for &(index, line) in docs.leading.iter().skip(skipped).chain(&docs.trailing) {
+        comments.push(index, line.trim_end());
+    }
+
+    (replace_docs(source, &docs.range, &comment), comments)
+}
+
+/// Render the leading comment of an entrypoint with a template.
+fn template_lib_rs<R>(source: &File, template: &LibTemplate<R>) -> Result<(String, Comments)>
+where
+    R: Fn(Option<&str>, Option<&str>) -> Result<String>,
+{
+    let docs = find_docs(source);
+
+    let text = docs
+        .leading
+        .iter()
+        .map(|&(_, line)| line)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let body = template.body(&text)?;
+    let rendered = template.comment(&body)?;
+
+    let mut comment = String::new();
+
+    for line in rendered.lines() {
+        comment.push_str("//!");
+
+        if !line.is_empty() {
+            comment.push(' ');
+            comment.push_str(line);
+        }
+
+        comment.push_str(newline(source.as_str()));
+    }
+
+    let mut comments = Comments::new();
+
+    let lines = docs.leading.iter().skip(body.line);
+
+    for (&(index, _), line) in lines.zip(body.text.lines()) {
+        comments.push(index, line);
+    }
+
+    for &(index, line) in &docs.trailing {
+        comments.push(index, line);
+    }
+
+    Ok((replace_docs(source, &docs.range, &comment), comments))
+}
+
+/// Stands in for the body to find out what a template puts around it. These
+/// are private use characters, which filters leave alone.
+const BODY_PLACEHOLDER: &str = "\u{e000}\u{e001}\u{e000}";
+
+/// The template of the leading comment.
+struct LibTemplate<R> {
+    /// Render the template with the given body and header marker.
+    render: R,
+    /// If there is a wordmark in the header.
+    wordmark: bool,
+    /// If there are badges in the header.
+    badges: bool,
+}
+
+/// The part of a leading comment which is not generated.
+struct Body<'a> {
+    text: &'a str,
+    /// The line of the leading comment it starts on.
+    line: usize,
+    /// If the header it was found after ends with a marker.
+    marker: bool,
+}
+
+/// What a template puts around the body.
+struct Layout {
+    header: String,
+    footer: String,
+    /// If the template leaves out the body.
+    omits_body: bool,
+}
+
+impl<R> LibTemplate<R>
+where
+    R: Fn(Option<&str>, Option<&str>) -> Result<String>,
+{
+    /// Render the template without surrounding blank lines, and with the
+    /// header marker on a line of its own since markdown is not recognized on
+    /// the line where an html comment ends.
+    fn render(&self, body: Option<&str>, marker: bool) -> Result<String> {
+        let marker = marker.then_some(HEADER_MARKER);
+        let rendered = (self.render)(body, marker)?.replace("\r\n", "\n");
+        let rendered = trim_blank_lines(&rendered);
+
+        if let Some(marker) = marker
+            && let Some((before, after)) = rendered.split_once(marker)
+            && (before.is_empty() || before.ends_with('\n'))
+            && !after.is_empty()
+            && !after.starts_with('\n')
+        {
+            return Ok(format!("{before}{marker}\n{after}"));
+        }
+
+        Ok(rendered.to_owned())
+    }
+
+    fn layout(&self, marker: bool) -> Result<Layout> {
+        let rendered = self.render(Some(BODY_PLACEHOLDER), marker)?;
+
+        Ok(match rendered.split_once(BODY_PLACEHOLDER) {
+            Some((header, footer)) => Layout {
+                header: header.to_owned(),
+                footer: footer.to_owned(),
+                omits_body: false,
+            },
+            None => Layout {
+                header: if rendered.is_empty() {
+                    rendered
+                } else {
+                    format!("{rendered}\n\n")
+                },
+                footer: String::new(),
+                omits_body: true,
+            },
+        })
+    }
+
+    /// Render the comment with the given body, which is kept even if the
+    /// template leaves it out.
+    fn comment(&self, body: &Body<'_>) -> Result<String> {
+        if body.text.trim().is_empty() {
+            return self.render(None, body.marker);
+        }
+
+        let layout = self.layout(true)?;
+
+        if layout.omits_body {
+            return Ok(format!("{}{}", layout.header, body.text));
+        }
+
+        self.render(Some(body.text), true)
+    }
+
+    /// Find the body of an existing comment, by removing what is known to be
+    /// generated.
+    fn body<'a>(&self, text: &'a str) -> Result<Body<'a>> {
+        for marker in [false, true] {
+            let empty = self.render(None, marker)?;
+
+            if strip_header(text.trim_end(), &empty) == Some("") {
+                let marker = marker && empty.contains(HEADER_MARKER);
+
+                return Ok(Body {
+                    text: "",
+                    line: 0,
+                    marker,
+                });
+            }
+        }
+
+        let marked = self.layout(true)?;
+
+        let (rest, footer, marker) = if let Some(rest) = after_marker(text) {
+            let separator = marked
+                .header
+                .split_once(HEADER_MARKER)
+                .map(|(_, after)| after.strip_prefix('\n').unwrap_or(after))
+                .unwrap_or_default();
+
+            let rest = strip_header(rest, separator).unwrap_or(rest);
+            (rest, marked.footer, true)
+        } else if let Some(rest) = strip_header(text, &marked.header) {
+            (rest, marked.footer, false)
+        } else {
+            let plain = self.layout(false)?;
+            let empty = self.render(None, false)?;
+
+            let rest = if let Some(rest) = strip_header(text, &plain.header) {
+                rest
+            } else if let Some(rest) = strip_header(text, &format!("{empty}\n"))
+                && !empty.is_empty()
+            {
+                skip_blank_lines(rest)
+            } else {
+                self.skip_badges(text)
+            };
+
+            (rest, plain.footer, false)
+        };
+
+        // Blank lines around the whole comment are not kept when rendering.
+        let rest = if rest.len() == text.len() {
+            skip_blank_lines(rest)
+        } else {
+            rest
+        };
+
+        let start = text.len().saturating_sub(rest.len());
+
+        let line = text.get(..start).unwrap_or_default().matches('\n').count();
+
+        let rest = rest.trim_end();
+        let text = rest.strip_suffix(&footer).unwrap_or(rest);
+
+        Ok(Body { text, line, marker })
+    }
+
+    /// Skip over badges and a wordmark, if there are ones to replace them.
+    fn skip_badges<'a>(&self, text: &'a str) -> &'a str {
+        if !self.wordmark && !self.badges {
+            return text;
+        }
+
+        let mut rest = text;
+
+        loop {
+            let ahead = skip_blank_lines(rest);
+            let (line, after) = ahead.split_once('\n').unwrap_or((ahead, ""));
+
+            if !is_header_comment(line, self.wordmark) {
+                break;
+            }
+
+            rest = after;
+        }
+
+        if rest.len() == text.len() {
+            return text;
+        }
+
+        skip_blank_lines(rest)
+    }
+}
+
+/// The text after a header marker which comes before any heading.
+fn after_marker(text: &str) -> Option<&str> {
+    let mut rest = text;
+
+    loop {
+        if let Some(after) = rest.strip_prefix(HEADER_MARKER) {
+            return Some(after.strip_prefix('\n').unwrap_or(after));
+        }
+
+        if rest.starts_with('#') {
+            return None;
+        }
+
+        (_, rest) = rest.split_once('\n')?;
+    }
+}
+
+/// Strip a rendered header from the start of `text`, disregarding whitespace
+/// at the end of lines since editors remove it.
+fn strip_header<'a>(text: &'a str, header: &str) -> Option<&'a str> {
+    let mut rest = text;
+    let mut lines = header.split('\n').peekable();
+
+    while let Some(expected) = lines.next() {
+        if lines.peek().is_none() {
+            return rest.strip_prefix(expected);
+        }
+
+        let (line, after) = rest.split_once('\n')?;
+
+        if line.trim_end() != expected.trim_end() {
+            return None;
+        }
+
+        rest = after;
+    }
+
+    Some(rest)
+}
+
+fn skip_blank_lines(text: &str) -> &str {
+    let mut rest = text;
+
+    while let Some((line, after)) = rest.split_once('\n') {
+        if !line.trim().is_empty() {
+            break;
+        }
+
+        rest = after;
+    }
+
+    rest
+}
+
+/// Trim blank lines around `text`, but not the indentation of the first line
+/// which has meaning in markdown.
+fn trim_blank_lines(text: &str) -> &str {
+    skip_blank_lines(text.trim_end())
 }
 
 /// Test if the specified file has toplevel headings.
@@ -920,12 +1341,7 @@ impl links::Sources for CtxtSources<'_, '_> {
 }
 
 /// Rewrite intra-doc links in the crate documentation to docs.rs.
-fn rewrite_links(
-    cx: &Ctxt<'_>,
-    rm: &Readme<'_, '_>,
-    source: &File,
-    comments: &File,
-) -> Result<File> {
+fn rewrite_links(cx: &Ctxt<'_>, rm: &Readme<'_, '_>, comments: &Comments) -> Result<File> {
     let sources = CtxtSources {
         cx,
         crates: rm.crates,
@@ -933,29 +1349,20 @@ fn rewrite_links(
         lock: RefCell::new(None),
     };
 
-    let errors = match links::rewrite(comments.as_str(), &rm.docs, &sources) {
+    let errors = match links::rewrite(comments.file.as_str(), &rm.docs, &sources) {
         Ok(rewritten) => return Ok(File::from_string(rewritten)),
         Err(errors) => errors,
     };
-
-    // The documentation comments are the trailing `//!` lines of the source.
-    let comment_lines = source
-        .lines()
-        .enumerate()
-        .filter(|(_, line)| line.as_rust_comment().is_some())
-        .map(|(index, _)| index)
-        .collect::<Vec<_>>();
-
-    let skip = comment_lines.len().saturating_sub(comments.lines().count());
 
     let mut details = String::new();
     let rust_src = errors.iter().any(|error| error.rust_src);
 
     for error in errors {
-        let (position, _) = comments.line_column(error.offset)?;
+        let (position, _) = comments.file.line_column(error.offset)?;
 
-        let line = comment_lines
-            .get(skip.saturating_add(position.line))
+        let line = comments
+            .lines
+            .get(position.line)
             .map_or(0, |index| index.saturating_add(1));
 
         details.push_str(&format!(
@@ -1194,6 +1601,246 @@ mod tests {
             header("use std::fs;\n", false),
             format!("{BADGE}\nuse std::fs;\n")
         );
+    }
+
+    /// The template of the example in the manual, cut down.
+    const TEMPLATE: &str = "\
+<br>
+{{description}}
+{% if body %}
+
+<br>
+
+{{header_marker -}}
+{{body}}
+{% endif %}
+";
+
+    const NO_MARKER: &str = "{{description}}\n{% if body %}\n\n<br>\n\n{{body}}\n{% endif %}\n";
+
+    const DOCS: &str = "\
+//! My carefully written documentation.
+//!
+//! More of it, with an example:
+//!
+//! ```
+//! let a = 1;
+//! ```
+";
+
+    #[derive(Serialize)]
+    struct TestParams<'a> {
+        description: &'a str,
+        body: Option<&'a str>,
+        header_marker: Option<&'a str>,
+    }
+
+    fn template(source: &str, template: &str, description: &str) -> (String, String) {
+        template_with(source, template, description, false)
+    }
+
+    fn template_with(
+        source: &str,
+        template: &str,
+        description: &str,
+        badges: bool,
+    ) -> (String, String) {
+        let template = crate::templates::Templating::new()
+            .unwrap()
+            .compile(crate::manifest::ManifestVersion::LATEST, template)
+            .unwrap();
+
+        let template = LibTemplate {
+            render: |body: Option<&str>, header_marker: Option<&str>| {
+                template.render(&TestParams {
+                    description,
+                    body,
+                    header_marker,
+                })
+            },
+            wordmark: false,
+            badges,
+        };
+
+        let run = |source: &str| {
+            let source = File::from_string(source.to_owned());
+            let (lib_rs, comments) = template_lib_rs(&source, &template).unwrap();
+
+            let lines = source.lines().collect::<Vec<_>>();
+            assert_eq!(comments.file.lines().count(), comments.lines.len());
+
+            for (line, &index) in comments.file.lines().zip(&comments.lines) {
+                let source = lines[index].as_rust_comment().unwrap();
+                assert!(source.ends_with(line.as_ref()), "{source:?}: {line}");
+            }
+
+            (lib_rs, comments.file.as_str().to_owned())
+        };
+
+        let first = run(source);
+        assert_eq!(run(&first.0), first, "a second run changes the output");
+        first
+    }
+
+    fn without_template(source: &str) -> (String, String) {
+        let run = |source: &str| {
+            let source = File::from_string(source.to_owned());
+            let (lib_rs, comments) = default_lib_rs(&source, None, &[]);
+            (lib_rs, comments.file.as_str().to_owned())
+        };
+
+        let first = run(source);
+        assert_eq!(run(&first.0), first, "a second run changes the output");
+        first
+    }
+
+    fn doc_text(source: &str) -> String {
+        let file = File::from_string(source.to_owned());
+        let lines = file.lines().flat_map(|line| line.as_rust_comment());
+        lines.collect::<File>().as_str().to_owned()
+    }
+
+    #[test]
+    fn template_keeps_docs_without_heading_or_marker() {
+        let source = format!("{DOCS}\npub fn f() {{}}\n");
+
+        let (lib_rs, body) = template(&source, TEMPLATE, "Desc.");
+        assert_eq!(
+            lib_rs,
+            format!(
+                "//! <br>\n//! Desc.\n//!\n//! <br>\n//!\n//! {HEADER_MARKER}\n{DOCS}\npub fn f() {{}}\n"
+            )
+        );
+        assert_eq!(body, doc_text(DOCS));
+
+        let (lib_rs, body) = template(&source, NO_MARKER, "Desc.");
+        assert_eq!(
+            lib_rs,
+            format!("//! Desc.\n//!\n//! <br>\n//!\n{DOCS}\npub fn f() {{}}\n")
+        );
+        assert_eq!(body, doc_text(DOCS));
+    }
+
+    #[test]
+    fn template_keeps_prose_before_heading() {
+        let docs = "//! Prose.\n//!\n//! # Heading\n//!\n//! More.\n";
+
+        for source in [TEMPLATE, NO_MARKER] {
+            let (lib_rs, body) = template(docs, source, "Desc.");
+            assert!(lib_rs.ends_with(docs), "{lib_rs}");
+            assert_eq!(body, doc_text(docs));
+        }
+    }
+
+    #[test]
+    fn template_replaces_outdated_header_with_marker() {
+        let (old, _) = template(DOCS, TEMPLATE, "Old.");
+        let (new, body) = template(&old, TEMPLATE, "New.");
+        assert_eq!(new, old.replace("Old.", "New."));
+        assert_eq!(body, doc_text(DOCS));
+
+        // Blank lines after the marker belong to the template.
+        let spaced = "{{description}}\n{{header_marker}}\n\n{{body}}\n";
+        let (old, _) = template(DOCS, spaced, "Old.");
+        let (new, _) = template(&old, spaced, "New.");
+        assert_eq!(new, old.replace("Old.", "New."));
+    }
+
+    #[test]
+    fn template_keeps_text_which_might_be_an_outdated_header() {
+        let (old, _) = template("//! Body.\n", NO_MARKER, "Old.");
+        let (new, _) = template(&old, NO_MARKER, "New.");
+        assert_eq!(new, format!("//! New.\n//!\n//! <br>\n//!\n{old}"));
+    }
+
+    #[test]
+    fn template_recognizes_header_without_body() {
+        let (lib_rs, body) = template("pub fn f() {}\n", TEMPLATE, "Desc.");
+        assert_eq!(lib_rs, "//! <br>\n//! Desc.\npub fn f() {}\n");
+        assert_eq!(body, "");
+
+        let source = "//! <br>\n//! Desc.\n//!\n//! Added.\n";
+        let (lib_rs, body) = template(source, NO_MARKER, "<br>\nDesc.");
+        assert_eq!(
+            lib_rs,
+            "//! <br>\n//! Desc.\n//!\n//! <br>\n//!\n//! Added.\n"
+        );
+        assert_eq!(body, "Added.");
+    }
+
+    #[test]
+    fn template_keeps_footer_and_omitted_body() {
+        let footer = "{{description}}\n\n{{body}}\n\nFooter.\n";
+        let (lib_rs, body) = template("//! Body.\n", footer, "Desc.");
+        assert_eq!(lib_rs, "//! Desc.\n//!\n//! Body.\n//!\n//! Footer.\n");
+        assert_eq!(body, "Body.");
+
+        let (lib_rs, body) = template("//! Body.\n", "{{description}}\n", "Desc.");
+        assert_eq!(lib_rs, "//! Desc.\n//!\n//! Body.\n");
+        assert_eq!(body, "Body.");
+    }
+
+    #[test]
+    fn template_skips_badges_which_are_replaced() {
+        let source = format!("{BADGE}\n//!\n//! Body.\n");
+        let (lib_rs, body) = template_with(&source, NO_MARKER, "Desc.", true);
+        assert_eq!(lib_rs, "//! Desc.\n//!\n//! <br>\n//!\n//! Body.\n");
+        assert_eq!(body, "Body.");
+
+        let (lib_rs, _) = template(&source, NO_MARKER, "Desc.");
+        assert!(lib_rs.ends_with(&source), "{lib_rs}");
+    }
+
+    const CODE: &str = "\n\
+pub const A: &str = \"keep trailing   \nspace\";  \r\n\
+pub const B: &str = \"\n//! not documentation\n//! # Heading\n\";\n\n\t";
+
+    #[test]
+    fn code_is_copied_as_it_is() {
+        let source = format!("{DOCS}{CODE}");
+
+        assert_eq!(without_template(&source), (source.clone(), doc_text(DOCS)));
+        assert_eq!(without_template(CODE), (CODE.to_owned(), String::new()));
+
+        for text in [TEMPLATE, NO_MARKER] {
+            let (lib_rs, body) = template(&source, text, "Desc.");
+            assert!(lib_rs.ends_with(&source), "{lib_rs}");
+            assert_eq!(body, doc_text(DOCS));
+
+            let (lib_rs, body) = template(CODE, text, "Desc.");
+            assert!(lib_rs.ends_with(&format!("//! Desc.\n{CODE}")), "{lib_rs}");
+            assert_eq!(body, "");
+        }
+    }
+
+    #[test]
+    fn keeps_crlf_line_endings() {
+        let source = "//! Body.\r\n//! More.\r\n\r\npub fn f() {}\r\n";
+        assert_eq!(without_template(source).0, source);
+
+        let (lib_rs, body) = template(source, NO_MARKER, "Desc.");
+        assert_eq!(
+            lib_rs,
+            format!("//! Desc.\r\n//!\r\n//! <br>\r\n//!\r\n{source}")
+        );
+        assert_eq!(body, "Body.\nMore.");
+    }
+
+    #[test]
+    fn finds_docs_after_license_and_attributes() {
+        let before = "// License.\n/* More\n   of it. */\n\n#![cfg_attr(\n    docsrs,\n    doc = \"]\",\n    feature(doc_cfg)\n)]\n";
+        let after = "\n#![no_std]\n//! Last.\nfn f() {}\n";
+        let source = format!("{before}//! First.\n{after}");
+
+        let expected = (source.clone(), "First.\nLast.".to_owned());
+        assert_eq!(without_template(&source), expected);
+
+        let (lib_rs, body) = template(&source, NO_MARKER, "Desc.");
+        assert_eq!(
+            lib_rs,
+            format!("{before}//! Desc.\n//!\n//! <br>\n//!\n//! First.\n{after}")
+        );
+        assert_eq!(body, "First.\nLast.");
     }
 
     #[test]
