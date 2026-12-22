@@ -119,7 +119,7 @@ project:
 
 * **`readme`**: generates `README.md` from the crate documentation at the top
   of `src/lib.rs` or `src/main.rs`, keeping both in sync. Code blocks become
-  `rust` blocks, and rustdoc intra-doc links to your crate's items (such as
+  `rust` blocks without the lines rustdoc hides, and rustdoc intra-doc links to your crate's items (such as
   `[greet]`) become docs.rs links. Any link kick cannot resolve fails the check
   instead of leaving a broken link in the README.
 * **Cargo.toml**: checks package metadata expected for a published crate,

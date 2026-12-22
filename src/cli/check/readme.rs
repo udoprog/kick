@@ -27,6 +27,7 @@ use crate::urls::Urls;
 use crate::workspace::Crates;
 
 mod cfg;
+mod code;
 mod items;
 mod links;
 mod registry;
@@ -1380,33 +1381,8 @@ fn readme_from_lib_rs(
     wordmark: Option<&WordmarkParams>,
     badges: &[BadgeParams],
 ) -> Result<File> {
-    let mut body = File::new();
-
-    let mut in_code_block = None::<(bool, String)>;
-
-    for line in comments.lines() {
-        match &in_code_block {
-            Some((_, ticks)) if line.as_ref() == ticks => {
-                in_code_block = None;
-            }
-            // Skip over rust comments.
-            Some((true, _)) if line.as_ref().trim_start().starts_with("# ") => {
-                continue;
-            }
-            // Detect a code block and store the ticks that it uses.
-            None if (line.as_ref().starts_with("```") || line.as_ref().starts_with("~~~")) => {
-                let (specs, ticks) = filter_code_block(line.as_ref());
-                let is_rust = specs.iter().any(|item| item == "rust");
-                let parts = specs.join(",");
-                body.line(format_args!("{ticks}{parts}"));
-                in_code_block = Some((is_rust, ticks));
-                continue;
-            }
-            _ => {}
-        }
-
-        body.line(line);
-    }
+    let body = code::rewrite(comments.as_str());
+    let body = body.lines().collect::<File>();
 
     let mut readme = if let Some(readme) = cx.config.readme(rm.repo) {
         let output = readme.render(&ReadmeParams {
@@ -1470,36 +1446,6 @@ fn default_readme(
     }
 
     readme
-}
-
-/// Filter code block fragments.
-fn filter_code_block(comment: &str) -> (Vec<String>, String) {
-    let index = comment
-        .find(|c| !(c == '`' || c == '~'))
-        .unwrap_or(comment.len());
-
-    let ticks = comment.get(..index).unwrap_or_default();
-    let parts = comment.get(index..).unwrap_or_default();
-
-    let mut out = Vec::new();
-
-    for part in parts.split(',') {
-        let part = part.trim();
-
-        match part {
-            "" | "no_run" | "should_panic" | "compile_fail" | "ignore" | "edition2018"
-            | "edition2021" | "no_miri" => continue,
-            _ => {}
-        }
-
-        out.push(part.to_owned());
-    }
-
-    if out.is_empty() {
-        out.push(String::from("rust"));
-    }
-
-    (out, ticks.into())
 }
 
 #[cfg(test)]

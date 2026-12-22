@@ -2933,7 +2933,7 @@ fn append_definitions(out: &mut String, defs: Vec<(String, String)>) {
 
 /// Options the documentation is parsed with. Task list markers such as
 /// `[x]` are not links, as with rustdoc.
-const OPTIONS: Options = Options::ENABLE_TASKLISTS;
+pub(super) const OPTIONS: Options = Options::ENABLE_TASKLISTS;
 
 /// Find definitions of labels which are already defined. Only the first
 /// definition of a label counts, so later ones are dropped by the parser and
