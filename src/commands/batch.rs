@@ -134,7 +134,7 @@ impl Batch {
         for (run_on, os) in runners {
             // NB: Every system runs a job of its own, which doesn't see what
             // the steps on another one wrote to files such as `$GITHUB_ENV`.
-            let mut scheduler = Scheduler::new();
+            let mut scheduler = Scheduler::new(run_on);
             session.start_job()?;
 
             match run_on {
@@ -214,7 +214,14 @@ impl Batch {
         let buffered = is_plain_command && !c.alone;
         let mut tally = Tally::default();
 
-        while let Some(next) = scheduler.advance(scope, c, session, os)? {
+        loop {
+            let next = scheduler.advance(scope, c, session, os);
+            c.warn_unset();
+
+            let Some(next) = next? else {
+                break;
+            };
+
             let run = match next {
                 Next::Run(run) => run,
                 Next::Skipped { name, reason } => {

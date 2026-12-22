@@ -157,6 +157,10 @@ impl BatchOptions {
 
         let mut c = SessionConfig::new(cx, repo_path, shell);
 
+        if let Some(repo) = repo.repo() {
+            c.repository = Some((repo.owner.to_owned(), repo.name.to_owned()));
+        }
+
         for &run_on in &self.run_on {
             c.add_run_on(run_on.to_run_on(), run_on.to_os(&cx.os))?;
         }

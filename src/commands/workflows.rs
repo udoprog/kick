@@ -160,6 +160,8 @@ impl<'a, 'cx> LoadedWorkflows<'a, 'cx> {
 
         let env = StepEnv::from_job(self.batch.job_env(&steps.env));
 
+        self.batch.unset.extend(&steps.unset);
+
         let commands = build_steps(
             self.batch,
             None,

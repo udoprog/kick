@@ -6,11 +6,12 @@ use crate::error::Result;
 use crate::config::Os;
 use crate::rstr::{RStr, RString};
 
-use super::{Batch, SessionConfig, StepEnv};
+use super::{Batch, RunOn, SessionConfig, StepEnv};
 
 /// An actions configuration.
 pub(crate) struct ActionConfig<'a> {
     os: &'a Os,
+    run_on: RunOn,
     action_name: &'a RStr,
     id: Option<&'a Rc<RStr>>,
     skipped: Option<String>,
@@ -24,6 +25,7 @@ impl<'a> ActionConfig<'a> {
     pub(crate) fn new(os: &'a Os, action_name: &'a RStr) -> Self {
         Self {
             os,
+            run_on: RunOn::Same,
             action_name,
             id: None,
             skipped: None,
@@ -48,6 +50,17 @@ impl<'a> ActionConfig<'a> {
     /// Get the os of the action.
     pub(super) fn os(&self) -> &Os {
         self.os
+    }
+
+    /// Get where the action runs.
+    pub(super) fn run_on(&self) -> RunOn {
+        self.run_on
+    }
+
+    /// Set where the action runs.
+    pub(super) fn with_run_on(mut self, run_on: RunOn) -> Self {
+        self.run_on = run_on;
+        self
     }
 
     /// Get the name of the action being configured.

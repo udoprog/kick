@@ -116,6 +116,13 @@ A few things to know about how jobs run:
   step fails. `--keep` leaves it, and `-VV` shows where it is. `$RUNNER_TEMP` is
   emptied as each job starts, so a step can leave files there for later steps of
   the same job.
+* Expressions can read `github.workspace`, which is the directory of the repo,
+  `github.server_url`, `github.token`, `github.repository` and
+  `github.repository_owner` if the repo is on GitHub, `github.action_path` in an
+  action, and `runner.os`, `runner.arch`, `runner.temp` and `runner.tool_cache`.
+  Paths are those of the system the step runs on, such as `/mnt/c/repo` for
+  `C:\repo` in WSL. kick warns once about any other name under `github` and
+  `runner` which is read, such as `github.sha`, since it is empty.
 * Numbers and booleans in `env:` and `with:` become text the way they do on
   GitHub. Quote a version such as `"3.10"`, since `3.10` is the number `3.1`.
 * A step whose `if:` doesn't hold is skipped. For an action that covers

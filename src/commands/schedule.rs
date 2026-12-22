@@ -9,10 +9,12 @@ use crate::config::Os;
 use crate::process::OsArg;
 use crate::rstr::{RStr, RString};
 use crate::shell::Shell;
-use crate::workflows::{Eval, Step, Tree};
+use crate::workflows::{Eval, Step, Tree, Unset};
 
 use super::env::eval_step;
-use super::{ActionConfig, ActionRunner, ActionRunners, Env, Run, Session, SessionConfig, StepEnv};
+use super::{
+    ActionConfig, ActionRunner, ActionRunners, Env, Run, RunOn, Session, SessionConfig, StepEnv,
+};
 
 /// Schedule outputs.
 #[derive(Clone)]
@@ -196,8 +198,8 @@ impl ScheduleNodeAction {
         self
     }
 
-    pub(super) fn build(self, written: &BTreeMap<String, RString>) -> Result<Run> {
-        let env = self.env.with_written(written);
+    pub(super) fn build(self, written: &BTreeMap<String, RString>, run_on: RunOn) -> Result<Run> {
+        let env = self.env.on(run_on).with_written(written);
         let eval = Eval::new(&env.tree);
         let skipped = skip_reason(self.skipped, self.condition.as_deref(), eval)?;
 
@@ -266,8 +268,13 @@ impl ScheduleRun {
         }
     }
 
-    pub(super) fn build(self, parent: &Tree, written: &BTreeMap<String, RString>) -> Result<Run> {
-        let env = self.env.with_written(written);
+    pub(super) fn build(
+        self,
+        parent: &Tree,
+        written: &BTreeMap<String, RString>,
+        run_on: RunOn,
+    ) -> Result<Run> {
+        let env = self.env.on(run_on).with_written(written);
         let (env, skipped) = enter_step(env, parent, &self.step, self.skipped)?;
         let eval = Eval::new(&env.tree);
         let is_skipped = skipped.is_some();
@@ -328,7 +335,15 @@ fn enter_step(
     step: &Step,
     skipped: Option<String>,
 ) -> Result<(Env, Option<String>)> {
+    // What only a step which is skipped reads is of no interest, unless it is
+    // its condition.
+    let unset = env.tree.unset().cloned().filter(|_| skipped.is_none());
+    let of_env = Unset::default();
+
+    let env = env.with_unset(Some(of_env.clone()));
     let (env, errors) = env.extend_with(parent, &step.env);
+    let env = env.with_unset(unset.clone());
+
     let condition = step.condition.as_deref();
 
     let mut words = condition
@@ -346,7 +361,17 @@ fn enter_step(
         return Err(error).context(Message::WorkflowEvalExpr);
     }
 
-    Ok((env, skipped?))
+    let skipped = skipped?;
+
+    if skipped.is_some() {
+        return Ok((env.with_unset(None), skipped));
+    }
+
+    if let Some(unset) = unset {
+        unset.extend(&of_env);
+    }
+
+    Ok((env, skipped))
 }
 
 /// Why a step is skipped, if it is.
@@ -428,8 +453,9 @@ impl ScheduleUse {
         written: &BTreeMap<String, RString>,
         runners: &ActionRunners,
         os: &Os,
+        run_on: RunOn,
     ) -> Result<RunGroup> {
-        let env = self.env.with_written(written);
+        let env = self.env.on(run_on).with_written(written);
         let (env, skipped) = enter_step(env, parent, &self.step, self.skipped)?;
         let eval = Eval::new(&env.tree);
         let is_skipped = skipped.is_some();
@@ -487,6 +513,7 @@ impl ScheduleUse {
         if skipped_use.is_none() {
             let c = ActionConfig::new(os, self.uses.as_ref())
                 .repo_from_name()
+                .with_run_on(run_on)
                 .with_id(id)
                 .with_skipped(skipped.as_ref())
                 .with_inputs(with)

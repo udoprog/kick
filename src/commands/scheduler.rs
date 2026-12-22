@@ -11,7 +11,7 @@ use crate::config::Os;
 use crate::rstr::{RStr, RString};
 use crate::workflows::{Eval, Tree};
 
-use super::{Run, Schedule, ScheduleOutputs, Session, SessionConfig};
+use super::{Run, RunOn, Schedule, ScheduleOutputs, Session, SessionConfig};
 
 struct StackEntry {
     name: Option<Rc<RStr>>,
@@ -34,6 +34,8 @@ pub(super) enum Next {
 }
 
 pub(super) struct Scheduler {
+    /// Where what is scheduled runs.
+    run_on: RunOn,
     /// Main queue of schedules to seed the scheduler.
     queue: VecDeque<Schedule>,
     /// Stack of tasks being executed.
@@ -45,8 +47,9 @@ pub(super) struct Scheduler {
 }
 
 impl Scheduler {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(run_on: RunOn) -> Self {
         Self {
+            run_on,
             queue: VecDeque::new(),
             stack: Vec::new(),
             env: BTreeMap::new(),
@@ -143,7 +146,7 @@ impl Scheduler {
             // Without an id there is nothing which can refer to the outputs.
             if let (Some(o), Some(id)) = (e.outputs, e.id) {
                 let raw_env = BTreeMap::new();
-                let env = o.env.with_written(&self.env);
+                let env = o.env.on(self.run_on).with_written(&self.env);
                 let (env, _) = env.extend_with(&e.tree, &raw_env);
 
                 let id = id.to_exposed();
@@ -212,16 +215,23 @@ impl Scheduler {
                     return Ok(Some(Next::Run(Box::new(run))));
                 }
                 Schedule::NodeAction(node) => {
-                    let run = node.build(&self.env)?;
+                    let run = node.build(&self.env, self.run_on)?;
                     return Ok(Some(Next::Run(Box::new(run))));
                 }
                 Schedule::Run(run) => {
-                    let run = run.build(self.tree(), &self.env)?;
+                    let run = run.build(self.tree(), &self.env, self.run_on)?;
                     return Ok(Some(Next::Run(Box::new(run))));
                 }
                 Schedule::Use(u) => {
                     let uses = u.uses().to_owned();
-                    let group = u.build(config, self.tree(), &self.env, session.runners(), os)?;
+                    let group = u.build(
+                        config,
+                        self.tree(),
+                        &self.env,
+                        session.runners(),
+                        os,
+                        self.run_on,
+                    )?;
 
                     if let Some(reason) = group.skipped {
                         let name = self.name(" › ", Some(&uses));

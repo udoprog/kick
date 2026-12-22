@@ -232,6 +232,12 @@ impl RStr {
             .eq(rest.chars())
     }
 
+    /// Replace every occurrence of `from`, which is not looked for in what is
+    /// redacted.
+    pub(crate) fn replace(&self, from: &str, to: &str) -> RString {
+        RString(self.0.replace(from, to))
+    }
+
     /// Get the raw underlying string.
     ///
     /// This should not be used to display the string, as it will contain the

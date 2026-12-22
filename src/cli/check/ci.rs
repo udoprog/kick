@@ -18,7 +18,7 @@ use crate::keys::Keys;
 use crate::lints::{self, LintLevel};
 use crate::model::Repo;
 use crate::workflows::{
-    Eval, Job, Step, StepMapping, WorkflowManifest, WorkflowManifests, value_to_text,
+    Eval, Job, Step, StepMapping, Tree, WorkflowManifest, WorkflowManifests, value_to_text,
 };
 use crate::workspace::Crates;
 
@@ -293,7 +293,7 @@ fn validate_jobs(
 
     let rust_version = ci.package.as_package().and_then(|p| p.rust_version());
 
-    for job in w.jobs(&HashSet::new(), &[])? {
+    for job in w.jobs(&Tree::new(), &HashSet::new(), &[])? {
         JobChecks {
             doc: &w.doc,
             actions: &ci.actions,

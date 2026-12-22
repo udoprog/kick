@@ -9,6 +9,9 @@ mod grammar;
 mod lexer;
 mod parsing;
 
+mod unset;
+pub(crate) use self::unset::Unset;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
@@ -179,6 +182,9 @@ pub(crate) fn build_job(
     filter: &[(String, String)],
     eval: &Eval,
 ) -> Result<Job> {
+    let tree = eval.tree().clone().with_own_unset();
+    let eval = Eval::new(&tree);
+
     let runs_on = value
         .get("runs-on")
         .and_then(|value| value.as_str())
@@ -190,6 +196,7 @@ pub(crate) fn build_job(
 
     for matrix in build_matrices(&value, ignore, filter, eval)? {
         let tree = eval.tree().with_prefix(["matrix"], matrix.matrix.clone());
+        let tree = tree.with_own_unset();
         let eval = Eval::new(&tree);
 
         let (steps, step_mappings, tree) = load_steps(&value, eval)?;
@@ -205,6 +212,7 @@ pub(crate) fn build_job(
                 .transpose()?
                 .map(Cow::into_owned),
             env: tree.children(["env"]),
+            unset: tree.unset.clone().unwrap_or_default(),
             steps,
             step_mappings,
         };
@@ -643,9 +651,10 @@ impl WorkflowManifest<'_, '_> {
         &self.id
     }
 
-    /// Iterate over all jobs.
+    /// Iterate over all jobs, whose expressions see what is in `context`.
     pub(crate) fn jobs(
         &self,
+        context: &Tree,
         ignore: &HashSet<String>,
         filter: &[(String, String)],
     ) -> Result<Vec<Job>> {
@@ -653,7 +662,7 @@ impl WorkflowManifest<'_, '_> {
             return Err(Message::WorkflowRootNotMapping(self.cx.to_path(&self.path)).into());
         };
 
-        let mut tree = Tree::new();
+        let mut tree = context.clone().with_own_unset();
 
         if let Some(auth) = self.cx.github_auth()
             && let Some(owned) = RString::redacted(auth.as_secret())
@@ -716,6 +725,8 @@ pub(crate) struct Steps {
     pub(crate) name: Option<RString>,
     /// The environment which the workflow and the job give every step.
     pub(crate) env: BTreeMap<String, RString>,
+    /// What was read while loading the job, but isn't set.
+    pub(crate) unset: Unset,
     pub(crate) steps: Vec<Rc<Step>>,
     pub(crate) step_mappings: Vec<StepMapping>,
 }
@@ -761,12 +772,33 @@ impl Node {
 #[derive(Default, Clone)]
 pub(crate) struct Tree {
     root: Node,
+    /// Where to keep the names which expressions read but aren't set.
+    unset: Option<Unset>,
 }
 
 impl Tree {
     /// Construct a new tree.
     pub(crate) const fn new() -> Self {
-        Tree { root: Node::new() }
+        Tree {
+            root: Node::new(),
+            unset: None,
+        }
+    }
+
+    /// Keep the names which expressions read but aren't set in `unset`.
+    pub(crate) fn set_unset(&mut self, unset: Option<Unset>) {
+        self.unset = unset;
+    }
+
+    /// Where the names which expressions read but aren't set are kept.
+    pub(crate) fn unset(&self) -> Option<&Unset> {
+        self.unset.as_ref()
+    }
+
+    /// Keep what is read from here on apart from the tree this is a clone of.
+    fn with_own_unset(mut self) -> Self {
+        self.unset = self.unset.as_ref().map(Unset::fork);
+        self
     }
 
     /// Test if the tree is empty.
@@ -1069,7 +1101,16 @@ impl Eval {
     where
         I: IntoIterator<Item: AsRef<str>, IntoIter: Clone>,
     {
-        self.tree.get(key)
+        let key = key.into_iter();
+        let values = self.tree.get(key.clone());
+
+        if values.is_empty()
+            && let Some(unset) = &self.tree.unset
+        {
+            unset.read(key);
+        }
+
+        values
     }
 }
 

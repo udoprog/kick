@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::str;
 
 use crate::error::{Context, Message, Result};
@@ -10,7 +10,8 @@ use crate::ctxt::Ctxt;
 use crate::model::Repo;
 use crate::rstr::{RStr, RString, Secrets};
 use crate::shell::Shell;
-use crate::workflows::WorkflowManifests;
+use crate::tilde::Tilde;
+use crate::workflows::{Tree, Unset, WorkflowManifests};
 
 use super::{LoadedWorkflows, RunOn};
 
@@ -23,6 +24,10 @@ pub(crate) struct SessionConfig<'a, 'cx> {
     /// processes.
     pub(super) id: String,
     pub(super) path: PathBuf,
+    /// The absolute path of `path`, which is `$GITHUB_WORKSPACE`.
+    pub(super) workspace: PathBuf,
+    /// The owner and the name of the repo, if it is on GitHub.
+    pub(super) repository: Option<(String, String)>,
     pub(super) shell: Shell,
     pub(super) env: BTreeMap<String, String>,
     pub(super) env_passthrough: BTreeSet<String>,
@@ -42,6 +47,8 @@ pub(crate) struct SessionConfig<'a, 'cx> {
     pub(super) github_token: Option<Box<RStr>>,
     /// What is redacted in what steps write.
     pub(super) secrets: Secrets,
+    /// What expressions have read but kick doesn't set.
+    pub(super) unset: Unset,
 }
 
 impl<'a, 'cx> SessionConfig<'a, 'cx> {
@@ -49,6 +56,8 @@ impl<'a, 'cx> SessionConfig<'a, 'cx> {
     pub(crate) fn new(cx: &'a Ctxt<'cx>, path: PathBuf, shell: Shell) -> Self {
         Self {
             cx,
+            workspace: absolute(&path),
+            repository: None,
             path,
             shell,
             id: format!("{:016x}", rand::random::<u64>()),
@@ -70,6 +79,7 @@ impl<'a, 'cx> SessionConfig<'a, 'cx> {
                 .and_then(|t| RString::redacted(t.as_secret()))
                 .map(Box::<RStr>::from),
             secrets: cx.secrets(),
+            unset: Unset::default(),
         }
     }
 
@@ -91,6 +101,42 @@ impl<'a, 'cx> SessionConfig<'a, 'cx> {
     /// A github token, if available.
     pub(crate) fn github_token(&self) -> Option<&RStr> {
         self.github_token.as_deref()
+    }
+
+    /// What expressions see also outside of steps, with the paths of this
+    /// system.
+    pub(super) fn context(&self) -> Tree {
+        let mut tree = Tree::new();
+
+        tree.insert(["github", "server_url"], self.github_server());
+        tree.insert(["github", "workspace"], &*self.workspace.to_string_lossy());
+
+        if let Some(token) = self.github_token() {
+            tree.insert(["github", "token"], token);
+        }
+
+        if let Some((owner, name)) = &self.repository {
+            tree.insert(["github", "repository"], format!("{owner}/{name}"));
+            tree.insert(["github", "repository_owner"], owner);
+        }
+
+        tree.set_unset(Some(self.unset.clone()));
+        tree
+    }
+
+    /// Warn about what expressions have read but kick doesn't set, once for
+    /// each name.
+    pub(super) fn warn_unset(&self) {
+        for name in self.unset.take_new() {
+            if self.alone {
+                tracing::warn!("`{name}` is empty in expressions, since kick doesn't set it");
+            } else {
+                tracing::warn!(
+                    "{}: `{name}` is empty in expressions, since kick doesn't set it",
+                    self.path.tilde()
+                );
+            }
+        }
     }
 
     /// Set if nothing else is run at the same time.
@@ -162,12 +208,16 @@ impl<'a, 'cx> SessionConfig<'a, 'cx> {
         let mut workflows = Vec::new();
         let wfs = WorkflowManifests::new(self.cx, repo)?;
 
+        // NB: Only the jobs which are run are to be warned about.
+        let mut context = self.context();
+        context.set_unset(Some(Unset::default()));
+
         for workflow in wfs.workflows() {
             let workflow = workflow?;
 
             let mut jobs = Vec::new();
 
-            for job in workflow.jobs(&self.matrix_ignore, &self.matrix_filter)? {
+            for job in workflow.jobs(&context, &self.matrix_ignore, &self.matrix_filter)? {
                 jobs.push(job);
             }
 
@@ -175,5 +225,42 @@ impl<'a, 'cx> SessionConfig<'a, 'cx> {
         }
 
         Ok(LoadedWorkflows::new(self, workflows))
+    }
+}
+
+/// Get the absolute path without any `..`, which can only lead out of the
+/// current directory.
+fn absolute(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let mut out = PathBuf::new();
+
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                out.pop();
+            }
+            component => out.push(component),
+        }
+    }
+
+    out
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::path::Path;
+
+    use super::absolute;
+
+    #[test]
+    fn workspace_is_absolute() {
+        let current = std::env::current_dir().unwrap();
+        assert_eq!(absolute(Path::new(".")), current);
+        assert_eq!(absolute(Path::new("..")), current.parent().unwrap());
+        assert_eq!(
+            absolute(Path::new("../a/b")),
+            current.with_file_name("a").join("b")
+        );
+        assert_eq!(absolute(Path::new("/a/b")), Path::new("/a/b"));
     }
 }

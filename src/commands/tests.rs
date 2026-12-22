@@ -27,7 +27,7 @@ use crate::shell::Shell;
 use crate::system::{Generic, Node, NodeVersion, System};
 use crate::templates::Templating;
 use crate::terminal::{self, Shown};
-use crate::workflows::{Matrix, Step};
+use crate::workflows::{Matrix, Step, Tree};
 
 use super::host::Host;
 use super::{
@@ -275,6 +275,13 @@ fn actions() -> ActionRunners {
         ),
         ("me/unknown@v1", composite(vec![step(None, "echo unknown")])),
         (
+            "me/paths@v1",
+            composite(vec![step(
+                None,
+                "echo ${{ github.action_path }} ${{ inputs.path }} ${{ runner.tool_cache }}",
+            )]),
+        ),
+        (
             "me/outer@v1",
             composite(vec![uses("me/composite@v1", Some("true"))]),
         ),
@@ -287,6 +294,11 @@ fn actions() -> ActionRunners {
 
         if name == "me/hash@v1" {
             defaults.insert(String::from("hash"), UNKNOWN.to_owned());
+        }
+
+        if name == "me/paths@v1" {
+            let path = String::from("${{ github.action_path }}/file");
+            defaults.insert(String::from("path"), path);
         }
 
         let outputs = match name {
@@ -2115,4 +2127,157 @@ fn temporary_files_are_kept_until_the_next_job() {
 
     let of_job = [&[][..], &["left"], &["left"], &["left"], &["left"]];
     assert_eq!(*host.temps.lock().unwrap(), [of_job, of_job].concat());
+}
+
+#[test]
+fn names_which_github_documents_are_set() {
+    const SCRIPT: &str = "echo ${{ github.server_url }} ${{ github.workspace }} \
+        ${{ github.repository }} ${{ github.repository_owner }} ${{ runner.os }} \
+        ${{ runner.temp }} ${{ env.RUNNER_TEMP }} ${{ runner.tool_cache }} ${{ runner.arch }}";
+
+    let configure = |c: &mut SessionConfig<'_, '_>| {
+        c.repository = Some((String::from("me"), String::from("repo")));
+        c.workspace = PathBuf::from("/work/repo");
+    };
+
+    let host = Fake::new(&[(0, "")]);
+    let batch = job(|| vec![step(None, SCRIPT)]);
+    let (shown, _) = run(2, &["nonexistent"], &host, configure, batch);
+    let shown = shown.to_string();
+    assert_eq!(*host.errors.lock().unwrap(), [""; 0]);
+
+    let made = host.made.lock().unwrap();
+    let temp = made[0].iter().find(|path| path.ends_with("temp")).unwrap();
+    let temp = temp.display();
+    let arch = super::env::runner_arch(std::env::consts::ARCH).unwrap_or_default();
+
+    let expected =
+        format!("echo https://github.com /work/repo me/repo me Linux {temp} {temp} {TOOLS} {arch}");
+    assert_eq!(host.ran.lock().unwrap()[0], expected);
+
+    let server = " GITHUB_SERVER_URL='https://github.com' ";
+    assert!(shown.contains(server), "{shown}");
+    let workspace = " GITHUB_WORKSPACE=/work/repo ";
+    assert!(shown.contains(workspace), "{shown}");
+    assert!(!shown.contains("doesn't set it"), "{shown}");
+}
+
+#[test]
+fn composite_action_sees_its_path() {
+    let (shown, ran) = run_use("me/paths@v1", None);
+    let expected = "echo /nonexistent /nonexistent/file /nonexistent/tools";
+    assert_eq!(ran[0], expected, "{shown}");
+}
+
+const WORKSPACE_IN_ENV: &str = "
+env: {A: '${{ github.workspace }}/a'}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env: {B: '${{ github.workspace }}/b ${{ github.sha }}'}
+    steps:
+    - run: echo '${{ env.A }} ${{ env.B }} ${{ github.workspace }}'
+  other:
+    runs-on: ubuntu-latest
+    env: {C: '${{ github.run_id }}'}
+    steps:
+    - run: echo
+";
+
+#[test]
+fn environment_of_the_workflow_and_the_job_sees_the_workspace() {
+    let host = Fake::new(&[(0, "")]);
+    let batch = workflow(WORKSPACE_IN_ENV);
+    let repo = "/work/repo";
+    let configure = |c: &mut SessionConfig<'_, '_>| c.workspace = PathBuf::from(repo);
+    let (shown, _) = run(0, &["repo"], &host, configure, batch);
+    let shown = shown.to_string();
+
+    let ran = host.ran.lock().unwrap();
+    assert_eq!(ran[0], format!("echo '{repo}/a {repo}/b  {repo}'"));
+
+    // Nothing is told about jobs which aren't run.
+    assert_eq!(shown.matches("`github.sha`").count(), 1, "{shown}");
+    assert!(!shown.contains("github.run_id"), "{shown}");
+}
+
+#[test]
+fn expressions_see_the_paths_of_wsl() {
+    let configure = |c: &mut SessionConfig<'_, '_>| c.workspace = PathBuf::from(r"C:\repo");
+
+    let batch = |c: &SessionConfig<'_, '_>| {
+        let env = BTreeMap::from([(String::from("A"), RString::from(r"C:\repo/a"))]);
+        let env = super::Env::new(c, None, None, &StepEnv::from_job(env)).unwrap();
+        let script = "${{ github.workspace }} ${{ env.GITHUB_WORKSPACE }} ${{ env.A }}";
+
+        let script_on = |run_on| {
+            let step = Rc::new(Step::default());
+            let run = super::schedule::ScheduleRun::new(script.into(), step, None, env.clone());
+            let run = run.build(&Tree::new(), &BTreeMap::new(), run_on).unwrap();
+            let is_path = run.env_is_file.contains("GITHUB_WORKSPACE");
+            assert!(is_path, "WSL is to translate the variable");
+            let variable = |key: &str| run.env[key].to_exposed_lossy().into_owned();
+
+            let RunKind::Shell { script, .. } = &run.run else {
+                panic!("expected a script");
+            };
+
+            let script = script.to_exposed().into_owned();
+            (script, variable("GITHUB_WORKSPACE"), variable("A"))
+        };
+
+        let (script, workspace, a) = script_on(RunOn::Same);
+        assert_eq!(script, r"C:\repo C:\repo C:\repo/a");
+        assert_eq!((&*workspace, &*a), (r"C:\repo", r"C:\repo/a"));
+
+        let (script, workspace, a) = script_on(RunOn::Wsl(Distribution::Ubuntu));
+        assert_eq!(script, "/mnt/c/repo /mnt/c/repo /mnt/c/repo/a");
+        assert_eq!((&*workspace, &*a), (r"C:\repo", "/mnt/c/repo/a"));
+
+        Batch::command(Os::Linux, "git", ["status"])
+    };
+
+    let host = Fake::new(&[(0, "")]);
+    run(0, &["repo"], &host, configure, batch);
+    assert_eq!(*host.errors.lock().unwrap(), [""; 0]);
+}
+
+#[test]
+fn names_which_are_not_set_are_warned_about_once() {
+    let steps = || {
+        vec![
+            step(None, "echo ${{ github.sha }} ${{ github.token }}"),
+            step(
+                None,
+                "echo ${{ github.sha }} ${{ runner.name }} ${{ env.NO }}",
+            ),
+            Step {
+                condition: Some(String::from("github.event_name == 'push'")),
+                env: BTreeMap::from([(String::from("A"), String::from("${{ github.actor }}"))]),
+                ..step(None, "echo ${{ github.run_id }}")
+            },
+        ]
+    };
+
+    let host = Fake::new(&[(0, ""); 2]);
+    let (shown, _) = run(0, &["repo"], &host, |_| {}, job(steps));
+    let shown = shown.to_string();
+
+    let warnings = shown.lines().filter(|line| line.contains("doesn't set it"));
+    let names = warnings.filter_map(|line| line.split('`').nth(1));
+    let names = names.collect::<Vec<_>>();
+    let expected = ["github.sha", "runner.name", "github.event_name"];
+    assert_eq!(names, expected, "{shown}");
+}
+
+#[test]
+fn token_which_is_missing_is_not_warned_about() {
+    let host = Fake::new(&[(0, "")]);
+    let configure = |c: &mut SessionConfig<'_, '_>| c.github_token = None;
+    let batch = job(|| vec![step(None, "echo '${{ github.token }}'")]);
+    let (shown, _) = run(0, &["repo"], &host, configure, batch);
+
+    assert_eq!(host.ran.lock().unwrap()[0], "echo ''");
+    let shown = shown.to_string();
+    assert!(!shown.contains("doesn't set it"), "{shown}");
 }
