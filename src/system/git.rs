@@ -253,6 +253,36 @@ impl Git {
         Ok(parse_status(&String::from_utf8_lossy(&output.stdout)))
     }
 
+    /// If `file` in `dir` is changed since it was committed, or untracked.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn is_path_dirty(
+        &self,
+        scope: &Scope,
+        dir: impl AsRef<Path>,
+        file: &str,
+    ) -> Result<bool> {
+        let args = [
+            "--literal-pathspecs",
+            "status",
+            "--porcelain=v1",
+            "--",
+            file,
+        ];
+
+        let output = self.query_checked(scope, dir.as_ref(), &args)?;
+        Ok(!output.stdout.is_empty())
+    }
+
+    /// Where `dir` is relative to the root of its repository, which is empty or
+    /// ends with a slash.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn prefix(&self, scope: &Scope, dir: impl AsRef<Path>) -> Result<String> {
+        let args = ["rev-parse", "--show-prefix"];
+        let output = self.query_checked(scope, dir.as_ref(), &args)?;
+        let prefix = String::from_utf8_lossy(&output.stdout);
+        Ok(prefix.trim_end_matches(['\r', '\n']).to_owned())
+    }
+
     /// Tracked paths with staged or unstaged changes anywhere in the
     /// repository `dir` is in, relative to its root. A rename is both the path
     /// it is from and the one it is to.

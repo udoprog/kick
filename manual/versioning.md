@@ -343,6 +343,11 @@ verifies with git that the crate has no uncommitted changes, including in
 `--remove-dev <crate>`, which removes all dev-dependencies of a crate. Pass
 `--allow-dirty <crate>` to skip the check and publish the changes too.
 
+Every such crate is checked before the first one is uploaded, and if one of them
+has uncommitted changes nothing in its repository is published. Files of other
+packages in the directory of a crate don't count, and neither does a
+`Cargo.lock` which was changed by publishing an earlier crate.
+
 If you maintain a [trug] web-bundler module crate that ships a prebuilt
 WebAssembly (`.wasm`) file declared in its manifest, kick rebuilds it before
 publishing so the package never ships a stale binary:

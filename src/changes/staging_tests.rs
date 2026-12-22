@@ -214,7 +214,9 @@ impl Project {
 
         let mut system = System::default();
 
-        if self.path(".git").exists() {
+        let mut dirs = fs::read_dir(&self.home).unwrap();
+
+        if dirs.any(|dir| dir.unwrap().path().join(".git").exists()) {
             system.git.push(Git::new("git".into()));
         }
 
@@ -1675,6 +1677,8 @@ struct FakeCargo {
     exists: Vec<&'static str>,
     /// Interrupt kick while this crate is published.
     interrupt: Option<(&'static str, Arc<AtomicBool>)>,
+    /// Files which are appended to while a crate is published.
+    changes: Vec<(&'static str, PathBuf)>,
     /// The command for each crate, and the manifest it was run with.
     ran: Arc<Mutex<Vec<(String, String)>>>,
 }
@@ -1717,6 +1721,11 @@ impl super::Cargo for FakeCargo {
             && *interrupt == name
         {
             term.store(true, Ordering::SeqCst);
+        }
+
+        for (_, path) in self.changes.iter().filter(|(c, _)| *c == name) {
+            let content = fs::read_to_string(path).unwrap_or_default();
+            fs::write(path, content + "# changed\n").unwrap();
         }
 
         let already_exists = self.exists.contains(&name);
@@ -1986,7 +1995,7 @@ fn publish_without_dev_dependencies_restores_manifest() {
 
 /// Plan and publish `b` of a workspace with `cargo` faked, where `b` ends with
 /// `manifest` and `dirty` is a file in it changed since it was committed.
-/// Returns the commands which were run, and the output of the failed step.
+/// Returns the commands which were run, and what was shown.
 #[cfg(unix)]
 fn publish_dirty(manifest: &str, dirty: Option<&str>, args: &[&str]) -> (Vec<String>, String) {
     let project = Project::new();
@@ -2039,9 +2048,7 @@ fn publish_dirty(manifest: &str, dirty: Option<&str>, args: &[&str]) -> (Vec<Str
     let ran = ran.iter().map(|(line, _)| line.clone()).collect::<Vec<_>>();
     assert_eq!(failed, usize::from(ran.is_empty()));
 
-    let ws = shown.group("publish").task(repo(&project, "ws"));
-    let output = ws.step("publishing b 0.3.0").output().to_vec();
-    (ran, String::from_utf8(output).unwrap())
+    (ran, shown.to_string())
 }
 
 #[cfg(unix)]
@@ -2076,6 +2083,142 @@ fn publish_refuses_uncommitted_changes() {
             assert_eq!(ran, expected, "{manifest} {allow:?} {dirty}: {output}");
         }
     }
+}
+
+/// A change which publishes the crate in `dir` without dev-dependencies.
+#[cfg(unix)]
+fn publish_without_dev(dir: &str, allow: super::AllowDirty) -> super::Change {
+    let mut change = publish_change(dir, &[]);
+
+    if let super::Change::Publish {
+        remove_dev,
+        allow_dirty,
+        ..
+    } = &mut change
+    {
+        *remove_dev = true;
+        *allow_dirty = Some(allow);
+    }
+
+    change
+}
+
+/// Publish `m` and then `ws`, the crate at the root of the workspace it is in,
+/// both without their dev-dependencies. The files `dirty` are changed to begin
+/// with, and `changes` while `m` is published. Returns the commands which were
+/// run and what was written.
+#[cfg(unix)]
+fn publish_root(
+    allow: super::AllowDirty,
+    dirty: &[&str],
+    changes: &[&str],
+) -> (Vec<String>, String, terminal::Shown) {
+    let project = Project::new();
+    project.add_workspace("ws", &["m"]);
+    let ws = project.home.join("ws");
+
+    for (path, package) in [
+        (
+            "Cargo.toml",
+            "\n[package]\nname = \"ws\"\nversion = \"0.3.0\"\n",
+        ),
+        ("m/Cargo.toml", ""),
+    ] {
+        let mut manifest = fs::read_to_string(ws.join(path)).unwrap();
+        manifest.push_str(package);
+        manifest.push_str("\n[dev-dependencies]\nx = \"1\"\n");
+        fs::write(ws.join(path), manifest).unwrap();
+    }
+
+    fs::write(ws.join("Cargo.lock"), "# lock\n").unwrap();
+    init_repo(&ws);
+
+    for path in dirty {
+        fs::write(ws.join(path), "# dirty\n").unwrap();
+    }
+
+    let ((), cx) = project.with_cx(|r| {
+        r.cx.change(publish_without_dev("ws/m", allow))?;
+        r.cx.change(publish_without_dev("ws", super::AllowDirty::DevDependency))
+    });
+
+    let cargo = FakeCargo {
+        changes: changes.iter().map(|path| ("m", ws.join(path))).collect(),
+        ..FakeCargo::default()
+    };
+
+    let ran = cargo.ran.clone();
+    let (shown, output, _) = apply_publish(&project, &cx, cargo);
+    let ran = ran.lock().unwrap();
+    let ran = ran.iter().map(|(line, _)| line.clone()).collect();
+    (ran, output, shown)
+}
+
+#[cfg(unix)]
+#[test]
+fn publish_ignores_lock_file_it_changed() {
+    let publish = "cargo publish --allow-dirty";
+
+    let (ran, output, _) = publish_root(super::AllowDirty::DevDependency, &[], &["Cargo.lock"]);
+    assert_eq!(ran, [publish, publish], "{output}");
+
+    // Other files changed in the meantime are not kick's.
+    let (ran, output, _) = publish_root(
+        super::AllowDirty::DevDependency,
+        &[],
+        &["Cargo.lock", "notes.txt"],
+    );
+    assert_eq!(ran, [publish], "{output}");
+    assert!(output.contains("Failed to publish (1 crate):\n  ws: ws 0.3.0"));
+}
+
+#[cfg(unix)]
+#[test]
+fn publish_checks_every_crate_before_the_first() {
+    for dirty in ["Cargo.lock", "notes.txt"] {
+        for allow in [
+            super::AllowDirty::DevDependency,
+            super::AllowDirty::Argument,
+        ] {
+            let (ran, output, shown) = publish_root(allow, &[dirty], &["Cargo.lock"]);
+            assert!(ran.is_empty(), "{dirty}: {ran:?}");
+
+            let shown = shown.to_string();
+            assert!(shown.contains(dirty), "{dirty}: {shown}");
+            assert!(
+                output.contains("ws: m 0.3.0, since `ws` can't be published"),
+                "{output}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn publish_ignores_dirty_files_of_nested_packages() {
+    let (ran, output, _) = publish_root(super::AllowDirty::Argument, &["m/notes.txt"], &[]);
+    assert_eq!(ran.len(), 2, "{output}");
+}
+
+#[cfg(unix)]
+#[test]
+fn publish_is_checked_after_its_release_commit() {
+    let project = Project::new();
+    init_git(&project);
+
+    let ((), cx) = project.with_cx(|r| {
+        crate::cli::version::entry(r, &version(RELEASE))?;
+        r.cx.change(publish_without_dev(
+            "proj",
+            super::AllowDirty::DevDependency,
+        ))
+    });
+
+    let cargo = FakeCargo::default();
+    let ran = cargo.ran.clone();
+    let (_, output, failed) = apply_publish(&project, &cx, cargo);
+    assert_eq!(failed, 0, "{output}");
+    assert_eq!(ran.lock().unwrap().len(), 1);
 }
 
 #[test]

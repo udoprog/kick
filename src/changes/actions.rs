@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -20,6 +21,8 @@ use crate::ctxt::Ctxt;
 use crate::error::{Context, Error, Message, Result};
 use crate::overlay;
 use crate::process::{self, Command};
+
+const CARGO_LOCK: &str = "Cargo.lock";
 
 /// What cargo is needed for to publish a crate.
 pub(super) trait Cargo {
@@ -71,6 +74,8 @@ pub(super) enum Outcome {
     AlreadyPublished,
     /// A crate it depends on was not published.
     Blocked(String),
+    /// Another crate in the repo has uncommitted changes.
+    HeldBack(String),
     Interrupted,
     Failed(String),
 }
@@ -103,7 +108,9 @@ impl Summary {
                 Outcome::DryRun => "checked",
                 Outcome::AlreadyPublished => "already published",
                 Outcome::Failed(..) => "failed",
-                Outcome::Blocked(..) | Outcome::Interrupted => "not published",
+                Outcome::Blocked(..) | Outcome::HeldBack(..) | Outcome::Interrupted => {
+                    "not published"
+                }
             };
 
             for (count, _) in counts.iter_mut().filter(|(_, name)| *name == what) {
@@ -135,7 +142,10 @@ impl Summary {
             }),
             ("Failed to publish", |o| matches!(o, Outcome::Failed(..))),
             ("Did not publish", |o| {
-                matches!(o, Outcome::Blocked(..) | Outcome::Interrupted)
+                matches!(
+                    o,
+                    Outcome::Blocked(..) | Outcome::HeldBack(..) | Outcome::Interrupted
+                )
             }),
         ];
 
@@ -164,6 +174,7 @@ impl Summary {
 
                 match outcome {
                     Outcome::Blocked(dep) => write!(o, ", since `{dep}` was not published")?,
+                    Outcome::HeldBack(name) => write!(o, ", since `{name}` can't be published")?,
                     Outcome::Interrupted => write!(o, ", since kick was interrupted")?,
                     Outcome::Failed(reason) => write!(o, ", {reason}")?,
                     Outcome::Published | Outcome::DryRun | Outcome::AlreadyPublished => {}
@@ -232,6 +243,192 @@ fn show_count(scope: &Scope, count: Option<(usize, usize)>) {
     }
 }
 
+/// A crate which has to be clean, since publishing it needs `--allow-dirty`
+/// for what kick changes in it, and that also stops cargo from refusing any
+/// other uncommitted change.
+struct CleanCrate {
+    /// The repo it is in.
+    repo: String,
+    name: String,
+    manifest_dir: RelativePathBuf,
+    path: PathBuf,
+    trug_wasm: Option<RelativePathBuf>,
+    /// How many release commits are made before it is published.
+    releases: usize,
+}
+
+impl CleanCrate {
+    fn new(cx: &Ctxt<'_>, repo: &str, change: &Change, releases: usize) -> Option<Self> {
+        let Change::Publish {
+            name,
+            manifest_dir,
+            allow_dirty,
+            remove_dev,
+            circular_dev,
+            trug_wasm,
+            ..
+        } = change
+        else {
+            return None;
+        };
+
+        let changed = *remove_dev || !circular_dev.is_empty() || trug_wasm.is_some();
+
+        if !changed || matches!(allow_dirty, Some(AllowDirty::Argument)) {
+            return None;
+        }
+
+        Some(Self {
+            repo: repo.to_owned(),
+            name: name.clone(),
+            manifest_dir: manifest_dir.clone(),
+            path: cx.to_path(manifest_dir),
+            trug_wasm: trug_wasm.clone(),
+            releases,
+        })
+    }
+}
+
+/// Keeps uncommitted changes from being published.
+#[derive(Default)]
+struct Clean {
+    crates: Vec<CleanCrate>,
+    /// How many of `crates` were checked ahead of publishing anything.
+    checked: usize,
+    /// How many release commits were made, or failed to be.
+    releases: usize,
+    /// The crates which can't be published and why, until it has been told.
+    refused: BTreeMap<RelativePathBuf, Error>,
+    /// The first crate which can't be published in each repo.
+    held_back: BTreeMap<String, String>,
+    /// Lock files which publishing a crate changed, and what to.
+    locks: BTreeMap<PathBuf, Vec<u8>>,
+}
+
+impl Clean {
+    /// Check every crate which is published before the next release commit,
+    /// unless they already are.
+    ///
+    /// Publishing can't be undone, so this is done before the first of them is.
+    /// Those published after a release commit might only be clean once it is
+    /// made.
+    fn check_ahead(&mut self, scope: &Scope, cx: &Ctxt<'_>) {
+        let crates = self.crates.get(self.checked..).unwrap_or_default();
+
+        let count = crates
+            .iter()
+            .take_while(|c| c.releases <= self.releases)
+            .count();
+
+        if count == 0 {
+            return;
+        }
+
+        let step = scope.step("checking crates for uncommitted changes");
+        let mut refused = Vec::new();
+
+        for c in crates.iter().take(count) {
+            if let Err(error) = self.check(&step, cx, c) {
+                refused.push((
+                    c.repo.clone(),
+                    c.name.clone(),
+                    c.manifest_dir.clone(),
+                    error,
+                ));
+            }
+        }
+
+        self.checked = self.checked.saturating_add(count);
+
+        if refused.is_empty() {
+            step.ok();
+            return;
+        }
+
+        step.result(format!("{} of {count} can't be published", refused.len()));
+        step.fail();
+
+        for (repo, name, manifest_dir, error) in refused {
+            self.held_back.entry(repo).or_insert(name);
+            self.refused.insert(manifest_dir, error);
+        }
+    }
+
+    fn get(&self, manifest_dir: &RelativePath) -> Option<&CleanCrate> {
+        self.crates.iter().find(|c| c.manifest_dir == manifest_dir)
+    }
+
+    fn check(&self, scope: &Scope, cx: &Ctxt<'_>, c: &CleanCrate) -> Result<()> {
+        let mut except = Vec::new();
+        except.extend(c.trug_wasm.as_deref().map(RelativePath::as_str));
+
+        if self.is_lock_ours(&c.path.join(CARGO_LOCK)) {
+            except.push(CARGO_LOCK);
+        }
+
+        publish::check_clean_except(scope, cx.require_git()?, &c.path, &c.name, &except)
+            .with_context(|| Message::PublishNotPublishing {
+                dir: cx.display(&c.manifest_dir).to_string(),
+                name: c.name.clone(),
+            })
+    }
+
+    /// If a lock file is as publishing a crate left it.
+    fn is_lock_ours(&self, lock: &Path) -> bool {
+        self.locks
+            .get(lock)
+            .is_some_and(|ours| fs::read(lock).is_ok_and(|now| now == *ours))
+    }
+
+    /// Run `f`, which publishes the crate in `path`, noting which lock files
+    /// it changes.
+    ///
+    /// Cargo updates the lock file of the workspace to what is in `Cargo.toml`
+    /// while dev-dependencies are removed from it, which makes a crate at the
+    /// root of the workspace dirty.
+    fn noting_locks<T>(
+        &mut self,
+        scope: &Scope,
+        cx: &Ctxt<'_>,
+        path: &Path,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        let mut before = Vec::new();
+
+        for c in self.crates.iter().filter(|c| path.starts_with(&c.path)) {
+            let lock = c.path.join(CARGO_LOCK);
+
+            let Ok(content) = fs::read(&lock) else {
+                continue;
+            };
+
+            // NB: Changes which were there to begin with are not ours, even if
+            // cargo makes more of them.
+            let clean = self.is_lock_ours(&lock)
+                || cx
+                    .require_git()
+                    .and_then(|git| git.is_path_dirty(scope, &c.path, CARGO_LOCK))
+                    .is_ok_and(|dirty| !dirty);
+
+            if clean {
+                before.push((lock, content));
+            }
+        }
+
+        let result = f();
+
+        for (lock, before) in before {
+            if let Ok(after) = fs::read(&lock)
+                && after != before
+            {
+                self.locks.insert(lock, after);
+            }
+        }
+
+        result
+    }
+}
+
 /// Applies actions for real, one after the other in the order they are given,
 /// with a task for each repo.
 pub(super) struct Actions<'a, 'cx, C> {
@@ -243,6 +440,7 @@ pub(super) struct Actions<'a, 'cx, C> {
     /// Not started if there is nothing to apply.
     group: Option<Group>,
     repos: BTreeMap<String, RepoActions>,
+    clean: Clean,
     summary: Summary,
 }
 
@@ -259,7 +457,8 @@ where
         files: Vec<(Option<usize>, PathBuf)>,
     ) -> Self {
         let mut repos = BTreeMap::<String, RepoActions>::new();
-        let mut commits = false;
+        let mut clean = Clean::default();
+        let mut releases = 0usize;
         let mut dry_run = true;
 
         for change in changes {
@@ -267,15 +466,19 @@ where
                 continue;
             }
 
-            let repo = repos
-                .entry(matcher.label(cx, &change.change))
-                .or_insert(RepoActions {
-                    task: None,
-                    remaining: 0,
-                    failed: false,
-                    done: 0,
-                    crates: 0,
-                });
+            let label = matcher.label(cx, &change.change);
+
+            clean
+                .crates
+                .extend(CleanCrate::new(cx, &label, &change.change, releases));
+
+            let repo = repos.entry(label).or_insert(RepoActions {
+                task: None,
+                remaining: 0,
+                failed: false,
+                done: 0,
+                crates: 0,
+            });
 
             repo.remaining = repo.remaining.saturating_add(1);
 
@@ -284,14 +487,14 @@ where
                     repo.crates = repo.crates.saturating_add(1);
                     dry_run &= dry;
                 }
-                _ => commits = true,
+                _ => releases = releases.saturating_add(1),
             }
         }
 
-        let label = match (commits, dry_run) {
-            (true, _) => "release",
-            (false, true) => "publish --dry-run",
-            (false, false) => "publish",
+        let label = match (releases, dry_run) {
+            (1.., _) => "release",
+            (0, true) => "publish --dry-run",
+            (0, false) => "publish",
         };
 
         let group = (!repos.is_empty()).then(|| scope.group(label, repos.len()));
@@ -303,6 +506,7 @@ where
             matcher,
             group,
             repos,
+            clean,
             summary: Summary::default(),
         }
     }
@@ -335,7 +539,10 @@ where
                     path,
                     version,
                     packages,
-                } => self.release(&task, path, version, packages),
+                } => {
+                    self.clean.releases = self.clean.releases.saturating_add(1);
+                    self.release(&task, path, version, packages)
+                }
                 Change::Publish {
                     name, manifest_dir, ..
                 } => {
@@ -444,6 +651,15 @@ where
             }
         };
 
+        if !self.cx.is_terminated() {
+            self.clean.check_ahead(scope, self.cx);
+        }
+
+        let refused = match change {
+            Change::Publish { manifest_dir, .. } => self.clean.refused.remove(manifest_dir),
+            _ => None,
+        };
+
         let mut outcome = None;
 
         let result = step(scope, &format!("publishing {name}"), |step| {
@@ -454,6 +670,13 @@ where
                 Some((
                     Outcome::Interrupted,
                     String::from("not published, since kick was interrupted"),
+                ))
+            } else if let Some(error) = refused {
+                return Err(error);
+            } else if let Some(name) = self.clean.held_back.get(repo) {
+                Some((
+                    Outcome::HeldBack(name.clone()),
+                    format!("not published, since `{name}` can't be"),
                 ))
             } else {
                 blocked.map(|dep| {
@@ -474,7 +697,14 @@ where
                 .into());
             }
 
-            let published = publish_crate(step, self.cx, &mut self.cargo, change, count)?;
+            let published = publish_crate(
+                step,
+                self.cx,
+                &mut self.cargo,
+                &mut self.clean,
+                change,
+                count,
+            )?;
 
             tell(
                 step,
@@ -505,6 +735,7 @@ fn publish_crate(
     scope: &Scope,
     cx: &Ctxt<'_>,
     cargo: &mut impl Cargo,
+    clean: &mut Clean,
     change: &Change,
     count: Option<(usize, usize)>,
 ) -> Result<Outcome> {
@@ -535,23 +766,18 @@ fn publish_crate(
     let mut allow_dirty = allow_dirty.clone();
     let rewrites_manifest = *remove_dev || !circular_dev.is_empty();
 
-    // What kick changes in the crate needs `--allow-dirty`, which also stops
-    // cargo from refusing any other uncommitted change.
-    if (rewrites_manifest || trug_wasm.is_some())
-        && !matches!(allow_dirty, Some(AllowDirty::Argument))
-    {
+    // It was clean before anything was published, but that can take a while.
+    if let Some(c) = clean.get(manifest_dir) {
         part(scope, "checking for uncommitted changes", count, |part| {
-            publish::check_clean_except(part, cx.require_git()?, &path, name, trug_wasm.as_deref())
-        })
-        .with_context(|| Message::PublishNotPublishing {
-            dir: dir.to_string(),
-            name: name.clone(),
+            clean.check(part, cx, c)
         })?;
     }
 
     if let Some(wasm) = trug_wasm {
         part(scope, "building trug module", count, |part| {
-            cargo.build_trug_module(part, &path, name, wasm)?;
+            clean.noting_locks(part, cx, &path, || {
+                cargo.build_trug_module(part, &path, name, wasm)
+            })?;
             part.result(wasm.as_str());
             Ok(())
         })
@@ -577,7 +803,9 @@ fn publish_crate(
         None
     };
 
-    let result = cargo.publish(scope, &mut command, name);
+    let result = clean.noting_locks(scope, cx, &path, || {
+        cargo.publish(scope, &mut command, name)
+    });
 
     if let Some(mut backup) = backup {
         part(scope, "restoring Cargo.toml", count, |_| backup.restore()).with_context(|| {

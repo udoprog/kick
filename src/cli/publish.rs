@@ -1140,15 +1140,30 @@ pub(crate) fn check_trug_packaged(
 }
 
 /// Fail like cargo would if the crate `name` in `dir` has uncommitted changes,
-/// apart from the trug module `wasm` if it has one.
+/// apart from the files `except` relative to `dir` and those of other packages
+/// inside of it, which are not part of the crate.
 pub(crate) fn check_clean_except(
     scope: &Scope,
     git: &Git,
     dir: &Path,
     name: &str,
-    wasm: Option<&RelativePath>,
+    except: &[&str],
 ) -> Result<()> {
-    let dirty = git.dirty_paths(scope, dir, wasm.map(RelativePath::as_str).as_slice())?;
+    let mut dirty = git.dirty_paths(scope, dir, except)?;
+
+    if !dirty.is_empty() {
+        let prefix = git.prefix(scope, dir)?;
+
+        dirty.retain(|path| {
+            let path = path.strip_prefix(&prefix).unwrap_or(path);
+
+            !Path::new(path)
+                .ancestors()
+                .skip(1)
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .any(|parent| dir.join(parent).join("Cargo.toml").is_file())
+        });
+    }
 
     if !dirty.is_empty() {
         return Err(Message::CrateDirtyFiles {

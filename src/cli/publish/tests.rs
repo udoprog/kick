@@ -735,23 +735,23 @@ fn clean_except_trug_wasm() -> Result<()> {
 
     let g = Git::new(PathBuf::from("git"));
     let scope = fanfare::testing::Recorder::new();
-    let wasm = RelativePathBuf::from("trug/module.wasm");
+    let wasm = ["trug/module.wasm"];
 
     // Clean.
-    check_clean_except(&scope, &g, &crate_dir, "module", Some(&wasm))?;
+    check_clean_except(&scope, &g, &crate_dir, "module", &wasm)?;
 
     // Only the wasm, untracked and not ignored.
     fs::create_dir_all(crate_dir.join("trug"))?;
     fs::write(crate_dir.join("trug/module.wasm"), b"\0asm")?;
-    check_clean_except(&scope, &g, &crate_dir, "module", Some(&wasm))?;
+    check_clean_except(&scope, &g, &crate_dir, "module", &wasm)?;
 
     // Changes outside of the crate don't count.
     fs::write(root.join("other.txt"), "changed")?;
-    check_clean_except(&scope, &g, &crate_dir, "module", Some(&wasm))?;
+    check_clean_except(&scope, &g, &crate_dir, "module", &wasm)?;
 
     // Untracked, unstaged and staged changes in the crate do.
     fs::write(crate_dir.join("trug/other.wasm"), b"")?;
-    let error = check_clean_except(&scope, &g, &crate_dir, "module", Some(&wasm)).unwrap_err();
+    let error = check_clean_except(&scope, &g, &crate_dir, "module", &wasm).unwrap_err();
     assert!(
         error.to_string().contains("module/trug/other.wasm"),
         "{error}"
@@ -767,11 +767,45 @@ fn clean_except_trug_wasm() -> Result<()> {
     fs::remove_file(crate_dir.join("trug/other.wasm"))?;
 
     fs::write(crate_dir.join("src/lib.rs"), "// changed")?;
-    assert!(check_clean_except(&scope, &g, &crate_dir, "module", Some(&wasm)).is_err());
+    assert!(check_clean_except(&scope, &g, &crate_dir, "module", &wasm).is_err());
 
     git(root, &["add", "module/src/lib.rs"]);
-    let error = check_clean_except(&scope, &g, &crate_dir, "module", Some(&wasm)).unwrap_err();
+    let error = check_clean_except(&scope, &g, &crate_dir, "module", &wasm).unwrap_err();
     assert!(error.to_string().contains("module/src/lib.rs"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn clean_except_nested_packages() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("outer");
+    let nested = root.join("crates/nested");
+    fs::create_dir_all(nested.join("src"))?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("Cargo.toml"), MODULE)?;
+    fs::write(nested.join("Cargo.toml"), MODULE)?;
+
+    git(dir.path(), &["init", "-q"]);
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-q", "-m", "initial"]);
+
+    let g = Git::new(PathBuf::from("git"));
+    let scope = fanfare::testing::Recorder::new();
+
+    fs::write(nested.join("Cargo.toml"), "# changed")?;
+    fs::write(nested.join("src/new.rs"), "")?;
+    check_clean_except(&scope, &g, &root, "outer", &[])?;
+
+    let error = check_clean_except(&scope, &g, &nested, "nested", &[]).unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("outer/crates/nested/Cargo.toml"), "{error}");
+    assert!(error.contains("outer/crates/nested/src/new.rs"), "{error}");
+
+    fs::write(root.join("crates/loose.txt"), "")?;
+    let error = check_clean_except(&scope, &g, &root, "outer", &[]).unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("outer/crates/loose.txt"), "{error}");
+    assert!(!error.contains("nested"), "{error}");
     Ok(())
 }
 
