@@ -1,10 +1,11 @@
 use std::io::Write;
 use std::process::ExitStatus;
+use std::sync::Arc;
 
 use fanfare::Scope;
 
 use crate::process::{self, Command, CommandLog, OsArg};
-use crate::rstr::RStr;
+use crate::rstr::{RStr, Secrets};
 
 use super::{Interpreter, SessionConfig};
 
@@ -67,11 +68,18 @@ impl Presented {
 
     /// Show with `scope` that the command starts. This is regardless of
     /// `--verbose`, since it is up to the batch which commands to show.
-    pub(super) fn start(&self, scope: &Scope, record: &mut Record) -> CommandLog {
+    ///
+    /// `hidden` is hidden in what the command prints.
+    pub(super) fn start(
+        &self,
+        scope: &Scope,
+        record: &mut Record,
+        hidden: &Arc<Secrets>,
+    ) -> CommandLog {
         let mut log = CommandLog::default();
 
         for line in &self.lines {
-            log = CommandLog::start(scope, self.host.as_deref(), line);
+            log = CommandLog::start_hiding(scope, self.host.as_deref(), line, hidden.clone());
             record.line(&format!("$ {line}"));
         }
 
@@ -136,7 +144,12 @@ pub(super) fn finish(
 
     if !log.is_shown() {
         if !status.success() {
-            process::command_failed(scope, described, output);
+            // NB: Any secrets in this are only there if they are asked for.
+            if !output.is_empty() {
+                scope.output(output);
+            }
+
+            scope.result(described);
         }
 
         return;
@@ -248,6 +261,7 @@ pub(super) fn command_line(c: &SessionConfig<'_, '_>, command: &Command, full: b
         *value = expose(value);
     }
 
+    shown.hide(c.hidden());
     let line = shown.command_line(c.shell);
 
     if c.exposed {

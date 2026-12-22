@@ -3,11 +3,15 @@
 
 use std::env;
 use std::ffi::OsString;
+use std::fmt;
 use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use fanfare::Scope;
 use termcolor::{Buffer, ColorChoice};
+
+use crate::rstr::Secrets;
 
 #[cfg(test)]
 mod tests;
@@ -20,6 +24,9 @@ static VERBOSE: AtomicU8 = AtomicU8::new(0);
 
 /// Whether what is running is drawn on the terminal.
 static LIVE: AtomicBool = AtomicBool::new(false);
+
+/// What is hidden in what is shown, see [`add_secrets`].
+static SECRETS: RwLock<Option<Arc<Secrets>>> = RwLock::new(None);
 
 /// How colors are chosen for output streams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +178,44 @@ pub(crate) fn verbose() -> u8 {
     }
 
     VERBOSE.load(Ordering::Relaxed)
+}
+
+/// Hide `added` from now on in what the programs kick runs print, in addition to
+/// the secrets which are hidden already.
+pub(crate) fn add_secrets(added: &Secrets) {
+    let mut all = Secrets::clone(&secrets());
+    all.extend(added);
+    let all = Arc::new(all);
+
+    #[cfg(test)]
+    if let Some(captured) = tests::captured() {
+        captured.set_secrets(all);
+        return;
+    }
+
+    *SECRETS.write().unwrap_or_else(PoisonError::into_inner) = Some(all);
+}
+
+/// Every secret which is known so far.
+pub(crate) fn secrets() -> Arc<Secrets> {
+    #[cfg(test)]
+    if let Some(captured) = tests::captured() {
+        return captured.secrets();
+    }
+
+    let secrets = SECRETS.read().unwrap_or_else(PoisonError::into_inner);
+    secrets.clone().unwrap_or_default()
+}
+
+/// Hide every known secret in text which is shown, such as what a program
+/// printed as part of an error.
+pub(crate) fn hide(text: impl fmt::Display) -> String {
+    secrets().hide(&text.to_string()).into_owned()
+}
+
+/// Like [`hide`], for what is logged by its [`Debug`](fmt::Debug).
+pub(crate) fn hide_debug(value: impl fmt::Debug) -> String {
+    hide(format_args!("{value:?}"))
 }
 
 /// Have `f` run on a thread of its own as part of what `scope` runs in, as

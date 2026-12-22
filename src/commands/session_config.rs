@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
 use std::path::{Component, Path, PathBuf};
 use std::str;
+use std::sync::Arc;
 
 use crate::error::{Context, Message, Result};
 
@@ -96,6 +97,16 @@ impl<'a, 'cx> SessionConfig<'a, 'cx> {
     /// Get the configured github server.
     pub(crate) fn github_server(&self) -> &str {
         self.github_server.as_deref().unwrap_or(GITHUB_SERVER)
+    }
+
+    /// What is hidden in what is shown, which is nothing if secrets are asked
+    /// for.
+    pub(crate) fn hidden(&self) -> Arc<Secrets> {
+        Arc::new(if self.exposed {
+            Secrets::default()
+        } else {
+            self.secrets.clone()
+        })
     }
 
     /// A github token, if available.

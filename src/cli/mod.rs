@@ -758,21 +758,24 @@ fn git_credentials(scope: &Scope, system: &system::System) -> Option<system::git
     }
 }
 
+/// The environment along with the token given on the command line, if any.
+fn given_env(shared: &SharedOptions) -> Env {
+    let mut env = Env::new();
+    let token = shared.github_token.clone();
+    env.github_tokens.extend(token.map(GithubToken::cli));
+    env.update_from_env();
+    env
+}
+
 /// Every secret which is known without a project.
 fn known_secrets(scope: &Scope, shared: &SharedOptions, config: Option<&Path>) -> Result<Secrets> {
-    let mut env = Env::new();
-
-    if let Some(token) = &shared.github_token {
-        env.github_tokens.push(GithubToken::cli(token.clone()));
-    }
+    let mut env = given_env(shared);
 
     if let Some(path) = config.map(|p| p.join(GITHUB_TOKEN))
         && let Some(secret) = crate::env::read_secret_string(&path)?
     {
         env.github_tokens.push(GithubToken::path(&path, secret));
     }
-
-    env.update_from_env();
 
     let system = system::detect(scope)?;
     let credentials = git_credentials(scope, &system);
@@ -791,6 +794,9 @@ pub(crate) async fn entry(
     let term = Arc::new(AtomicBool::new(false));
 
     let shared = opts.action.shared();
+
+    // NB: Programs which are run have these, so they are hidden from the start.
+    terminal::add_secrets(&ctxt::secrets(&given_env(shared), None));
 
     thread::spawn({
         let term = term.clone();
@@ -1015,6 +1021,7 @@ pub(crate) async fn entry(
     }
 
     env.update_from_env();
+    terminal::add_secrets(&ctxt::secrets(&env, None));
 
     if env.github_tokens.is_empty() {
         if opts.action.requires_token() {
@@ -1234,6 +1241,7 @@ pub(crate) async fn entry(
     );
 
     let git_credentials = git_credentials(scope, &system);
+    terminal::add_secrets(&ctxt::secrets(&env, git_credentials.as_ref()));
 
     if let Command::Check(check) = &opts.action {
         config.apply_lint_overrides(&check.action.lints)?;

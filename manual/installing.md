@@ -77,6 +77,11 @@ Run `kick login --help` to see how to provide a token: through the
 `GITHUB_TOKEN` environment variable, the `--github-token` option, or a token
 saved with `kick login`.
 
+The token is shown as `***` in what the programs which kick runs print, such as
+`cargo`, `git` and `ssh`, and so is the password git has for GitHub. kick can't
+hide it in what a program writes straight to your terminal: an editor, `ssh`
+logging into a host, or the package manager run by `kick run --fix`.
+
 ## Keeping kick up to date
 
 kick updates itself:

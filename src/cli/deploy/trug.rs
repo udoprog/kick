@@ -103,6 +103,8 @@ impl Parts {
 
     /// Say what the part which is running is on, or else the build.
     fn activity(&self, activity: impl fmt::Display) {
+        let activity = terminal::hide(activity);
+
         match &*self.running() {
             Some((_, step)) => step.activity(activity),
             None => self.build.activity(activity),
@@ -186,6 +188,7 @@ fn read_output(
     }
 
     if let Some(message) = reader.error {
+        let message = terminal::hide(message);
         return Err(ErrorMessage::TrugError { message }.into());
     }
 
@@ -376,14 +379,14 @@ impl Reader {
                 | "build_finished"
                 | "build_failed"
         ) {
-            tracing::debug!("{line}");
+            tracing::debug!("{}", terminal::hide(line));
             return None;
         }
 
         let m: Message = match musli::json::from_str(line) {
             Ok(message) => message,
             Err(error) => {
-                tracing::debug!("{error}: {line}");
+                tracing::debug!("{error}: {}", terminal::hide(line));
                 return None;
             }
         };
@@ -660,6 +663,8 @@ mod tests {
 
         use crate::process::Command;
         use crate::process::CommandLog;
+        use crate::rstr::Secrets;
+        use crate::terminal;
 
         use super::super::{Parts, read_output};
 
@@ -690,6 +695,44 @@ mod tests {
                     .to_string(),
                 "trug build failed: no such thing"
             );
+        }
+
+        #[test]
+        fn secrets_are_hidden() {
+            let stdout = concat!(
+                "hook hunter2\n",
+                r#"{"reason":"warning","message":"careful hunter2"}"#,
+                "\n",
+                r#"{"reason":"build_failed","message":"bad hunter2"}"#,
+            );
+
+            for verbose in [0, 1] {
+                let (error, shown) = terminal::capture(verbose, |scope| {
+                    let mut secrets = Secrets::default();
+                    secrets.insert("hunter2");
+                    terminal::add_secrets(&secrets);
+
+                    let build = scope.step("build");
+                    let log = CommandLog::start_by_level(&build, 1, None, || "trug build".into());
+                    let wait = || Ok(ExitStatus::from_raw(1 << 8));
+                    let parts = Parts::new(&build);
+                    let stdout = stdout.as_bytes();
+
+                    let error = read_output(stdout, io::empty(), wait, &parts, &log, "trug build")
+                        .unwrap_err()
+                        .to_string();
+
+                    build.fail();
+                    error
+                });
+
+                assert_eq!(error, "trug build failed: bad ***");
+
+                let shown = shown.to_string();
+                assert!(!shown.contains("hunter2"), "{shown}");
+                assert!(shown.contains("hook ***"), "{shown}");
+                assert!(shown.contains("careful ***"), "{shown}");
+            }
         }
 
         #[test]

@@ -601,7 +601,7 @@ fn step<T>(
 }
 
 /// Show something which is worth it even if all went well, such as a warning
-/// a command printed.
+/// a command printed, with secrets hidden.
 pub(super) fn show(scope: &Scope, output: &[u8]) {
     let output = output.strip_suffix(b"\n").unwrap_or(output);
 
@@ -610,20 +610,11 @@ pub(super) fn show(scope: &Scope, output: &[u8]) {
     }
 
     let _logs = scope.span().entered();
+    let output = terminal::secrets().hide_bytes(output);
 
-    for line in String::from_utf8_lossy(output).lines() {
+    for line in String::from_utf8_lossy(&output).lines() {
         tracing::info!(target: "kick", "{line}");
     }
-}
-
-/// Show what a command printed with `scope`, since the command failed with
-/// `status`. Leave `output` empty if it was already shown.
-fn command_failed(scope: &Scope, status: &str, output: &[u8]) {
-    if !output.is_empty() {
-        scope.output(output);
-    }
-
-    scope.result(status);
 }
 
 /// Run a planned install or deployment.
@@ -1977,7 +1968,7 @@ impl Session<'_> {
                 _ => &[],
             };
 
-            command_failed(scope, &status, printed);
+            process::command_failed(scope, &status, printed);
             return Err(ErrorMessage::DeployProbeStatus {
                 host: host.to_owned(),
                 status,
@@ -2939,7 +2930,7 @@ fn check(
 
     if !output.status.success() {
         let status = process::describe_status(output.status);
-        command_failed(scope, &status, &[]);
+        process::command_failed(scope, &status, &[]);
         return Err(ErrorMessage::DeploySshAccessFailed {
             host: host.to_owned(),
             status,

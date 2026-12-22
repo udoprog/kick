@@ -37,6 +37,21 @@ impl Secrets {
         }
     }
 
+    /// Add every secret in `other`.
+    pub(crate) fn extend(&mut self, other: &Self) {
+        for value in &other.values {
+            if !self.values.contains(value) {
+                self.values.push(value.clone());
+            }
+        }
+
+        for pattern in &other.patterns {
+            if !self.patterns.contains(pattern) {
+                self.patterns.push(pattern.clone());
+            }
+        }
+    }
+
     /// Hide `text`, also as it is written in a JSON string.
     fn insert_pattern(&mut self, text: &str) {
         let json = serde_json::to_string(text).unwrap_or_default();

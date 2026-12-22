@@ -7,6 +7,7 @@ use crate::error::{Message, Result, SharedError};
 
 use crate::action::ActionKind;
 use crate::rstr::{RString, rformat};
+use crate::terminal;
 
 use super::{
     ActionConfig, Env, Schedule, ScheduleNodeAction, ScheduleOutputs, SessionConfig, build_steps,
@@ -85,7 +86,11 @@ impl ActionRunners {
     /// Keep why an action can't be used until a step needs it.
     pub(super) fn insert_error(&mut self, key: String, error: impl Into<ActionError>) {
         let error = error.into();
-        tracing::debug!(key, ?error, "Action can't be used");
+        tracing::debug!(
+            key = %terminal::hide(&key),
+            error = %terminal::hide_debug(&error),
+            "Action can't be used"
+        );
         self.errors.insert(key, error);
     }
 

@@ -499,6 +499,8 @@ async fn run_repos(
         overlay: Overlay::new(),
     };
 
+    terminal::add_secrets(&cx.secrets());
+
     let alone = repos.len() == 1;
     let mut with_repos = WithRepos::new(&scope, cx, &mut sets, parallelism);
     let mut recorded = Vec::new();

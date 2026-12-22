@@ -177,7 +177,8 @@ pub(crate) struct Command {
     pub(crate) env_remove: Vec<OsString>,
     shown: Shown,
     secret_output: bool,
-    secrets: Secrets,
+    /// What is hidden in the command, unless it is every known secret.
+    secrets: Option<Arc<Secrets>>,
 }
 
 impl Command {
@@ -196,7 +197,7 @@ impl Command {
             env_remove: Vec::new(),
             shown: Shown::default(),
             secret_output: false,
-            secrets: Secrets::default(),
+            secrets: None,
         }
     }
 
@@ -221,10 +222,14 @@ impl Command {
     }
 
     /// Hide `secrets` in the command itself where it is shown, such as in errors
-    /// and logs. What it prints is left alone.
-    pub(crate) fn hide(&mut self, secrets: &Secrets) -> &mut Self {
-        self.secrets = secrets.clone();
+    /// and logs, rather than those which are known.
+    pub(crate) fn hide(&mut self, secrets: Arc<Secrets>) -> &mut Self {
+        self.secrets = Some(secrets);
         self
+    }
+
+    fn secrets(&self) -> Arc<Secrets> {
+        self.secrets.clone().unwrap_or_else(terminal::secrets)
     }
 
     /// Add an argument to the command.
@@ -622,7 +627,7 @@ impl Command {
     /// Current dir representation.
     fn current_dir_repr(&self) -> Option<Cow<'_, str>> {
         let dir = self.current_dir.as_ref()?.tilde().to_string();
-        Some(Cow::Owned(self.secrets.hide(&dir).into_owned()))
+        Some(Cow::Owned(self.secrets().hide(&dir).into_owned()))
     }
 }
 
@@ -753,7 +758,7 @@ impl<'a> Display<'a> {
 
 impl fmt::Display for Display<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let secrets = &self.inner.secrets;
+        let secrets = self.inner.secrets();
         let lossy = self.inner.command.to_string_lossy();
         let lossy = secrets.hide(&lossy);
 
@@ -825,11 +830,11 @@ pub(crate) fn describe_status(status: ExitStatus) -> String {
     }
 }
 
-/// Show with `scope` what a command printed, since the command failed with
-/// `status`. Leave `output` empty if it was already shown.
+/// Show with `scope` what a command printed with secrets hidden, since the
+/// command failed with `status`. Leave `output` empty if it was already shown.
 pub(crate) fn command_failed(scope: &Scope, status: impl fmt::Display, output: &[u8]) {
     if !output.is_empty() {
-        scope.output(output);
+        scope.output(terminal::secrets().hide_bytes(output));
     }
 
     scope.result(status);
@@ -847,24 +852,38 @@ pub(crate) struct CommandLog {
 
 struct CommandLogInner {
     scope: Scope,
+    /// What is hidden in what the command prints.
+    secrets: Arc<Secrets>,
     ended: AtomicBool,
 }
 
 impl CommandLog {
     /// Show with `scope` that a command starts, on `host` unless it is this
-    /// system. It is shown as it is, so it should be quoted and have any
-    /// secrets redacted.
+    /// system. It should be quoted. Every known secret is hidden in it and in
+    /// what it prints.
     ///
     /// What it prints goes to [`output`], and [`finish`] ends it.
     ///
     /// [`output`]: Self::output
     /// [`finish`]: Self::finish
     pub(crate) fn start(scope: &Scope, host: Option<&str>, command: &str) -> Self {
-        scope.output(command_line(host, command));
+        Self::start_hiding(scope, host, command, terminal::secrets())
+    }
+
+    /// Like [`CommandLog::start`], hiding `secrets` rather than those which are
+    /// known.
+    pub(crate) fn start_hiding(
+        scope: &Scope,
+        host: Option<&str>,
+        command: &str,
+        secrets: Arc<Secrets>,
+    ) -> Self {
+        scope.output(command_line(host, &secrets.hide(command)));
 
         Self {
             inner: Some(Arc::new(CommandLogInner {
                 scope: scope.clone(),
+                secrets,
                 ended: AtomicBool::new(false),
             })),
         }
@@ -894,7 +913,7 @@ impl CommandLog {
     pub(crate) fn output(&self) -> CommandOutput {
         CommandOutput {
             log: self.clone(),
-            redactor: None,
+            redactor: self.inner.as_ref().map(|inner| inner.secrets.redactor()),
             partial: Vec::new(),
         }
     }
@@ -940,12 +959,6 @@ pub(crate) struct CommandOutput {
 }
 
 impl CommandOutput {
-    /// Hide `secrets` in what is written.
-    pub(crate) fn hide(mut self, secrets: &Secrets) -> Self {
-        self.redactor = Some(secrets.redactor());
-        self
-    }
-
     fn show(&mut self, bytes: &[u8]) {
         if let Some(log) = &self.log.inner {
             self.partial.extend_from_slice(bytes);
@@ -1093,11 +1106,12 @@ mod tests {
     use std::path::Path;
     #[cfg(unix)]
     use std::process::ExitStatus;
+    use std::sync::Arc;
 
     #[cfg(unix)]
     use fanfare::testing::Outcome;
 
-    use super::{Command, CommandLog, read_tee};
+    use super::{Command, CommandLog, command_failed, read_tee};
     #[cfg(unix)]
     use super::{MergedOutput, merged_pipe, read_merged};
     use crate::rstr::{RString, Secrets};
@@ -1145,9 +1159,10 @@ mod tests {
         secrets.insert("hunter2");
 
         let ((), shown) = terminal::capture(1, |scope| {
+            terminal::add_secrets(&secrets);
             let task = scope.step("a");
-            let log = CommandLog::start(&task, None, "env");
-            let mut output = log.output().hide(&secrets);
+            let log = CommandLog::start(&task, None, "env hunter2");
+            let mut output = log.output();
 
             for piece in [&b"a hun"[..], b"ter2\nb hunter2", b"\nc hunt"] {
                 output.write_all(piece).unwrap();
@@ -1162,8 +1177,35 @@ mod tests {
 
         assert_eq!(
             String::from_utf8_lossy(output),
-            "$ env\na ***\nb ***\nc hunt\nended with exit code 0\n"
+            "$ env ***\na ***\nb ***\nc hunt\nended with exit code 0\n"
         );
+    }
+
+    #[test]
+    fn secrets_which_are_known_are_hidden_in_every_command() {
+        let mut secrets = Secrets::default();
+        secrets.insert("hunter2");
+
+        let ((), shown) = terminal::capture(1, |scope| {
+            let mut command = Command::new("curl");
+            command.arg("hunter2");
+            assert_eq!(command.display().to_string(), "curl hunter2");
+
+            terminal::add_secrets(&secrets);
+            assert_eq!(command.display().to_string(), "curl '***'");
+
+            // What is hidden in a command can be chosen for it.
+            command.hide(Arc::default());
+            assert_eq!(command.display().to_string(), "curl hunter2");
+
+            let step = scope.step("a");
+            command_failed(&step, "exit code 1", b"\xff hunter2\n");
+            step.fail();
+        });
+
+        let task = shown.group("a").task("a");
+        assert_eq!(task.output(), b"\xff ***\n");
+        assert_eq!(task.result(), Some("exit code 1"));
     }
 
     #[test]
@@ -1175,7 +1217,7 @@ mod tests {
         command.arg("sn\u{f6}storm").current_dir("/sn\u{f6}storm");
         assert!(command.display().to_string().contains("storm"));
 
-        command.hide(&secrets);
+        command.hide(Arc::new(secrets));
         let command = command.clone_config();
         assert_eq!(command.display().abbreviated().to_string(), "curl '***'");
         assert_eq!(command.current_dir_repr().as_deref(), Some("/***"));

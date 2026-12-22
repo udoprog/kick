@@ -13,6 +13,7 @@ use reqwest::Url;
 use crate::env::SecretString;
 use crate::error::{Context, Error, Message, Result};
 use crate::process::Command;
+use crate::terminal;
 use crate::tilde::Tilde;
 
 #[derive(Debug)]
@@ -672,7 +673,7 @@ impl Git {
         let describe = parse_describe(string).with_context(|| Message::GitUnexpectedOutput {
             args: args.join(" "),
             dir: absolute(dir),
-            output: string.to_owned(),
+            output: terminal::hide(string),
         })?;
 
         Ok(Some(describe))
@@ -889,7 +890,7 @@ impl Git {
             return Err(Error::from(Message::GitUnexpectedOutput {
                 args: args.join(" "),
                 dir: absolute(dir),
-                output: stdout.trim().to_owned(),
+                output: terminal::hide(stdout.trim()),
             }));
         };
 
@@ -937,7 +938,7 @@ impl Git {
             message.push_str(stderr.trim());
         }
 
-        Ok(Some(message))
+        Ok(Some(terminal::hide(message)))
     }
 
     /// Test if `rev` resolves to an existing object in `dir`.
@@ -978,7 +979,7 @@ impl Git {
             .with_context(|| Message::GitUnexpectedOutput {
                 args: args.join(" "),
                 dir: absolute(dir),
-                output: stdout.trim().to_owned(),
+                output: terminal::hide(stdout.trim()),
             })
     }
 
@@ -1110,7 +1111,7 @@ impl Git {
             .with_context(|| Message::GitUnexpectedOutput {
                 args: args.join(" "),
                 dir: absolute(dir),
-                output: stdout.trim().to_owned(),
+                output: terminal::hide(stdout.trim()),
             })
     }
 
@@ -1157,7 +1158,7 @@ impl Git {
         let url = url.trim();
         let url = parse_url(url).with_context(|| Message::GitParseRemoteUrl {
             remote: remote.to_owned(),
-            url: url.to_owned(),
+            url: terminal::hide(url),
         })?;
         Ok(Some(url))
     }
@@ -1315,7 +1316,7 @@ fn parse_status(output: &str) -> Vec<String> {
 /// Describe running git with the given arguments in `dir`.
 fn running(dir: &Path, args: &[&str]) -> Message {
     Message::GitRunning {
-        args: args.join(" "),
+        args: terminal::hide(args.join(" ")),
         dir: absolute(dir),
     }
 }
@@ -1345,7 +1346,7 @@ fn failed(output: &Output) -> Error {
     } else {
         Error::from(Message::GitFailedWithStderr {
             status: output.status,
-            stderr: stderr.to_owned(),
+            stderr: terminal::hide(stderr),
         })
     }
 }
@@ -1448,6 +1449,36 @@ mod tests {
             local: local.to_owned(),
             remote: remote.to_owned(),
         })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secrets_in_errors_are_hidden() {
+        use std::os::unix::process::ExitStatusExt;
+
+        use super::{Output, check};
+        use crate::rstr::Secrets;
+        use crate::terminal;
+
+        let output = Output {
+            status: std::process::ExitStatus::from_raw(128 << 8),
+            stdout: Vec::new(),
+            stderr: b"fatal: cannot read https://hunter2@example.com\n".to_vec(),
+        };
+
+        let args = ["fetch", "https://hunter2@example.com"];
+
+        let (error, _) = terminal::capture(0, |_| {
+            let mut secrets = Secrets::default();
+            secrets.insert("hunter2");
+            terminal::add_secrets(&secrets);
+            check("/repo".as_ref(), &args, &output).unwrap_err()
+        });
+
+        assert_eq!(
+            error.display_chain().to_string(),
+            "Running `git fetch https://***@example.com` in /repo: git failed: exit status: 128: fatal: cannot read https://***@example.com"
+        );
     }
 
     #[test]

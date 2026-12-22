@@ -16,6 +16,8 @@ use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::registry::LookupSpan;
 
+use crate::rstr::Secrets;
+
 use super::{ColorMode, env_color_mode, is_env_truthy, select_color_mode, stream_color_choice};
 
 /// What takes the place of the terminal on a thread.
@@ -24,6 +26,7 @@ pub(super) struct Captured {
     pub(super) live: bool,
     /// What is written straight to stdout and stderr.
     written: Mutex<Vec<u8>>,
+    secrets: Mutex<Arc<Secrets>>,
 }
 
 impl Captured {
@@ -32,6 +35,17 @@ impl Captured {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .extend_from_slice(bytes);
+    }
+
+    pub(super) fn secrets(&self) -> Arc<Secrets> {
+        self.secrets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(super) fn set_secrets(&self, secrets: Arc<Secrets>) {
+        *self.secrets.lock().unwrap_or_else(|e| e.into_inner()) = secrets;
     }
 }
 
@@ -115,6 +129,7 @@ fn recorder(live: bool, verbose: u8) -> (Recorder, Arc<Captured>) {
         verbose,
         live,
         written: Mutex::default(),
+        secrets: Mutex::default(),
     });
 
     (recorder, captured)

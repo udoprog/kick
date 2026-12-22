@@ -5,8 +5,8 @@ use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use fanfare::Scope;
@@ -14,6 +14,7 @@ use musli::Decode;
 
 use crate::error::{Context, Error, Message as ErrorMessage, Result};
 use crate::process::{self, Command, CommandLog, OsArg};
+use crate::rstr::Secrets;
 use crate::terminal;
 
 const JSON_SUBCOMMANDS: &[&str] = &[
@@ -197,6 +198,8 @@ pub(crate) fn run(scope: &Scope, command: &mut Command) -> Result<RunOutput> {
 struct Printed {
     scope: Scope,
     log: CommandLog,
+    /// What is hidden in all of it. The messages which are returned have it.
+    secrets: Arc<Secrets>,
     quiet: bool,
     held: Mutex<Vec<u8>>,
 }
@@ -206,9 +209,15 @@ impl Printed {
         Self {
             scope: scope.clone(),
             log,
+            secrets: terminal::secrets(),
             quiet,
             held: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Say what cargo is doing.
+    fn activity(&self, activity: &str) {
+        self.scope.activity(self.secrets.hide(activity));
     }
 
     fn print(&self, bytes: &[u8]) {
@@ -236,8 +245,9 @@ impl Printed {
     /// Show what is worth it even if all goes well, as logs of the scope.
     fn show(&self, bytes: &[u8]) {
         let _logs = self.scope.span().entered();
+        let bytes = self.secrets.hide_bytes(bytes);
 
-        for line in String::from_utf8_lossy(bytes).lines() {
+        for line in String::from_utf8_lossy(&bytes).lines() {
             tracing::info!(target: "kick", "{line}");
         }
     }
@@ -248,7 +258,7 @@ impl Printed {
         let held = held.trim_ascii_end();
 
         if !held.is_empty() && (status.success() || !self.quiet) {
-            self.scope.output(held);
+            self.scope.output(self.secrets.hide_bytes(held));
         }
 
         if !status.success() && !self.quiet {
@@ -296,7 +306,6 @@ fn read_output(
     mut opts: RunOptions<'_>,
     printed: &Printed,
 ) -> Result<Vec<Message>> {
-    let scope = &printed.scope;
     let step_prefix = opts.step_prefix;
     let dispatch = tracing::dispatcher::get_default(|dispatch| dispatch.clone());
     let warnings = AtomicUsize::new(0);
@@ -335,7 +344,7 @@ fn read_output(
                 if let Some(status) = parse_cargo_status(trimmed) {
                     let w = warnings_ref.load(Ordering::Relaxed);
                     let e = errors_ref.load(Ordering::Relaxed);
-                    scope.activity(format_step(step_prefix, &status, w, e));
+                    printed.activity(&format_step(step_prefix, &status, w, e));
                     printed.print_status(&buf);
                 } else {
                     printed.print(&buf);
@@ -392,7 +401,7 @@ fn read_output(
                                 let w = warnings.load(Ordering::Relaxed);
                                 let e = errors.load(Ordering::Relaxed);
                                 let label = format_artifact_step(&artifact.target);
-                                scope.activity(format_step(step_prefix, &label, w, e));
+                                printed.activity(&format_step(step_prefix, &label, w, e));
                             }
 
                             messages.push(Message::CompilerArtifact(artifact));
@@ -402,7 +411,7 @@ fn read_output(
                             {
                                 let w = warnings.load(Ordering::Relaxed);
                                 let e = errors.load(Ordering::Relaxed);
-                                scope.activity(format_step(
+                                printed.activity(&format_step(
                                     step_prefix,
                                     &format!("ran build script ({pkg})"),
                                     w,
@@ -1088,6 +1097,55 @@ mod tests {
             "warning: unused",
         );
         run(101, true, Outcome::Failed, "ran", "");
+    }
+
+    #[test]
+    fn secrets_are_hidden_in_what_is_shown_but_not_in_messages() {
+        let warning = r#"{"reason":"compiler-message","message":{"rendered":"warning: hunter2\n","level":"warning"}}"#;
+        let stdout = format!("{warning}\nprinted hunter2\n");
+        let stderr = "error: got hunter2\n   Compiling hunter2 v0.1.0\n";
+
+        for verbose in [0, 1] {
+            let ((), shown) = terminal::capture(verbose, |scope| {
+                let mut secrets = Secrets::default();
+                secrets.insert("hunter2");
+                terminal::add_secrets(&secrets);
+
+                let step = scope.step("build");
+                let log = CommandLog::start_by_level(&step, 1, None, || String::from("cargo"));
+                let printed = Printed::new(&step, log, false);
+                let mut lines = String::new();
+                let mut on_line = |line: &str| lines.push_str(line);
+
+                let opts = RunOptions {
+                    on_stderr_line: Some(&mut on_line),
+                    ..Default::default()
+                };
+
+                let messages =
+                    read_output(stdout.as_bytes(), stderr.as_bytes(), true, opts, &printed)
+                        .unwrap();
+
+                let [Message::CompilerMessage(message)] = &messages[..] else {
+                    panic!("{messages:?}");
+                };
+
+                let rendered = message.message.rendered.as_deref();
+                assert_eq!(rendered, Some("warning: hunter2\n"));
+                assert_eq!(lines, stderr);
+
+                printed.show(b"shown hunter2\n");
+                printed.finish(ExitStatus::default());
+                step.fail();
+            });
+
+            let shown = shown.to_string();
+            assert!(!shown.contains("hunter2"), "{shown}");
+
+            for line in ["warning: ***", "printed ***", "error: got ***", "shown ***"] {
+                assert!(shown.contains(line), "{shown}");
+            }
+        }
     }
 
     fn write_temp_crate(dir: &Path, main_rs: &str, build_rs: Option<&str>) {

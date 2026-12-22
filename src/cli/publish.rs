@@ -27,6 +27,7 @@ use crate::model::Repo;
 use crate::process::Command;
 use crate::restore::restore_written;
 use crate::system::Git;
+use crate::terminal;
 use crate::tilde::Tilde;
 use crate::version_groups::{self, ResolvedGroups};
 use crate::workspace::{CARGO_TOML, Crates};
@@ -1166,9 +1167,7 @@ pub(crate) fn check_trug_packaged(
     if !output.status.success() {
         return Err(Message::CargoPackageListFailed {
             status: output.status.to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr)
-                .trim_end()
-                .to_owned(),
+            stderr: terminal::hide(String::from_utf8_lossy(&output.stderr).trim_end()),
         }
         .into());
     }

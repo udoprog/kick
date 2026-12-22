@@ -76,6 +76,14 @@ fn hidden_secrets_leave_everything_else_alone() {
 }
 
 #[test]
+fn secrets_are_added_to_those_which_are_known() {
+    let mut both = secrets(&["hunter2"]);
+    both.extend(&secrets(&["hunter2", "hunter3"]));
+    assert_eq!(both.hide("hunter2 hunter3"), "*** ***");
+    assert_eq!(both.redact("hunter3").to_string(), "***");
+}
+
+#[test]
 fn every_line_of_a_secret_is_hidden() {
     let secrets = secrets(&["{\n  \"key\": \"hunter2\",\r\n\n  abc\n}\n"]);
 

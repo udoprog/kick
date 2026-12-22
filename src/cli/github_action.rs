@@ -86,6 +86,7 @@ async fn run_plan<'repo>(
 
     let repo_count = repos_meta.len();
     let label = format!("Running action `{}`", opts.id);
+    let label = with_repos.cx().secrets().hide(&label).into_owned();
 
     let mut owned_execution = if existing.is_none() && repo_count > 0 {
         let root = with_repos.cx().paths.root();

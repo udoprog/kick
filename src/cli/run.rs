@@ -532,6 +532,7 @@ async fn run_with(
     }
 
     let mut batches = Vec::new();
+    let hidden = c.hidden();
 
     if let Some(command) = &opts.command {
         batches.push(Batch::command(cx.os.clone(), command, &opts.args));
@@ -544,8 +545,9 @@ async fn run_with(
         if opts.list_jobs {
             let mut o = terminal::stdout_buffer();
             list_jobs(&mut o, cx, repo, &w).context(Message::WritingOutput)?;
-            terminal::write_output(scope, o.as_slice(), &[]);
-            record.output(o.as_slice());
+            let listed = hidden.hide_bytes(o.as_slice());
+            terminal::write_output(scope, &listed, &[]);
+            record.output(&listed);
         }
 
         *found = Found::new(opts, &w);
@@ -579,8 +581,8 @@ async fn run_with(
                             tracing::warn!(
                                 workflow.id = workflow.id(),
                                 job.id = job.id(),
-                                matrix = ?matrix.matrix(),
-                                ?error,
+                                matrix = %hidden.hide(&format!("{:?}", matrix.matrix())),
+                                error = %hidden.hide(&format!("{error:?}")),
                                 "Failed to build job",
                             );
                         }

@@ -18,6 +18,7 @@ use tracing::Level;
 
 use crate::action::ActionKind;
 use crate::ctxt::Ctxt;
+use crate::terminal;
 use crate::workflows::Eval;
 
 use super::{ActionError, ActionName, ActionRunner, ActionRunners};
@@ -309,7 +310,8 @@ fn lock_repo(repo_dir: &Path) -> Result<Option<File>> {
     match file.lock() {
         Ok(()) => Ok(Some(file)),
         Err(error) if error.kind() == io::ErrorKind::Unsupported => {
-            tracing::warn!(?path, "File locking is not supported");
+            let path = terminal::hide_debug(&path);
+            tracing::warn!(%path, "File locking is not supported");
             Ok(None)
         }
         Err(error) => Err(error).with_context(|| Message::LockingFile(path)),
@@ -402,20 +404,27 @@ fn fetch(
 ) -> Option<Vec<(BString, ObjectId)>> {
     let url = format!("{GITHUB_BASE}/{}/{}", group.owner, group.repo);
 
-    let span = tracing::span!(Level::DEBUG, "fetch_action", ?url, versions = ?group.versions());
+    let span = tracing::span!(
+        Level::DEBUG,
+        "fetch_action",
+        url = %terminal::hide_debug(&url),
+        versions = %terminal::hide_debug(group.versions())
+    );
     let _enter = span.enter();
 
     let _lock = match lock_repo(&group.repo_dir) {
         Ok(lock) => lock,
         Err(error) => {
-            tracing::warn!(?error, "Failed to lock repo");
+            tracing::warn!(error = %terminal::hide_debug(&error), "Failed to lock repo");
             return None;
         }
     };
 
-    tracing::debug!(git_dir = ?r.git_dir(), "Syncing");
+    tracing::debug!(git_dir = %terminal::hide_debug(r.git_dir()), "Syncing");
 
-    let result = crate::gix::fetch(progress, &group.label(), |progress| {
+    let label = terminal::hide(group.label());
+
+    let result = crate::gix::fetch(progress, &label, |progress| {
         crate::gix::sync(
             &r.to_thread_local(),
             &url,
@@ -427,11 +436,11 @@ fn fetch(
 
     match result {
         Ok(remotes) => {
-            tracing::debug!(?remotes, "Found remotes");
+            tracing::debug!(remotes = %terminal::hide_debug(&remotes), "Found remotes");
             Some(remotes)
         }
         Err(error) => {
-            tracing::warn!(?error, "Failed to sync remote");
+            tracing::warn!(error = %terminal::hide_debug(&error), "Failed to sync remote");
             None
         }
     }
@@ -458,7 +467,12 @@ fn load_action(
     let work_dir = repo_dir.join(WORKDIR).join(version);
     let meta_path = work_dir.join(KICK_META_JSON);
 
-    let span = tracing::span!(Level::DEBUG, "load_action", ?key, ?repo_dir);
+    let span = tracing::span!(
+        Level::DEBUG,
+        "load_action",
+        key = %terminal::hide_debug(&key),
+        repo_dir = %terminal::hide_debug(repo_dir)
+    );
     let _enter = span.enter();
 
     // Serialize with other kick processes exporting the same action.
@@ -479,13 +493,23 @@ fn load_action(
         let (kind, action) = match crate::action::load(r, eval, *id, dir, &mut files) {
             Ok(found) => found,
             Err(error) => {
-                tracing::debug!(?remote_name, ?id, ?error, "Not an action");
+                tracing::debug!(
+                    remote_name = %terminal::hide_debug(remote_name),
+                    ?id,
+                    error = %terminal::hide_debug(&error),
+                    "Not an action"
+                );
                 not_loaded.get_or_insert(error);
                 continue;
             }
         };
 
-        tracing::debug!(?remote_name, ?id, ?kind, "Found action");
+        tracing::debug!(
+            remote_name = %terminal::hide_debug(remote_name),
+            ?id,
+            kind = %terminal::hide_debug(&kind),
+            "Found action"
+        );
 
         fs::create_dir_all(&work_dir)
             .with_context(|| Message::CreatingWorkDir(work_dir.clone()))?;
@@ -610,7 +634,11 @@ fn load_meta(path: &Path) -> Result<Option<KickMeta>> {
     let value = match serde_json::from_slice::<serde_json::Value>(&bytes) {
         Ok(value) => value,
         Err(error) => {
-            tracing::warn!(?error, ?path, "Failed to parse kick meta");
+            tracing::warn!(
+                ?error,
+                path = %terminal::hide_debug(path),
+                "Failed to parse kick meta"
+            );
             return Ok(None);
         }
     };
@@ -631,7 +659,11 @@ fn load_meta(path: &Path) -> Result<Option<KickMeta>> {
         Ok(meta) => Ok(Some(KickMeta { current, ..meta })),
         Err(error) => {
             _ = fs::remove_file(path);
-            tracing::warn!(?error, ?path, "Failed to parse kick meta");
+            tracing::warn!(
+                ?error,
+                path = %terminal::hide_debug(path),
+                "Failed to parse kick meta"
+            );
             Ok(None)
         }
     }

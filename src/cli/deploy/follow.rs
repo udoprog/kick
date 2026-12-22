@@ -19,9 +19,9 @@ use crate::error::{Context, Error, Message as ErrorMessage, Result};
 use fanfare::Scope;
 
 use crate::process::{self, Command, CommandLog, CommandOutput};
+use crate::rstr::Redactor;
 use crate::terminal;
 
-use super::command_failed;
 use super::events::{Decoder, Event, Marker};
 use super::steps::{Action, Step, Steps};
 
@@ -215,6 +215,32 @@ enum Ended {
     Lost,
 }
 
+/// What the command which runs the script prints itself, passed on to the
+/// terminal as it comes with secrets hidden.
+struct PassedOn {
+    scope: Scope,
+    redactor: Redactor,
+}
+
+impl PassedOn {
+    fn new(scope: &Scope) -> Self {
+        Self {
+            scope: scope.clone(),
+            redactor: terminal::secrets().redactor(),
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        terminal::write_stderr(&self.scope, &self.redactor.push(bytes));
+    }
+}
+
+impl Drop for PassedOn {
+    fn drop(&mut self) {
+        terminal::write_stderr(&self.scope, &self.redactor.finish());
+    }
+}
+
 /// A script which is running.
 pub(super) struct Script<'a> {
     /// What the host is called.
@@ -237,7 +263,7 @@ pub(super) struct Script<'a> {
     uploading: bool,
     /// What left the terminal to the command, if anything, so that what it
     /// prints itself has to show up as it comes.
-    interactive: Option<Scope>,
+    interactive: Option<PassedOn>,
     /// What has been printed by the command which is running.
     printed: Vec<u8>,
     /// What the command which runs the script has printed itself.
@@ -288,7 +314,7 @@ impl<'a> Script<'a> {
     /// Wait for the script to get going with the terminal left alone, since
     /// `ssh` might ask for something to log in.
     pub(super) fn login(&mut self, scope: &Scope) {
-        self.interactive = Some(scope.clone());
+        self.interactive = Some(PassedOn::new(scope));
         let terminal = scope.interactive();
 
         while self.events.is_empty()
@@ -304,7 +330,7 @@ impl<'a> Script<'a> {
     /// Follow the script to its end with the terminal left alone, since any
     /// command might ask for something.
     pub(super) fn follow_interactive(mut self, scope: &Scope, steps: &Steps) -> Result<()> {
-        self.interactive = Some(scope.clone());
+        self.interactive = Some(PassedOn::new(scope));
         let _terminal = scope.interactive();
         self.follow(scope, steps)
     }
@@ -334,7 +360,7 @@ impl<'a> Script<'a> {
 
         if let Some(status) = self.status.filter(|status| !status.success()) {
             let status = process::describe_status(status);
-            command_failed(scope, &status, &self.complaints);
+            process::command_failed(scope, &status, &self.complaints);
             return Err(ErrorMessage::DeployFailedAtEnd {
                 host: self.host.to_owned(),
                 status,
@@ -459,7 +485,7 @@ impl<'a> Script<'a> {
             false => &self.printed,
         };
 
-        command_failed(scope, &status, printed);
+        process::command_failed(scope, &status, printed);
 
         let hint = match ended {
             Ended::Lost => step.lost.as_ref().or(step.hint.as_ref()),
@@ -556,8 +582,8 @@ impl<'a> Script<'a> {
             Message::Stderr(bytes) => {
                 if self.log.is_shown() {
                     _ = self.errors.write_all(&bytes);
-                } else if let Some(scope) = &self.interactive {
-                    terminal::write_stderr(scope, &bytes);
+                } else if let Some(passed_on) = &mut self.interactive {
+                    passed_on.write(&bytes);
                 } else {
                     self.complaints.extend_from_slice(&bytes);
                 }
@@ -610,11 +636,12 @@ mod tests {
     use crate::error::Result;
 
     use crate::process::CommandLog;
+    use crate::rstr::Secrets;
     use crate::terminal::{self, Shown};
 
     use super::super::events::Marker;
     use super::super::steps::{Action, Step, Steps, Why};
-    use super::{Message, Script};
+    use super::{Message, PassedOn, Script};
 
     const MARKER: &str = "kick-00000000000000000000000000000001";
 
@@ -758,6 +785,56 @@ mod tests {
 
     fn output(node: DescribedNode<'_>) -> String {
         String::from_utf8_lossy(node.output()).into_owned()
+    }
+
+    fn hide_hunter2() {
+        let mut secrets = Secrets::default();
+        secrets.insert("hunter2");
+        terminal::add_secrets(&secrets);
+    }
+
+    #[test]
+    fn secrets_are_hidden_in_what_is_printed() {
+        const FAILED: &[&str] = &[
+            "@ start 2 0\nmigrating hun",
+            "ter2\n",
+            "*stderr ssh says hunter2",
+            "@ end 2 0 1\n",
+            "@ exit 1\n",
+            "*exit 1",
+        ];
+
+        for verbose in [0, 1] {
+            let (result, shown) = terminal::capture(verbose, |scope| {
+                hide_hunter2();
+                follow(scope, receive(&[UPLOADED, INSTALLED, FAILED]))
+            });
+
+            result.unwrap_err();
+            let shown = shown.to_string();
+            assert!(!shown.contains("hunter2"), "{shown}");
+            assert!(shown.contains("migrating ***"), "{shown}");
+            assert!(shown.contains("ssh says ***"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn secrets_are_hidden_in_what_is_passed_on() {
+        let ((), shown) = terminal::capture(0, |scope| {
+            hide_hunter2();
+
+            let mut passed_on = PassedOn::new(scope);
+            passed_on.write(b"motd hunter2\n");
+            passed_on.write(b"password: ");
+            passed_on.write(b"hun");
+        });
+
+        // What could have been the start of a secret isn't lost.
+        assert_eq!(
+            shown.to_string(),
+            "nothing\nwritten\nmotd ***\npassword: \nhun\n",
+            "{shown}"
+        );
     }
 
     const UPLOADING: &str = "uploading 1 file";

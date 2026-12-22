@@ -258,7 +258,7 @@ impl Batch {
                         presented.attach(scope);
                     }
                 } else {
-                    presented.start(scope, record);
+                    presented.start(scope, record, &c.hidden());
                 }
 
                 record.skip(scope, &name, "dry run");
@@ -629,9 +629,7 @@ fn setup<'run>(
     set_interactive(&mut command, c.interactive);
     command.shown_by_caller();
 
-    if !c.exposed {
-        command.hide(&c.secrets);
-    }
+    command.hide(c.hidden());
 
     Ok(Prepared {
         command,
@@ -696,7 +694,7 @@ async fn execute(
         CommandLog::default()
     } else {
         match &show.command {
-            Some(command) => command.start(scope, record),
+            Some(command) => command.start(scope, record, &c.hidden()),
             None => CommandLog::default(),
         }
     };
@@ -707,15 +705,7 @@ async fn execute(
             output: Vec::new(),
         })
     } else if c.alone {
-        let tee = (log.is_shown() && show.output).then(|| {
-            let output = log.output();
-
-            if c.exposed {
-                output
-            } else {
-                output.hide(&c.secrets)
-            }
-        });
+        let tee = (log.is_shown() && show.output).then(|| log.output());
 
         // The command might ask for something on the terminal even though it
         // has no stdin, such as `sudo` and `ssh`. There is still something to
