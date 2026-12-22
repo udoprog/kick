@@ -1466,6 +1466,128 @@ fn confirm(cx: &Ctxt<'_>, save: bool, allow: Option<&str>) -> Result<Option<Stri
     crate::cli::publish::confirm(cx, save, allow)
 }
 
+/// The error of a command which stages nothing.
+fn rejected<T: std::fmt::Debug>(
+    project: &Project,
+    f: impl FnOnce(&mut WithRepos<'_>) -> Result<T>,
+) -> String {
+    let (error, cx) = project.with_cx(|r| Ok::<_, crate::error::Error>(f(r).unwrap_err()));
+    assert!(cx.changes().is_empty());
+    error.to_string()
+}
+
+fn version_error(project: &Project, args: &[&str]) -> String {
+    rejected(project, |r| crate::cli::version::entry(r, &version(args)))
+}
+
+fn publish_error(project: &Project, args: &[&str]) -> String {
+    let index = tempfile::tempdir().unwrap();
+    let args = ["publish", "--index", index.path().to_str().unwrap()]
+        .into_iter()
+        .chain(args.iter().copied());
+    let opts = crate::cli::publish::Opts::parse_from(args);
+
+    rejected(project, |r| block_on(crate::cli::publish::entry(r, &opts)))
+}
+
+/// A name only has to be a crate in one of the repos.
+#[test]
+fn unknown_crates_are_refused() {
+    let project = Project::new();
+    project.add_workspace("ws", &["a", "b"]);
+
+    for args in [
+        &["--exact", "typo=9.9.9"][..],
+        &["--patch", "typo"],
+        &["typo", "--patch"],
+        &["proj", "typo", "--patch"],
+        &["--patch", "proj", "--minor", "a", "typo"],
+        &["typo"],
+    ] {
+        assert_eq!(
+            version_error(&project, args),
+            "No such crate in any selected repo: `typo`",
+            "{args:?}"
+        );
+    }
+
+    for args in [
+        &["typo"][..],
+        &["proj", "typo"],
+        &["--skip", "typo"],
+        &["--remove-dev", "typo"],
+    ] {
+        assert_eq!(
+            publish_error(&project, args),
+            "No such crate in any selected repo: `typo`",
+            "{args:?}"
+        );
+    }
+
+    assert_eq!(
+        version_error(&project, &["--patch", "wrong", "typo"]),
+        "No such crate in any selected repo: `typo`, `wrong`"
+    );
+
+    let ((), cx) = project.with_cx(|r| {
+        crate::cli::version::entry(r, &version(&["--patch", "proj", "a", "--no-check"]))
+    });
+    assert!(failed_repos(&cx).is_empty());
+
+    let mut pending = pending_files(&project, &cx);
+    pending.sort();
+    assert_eq!(
+        pending,
+        ["proj/Cargo.toml", "proj/src/lib.rs", "ws/Cargo.toml"]
+    );
+}
+
+#[test]
+fn unpublished_crates_are_refused() {
+    let project = Project::new();
+    project.add_workspace("ws", &["a", "b"]);
+
+    let b = project.home.join("ws/b/Cargo.toml");
+    let mut manifest = fs::read_to_string(&b).unwrap();
+    manifest.push_str("publish = false\n");
+    fs::write(&b, manifest).unwrap();
+
+    let error = "Not versioned or published since they have `publish = false`: `b`";
+
+    for args in [
+        &["--exact", "b=9.9.9"][..],
+        &["--patch", "b"],
+        &["a", "b", "--patch"],
+    ] {
+        assert_eq!(version_error(&project, args), error, "{args:?}");
+    }
+
+    assert_eq!(publish_error(&project, &["b"]), error);
+
+    // Skipping it is fine, since it is a crate.
+    let index = tempfile::tempdir().unwrap();
+    let cx = publish(&project, index.path(), &["a", "--skip", "b"]);
+    assert_eq!(cx.changes().len(), 1);
+    drop(cx);
+
+    // So is naming it for a group which has a published crate.
+    fs::write(
+        project.home.join("ws/Kick.toml"),
+        "[[version_group]]\ncrates = [\"a\", \"b\"]\n",
+    )
+    .unwrap();
+
+    let cx = publish(&project, index.path(), &["b"]);
+    assert_eq!(cx.changes().len(), 1);
+    drop(cx);
+
+    assert_eq!(publish_error(&project, &["b", "--no-group"]), error);
+    assert_eq!(
+        version_error(&project, &["--patch", "b", "--no-group"]),
+        error
+    );
+}
+
 #[test]
 fn publish_from_one_repo_needs_no_phrase() {
     let project = Project::new();

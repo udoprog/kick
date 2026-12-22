@@ -4,6 +4,7 @@ pub(crate) mod changes;
 pub(crate) mod check;
 mod compress;
 mod config;
+mod crate_names;
 mod dangerous;
 mod deb;
 mod define;

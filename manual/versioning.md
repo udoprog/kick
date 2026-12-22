@@ -136,7 +136,10 @@ After changing the versions, kick checks the repo the way
 [`kick check`](first-check.md) does, so anything that depends on the version,
 such as a README generated from documentation which mentions it, is fixed in
 the same change. Skip that with `--no-check`. Crate names given as arguments,
-like `kick version --patch hello-macros`, only change those crates.
+like `kick version --patch hello-macros`, only change those crates. A name which
+is not a crate in any of the selected repos is an error and changes nothing, and
+so is one of a crate with `publish = false`, unless its
+[version group](#version-several-crates-together) has a published crate.
 
 ### Bump by the kind of change
 
@@ -263,7 +266,8 @@ kick publish --dry-run --save
 ```
 
 Name crates to only publish those, `--skip <crate>` to leave one out, and pass anything else to
-`cargo publish` with `--option`, such as `--option=--locked`.
+`cargo publish` with `--option`, such as `--option=--locked`. A name which is not
+a crate in any of the selected repos is an error.
 
 Either way the publishes are [staged](fixing.md#staged-changes), and
 made with `kick changes --save`, or straight away with `--save`.

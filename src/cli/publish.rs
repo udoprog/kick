@@ -18,6 +18,7 @@ use crate::cargo::{
 };
 use crate::changes::{AllowDirty, Change, NoVerify, RepoMatcher};
 use crate::cli::WithRepos;
+use crate::cli::crate_names;
 use crate::cli::dangerous::{Affected, Dangerous};
 use crate::cli::index::{CRATES_IO, Index};
 use crate::cli::with_repos::repo_label;
@@ -97,6 +98,20 @@ pub(crate) struct Opts {
 }
 
 pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Result<()> {
+    let others = [
+        &opts.skip,
+        &opts.no_verify,
+        &opts.allow_dirty,
+        &opts.remove_dev,
+    ];
+
+    crate_names::check(
+        with_repos.cx(),
+        opts.crates.iter().map(String::as_str),
+        others.into_iter().flatten().map(String::as_str),
+        opts.no_group,
+    )?;
+
     let index = Index::open(&opts.index)?.without_missing_warning();
 
     with_repos

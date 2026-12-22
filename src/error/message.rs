@@ -1178,6 +1178,10 @@ pub(crate) enum Message {
     UpgradeFileChanged(PathBuf),
 
     // --- Version ---
+    #[message("No such crate in any selected repo: {names}")]
+    UnknownCrates { names: String },
+    #[message("Not versioned or published since they have `publish = false`: {names}")]
+    UnpublishedCrates { names: String },
     #[message(
         "Only one level flag can be given without crates, but `{first}` and `{second}` both were"
     )]

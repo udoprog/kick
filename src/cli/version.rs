@@ -9,6 +9,7 @@ use crate::cargo;
 use crate::changes::{Change, ReleasePackage};
 use crate::cli::WithRepos;
 use crate::cli::check;
+use crate::cli::crate_names;
 use crate::ctxt::Ctxt;
 use crate::error::{Context, Error, Message, Result};
 use crate::model::Repo;
@@ -217,6 +218,17 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
 
     if version_set.any.is_some() && version_set.has_levels() {
         return Err(Error::new(Message::VersionExactWithLevel));
+    }
+
+    if !opts.verify {
+        let named = opts
+            .crates
+            .iter()
+            .chain(version_set.levels.iter().map(|(name, _)| name))
+            .chain(version_set.crates.keys())
+            .map(String::as_str);
+
+        crate_names::check(with_repos.cx(), named, [], opts.no_group)?;
     }
 
     let filter = opts
@@ -1431,10 +1443,11 @@ fn find_version(dep: Value<'_>) -> Option<Value<'_>> {
     dep.as_table()?.get("version")
 }
 
-/// Parse and return a modified version requirement.
-fn modify_version_req(req: &str, o: &Version, n: &Version) -> Result<String> {
-    let mut req =
-        VersionReq::parse(req).with_context(|| Message::VersionInvalidReq(req.to_owned()))?;
+/// Parse and return a modified version requirement, which is as it was written
+/// if nothing in it changes.
+fn modify_version_req(written: &str, o: &Version, n: &Version) -> Result<String> {
+    let mut req = VersionReq::parse(written)
+        .with_context(|| Message::VersionInvalidReq(written.to_owned()))?;
 
     // Special case: we don't want to expand single caret requirements.
     if let &[
@@ -1448,6 +1461,10 @@ fn modify_version_req(req: &str, o: &Version, n: &Version) -> Result<String> {
     ] = &req.comparators[..]
         && (o.major == major || o.minor == minor || o.patch == patch || o.pre != *pre)
     {
+        if (n.major, n.minor, n.patch, &n.pre) == (major, minor, patch, pre) {
+            return Ok(written.to_owned());
+        }
+
         let mut v = n.clone();
         v.build = Default::default();
         return Ok(v.to_string());
@@ -1469,13 +1486,13 @@ fn modify_version_req(req: &str, o: &Version, n: &Version) -> Result<String> {
         }
     }
 
-    if modified {
+    if modified && o != n {
         return Ok(req.to_string());
     }
 
     // If old requirement matches, no need to modify it.
-    if req.matches(n) {
-        return Ok(req.to_string());
+    if modified || req.matches(n) {
+        return Ok(written.to_owned());
     }
 
     // If it doesn't match, it is weird. So just straight up replace it.
@@ -1493,8 +1510,8 @@ mod tests {
 
     use super::{
         Candidate, Intent, Level, Opts, Part, Plan, VersionChange, VersionSet,
-        is_per_crate_release, listing, modify_manifest_table, plan, release_packages, report,
-        update_lock, verify,
+        is_per_crate_release, listing, modify_manifest_table, modify_version_req, plan,
+        release_packages, report, update_lock, verify,
     };
     use crate::changes::ReleasePackage;
     use crate::version_groups::{PackageVersion, ResolvedGroups, VersionGroup};
@@ -2271,6 +2288,26 @@ version = "1.2.0" # Table.
 a = "^2.0.0" # Target.
 "#
         );
+    }
+
+    #[test]
+    fn requirements_which_do_not_change_stay_as_written() {
+        let modify =
+            |req: &str, old: &str, new: &str| modify_version_req(req, &v(old), &v(new)).unwrap();
+
+        for req in ["1.2", "1", "^1.2", "~1.2", ">=1.2,<2", "1.*", "*"] {
+            assert_eq!(modify(req, "1.2.3", "1.2.4"), req);
+        }
+
+        // The version stays the same.
+        for req in ["1.2.3", "^1.2.3", "=1.2.3", ">1.2.3", "1.2"] {
+            assert_eq!(modify(req, "1.2.3", "1.2.3"), req);
+        }
+
+        assert_eq!(modify("1.2.0", "1.2.0", "1.2.1"), "1.2.1");
+        assert_eq!(modify("=1.2.3", "1.2.3", "1.2.4"), "=1.2.4");
+        assert_eq!(modify("1.2", "1.2.3", "2.0.0"), "2.0.0");
+        assert_eq!(modify("1.2", "1.2.3", "1.3.0"), "1.2");
     }
 
     fn bump(intent: Intent, from: &str) -> Option<String> {
