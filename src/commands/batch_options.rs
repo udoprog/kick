@@ -94,6 +94,12 @@ impl BatchOptions {
         self.interactive
     }
 
+    /// The matrix variables to filter by, and a value which is allowed for each.
+    pub(crate) fn matrix_filters(&self) -> impl Iterator<Item = (&str, &str)> {
+        let filters = self.matrix_filter.iter();
+        filters.filter_map(|filter| filter.split_once('='))
+    }
+
     /// Serialize these options into an [`Execution`]-friendly [`BatchSpec`].
     pub(crate) fn to_spec(&self) -> BatchSpec {
         BatchSpec {
@@ -207,10 +213,8 @@ impl BatchOptions {
             c.matrix_ignore.insert(variable.clone());
         }
 
-        for filter in &self.matrix_filter {
-            if let Some((key, value)) = filter.split_once('=') {
-                c.matrix_filter.push((key.to_owned(), value.to_owned()));
-            }
+        for (key, value) in self.matrix_filters() {
+            c.matrix_filter.push((key.to_owned(), value.to_owned()));
         }
 
         if self.fix {

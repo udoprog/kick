@@ -15,7 +15,7 @@ mod unset;
 pub(crate) use self::unset::Unset;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::mem::take;
@@ -134,20 +134,20 @@ impl std::error::Error for ExprError {
 pub(crate) struct WorkflowManifests<'a, 'cx> {
     cx: &'a Ctxt<'cx>,
     path: RelativePathBuf,
-    files: BTreeMap<String, String>,
+    files: WorkflowFiles,
 }
 
 impl<'a, 'cx> WorkflowManifests<'a, 'cx> {
     /// Open the workflows directory in the specified repo.
     pub(crate) fn new(cx: &'a Ctxt<'cx>, repo: &Repo) -> Result<Self> {
         let path = workflows_dir(repo);
-        let files = workflow_files(cx, repo)?;
+        let files = find_workflow_files(cx, repo)?;
         Ok(Self { cx, path, files })
     }
 
     /// Get ids of existing workflows.
     pub(crate) fn ids(&self) -> impl Iterator<Item = &str> {
-        self.files.keys().map(String::as_str)
+        self.files.names.keys().map(String::as_str)
     }
 
     /// Open existing workflows.
@@ -158,10 +158,16 @@ impl<'a, 'cx> WorkflowManifests<'a, 'cx> {
     /// Return the path of a workflow, which for one that doesn't exist is where
     /// it is expected to be.
     pub(crate) fn path(&self, id: &str) -> RelativePathBuf {
-        match self.files.get(id) {
+        match self.files.names.get(id) {
             Some(name) => self.path.join(name),
             None => self.path.join(format!("{id}.yml")),
         }
+    }
+
+    /// Return the path of the file which isn't used for a workflow, since there
+    /// is another one with the same id.
+    pub(crate) fn left_out(&self, id: &str) -> Option<RelativePathBuf> {
+        Some(self.path.join(self.files.left_out.get(id)?))
     }
 
     /// Open a workflow by id.
@@ -200,6 +206,7 @@ pub(crate) fn build_job(
     let Matrices {
         combinations,
         entries,
+        filtered,
     } = build_matrices(&value, ignore, filter, eval)?;
 
     let kind = match value.get("uses").and_then(|v| Some((v.id(), v.as_str()?))) {
@@ -240,6 +247,7 @@ pub(crate) fn build_job(
         name: name.map(str::to_owned),
         matrix_sequences,
         matrix_entries: entries,
+        filtered,
         kind,
     })
 }
@@ -476,6 +484,26 @@ struct Matrices {
     combinations: Vec<Matrix>,
     /// The entries of `include` and `exclude`.
     entries: Vec<Matrix>,
+    filtered: Filtered,
+}
+
+/// What came out of filtering the combinations of a matrix.
+#[derive(Default)]
+pub(crate) struct Filtered {
+    /// The values there are of the variables which are filtered.
+    pub(crate) values: BTreeSet<(String, String)>,
+    /// The filters which match a combination, also if another one doesn't.
+    pub(crate) matched: BTreeSet<(String, String)>,
+    /// The number of combinations which were removed.
+    pub(crate) removed: usize,
+}
+
+impl Filtered {
+    pub(crate) fn extend(&mut self, other: &Self) {
+        self.values.extend(other.values.iter().cloned());
+        self.matched.extend(other.matched.iter().cloned());
+        self.removed = self.removed.saturating_add(other.removed);
+    }
 }
 
 /// Build every combination of a matrix by the rules of GitHub: `exclude` removes
@@ -526,6 +554,7 @@ fn build_matrices(
         return Ok(Matrices {
             combinations: vec![Matrix::new()],
             entries,
+            filtered: Filtered::default(),
         });
     }
 
@@ -570,6 +599,20 @@ fn build_matrices(
     include.retain(|entry| !originals.iter().any(|original| original.accepts(entry)));
     combinations.extend(include);
 
+    let mut filtered = Filtered::default();
+
+    for (key, expected) in filter {
+        for (value, _) in combinations.iter().filter_map(|m| m.values.get(key)) {
+            filtered.values.insert((key.clone(), value.to_string()));
+
+            if value.is_named(expected) {
+                filtered.matched.insert((key.clone(), expected.clone()));
+            }
+        }
+    }
+
+    let total = combinations.len();
+
     // Jobs whose matrix has nothing to do with the filter are left alone.
     let filter = filter
         .iter()
@@ -584,9 +627,12 @@ fn build_matrices(
         })
     });
 
+    filtered.removed = total.saturating_sub(combinations.len());
+
     Ok(Matrices {
         combinations,
         entries,
+        filtered,
     })
 }
 
@@ -885,6 +931,7 @@ pub(crate) struct Job {
     pub(crate) matrix_sequences: BTreeMap<String, yaml::Id>,
     /// The entries of `include` and `exclude` in the matrix.
     pub(crate) matrix_entries: Vec<Matrix>,
+    pub(crate) filtered: Filtered,
     pub(crate) kind: JobKind,
 }
 
@@ -1671,14 +1718,26 @@ fn workflows_dir(repo: &Repo) -> RelativePathBuf {
 /// Only files with a `.yml` or `.yaml` extension count as workflows. Should
 /// both exist for one identifier, the `.yml` file is used.
 pub(crate) fn workflow_files(cx: &Ctxt<'_>, repo: &Repo) -> Result<BTreeMap<String, String>> {
+    Ok(find_workflow_files(cx, repo)?.names)
+}
+
+/// File names by workflow identifier.
+#[derive(Debug, Default, PartialEq)]
+struct WorkflowFiles {
+    names: BTreeMap<String, String>,
+    /// Those which aren't used, since there is another one.
+    left_out: BTreeMap<String, String>,
+}
+
+fn find_workflow_files(cx: &Ctxt<'_>, repo: &Repo) -> Result<WorkflowFiles> {
     let paths = list_workflow_paths(cx, &workflows_dir(repo))?;
     Ok(workflow_file_names(paths))
 }
 
 /// Map workflow identifiers to file names among the given paths, as
 /// [`workflow_files`] does.
-fn workflow_file_names(paths: impl IntoIterator<Item = PathBuf>) -> BTreeMap<String, String> {
-    let mut files = BTreeMap::new();
+fn workflow_file_names(paths: impl IntoIterator<Item = PathBuf>) -> WorkflowFiles {
+    let mut files = WorkflowFiles::default();
 
     for path in paths {
         let (Some(id), Some(name), Some(ext)) = (
@@ -1691,12 +1750,18 @@ fn workflow_file_names(paths: impl IntoIterator<Item = PathBuf>) -> BTreeMap<Str
 
         match ext {
             "yml" => {
-                files.insert(id.to_owned(), name.to_owned());
+                let other = files.names.insert(id.to_owned(), name.to_owned());
+
+                if let Some(other) = other.filter(|other| other != name) {
+                    files.left_out.insert(id.to_owned(), other);
+                }
             }
             "yaml" => {
-                files
-                    .entry(id.to_owned())
-                    .or_insert_with(|| name.to_owned());
+                let used = files.names.entry(id.to_owned());
+
+                if used.or_insert_with(|| name.to_owned()) != name {
+                    files.left_out.insert(id.to_owned(), name.to_owned());
+                }
             }
             _ => {}
         }

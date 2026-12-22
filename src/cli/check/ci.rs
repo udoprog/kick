@@ -200,6 +200,13 @@ pub(crate) fn build(
             continue;
         }
 
+        if let Some(path) = workflows.left_out(id) {
+            cx.warning(Warning::WorkflowLeftOut {
+                path,
+                used: workflows.path(id),
+            });
+        }
+
         match workflows.open(id) {
             Ok(Some(workflow)) => validate_workflow(cx, &mut ci, &workflow, &config)?,
             Ok(None) => {}

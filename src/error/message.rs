@@ -716,6 +716,14 @@ pub(crate) enum Message {
     MissingActionRunner { action: String },
     #[message("WSL not available")]
     WslNotAvailable,
+    #[message("Could not read workflow `{workflow}`")]
+    RunUnreadWorkflow { workflow: String },
+    #[message("None of the workflows could be read")]
+    RunNoReadableWorkflow,
+    #[message("No matrix has `{filter}`, {available}")]
+    RunNoSuchMatrixValue { filter: String, available: String },
+    #[message("No matrix has a combination which matches every filter: `{filters}`")]
+    RunNoMatrixCombination { filters: String },
     #[message("There is no workflow `{workflow}`, {available}")]
     RunNoSuchWorkflow { workflow: String, available: String },
     #[message("There is no job `{job}`, {available}")]

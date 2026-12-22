@@ -16,6 +16,8 @@ use crate::execution::{Execution, ExecutionItem, ExecutionSpec, ExecutionStore, 
 use crate::model::Repo;
 use crate::release::{Date, ReleaseOpts};
 use crate::terminal;
+use crate::tilde::Tilde;
+use crate::workflows::Filtered;
 
 #[derive(Default, Debug, Clone, Parser)]
 pub(crate) struct Opts {
@@ -76,6 +78,12 @@ struct Found {
     workflows: BTreeSet<String>,
     /// The jobs which there are, with the workflow of each.
     jobs: BTreeSet<(String, String)>,
+    /// The workflows which couldn't be read.
+    unread: BTreeSet<String>,
+    /// What came out of filtering the matrices of the selected jobs.
+    filtered: Filtered,
+    /// The number of combinations which are left of these matrices.
+    combinations: usize,
 }
 
 impl Found {
@@ -92,7 +100,12 @@ impl Found {
             for job in workflow.jobs() {
                 let names = (workflow.id().to_owned(), job.id().to_owned());
                 found.jobs.insert(names);
-                found.is_selected |= opts.selects_job(workflow.id(), job.id());
+
+                if opts.selects_job(workflow.id(), job.id()) {
+                    found.is_selected = true;
+                    found.filtered.extend(job.filtered());
+                    found.combinations = found.combinations.saturating_add(job.combinations());
+                }
             }
         }
 
@@ -104,15 +117,29 @@ impl Found {
         self.is_selected |= other.is_selected;
         self.workflows.extend(other.workflows);
         self.jobs.extend(other.jobs);
+        self.unread.extend(other.unread);
+        self.filtered.extend(&other.filtered);
+        self.combinations = self.combinations.saturating_add(other.combinations);
     }
 
     /// Fail if something was asked for, but there is nothing by that name.
     fn check(&self, opts: &Opts) -> Result<()> {
         if self.is_selected {
-            return Ok(());
+            return self.check_filters(opts);
         }
 
-        let workflows = || available("workflows", self.workflows.iter().cloned());
+        // What was asked for might be in one of these.
+        let with_unread = |available_names: String| {
+            if self.unread.is_empty() {
+                return available_names;
+            }
+
+            let unread = self.unread.iter().cloned();
+            let unread = available("workflows which couldn't be read", unread);
+            format!("{available_names}, and {unread}")
+        };
+
+        let workflows = || with_unread(available("workflows", self.workflows.iter().cloned()));
 
         let jobs = || {
             let jobs = self.jobs.iter();
@@ -138,11 +165,47 @@ impl Found {
             },
             (None, Some(job)) => Message::RunNoSuchJob {
                 job: job.clone(),
-                available: jobs(),
+                available: with_unread(jobs()),
             },
         };
 
         Err(message.into())
+    }
+
+    /// Fail if a filter matches nothing in the jobs which are selected, or if
+    /// nothing is left of them.
+    fn check_filters(&self, opts: &Opts) -> Result<()> {
+        if opts.workflow.is_none() && opts.job.is_none() {
+            return Ok(());
+        }
+
+        let filters = || opts.batch_opts.matrix_filters();
+
+        for (key, value) in filters() {
+            let mut matched = self.filtered.matched.iter();
+
+            if matched.any(|(k, v)| k == key && v == value) {
+                continue;
+            }
+
+            let values = self.filtered.values.iter();
+            let values = values.filter(|(k, _)| k == key);
+            let values = values.map(|(_, value)| value.clone());
+
+            return Err(Message::RunNoSuchMatrixValue {
+                filter: format!("{key}={value}"),
+                available: available(&format!("values of `{key}`"), values),
+            }
+            .into());
+        }
+
+        if self.combinations == 0 && self.filtered.removed > 0 {
+            let filters = filters().map(|(key, value)| format!("{key}={value}"));
+            let filters = filters.collect::<Vec<_>>().join("`, `");
+            return Err(Message::RunNoMatrixCombination { filters }.into());
+        }
+
+        Ok(())
     }
 }
 
@@ -475,7 +538,8 @@ async fn run_with(
     }
 
     if opts.workflow.is_some() || opts.job.is_some() || opts.list_jobs {
-        let w = c.load_github_workflows(repo)?;
+        let mut w = c.load_github_workflows(repo)?;
+        let unread = warn_unread(cx, opts, &mut w)?;
 
         if opts.list_jobs {
             let mut o = terminal::stdout_buffer();
@@ -485,6 +549,7 @@ async fn run_with(
         }
 
         *found = Found::new(opts, &w);
+        found.unread = unread;
 
         if is_only {
             found.check(opts)?;
@@ -532,6 +597,45 @@ async fn run_with(
     }
 
     Ok(())
+}
+
+/// Warn about files which aren't used and workflows which couldn't be read,
+/// returning the latter.
+///
+/// This fails if one of them was asked for, or if there are no others.
+fn warn_unread(
+    cx: &Ctxt<'_>,
+    opts: &Opts,
+    w: &mut LoadedWorkflows<'_, '_>,
+) -> Result<BTreeSet<String>> {
+    for (path, used) in w.left_out() {
+        tracing::warn!(
+            "{}: Not used, since there is also `{}`",
+            cx.to_path(path).tilde(),
+            used.file_name().unwrap_or(used.as_str()),
+        );
+    }
+
+    let mut unread = BTreeSet::new();
+
+    for (workflow, error) in w.take_unread() {
+        if opts.workflow.as_ref() == Some(&workflow) {
+            return Err(error).context(Message::RunUnreadWorkflow { workflow });
+        }
+
+        tracing::warn!(
+            "Skipped a workflow which couldn't be read: {}",
+            error.display_chain()
+        );
+
+        unread.insert(workflow);
+    }
+
+    if opts.workflow.is_none() && w.is_empty() && !unread.is_empty() {
+        return Err(Message::RunNoReadableWorkflow.into());
+    }
+
+    Ok(unread)
 }
 
 /// Write the jobs of the given workflows.
@@ -645,6 +749,19 @@ mod tests {
     /// Dry run `kick run` with the given arguments over repos which each have a
     /// workflow with a job, returning what is shown and why it failed.
     fn run(repos: &[(&str, &str, &str)], args: &[&str]) -> (String, Option<String>) {
+        let files = repos.iter().map(|(repo, workflow, job)| {
+            let source = format!(
+                "jobs: {{{job}: {{runs-on: ubuntu-latest, steps: [{{run: echo {repo}}}]}}}}"
+            );
+            (*repo, format!("{workflow}.yml"), source)
+        });
+
+        run_files(&files.collect::<Vec<_>>(), args)
+    }
+
+    /// Like [`run`], but with the name and the contents of each workflow, where
+    /// those of the same repo come after each other.
+    fn run_files(files: &[(&str, String, String)], args: &[&str]) -> (String, Option<String>) {
         let dir = tempfile::tempdir().unwrap();
         let root = Path::new("/nonexistent");
         let templating = Templating::new().unwrap();
@@ -664,17 +781,19 @@ mod tests {
         let store = ExecutionStore::new(None, dir.path());
         let overlay = Overlay::new();
 
-        for (repo, workflow, job) in repos {
-            let path = root.join(format!("{repo}/.github/workflows/{workflow}.yml"));
-            let source = format!(
-                "jobs: {{{job}: {{runs-on: ubuntu-latest, steps: [{{run: echo {repo}}}]}}}}"
-            );
-            overlay.write(&path, source.into_bytes(), 0).unwrap();
+        for (repo, name, source) in files {
+            let path = root.join(format!("{repo}/.github/workflows/{name}"));
+            overlay
+                .write(&path, source.clone().into_bytes(), 0)
+                .unwrap();
         }
 
+        let mut repos = files.iter().map(|&(repo, ..)| repo).collect::<Vec<_>>();
+        repos.dedup();
+
         let repos = repos
-            .iter()
-            .map(|&(repo, ..)| Repo::new([RepoSource::Config(repo.into())], repo.into(), None))
+            .into_iter()
+            .map(|repo| Repo::new([RepoSource::Config(repo.into())], repo.into(), None))
             .collect::<Vec<_>>();
 
         let mut system = System::default();
@@ -774,6 +893,174 @@ mod tests {
             assert!(shown.contains("echo a"), "{args:?}: {shown}");
             assert!(!shown.contains("echo b"), "{args:?}: {shown}");
         }
+    }
+
+    fn file<'a>(repo: &'a str, name: &str, source: &str) -> (&'a str, String, String) {
+        (repo, name.to_owned(), source.to_owned())
+    }
+
+    /// Valid on GitHub, but the runner is only known once another job is done.
+    const UNREAD: &str = "
+jobs:
+  late:
+    runs-on: ${{ fromJSON(needs.x.outputs.y) }}
+    steps: [{run: echo late}]
+";
+
+    const CI: &str = "jobs: {test: {runs-on: ubuntu-latest, steps: [{run: echo ran}]}}";
+
+    #[test]
+    fn workflow_which_cannot_be_read_does_not_stop_the_others() {
+        let files = [file("a", "bad.yml", UNREAD), file("a", "ci.yml", CI)];
+
+        for args in [&["--workflow", "ci"][..], &["--job", "test"]] {
+            let (shown, error) = run_files(&files, args);
+            assert_eq!(error, None, "{args:?}");
+            assert!(shown.contains("echo ran"), "{args:?}: {shown}");
+            assert!(shown.contains("bad.yml"), "{args:?}: {shown}");
+            assert!(shown.contains("Building job `late`"), "{args:?}: {shown}");
+        }
+
+        let (shown, error) = run_files(&files, &["--list-jobs"]);
+        assert_eq!(error, None);
+        assert!(shown.contains("test"), "{shown}");
+
+        for (args, expected) in [
+            (&["--workflow", "bad"][..], "Could not read workflow `bad`"),
+            (
+                &["--job", "late"],
+                "There is no job `late`, the jobs are: `ci / test`, and the workflows which \
+                 couldn't be read are: `bad`",
+            ),
+            (
+                &["--workflow", "nope"],
+                "There is no workflow `nope`, the workflows are: `ci`, and the workflows which \
+                 couldn't be read are: `bad`",
+            ),
+        ] {
+            let (shown, error) = run_files(&files, args);
+            let error = error.unwrap();
+            assert!(error.contains(expected), "{args:?}: {error}");
+            assert!(!shown.contains("echo ran"), "{args:?}: {shown}");
+        }
+    }
+
+    #[test]
+    fn nothing_but_workflows_which_cannot_be_read_fails() {
+        let files = [file("a", "bad.yml", UNREAD), file("a", "worse.yml", "- a")];
+
+        for args in [&["--job", "late"][..], &["--list-jobs"]] {
+            let (shown, error) = run_files(&files, args);
+            let error = error.unwrap();
+            assert!(
+                error.contains("None of the workflows could be read"),
+                "{args:?}: {error}"
+            );
+            assert!(shown.contains("Root is not a mapping"), "{args:?}: {shown}");
+        }
+    }
+
+    #[test]
+    fn workflow_which_cannot_be_read_only_matters_in_its_repo() {
+        let files = [
+            file("a", "bad.yml", UNREAD),
+            file("a", "ci.yml", CI),
+            file("b", "bad.yml", CI),
+        ];
+
+        let (shown, error) = run_files(&files, &["--workflow", "ci"]);
+        assert_eq!(error, None, "{shown}");
+        assert!(shown.contains("echo ran"), "{shown}");
+
+        let (shown, error) = run_files(&files, &["--workflow", "bad"]);
+        assert!(error.is_some());
+        assert!(shown.contains("Could not read workflow `bad`"), "{shown}");
+        assert!(shown.contains("echo ran"), "{shown}");
+    }
+
+    #[test]
+    fn filter_which_matches_nothing_fails() {
+        let ci = "
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy: {matrix: {os: [linux, mac], v: [1, 2], exclude: [{os: mac, v: 1}]}}
+    steps: [{run: 'echo ${{ matrix.os }} ${{ matrix.v }}'}]
+  other:
+    runs-on: ubuntu-latest
+    strategy: {matrix: {os: [bsd]}}
+    steps: [{run: 'echo ${{ matrix.os }}'}]
+  plain:
+    runs-on: ubuntu-latest
+    steps: [{run: echo plain}]
+";
+
+        let one = [file("a", "ci.yml", ci)];
+        let two = [file("a", "ci.yml", ci), file("b", "ci.yml", CI)];
+
+        for files in [&one[..], &two] {
+            for (args, expected) in [
+                (
+                    &["--job", "test", "--matrix-filter", "os=typo"][..],
+                    "No matrix has `os=typo`, the values of `os` are: `linux`, `mac`",
+                ),
+                (
+                    &["--workflow", "ci", "--matrix-filter", "os=typo"],
+                    "No matrix has `os=typo`, the values of `os` are: `bsd`, `linux`, `mac`",
+                ),
+                (
+                    &["--job", "test", "--matrix-filter", "typo=linux"],
+                    "No matrix has `typo=linux`, there are no values of `typo`",
+                ),
+            ] {
+                let (_, error) = run_files(files, args);
+                let error = error.unwrap_or_default();
+                assert!(error.contains(expected), "{args:?}: {error}");
+            }
+
+            // Only one of the jobs has the value.
+            let args = ["--workflow", "ci", "--matrix-filter", "os=bsd"];
+            let (shown, error) = run_files(files, &args);
+            assert_eq!(error, None, "{shown}");
+            assert!(shown.contains("echo bsd"), "{shown}");
+            assert!(shown.contains("echo plain"), "{shown}");
+            assert!(!shown.contains("echo linux"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn filters_which_leave_nothing_together_fail() {
+        let ci = "
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy: {matrix: {os: [linux, mac], v: [1, 2], exclude: [{os: mac, v: 1}]}}
+    steps: [{run: echo ran}]
+";
+
+        let filters = ["--matrix-filter=os=mac", "--matrix-filter=v=1"];
+        let (shown, error) = run_files(
+            &[file("a", "ci.yml", ci)],
+            &["--job=test", filters[0], filters[1]],
+        );
+
+        let expected = "No matrix has a combination which matches every filter: `os=mac`, `v=1`";
+        assert!(error.unwrap().contains(expected), "{shown}");
+    }
+
+    #[test]
+    fn workflow_which_another_file_is_used_for_is_warned_about() {
+        let other = CI.replace("ran", "other");
+        let files = [file("a", "ci.yaml", &other), file("a", "ci.yml", CI)];
+
+        let (shown, error) = run_files(&files, &["--job", "test"]);
+        assert_eq!(error, None);
+        assert!(
+            shown.contains("ci.yaml: Not used, since there is also `ci.yml`"),
+            "{shown}"
+        );
+        assert!(shown.contains("echo ran"), "{shown}");
+        assert!(!shown.contains("echo other"), "{shown}");
     }
 
     #[test]

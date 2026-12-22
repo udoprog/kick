@@ -690,6 +690,15 @@ where
             )?;
             write_snippet(o, error)?;
         }
+        Warning::WorkflowLeftOut { path, used } => {
+            let path = cx.to_path(path);
+            let used = used.file_name().unwrap_or(used.as_str());
+            write_warning_head(
+                o,
+                format_args!("workflow isn't used, since there is also `{used}`"),
+                format_args!("{}", path.tilde()),
+            )?;
+        }
         Warning::ToplevelHeadings { path, .. } => {
             let (line, column, string) = loc.unwrap();
             let path = cx.to_path(path);
@@ -2056,6 +2065,11 @@ pub(crate) enum Warning {
         path: RelativePathBuf,
         key: Box<str>,
     },
+    WorkflowLeftOut {
+        path: RelativePathBuf,
+        /// The file with the same id which is used instead.
+        used: RelativePathBuf,
+    },
 }
 
 impl Warning {
@@ -2064,6 +2078,7 @@ impl Warning {
             Warning::MissingReadme { path }
             | Warning::WrongWorkflowName { path, .. }
             | Warning::WorkflowNotUnderstood { path, .. }
+            | Warning::WorkflowLeftOut { path, .. }
             | Warning::ToplevelHeadings { path, .. }
             | Warning::MissingPreceedingBr { path, .. }
             | Warning::MissingFeature { path, .. }
@@ -2089,6 +2104,7 @@ impl Warning {
             | Warning::MissingPreceedingBr { .. } => lints::README,
             Warning::WrongWorkflowName { .. }
             | Warning::WorkflowNotUnderstood { .. }
+            | Warning::WorkflowLeftOut { .. }
             | Warning::ActionMissingKey { .. }
             | Warning::ActionExpectedEmptyMapping { .. } => lints::CI,
             Warning::MissingFeature { .. } | Warning::NoFeatures { .. } => lints::CI_FEATURE_EXISTS,

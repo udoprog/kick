@@ -70,6 +70,11 @@ Drop `--dry-run` and the steps run, in the repository, with your own toolchain.
 workflow by that name in any of the repos, kick fails and lists the ones there
 are.
 
+A workflow which kick can't read, such as one where `runs-on` is the output of
+another job, is skipped with a warning. kick fails if it is the one you ask for,
+or if the repo has no other. With both `ci.yml` and `ci.yaml` only the first is
+used, which `kick run` and `kick check` warn about.
+
 Every step leaves a line with its result and time, or why it was skipped. What a
 step prints is only shown if it fails:
 
@@ -170,7 +175,8 @@ A few things to know about how jobs run:
   skipped where `flag` is `false`, and `3.10` is `3.1` unless it is quoted.
 * `--matrix-filter os=ubuntu-latest` only runs the matrix combinations with
   that value, and `--matrix-ignore <key>` drops a matrix variable. Jobs whose
-  matrix has no such variable aren't filtered.
+  matrix has no such variable aren't filtered, but a filter which matches nothing
+  in any of the jobs is an error.
 * If your machine lacks something a job needs, such as a C compiler, the OpenSSL
   headers or the Node version an action asks for, kick warns with the command
   which installs it as a `Hint: run: …`. `--fix` runs those commands for you,

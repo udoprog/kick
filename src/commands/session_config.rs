@@ -11,7 +11,7 @@ use crate::model::Repo;
 use crate::rstr::{RStr, RString, Secrets};
 use crate::shell::Shell;
 use crate::tilde::Tilde;
-use crate::workflows::{Tree, Unset, WorkflowManifests};
+use crate::workflows::{Tree, Unset, WorkflowManifest, WorkflowManifests};
 
 use super::{LoadedWorkflows, RunOn};
 
@@ -204,26 +204,43 @@ impl<'a, 'cx> SessionConfig<'a, 'cx> {
         Ok(())
     }
 
-    /// Load workflows from a repository.
+    /// Load workflows from a repository, keeping why those which can't be read
+    /// couldn't.
     pub(crate) fn load_github_workflows(&self, repo: &Repo) -> Result<LoadedWorkflows<'_, 'cx>> {
-        let mut workflows = Vec::new();
+        let mut workflows = LoadedWorkflows::new(self);
         let wfs = WorkflowManifests::new(self.cx, repo)?;
 
         // NB: Only the jobs which are run are to be warned about.
         let mut context = self.context();
         context.set_unset(Some(Unset::default()));
 
-        for workflow in wfs.workflows() {
-            let workflow = workflow?;
-
-            let jobs = workflow
+        let load_jobs = |workflow: &WorkflowManifest<'_, '_>| {
+            workflow
                 .jobs(&context, &self.matrix_ignore, &self.matrix_filter)
-                .with_context(|| Message::Path(self.cx.to_path(&workflow.path)))?;
+                .with_context(|| Message::Path(self.cx.to_path(&workflow.path)))
+        };
 
-            workflows.push((workflow, jobs));
+        for id in wfs.ids() {
+            if let Some(path) = wfs.left_out(id) {
+                workflows.insert_left_out(path, wfs.path(id));
+            }
+
+            let workflow = match wfs.open(id) {
+                Ok(Some(workflow)) => workflow,
+                Ok(None) => continue,
+                Err(error) => {
+                    workflows.insert_unread(id, error);
+                    continue;
+                }
+            };
+
+            match load_jobs(&workflow) {
+                Ok(jobs) => workflows.insert(workflow, jobs),
+                Err(error) => workflows.insert_unread(id, error),
+            }
         }
 
-        Ok(LoadedWorkflows::new(self, workflows))
+        Ok(workflows)
     }
 }
 

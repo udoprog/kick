@@ -1,11 +1,14 @@
+use std::mem::take;
 use std::rc::Rc;
 use std::str;
 
-use crate::error::{Message, Result};
+use relative_path::RelativePathBuf;
+
+use crate::error::{Error, Message, Result};
 
 use crate::config::{Distribution, Os};
 use crate::rstr::RStr;
-use crate::workflows::{Job, JobKind, Matrix, RunsOn, Steps, WorkflowManifest};
+use crate::workflows::{Filtered, Job, JobKind, Matrix, RunsOn, Steps, WorkflowManifest};
 
 use super::{Batch, RunOn, SessionConfig, StepEnv, build_steps};
 
@@ -52,6 +55,17 @@ impl<'cx> LoadedJob<'_, 'cx> {
             JobKind::Reusable { uses, .. } => Some(uses),
             JobKind::Steps { .. } => None,
         }
+    }
+
+    /// What came out of filtering its matrix.
+    pub(crate) fn filtered(&self) -> &Filtered {
+        &self.job.filtered
+    }
+
+    /// The number of combinations of its matrix which are left, also if it
+    /// calls a reusable workflow.
+    pub(crate) fn combinations(&self) -> usize {
+        self.job.matrices().count()
     }
 
     /// Iterate over all matrices of the current job.
@@ -114,15 +128,46 @@ impl LoadedJobMatrix<'_, '_> {
 pub(crate) struct LoadedWorkflows<'a, 'cx> {
     batch: &'a SessionConfig<'a, 'cx>,
     workflows: Vec<(WorkflowManifest<'a, 'cx>, Vec<Job>)>,
+    unread: Vec<(String, Error)>,
+    left_out: Vec<(RelativePathBuf, RelativePathBuf)>,
 }
 
 impl<'a, 'cx> LoadedWorkflows<'a, 'cx> {
     /// Construct a new collection of loaded workflows.
-    pub(super) fn new(
-        batch: &'a SessionConfig<'a, 'cx>,
-        workflows: Vec<(WorkflowManifest<'a, 'cx>, Vec<Job>)>,
-    ) -> Self {
-        Self { batch, workflows }
+    pub(super) fn new(batch: &'a SessionConfig<'a, 'cx>) -> Self {
+        Self {
+            batch,
+            workflows: Vec::new(),
+            unread: Vec::new(),
+            left_out: Vec::new(),
+        }
+    }
+
+    pub(super) fn insert(&mut self, workflow: WorkflowManifest<'a, 'cx>, jobs: Vec<Job>) {
+        self.workflows.push((workflow, jobs));
+    }
+
+    pub(super) fn insert_unread(&mut self, id: &str, error: Error) {
+        self.unread.push((id.to_owned(), error));
+    }
+
+    pub(super) fn insert_left_out(&mut self, path: RelativePathBuf, used: RelativePathBuf) {
+        self.left_out.push((path, used));
+    }
+
+    /// Test if there is no workflow which could be read.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.workflows.is_empty()
+    }
+
+    /// Take the identifiers of the workflows which couldn't be read, and why.
+    pub(crate) fn take_unread(&mut self) -> Vec<(String, Error)> {
+        take(&mut self.unread)
+    }
+
+    /// The files which aren't used, and the one which is used instead of each.
+    pub(crate) fn left_out(&self) -> &[(RelativePathBuf, RelativePathBuf)] {
+        &self.left_out
     }
 
     /// Iterate over workflows.

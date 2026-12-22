@@ -808,6 +808,7 @@ jobs:
 
                 warnings.push(match warning {
                     Warning::WorkflowNotUnderstood { error, .. } => format!("{path}: {error}"),
+                    Warning::WorkflowLeftOut { used, .. } => format!("{path}: not {used}"),
                     Warning::WrongWorkflowName { actual, .. } => format!("{path}: name {actual}"),
                     Warning::ActionMissingKey { key, .. } => format!("{path}: key {key}"),
                     Warning::MissingFeature {
@@ -865,6 +866,24 @@ jobs:
         let ci = &changed["ci.yaml"];
         assert!(ci.contains("rust-toolchain@1.70"), "{ci}");
         assert!(ci.contains("branches"), "{ci}");
+    }
+
+    #[test]
+    fn workflow_which_another_file_is_used_for_is_warned_about() {
+        let empty = "on: push\njobs: {}\n";
+
+        let (warnings, _) = checked_workflows(
+            "[workflows.off]\ndisable = true\n",
+            &[
+                ("ci.yaml", empty),
+                ("ci.yml", empty),
+                ("off.yaml", empty),
+                ("off.yml", empty),
+                ("one.yaml", empty),
+            ],
+        );
+
+        assert_eq!(warnings, ["ci.yaml: not ./.github/workflows/ci.yml"]);
     }
 
     #[test]

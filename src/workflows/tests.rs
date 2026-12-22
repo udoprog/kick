@@ -250,9 +250,14 @@ fn workflow_file_names_test() {
     let files = workflow_file_names(
         [
             "ci.yml",
+            // Also listed twice if it is about to be written.
+            "ci.yml",
+            "release.yaml",
             "release.yaml",
             "both.yaml",
             "both.yml",
+            "other.yml",
+            "other.yaml",
             "README.md",
             "noext",
         ]
@@ -263,13 +268,20 @@ fn workflow_file_names_test() {
     let expected = [
         ("both", "both.yml"),
         ("ci", "ci.yml"),
+        ("other", "other.yml"),
         ("release", "release.yaml"),
-    ]
-    .into_iter()
-    .map(|(id, name)| (id.to_owned(), name.to_owned()))
-    .collect::<BTreeMap<_, _>>();
+    ];
 
-    assert_eq!(files, expected);
+    let left_out = [("both", "both.yaml"), ("other", "other.yaml")];
+
+    let names = |names: &[(&str, &str)]| {
+        let names = names.iter();
+        let names = names.map(|&(id, name)| (id.to_owned(), name.to_owned()));
+        names.collect::<BTreeMap<_, _>>()
+    };
+
+    assert_eq!(files.names, names(&expected));
+    assert_eq!(files.left_out, names(&left_out));
 }
 
 #[test]
@@ -423,6 +435,27 @@ fn matrix_variables_are_ignored_and_filtered() {
     assert_eq!(combinations(matrix, &[], &[("os", "other")]), [""; 0]);
     assert_eq!(combinations(matrix, &[], &[("other", "a")]).len(), 5);
     assert_eq!(combinations("{}", &[], &[("os", "linux")]), ["{}"]);
+}
+
+#[test]
+fn what_filters_match_is_kept() {
+    let src = "runs-on: a\nstrategy: {matrix: {os: [linux, mac], v: [3.10], x: [y]}}\n";
+    let filter = [("os", "mac"), ("os", "typo"), ("v", "3.10"), ("no", "a")];
+    let job = job_with(src, &[], &filter).unwrap();
+
+    let pairs = |pairs: &[(&str, &str)]| {
+        let pairs = pairs.iter();
+        let pairs = pairs.map(|&(key, value)| (key.to_owned(), value.to_owned()));
+        pairs.collect::<BTreeSet<_>>()
+    };
+
+    assert_eq!(job.matrices().count(), 1);
+    assert_eq!(job.filtered.removed, 1);
+    assert_eq!(job.filtered.matched, pairs(&[("os", "mac"), ("v", "3.10")]));
+    assert_eq!(
+        job.filtered.values,
+        pairs(&[("os", "linux"), ("os", "mac"), ("v", "3.1")])
+    );
 }
 
 #[test]
