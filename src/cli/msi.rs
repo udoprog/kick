@@ -63,7 +63,7 @@ fn msi(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) ->
     let mut builder = msi::Builder::new(name, arch);
     builder.version(&msi_version);
 
-    if let Some(description) = package.description() {
+    if let Some(description) = package.description(workspace) {
         builder.description(description);
     }
 

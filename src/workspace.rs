@@ -154,6 +154,41 @@ impl Crates {
             .flat_map(|&i| Some((i, self.manifests.get(i)?.as_workspace()?)))
     }
 
+    /// Find the workspace which a package in `dir` belongs to, with the index
+    /// of its manifest in [`Crates::manifests`].
+    ///
+    /// Like in Cargo this is the closest one in `dir` or a parent of it. The
+    /// members of a workspace can also be outside of its directory, in which
+    /// case it is the first one.
+    pub(crate) fn workspace_of(&self, dir: &RelativePath) -> Option<(usize, WorkspaceTable<'_>)> {
+        let dir = dir.normalize();
+        let mut closest = None;
+
+        for &index in &self.workspaces {
+            let Some(manifest) = self.manifests.get(index) else {
+                continue;
+            };
+
+            let parent = manifest.dir().normalize();
+
+            if !dir.starts_with(&parent) {
+                continue;
+            }
+
+            let depth = parent.components().count();
+
+            if closest.is_none_or(|(d, _)| depth > d) {
+                closest = Some((depth, index));
+            }
+        }
+
+        let Some((_, index)) = closest else {
+            return self.workspaces().next();
+        };
+
+        Some((index, self.manifests.get(index)?.as_workspace()?))
+    }
+
     /// Iterate over manifest packages.
     pub(crate) fn packages(&self) -> impl Iterator<Item = &Manifest> {
         self.packages.iter().flat_map(|&i| self.manifests.get(i))
@@ -289,5 +324,34 @@ mod tests {
             primary.as_package().unwrap().name().unwrap(),
             "characterize"
         );
+    }
+
+    #[test]
+    fn package_inherits_from_closest_workspace() {
+        let workspace = |path: &str, license: &str| {
+            Manifest::parse_for_test(
+                path,
+                &format!("[workspace]\n[workspace.package]\nlicense = \"{license}\"\n"),
+            )
+            .unwrap()
+        };
+
+        let package = |path: &str| {
+            Manifest::parse_for_test(path, "[package]\nlicense.workspace = true\n").unwrap()
+        };
+
+        let crates = Crates::from_manifests_for_test(vec![
+            workspace("repo/Cargo.toml", "outer"),
+            workspace("repo/crates/nested/Cargo.toml", "inner"),
+            package("repo/crates/a/Cargo.toml"),
+            package("repo/crates/nested/b/Cargo.toml"),
+            package("outside/Cargo.toml"),
+        ]);
+
+        let licenses = crates
+            .packages()
+            .map(|manifest| manifest.as_package().unwrap().license(&crates).unwrap());
+
+        assert_eq!(licenses.collect::<Vec<_>>(), ["outer", "inner", "outer"]);
     }
 }

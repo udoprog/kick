@@ -80,7 +80,7 @@ impl Manifest {
 
     /// Directory of manifest.
     pub(crate) fn dir(&self) -> &RelativePath {
-        self.path.parent().unwrap_or(RelativePath::new("."))
+        parent_dir(&self.path)
     }
 
     /// Find the location of the entrypoint `lib.rs`.
@@ -122,13 +122,38 @@ impl Manifest {
 
     /// Access `[package]` section.
     pub(crate) fn as_package(&self) -> Option<Package<'_>> {
-        Some(Package::new(self.table("package")?))
+        Some(Package::new(self.table("package")?, self.dir()))
     }
 
     /// Access `[package]` section mutably.
     pub(crate) fn as_package_mut(&mut self) -> Option<PackageMut<'_>> {
-        let doc = self.root_mut()?.get_into_mut("package")?.into_table_mut()?;
-        Some(PackageMut::new(doc))
+        let root = self.doc.as_mut().into_table_mut()?;
+        let doc = root.get_into_mut("package")?.into_table_mut()?;
+        Some(PackageMut::new(doc, parent_dir(&self.path)))
+    }
+
+    /// Access `[workspace.package]` section mutably.
+    fn workspace_package_mut(&mut self) -> Option<TableMut<'_>> {
+        self.root_mut()?
+            .get_into_mut(WORKSPACE)?
+            .into_table_mut()?
+            .get_into_mut("package")?
+            .into_table_mut()
+    }
+
+    /// Set `rust-version` in `[workspace.package]`, if there is such a
+    /// section.
+    ///
+    /// Returns `true` if it was modified.
+    pub(crate) fn set_workspace_rust_version(&mut self, version: &RustVersion) -> bool {
+        self.workspace_package_mut()
+            .is_some_and(|mut table| package_manifest::set_rust_version(&mut table, version))
+    }
+
+    /// Remove `rust-version` from `[workspace.package]`.
+    pub(crate) fn remove_workspace_rust_version(&mut self) -> bool {
+        self.workspace_package_mut()
+            .is_some_and(|mut table| table.remove("rust-version"))
     }
 
     fn manifest_features(&self) -> (Vec<(String, Vec<String>)>, Vec<String>) {
@@ -444,6 +469,11 @@ impl Manifest {
     }
 }
 
+/// The directory of the manifest at `path`.
+fn parent_dir(path: &RelativePath) -> &RelativePath {
+    path.parent().unwrap_or(RelativePath::new("."))
+}
+
 /// Get `key` of `value` if it is a table.
 fn get<'a>(value: Value<'a>, key: &str) -> Option<Value<'a>> {
     value.as_table()?.get(key)
@@ -654,7 +684,7 @@ all-features = true
             .collect::<Vec<_>>();
 
         assert_eq!(keys, ["name", "version", "edition", "metadata"]);
-        assert!(package.inherits_edition());
+        assert!(package.inherits("edition"));
         assert_eq!(
             output,
             r#"[package]

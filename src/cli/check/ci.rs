@@ -291,7 +291,10 @@ fn validate_jobs(
         ..WorkflowLayout::default()
     };
 
-    let rust_version = ci.package.as_package().and_then(|p| p.rust_version());
+    let rust_version = ci
+        .package
+        .as_package()
+        .and_then(|p| p.rust_version(ci.crates));
 
     for job in w.jobs(&Tree::new(), &HashSet::new(), &[])? {
         JobChecks {

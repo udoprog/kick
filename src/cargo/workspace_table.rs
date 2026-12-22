@@ -34,11 +34,6 @@ impl<'a> WorkspaceTable<'a> {
         self.package("version")?.as_str()
     }
 
-    /// The `[workspace.package] edition` field.
-    pub(crate) fn package_edition(&self) -> Option<&'a str> {
-        self.package("edition")?.as_str()
-    }
-
     /// Workspace dependencies.
     pub(super) fn dependencies(&self) -> Option<DependenciesTable<'a>> {
         let doc = self.doc.get(DEPENDENCIES)?.as_table()?;

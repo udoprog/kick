@@ -52,7 +52,7 @@ fn rpm(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) ->
     let package = workspace.primary_package()?.ensure_package()?;
     let name = package.name()?;
 
-    let license = match package.license() {
+    let license = match package.license(workspace) {
         Some(lic) => lic,
         None => {
             tracing::warn!("{name} no package.license: using '{}'", DEFAULT_LICENSE);
@@ -62,7 +62,7 @@ fn rpm(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) ->
 
     let default_description;
 
-    let description = match package.description() {
+    let description = match package.description(workspace) {
         Some(desc) => desc,
         None => {
             default_description = format!("No description for Rust package '{name}'");

@@ -1,4 +1,5 @@
 use nondestructive::toml::{Array, Table, TableMut, Value};
+use relative_path::RelativePath;
 
 use crate::cargo::RustVersion;
 use crate::error::{Context, Error, Message, Result};
@@ -34,12 +35,14 @@ macro_rules! insert_list {
 #[derive(Clone, Copy)]
 pub(crate) struct Package<'a> {
     doc: Table<'a>,
+    /// The directory of the manifest.
+    dir: &'a RelativePath,
 }
 
 impl<'a> Package<'a> {
     #[inline]
-    pub(crate) fn new(doc: Table<'a>) -> Self {
-        Self { doc }
+    pub(crate) fn new(doc: Table<'a>, dir: &'a RelativePath) -> Self {
+        Self { doc, dir }
     }
 
     /// The `[package]` table.
@@ -48,40 +51,60 @@ impl<'a> Package<'a> {
         self.doc
     }
 
-    /// Get a string field.
-    #[inline]
-    fn string(&self, field: &str) -> Option<&'a str> {
-        self.table().get(field)?.as_str()
+    /// Whether `field` is inherited from the workspace, as with
+    /// `license.workspace = true`.
+    pub(crate) fn inherits(&self, field: &str) -> bool {
+        self.table()
+            .get(field)
+            .and_then(|value| value.as_table()?.get("workspace")?.as_bool())
+            .unwrap_or(false)
     }
 
-    /// Get an array field.
+    /// Get a field, or the value in the `[workspace.package]` of the workspace
+    /// the package belongs to if it is inherited.
+    fn resolve(&self, crates: &'a Crates, field: &str) -> Option<Value<'a>> {
+        if self.inherits(field) {
+            let (_, workspace) = crates.workspace_of(self.dir)?;
+            return workspace.package(field);
+        }
+
+        self.table().get(field)
+    }
+
+    /// Get a string field, which may be inherited.
     #[inline]
-    fn array(&self, field: &str) -> Option<Array<'a>> {
-        self.table().get(field)?.as_array()
+    fn string(&self, crates: &'a Crates, field: &str) -> Option<&'a str> {
+        self.resolve(crates, field)?.as_str()
+    }
+
+    /// Get an array field, which may be inherited.
+    #[inline]
+    fn array(&self, crates: &'a Crates, field: &str) -> Option<Array<'a>> {
+        self.resolve(crates, field)?.as_array()
     }
 
     /// Get authors.
     #[inline]
-    pub(crate) fn authors(&self) -> Option<Array<'a>> {
-        self.array("authors")
+    pub(crate) fn authors(&self, crates: &'a Crates) -> Option<Array<'a>> {
+        self.array(crates, "authors")
     }
 
     /// Get categories.
     #[inline]
-    pub(crate) fn categories(&self) -> Option<Array<'a>> {
-        self.array("categories")
+    pub(crate) fn categories(&self, crates: &'a Crates) -> Option<Array<'a>> {
+        self.array(crates, "categories")
     }
 
     /// Get keywords.
     #[inline]
-    pub(crate) fn keywords(&self) -> Option<Array<'a>> {
-        self.array("keywords")
+    pub(crate) fn keywords(&self, crates: &'a Crates) -> Option<Array<'a>> {
+        self.array(crates, "keywords")
     }
 
     /// Get description.
     #[inline]
-    pub(crate) fn description(&self) -> Option<&'a str> {
-        self.string("description")
+    pub(crate) fn description(&self, crates: &'a Crates) -> Option<&'a str> {
+        self.string(crates, "description")
     }
 
     /// Test if package should or should not be published.
@@ -96,65 +119,55 @@ impl<'a> Package<'a> {
         self.table().get(field)?.as_bool()
     }
 
-    /// Get the version field.
+    /// Get the version field, unless it is inherited from the workspace.
     #[inline]
     pub(crate) fn version(&self) -> Option<&'a str> {
-        self.string("version")
+        self.table().get("version")?.as_str()
     }
 
     /// Get the license field.
     #[inline]
-    pub(crate) fn license(&self) -> Option<&'a str> {
-        self.string("license")
+    pub(crate) fn license(&self, crates: &'a Crates) -> Option<&'a str> {
+        self.string(crates, "license")
     }
 
     /// Get the readme field.
     #[inline]
-    pub(crate) fn readme(&self) -> Option<&'a str> {
-        self.string("readme")
+    pub(crate) fn readme(&self, crates: &'a Crates) -> Option<&'a str> {
+        self.string(crates, "readme")
     }
 
     /// Get the repository field.
     #[inline]
-    pub(crate) fn repository(&self) -> Option<&'a str> {
-        self.string("repository")
+    pub(crate) fn repository(&self, crates: &'a Crates) -> Option<&'a str> {
+        self.string(crates, "repository")
     }
 
     /// Get the homepage field.
     #[inline]
-    pub(crate) fn homepage(&self) -> Option<&'a str> {
-        self.string("homepage")
+    pub(crate) fn homepage(&self, crates: &'a Crates) -> Option<&'a str> {
+        self.string(crates, "homepage")
     }
 
     /// Get the name of the package.
     #[inline]
     pub(crate) fn name(&self) -> Result<&'a str> {
-        self.string("name")
+        self.table()
+            .get("name")
+            .and_then(|value| value.as_str())
             .ok_or_else(|| Error::from(Message::CargoMissingPackageName))
     }
 
-    /// The `edition` field, unless it is inherited from the workspace.
+    /// Get the edition field.
     #[inline]
-    pub(crate) fn edition(&self) -> Option<&'a str> {
-        self.string("edition")
-    }
-
-    /// Whether the `edition` is inherited from the workspace, as with
-    /// `edition.workspace = true`.
-    #[inline]
-    pub(crate) fn inherits_edition(&self) -> bool {
-        self.table()
-            .get("edition")
-            .and_then(|value| value.as_table())
-            .and_then(|table| table.get("workspace"))
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false)
+    pub(crate) fn edition(&self, crates: &'a Crates) -> Option<&'a str> {
+        self.string(crates, "edition")
     }
 
     /// Rust version.
     #[inline]
-    pub(crate) fn rust_version(&self) -> Option<RustVersion> {
-        RustVersion::parse(self.string("rust-version")?)
+    pub(crate) fn rust_version(&self, crates: &'a Crates) -> Option<RustVersion> {
+        RustVersion::parse(self.string(crates, "rust-version")?)
     }
 
     /// Test if Cargo discovers the bin targets of the package, which it does
@@ -164,34 +177,16 @@ impl<'a> Package<'a> {
         self.bool("autobins").unwrap_or(true)
     }
 
-    /// Get a field, or the value in `[workspace.package]` if it is inherited
-    /// as with `version.workspace = true`.
-    fn resolve(&self, crates: &'a Crates, field: &str) -> Option<Value<'a>> {
-        let value = self.table().get(field)?;
-
-        let inherited = value
-            .as_table()
-            .and_then(|table| table.get("workspace")?.as_bool())
-            .unwrap_or(false);
-
-        if inherited {
-            return crates.workspaces().find_map(|(_, w)| w.package(field));
-        }
-
-        Some(value)
-    }
-
     /// Construct crate parameters.
     pub(crate) fn package_params(
         &self,
         crates: &'a Crates,
         repo: &'a RepoRef,
     ) -> Result<PackageParams<'a>> {
-        let string = |field| self.resolve(crates, field)?.as_str();
+        let string = |field| self.string(crates, field);
 
         let strings = |field| {
-            self.resolve(crates, field)
-                .and_then(|value| value.as_array())
+            self.array(crates, field)
                 .into_iter()
                 .flatten()
                 .filter_map(|value| value.as_str())
@@ -203,7 +198,7 @@ impl<'a> Package<'a> {
             repo: repo.repo(),
             version: string("version"),
             edition: string("edition"),
-            rust_version: string("rust-version").and_then(RustVersion::parse),
+            rust_version: self.rust_version(crates),
             description: string("description"),
             license: string("license"),
             readme: string("readme"),
@@ -220,18 +215,20 @@ impl<'a> Package<'a> {
 /// Represents the `[package]` section of a manifest, mutably.
 pub(crate) struct PackageMut<'a> {
     doc: TableMut<'a>,
+    /// The directory of the manifest.
+    dir: &'a RelativePath,
 }
 
 impl<'a> PackageMut<'a> {
     #[inline]
-    pub(crate) fn new(doc: TableMut<'a>) -> Self {
-        Self { doc }
+    pub(crate) fn new(doc: TableMut<'a>, dir: &'a RelativePath) -> Self {
+        Self { doc, dir }
     }
 
     /// Borrow as a read-only [`Package`].
     #[inline]
     pub(crate) fn as_ref(&self) -> Package<'_> {
-        Package::new(self.doc.as_ref())
+        Package::new(self.doc.as_ref(), self.dir)
     }
 
     insert_field!(insert_version, "version");
@@ -358,13 +355,25 @@ impl<'a> PackageMut<'a> {
 
     /// Set rust-version of the manifest.
     pub(crate) fn set_rust_version(&mut self, version: &RustVersion) -> bool {
-        let version = version.to_string();
-
-        if self.as_ref().string("rust-version") == Some(version.as_str()) {
-            return false;
-        }
-
-        self.doc.insert_string("rust-version", &version);
-        true
+        set_rust_version(&mut self.doc, version)
     }
+}
+
+/// Set `rust-version` in a `[package]` or `[workspace.package]` table.
+///
+/// Returns `true` if it was modified.
+pub(super) fn set_rust_version(table: &mut TableMut<'_>, version: &RustVersion) -> bool {
+    let version = version.to_string();
+
+    let current = table
+        .as_ref()
+        .get("rust-version")
+        .and_then(|value| value.as_str());
+
+    if current == Some(version.as_str()) {
+        return false;
+    }
+
+    table.insert_string("rust-version", &version);
+    true
 }

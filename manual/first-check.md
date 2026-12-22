@@ -125,7 +125,9 @@ project:
 * **Cargo.toml**: checks package metadata expected for a published crate,
   orders the `[package]` keys consistently, and fills in `repository` from the
   `origin` remote. A missing `documentation` link is filled in once you
-  [configure one](reference/config/toplevel.md#documentation).
+  [configure one](reference/config/toplevel.md#documentation). Fields inherited
+  with `<field>.workspace = true` are checked in `[workspace.package]`, but only
+  reported, since other crates share them.
 * **`ci`**: checks GitHub workflows in `.github/workflows`. kick verifies that
   your declared minimum supported Rust version (`rust-version`) matches what CI
   builds with, and flags outdated or denied actions. See

@@ -95,7 +95,7 @@ fn msrv(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
     let primary = manifest.ensure_package()?;
 
     let current_dir = cx.to_path(repo.path());
-    let rust_version = primary.rust_version();
+    let rust_version = primary.rust_version(crates);
 
     let opts_earliest = parse_minor_version(cx, opts.earliest.as_deref(), rust_version.as_ref())?;
     let opts_latest = parse_minor_version(cx, opts.latest.as_deref(), rust_version.as_ref())?;

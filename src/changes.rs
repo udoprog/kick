@@ -16,8 +16,7 @@ use semver::Version;
 use similar::{ChangeTag, TextDiff};
 use termcolor::{Color, ColorSpec, WriteColor};
 
-use crate::cargo::Manifest;
-use crate::cargo::RustVersion;
+use crate::cargo::{Manifest, Package, RustVersion};
 use crate::cli::check::cargo::CargoKey;
 use crate::cli::check::ci::ActionExpected;
 use crate::cli::publish::CircularDev;
@@ -32,6 +31,7 @@ use crate::model::RepoRef;
 use crate::overlay::{self, Expected, PendingWrite};
 use crate::system::Git;
 use crate::tilde::Tilde;
+use crate::workspace::Crates;
 
 use self::actions::{Actions, Cargo, SystemCargo};
 
@@ -1326,39 +1326,15 @@ pub(crate) fn stage(cx: &Ctxt<'_>, change: &Change) -> Result<Vec<(PathBuf, Vec<
         }
         Change::CargoTomlIssues { cargo: None, .. } => {}
         Change::SetRustVersion { repo, version } => {
-            let workspace = repo.require_workspace(cx)?;
-
-            for manifest in workspace.packages() {
-                let Some(package) = manifest.as_package() else {
-                    continue;
-                };
-
-                if !package.is_publish() || package.rust_version() == Some(*version) {
-                    continue;
-                }
-
-                let mut manifest = manifest.clone();
-                let mut package = manifest.ensure_package_mut()?;
-                package.sort_package_keys()?;
-                package.set_rust_version(version);
+            for manifest in with_rust_version(&repo.require_workspace(cx)?, version)? {
                 let path = cx.to_path(manifest.path());
                 writes.push((path, manifest.to_toml_string().into_bytes()));
             }
         }
         Change::RemoveRustVersion { repo, .. } => {
-            let workspace = repo.require_workspace(cx)?;
-
-            for manifest in workspace.packages() {
-                let mut manifest = manifest.clone();
-
-                let Some(mut package) = manifest.as_package_mut() else {
-                    continue;
-                };
-
-                if package.remove_rust_version() {
-                    let path = cx.to_path(manifest.path());
-                    writes.push((path, manifest.to_toml_string().into_bytes()));
-                }
+            for manifest in without_rust_version(&repo.require_workspace(cx)?) {
+                let path = cx.to_path(manifest.path());
+                writes.push((path, manifest.to_toml_string().into_bytes()));
             }
         }
         Change::SavePackage { manifest } => {
@@ -1385,6 +1361,90 @@ pub(crate) fn stage(cx: &Ctxt<'_>, change: &Change) -> Result<Vec<(PathBuf, Vec<
     }
 
     Ok(writes)
+}
+
+/// The manifests which change when `version` is set as the `rust-version` of
+/// every published package.
+///
+/// It is set in `[workspace.package]` for packages which inherit it.
+fn with_rust_version(crates: &Crates, version: &RustVersion) -> Result<Vec<Manifest>> {
+    let inherited = rust_version_workspaces(crates, |package| package.is_publish());
+    let mut changed = Vec::new();
+
+    for (index, original) in crates.manifests().enumerate() {
+        let mut manifest = original.clone();
+        let mut modified = false;
+
+        if inherited.get(&index).is_some_and(|v| v != &Some(*version)) {
+            modified |= manifest.set_workspace_rust_version(version);
+        }
+
+        if let Some(package) = original.as_package()
+            && package.is_publish()
+            && !package.inherits("rust-version")
+            && package.rust_version(crates) != Some(*version)
+        {
+            let mut package = manifest.ensure_package_mut()?;
+            package.sort_package_keys()?;
+            modified |= package.set_rust_version(version);
+        }
+
+        if modified {
+            changed.push(manifest);
+        }
+    }
+
+    Ok(changed)
+}
+
+/// The manifests which change when `rust-version` is removed from every
+/// package, and from the `[workspace.package]` of those which inherit it.
+fn without_rust_version(crates: &Crates) -> Vec<Manifest> {
+    let inherited = rust_version_workspaces(crates, |_| true);
+    let mut changed = Vec::new();
+
+    for (index, original) in crates.manifests().enumerate() {
+        let mut manifest = original.clone();
+        let mut modified = false;
+
+        if inherited.contains_key(&index) {
+            modified |= manifest.remove_workspace_rust_version();
+        }
+
+        if let Some(mut package) = manifest.as_package_mut() {
+            modified |= package.remove_rust_version();
+        }
+
+        if modified {
+            changed.push(manifest);
+        }
+    }
+
+    changed
+}
+
+/// The index of the manifest of each workspace which a package matching
+/// `filter` inherits its `rust-version` from, and the version it has there.
+fn rust_version_workspaces(
+    crates: &Crates,
+    filter: impl Fn(Package<'_>) -> bool,
+) -> BTreeMap<usize, Option<RustVersion>> {
+    let mut workspaces = BTreeMap::new();
+
+    for manifest in crates.packages() {
+        let Some(package) = manifest.as_package() else {
+            continue;
+        };
+
+        if package.inherits("rust-version")
+            && filter(package)
+            && let Some((index, _)) = crates.workspace_of(manifest.dir())
+        {
+            workspaces.insert(index, package.rust_version(crates));
+        }
+    }
+
+    workspaces
 }
 
 /// Apply the edits of a bad workflow to its document.
@@ -1801,10 +1861,19 @@ cargo_issues! {
     NoPublishVersion => write!(f, "package.version: non-empty while package.publish = false (Supported since Rust 1.75)"),
     KeysNotSorted { expected: Vec<CargoKey>, actual: Vec<CargoKey> } => {
         write!(f, "[package] keys out-of-order, expected: {expected:?}")
-    }
+    },
+    Inherited { issue: String } => write!(f, "{issue} in `[workspace.package]`"),
 }
 
 impl CargoIssue {
+    /// The issue for a field which is inherited from `[workspace.package]`,
+    /// where kick doesn't fix it.
+    pub(crate) fn inherited(self) -> Self {
+        CargoIssue::Inherited {
+            issue: self.to_string(),
+        }
+    }
+
     /// The lint which found the issue, if it belongs to one.
     fn lint(&self) -> Option<&'static str> {
         match self {
@@ -1824,6 +1893,7 @@ impl CargoIssue {
                 | CargoIssue::PackageCategories
                 | CargoIssue::PackageKeywords
                 | CargoIssue::VersionGroupInheritedMismatch { .. }
+                | CargoIssue::Inherited { .. }
         )
     }
 }
@@ -2482,9 +2552,10 @@ mod tests {
     use super::{
         AllowDirty, Change, ChangeWrapper, ChangesFile, ENCODING, Expected, NoVerify,
         ReleasePackage, Target, apply_all, escape_path, load_changes, release_message,
-        release_tags, save_changes, save_changes_v2,
+        release_tags, save_changes, save_changes_v2, with_rust_version, without_rust_version,
     };
-    use crate::cargo::Manifest;
+    use crate::cargo::{Manifest, RustVersion};
+    use crate::workspace::Crates;
 
     fn change(path: &str, written: bool) -> ChangeWrapper {
         ChangeWrapper {
@@ -3072,5 +3143,108 @@ mod tests {
         let cause = error.root_cause().to_string();
         assert!(cause.starts_with("[2].change"), "{cause}");
         assert!(cause.contains("(at byte"), "{cause}");
+    }
+
+    fn crates(manifests: &[(&str, &str)]) -> Crates {
+        let manifests = manifests
+            .iter()
+            .map(|(path, toml)| Manifest::parse_for_test(path, toml).unwrap())
+            .collect();
+
+        Crates::from_manifests_for_test(manifests)
+    }
+
+    fn texts(manifests: &[Manifest]) -> Vec<(&str, String)> {
+        manifests
+            .iter()
+            .map(|m| (m.path().as_str(), m.to_toml_string()))
+            .collect()
+    }
+
+    const WORKSPACE: &str = "[workspace]\n\n[workspace.package]\nrust-version = \"1.70\"\n";
+    const INHERITED: &str = "[package]\nname = \"a\"\nrust-version.workspace = true\n";
+
+    #[test]
+    fn rust_version_is_set_where_it_is_defined() {
+        let version = RustVersion::new(1, 80);
+        let own = "[package]\nname = \"b\"\nrust-version = \"1.70\"\n";
+        let missing = "[package]\nname = \"c\"\n";
+        let unpublished = "[package]\nname = \"d\"\nrust-version = \"1.70\"\npublish = false\n";
+
+        let changed = with_rust_version(
+            &crates(&[
+                ("Cargo.toml", WORKSPACE),
+                ("a/Cargo.toml", INHERITED),
+                ("b/Cargo.toml", own),
+                ("c/Cargo.toml", missing),
+                ("d/Cargo.toml", unpublished),
+            ]),
+            &version,
+        )
+        .unwrap();
+
+        assert_eq!(
+            texts(&changed),
+            [
+                ("Cargo.toml", WORKSPACE.replace("1.70", "1.80")),
+                ("b/Cargo.toml", own.replace("1.70", "1.80")),
+                (
+                    "c/Cargo.toml",
+                    format!("{missing}rust-version = \"1.80\"\n")
+                ),
+            ]
+        );
+
+        // The value in the workspace is left alone if no crate inherits it.
+        let changed = with_rust_version(
+            &crates(&[("Cargo.toml", WORKSPACE), ("b/Cargo.toml", own)]),
+            &version,
+        )
+        .unwrap();
+        assert_eq!(
+            texts(&changed),
+            [("b/Cargo.toml", own.replace("1.70", "1.80"))]
+        );
+
+        // Nothing changes if it is already set.
+        let unchanged = crates(&[("Cargo.toml", WORKSPACE), ("a/Cargo.toml", INHERITED)]);
+        let changed = with_rust_version(&unchanged, &RustVersion::new(1, 70)).unwrap();
+        assert!(changed.is_empty());
+    }
+
+    /// The root of a workspace can be a package too, with both changes made in
+    /// the same manifest.
+    #[test]
+    fn rust_version_is_set_in_root_package_and_workspace() {
+        let root = format!("[package]\nname = \"root\"\nrust-version = \"1.70\"\n\n{WORKSPACE}");
+        let crates = crates(&[("Cargo.toml", &root), ("a/Cargo.toml", INHERITED)]);
+
+        let changed = with_rust_version(&crates, &RustVersion::new(1, 80)).unwrap();
+        assert_eq!(
+            texts(&changed),
+            [("Cargo.toml", root.replace("1.70", "1.80"))]
+        );
+    }
+
+    #[test]
+    fn rust_version_is_removed_where_it_is_defined() {
+        let changed = without_rust_version(&crates(&[
+            ("Cargo.toml", WORKSPACE),
+            ("a/Cargo.toml", INHERITED),
+        ]));
+
+        let [workspace, package] = &changed[..] else {
+            panic!("expected both manifests to change");
+        };
+
+        assert!(!workspace.to_toml_string().contains("rust-version"));
+        assert_eq!(package.to_toml_string(), "[package]\nname = \"a\"\n");
+
+        // The value in the workspace is left alone if no crate inherits it.
+        let changed = without_rust_version(&crates(&[
+            ("Cargo.toml", WORKSPACE),
+            ("b/Cargo.toml", "[package]\nname = \"b\"\n"),
+        ]));
+        assert!(changed.is_empty());
     }
 }

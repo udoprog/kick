@@ -274,7 +274,7 @@ pub(crate) fn check_crates(
                 step.progress(idx + 1, pkg_total);
             }
 
-            let rust_version = primary_package.rust_version();
+            let rust_version = primary_package.rust_version(crates);
 
             let group_version = match manifest.as_package() {
                 Some(package) => group_versions.get(package.name()?),
@@ -621,6 +621,62 @@ mod tests {
             // Not inherited by the package.
             assert!(!package.contains_key("license"));
         });
+    }
+
+    #[test]
+    fn ci_uses_inherited_rust_version() {
+        for (workspace, package) in [
+            ("", "rust-version = \"1.70\""),
+            ("rust-version = \"1.70\"", "rust-version.workspace = true"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap().join("name");
+
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::create_dir_all(root.join(".github/workflows")).unwrap();
+            fs::write(root.join("src/lib.rs"), "").unwrap();
+            fs::write(
+                root.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"name\"\n{package}\n\n[workspace.package]\n{workspace}\n"
+                ),
+            )
+            .unwrap();
+            fs::write(
+                root.join(".github/workflows/ci.yml"),
+                r#"
+name: CI
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: dtolnay/rust-toolchain@1.60
+"#,
+            )
+            .unwrap();
+
+            git(dir.path(), &["init", "-q", root.to_str().unwrap()]);
+
+            let mut reported = Vec::new();
+
+            with_repo(&root, |cx, repo| {
+                super::check(&Recorder::new(), cx, repo, &mut Urls::default(), None).unwrap();
+
+                for change in cx.changes.lock().unwrap().iter() {
+                    if let Change::BadWorkflow { edits, .. } = &change.change {
+                        reported.extend(edits.changes().map(|c| c.reason().to_owned()));
+                    }
+                }
+            });
+
+            let expected =
+                "Outdated rust version in rust-toolchain action: got `1.60` but expected `1.70`";
+            assert!(
+                reported.iter().any(|reason| reason == expected),
+                "{package}: {reported:?}"
+            );
+        }
     }
 
     #[test]

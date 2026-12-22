@@ -149,7 +149,8 @@ first with the 2024 edition up to your current `rustc`. `--earliest` and
 build, such as `kick msrv -- cargo check`. Once you know it, declare it as
 `rust-version` in `Cargo.toml`, and `kick check` keeps your CI testing with it,
 as [Running GitHub workflows locally](workflows.md#keeping-actions-up-to-date)
-shows.
+shows. `--save` does this for you, in `[workspace.package]` for crates which
+have `rust-version.workspace = true`.
 
 ## Next
 

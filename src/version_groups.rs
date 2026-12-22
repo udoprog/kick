@@ -198,15 +198,7 @@ pub(crate) fn package_version(
         ));
     }
 
-    let inherited = package
-        .table()
-        .get("version")
-        .and_then(|value| value.as_table())
-        .and_then(|table| table.get("workspace"))
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false);
-
-    if inherited {
+    if package.inherits("version") {
         return Ok(PackageVersion::Inherited(workspace.cloned()));
     }
 

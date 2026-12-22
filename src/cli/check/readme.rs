@@ -102,16 +102,7 @@ pub(crate) fn build(
         deps: dependency_crates(cx, crates, manifest)?,
         features: Some(Rc::new(manifest.docs_rs_features())),
         std: rust_src(scope).cloned(),
-        edition: package.and_then(|p| {
-            if p.inherits_edition() {
-                crates
-                    .workspaces()
-                    .find_map(|(_, w)| w.package_edition())
-                    .map(str::to_owned)
-            } else {
-                p.edition().map(str::to_owned)
-            }
-        }),
+        edition: package.and_then(|p| p.edition(crates).map(str::to_owned)),
     };
 
     let mut readme = Readme {

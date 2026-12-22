@@ -52,7 +52,7 @@ fn deb(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) ->
 
     let mut builder = deb::Builder::new(name, arch);
 
-    if let Some(description) = package.description() {
+    if let Some(description) = package.description(workspace) {
         builder.description(description);
     }
 
