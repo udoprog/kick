@@ -134,7 +134,7 @@ impl Batch {
         for (run_on, os) in runners {
             // NB: Every system runs a job of its own, which doesn't see what
             // the steps on another one wrote to files such as `$GITHUB_ENV`.
-            let mut scheduler = Scheduler::new(run_on);
+            let mut scheduler = Scheduler::new(run_on, os.clone());
             session.start_job()?;
 
             match run_on {
@@ -162,7 +162,6 @@ impl Batch {
                     session,
                     &mut scheduler,
                     run_on,
-                    &os,
                     multiple_runners,
                 ))
                 .await
@@ -204,7 +203,6 @@ impl Batch {
         session: &mut Session,
         scheduler: &mut Scheduler,
         run_on: RunOn,
-        os: &Os,
         multiple_runners: bool,
     ) -> Result<Tally> {
         let is_plain_command = matches!(self.kind, BatchKind::Command);
@@ -215,7 +213,7 @@ impl Batch {
         let mut tally = Tally::default();
 
         loop {
-            let next = scheduler.advance(scope, c, session, os);
+            let next = scheduler.advance(scope, c, session);
             c.warn_unset();
 
             let Some(next) = next? else {

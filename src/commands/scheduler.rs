@@ -36,6 +36,8 @@ pub(super) enum Next {
 pub(super) struct Scheduler {
     /// Where what is scheduled runs.
     run_on: RunOn,
+    /// The system which that is.
+    os: Os,
     /// Main queue of schedules to seed the scheduler.
     queue: VecDeque<Schedule>,
     /// Stack of tasks being executed.
@@ -47,9 +49,10 @@ pub(super) struct Scheduler {
 }
 
 impl Scheduler {
-    pub(super) fn new(run_on: RunOn) -> Self {
+    pub(super) fn new(run_on: RunOn, os: Os) -> Self {
         Self {
             run_on,
+            os,
             queue: VecDeque::new(),
             stack: Vec::new(),
             env: BTreeMap::new(),
@@ -146,7 +149,7 @@ impl Scheduler {
             // Without an id there is nothing which can refer to the outputs.
             if let (Some(o), Some(id)) = (e.outputs, e.id) {
                 let raw_env = BTreeMap::new();
-                let env = o.env.on(self.run_on).with_written(&self.env);
+                let env = o.env.on(self.run_on, &self.os).with_written(&self.env);
                 let (env, _) = env.extend_with(&e.tree, &raw_env);
 
                 let id = id.to_exposed();
@@ -176,7 +179,6 @@ impl Scheduler {
         scope: &Scope,
         config: &SessionConfig<'_, '_>,
         session: &mut Session,
-        os: &Os,
     ) -> Result<Option<Next>> {
         while let Some(schedule) = self.next_schedule()? {
             schedule.prepare(session);
@@ -215,11 +217,11 @@ impl Scheduler {
                     return Ok(Some(Next::Run(Box::new(run))));
                 }
                 Schedule::NodeAction(node) => {
-                    let run = node.build(&self.env, self.run_on)?;
+                    let run = node.build(&self.env, self.run_on, &self.os)?;
                     return Ok(Some(Next::Run(Box::new(run))));
                 }
                 Schedule::Run(run) => {
-                    let run = run.build(self.tree(), &self.env, self.run_on)?;
+                    let run = run.build(self.tree(), &self.env, self.run_on, &self.os)?;
                     return Ok(Some(Next::Run(Box::new(run))));
                 }
                 Schedule::Use(u) => {
@@ -229,8 +231,8 @@ impl Scheduler {
                         self.tree(),
                         &self.env,
                         session.runners(),
-                        os,
                         self.run_on,
+                        &self.os,
                     )?;
 
                     if let Some(reason) = group.skipped {

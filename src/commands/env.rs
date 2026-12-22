@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use crate::error::{Context, Message, Result};
 
+use crate::config::Os;
 use crate::process::OsArg;
 use crate::rstr::{RStr, RString};
 use crate::workflows::{Eval, ExprError, Tree, Unset};
@@ -295,10 +296,13 @@ impl Env {
         Rc::make_mut(&mut self.env).extend(values);
     }
 
-    /// Have expressions see the paths of the system which a step runs on.
+    /// Have expressions see the name and the paths of the system which a step
+    /// runs on.
     ///
     /// The variables which are paths are left to WSL to translate.
-    pub(super) fn on(mut self, run_on: RunOn) -> Self {
+    pub(super) fn on(mut self, run_on: RunOn, os: &Os) -> Self {
+        Rc::make_mut(&mut self.tree).insert(["runner", "os"], os.as_tree_value());
+
         if self.run_on == run_on {
             return self;
         }

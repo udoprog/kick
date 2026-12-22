@@ -273,6 +273,10 @@ fn actions() -> ActionRunners {
             composite(vec![step(None, "echo ${{ inputs.hash }}")]),
         ),
         ("me/repo/sub@v1", composite(vec![step(None, "echo sub")])),
+        (
+            "me/system@v1",
+            composite(vec![step(None, "echo action ${{ runner.os }}")]),
+        ),
         ("me/unknown@v1", composite(vec![step(None, "echo unknown")])),
         (
             "me/paths@v1",
@@ -303,6 +307,7 @@ fn actions() -> ActionRunners {
 
         let outputs = match name {
             "me/old@v1" | "me/unknown@v1" => &[("hash", UNKNOWN)][..],
+            "me/system@v1" => &[("os", "${{ runner.os }}")],
             "me/writes@v1" => &[
                 ("a", "${{ steps.inner.outputs.a }}"),
                 ("b", "${{ inputs.who }} ${{ env.A }}"),
@@ -2108,6 +2113,49 @@ jobs:
     assert_eq!(is_new.collect::<Vec<_>>(), [of_job, of_job].concat());
 }
 
+#[test]
+fn steps_see_the_system_which_they_run_on() {
+    const SOURCE: &str = "
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - run: echo ${{ runner.os }}
+    - run: echo linux
+      if: runner.os == 'Linux'
+    - run: echo mac
+      if: runner.os == 'macOS'
+    - uses: me/system@v1
+      id: system
+    - run: echo output ${{ steps.system.outputs.os }}
+";
+
+    // The same job on two systems.
+    let configure = |c: &mut SessionConfig<'_, '_>| c.run_on = vec![(RunOn::Same, Os::Mac)];
+    let host = Fake::new(&[(0, ""); 8]);
+    run(0, &["."], &host, configure, workflow(SOURCE));
+    assert_eq!(*host.errors.lock().unwrap(), [""; 0]);
+
+    let ran = host.ran.lock().unwrap();
+    let scripts = ran.iter().filter(|ran| ran.contains(' '));
+    let mut scripts = scripts.map(String::as_str).collect::<Vec<_>>();
+    scripts.sort();
+
+    assert_eq!(
+        scripts,
+        [
+            "echo Linux",
+            "echo action Linux",
+            "echo action macOS",
+            "echo linux",
+            "echo mac",
+            "echo macOS",
+            "echo output Linux",
+            "echo output macOS",
+        ]
+    );
+}
+
 /// The cache of tools which steps outside of actions use.
 const TOOLS: &str = "/nonexistent/cache/state/tools";
 
@@ -2275,18 +2323,21 @@ fn environment_of_the_workflow_and_the_job_sees_the_workspace() {
 }
 
 #[test]
-fn expressions_see_the_paths_of_wsl() {
+fn expressions_see_the_system_and_the_paths_of_wsl() {
     let configure = |c: &mut SessionConfig<'_, '_>| c.workspace = PathBuf::from(r"C:\repo");
 
     let batch = |c: &SessionConfig<'_, '_>| {
         let env = BTreeMap::from([(String::from("A"), RString::from(r"C:\repo/a"))]);
         let env = super::Env::new(c, None, None, &StepEnv::from_job(env)).unwrap();
-        let script = "${{ github.workspace }} ${{ env.GITHUB_WORKSPACE }} ${{ env.A }}";
+        let script =
+            "${{ github.workspace }} ${{ env.GITHUB_WORKSPACE }} ${{ env.A }} ${{ runner.os }}";
 
-        let script_on = |run_on| {
+        let script_on = |run_on, os: Os| {
             let step = Rc::new(Step::default());
             let run = super::schedule::ScheduleRun::new(script.into(), step, None, env.clone());
-            let run = run.build(&Tree::new(), &BTreeMap::new(), run_on).unwrap();
+            let run = run
+                .build(&Tree::new(), &BTreeMap::new(), run_on, &os)
+                .unwrap();
             let is_path = run.env_is_file.contains("GITHUB_WORKSPACE");
             assert!(is_path, "WSL is to translate the variable");
             let variable = |key: &str| run.env[key].to_exposed_lossy().into_owned();
@@ -2299,12 +2350,12 @@ fn expressions_see_the_paths_of_wsl() {
             (script, variable("GITHUB_WORKSPACE"), variable("A"))
         };
 
-        let (script, workspace, a) = script_on(RunOn::Same);
-        assert_eq!(script, r"C:\repo C:\repo C:\repo/a");
+        let (script, workspace, a) = script_on(RunOn::Same, Os::Windows);
+        assert_eq!(script, r"C:\repo C:\repo C:\repo/a Windows");
         assert_eq!((&*workspace, &*a), (r"C:\repo", r"C:\repo/a"));
 
-        let (script, workspace, a) = script_on(RunOn::Wsl(Distribution::Ubuntu));
-        assert_eq!(script, "/mnt/c/repo /mnt/c/repo /mnt/c/repo/a");
+        let (script, workspace, a) = script_on(RunOn::Wsl(Distribution::Ubuntu), Os::Linux);
+        assert_eq!(script, "/mnt/c/repo /mnt/c/repo /mnt/c/repo/a Linux");
         assert_eq!((&*workspace, &*a), (r"C:\repo", "/mnt/c/repo/a"));
 
         Batch::command(Os::Linux, "git", ["status"])

@@ -210,8 +210,13 @@ impl ScheduleNodeAction {
         self
     }
 
-    pub(super) fn build(self, written: &BTreeMap<String, RString>, run_on: RunOn) -> Result<Run> {
-        let env = self.env.on(run_on).with_written(written);
+    pub(super) fn build(
+        self,
+        written: &BTreeMap<String, RString>,
+        run_on: RunOn,
+        os: &Os,
+    ) -> Result<Run> {
+        let env = self.env.on(run_on, os).with_written(written);
         let eval = Eval::new(&env.tree);
         let skipped = skip_reason(self.skipped, self.condition.as_deref(), eval)?;
 
@@ -285,8 +290,9 @@ impl ScheduleRun {
         parent: &Tree,
         written: &BTreeMap<String, RString>,
         run_on: RunOn,
+        os: &Os,
     ) -> Result<Run> {
-        let env = self.env.on(run_on).with_written(written);
+        let env = self.env.on(run_on, os).with_written(written);
         let (env, skipped) = enter_step(env, parent, &self.step, self.skipped)?;
         let eval = Eval::new(&env.tree);
         let is_skipped = skipped.is_some();
@@ -472,10 +478,10 @@ impl ScheduleUse {
         parent: &Tree,
         written: &BTreeMap<String, RString>,
         runners: &ActionRunners,
-        os: &Os,
         run_on: RunOn,
+        os: &Os,
     ) -> Result<RunGroup> {
-        let env = self.env.on(run_on).with_written(written);
+        let env = self.env.on(run_on, os).with_written(written);
         let (env, skipped) = enter_step(env, parent, &self.step, self.skipped)?;
         let eval = Eval::new(&env.tree);
         let is_skipped = skipped.is_some();
