@@ -180,7 +180,7 @@ impl Host for Fake {
 const UNUSABLE: &str = "Processing action.yml: Unsupported .runs.using: docker";
 
 /// An expression which kick can't evaluate.
-const UNKNOWN: &str = "${{ hashFiles('Cargo.lock') }}";
+const UNKNOWN: &str = "${{ unknown('Cargo.lock') }}";
 
 /// The actions which are available without fetching them.
 fn actions() -> ActionRunners {
@@ -1126,8 +1126,8 @@ fn steps_with_unknown() -> Vec<(Step, &'static str)> {
 
     vec![
         (
-            step(None, "echo ${{ hashFiles('Cargo.lock') }}"),
-            "echo ${{ hashFiles('Cargo.lock') }}",
+            step(None, "echo ${{ unknown('Cargo.lock') }}"),
+            "echo ${{ unknown('Cargo.lock') }}",
         ),
         (step(Some(UNKNOWN), "echo"), UNKNOWN),
         (
@@ -1179,7 +1179,10 @@ fn step_which_is_not_skipped_fails_if_it_cannot_be_evaluated() {
     for (step, _) in steps_with_unknown() {
         let (_, host) = run_before_another(|| step.clone());
         let errors = host.errors.lock().unwrap();
-        assert!(errors[0].contains("not been implemented"), "{errors:?}");
+        assert!(
+            errors[0].contains("Missing function `unknown`"),
+            "{errors:?}"
+        );
         assert!(host.ran.lock().unwrap().is_empty());
     }
 }
@@ -1217,7 +1220,7 @@ fn secrets_of_a_skipped_step_are_redacted() {
     let steps = || {
         vec![
             skipped("login ${{ github.token }}"),
-            skipped("login ${{ github.token }} ${{ hashFiles('a') }}"),
+            skipped("login ${{ github.token }} ${{ unknown('a') }}"),
         ]
     };
 
@@ -1227,10 +1230,7 @@ fn secrets_of_a_skipped_step_are_redacted() {
     let told = told(&ran_job(&shown));
     let names = told.iter().map(|&(name, _, _)| name);
     assert!(
-        names.eq([
-            "login ***",
-            "login ${{ github.token }} ${{ hashFiles('a') }}"
-        ]),
+        names.eq(["login ***", "login ${{ github.token }} ${{ unknown('a') }}"]),
         "{shown}"
     );
 
@@ -1469,8 +1469,8 @@ jobs:
       id: first
     - uses: me/nested-node@v1
       id: second
-    - run: echo '${{ steps.first.outputs.* }}'
-    - run: echo '${{ steps.second.outputs.* }}'
+    - run: echo '${{ join(steps.first.outputs.*) }}'
+    - run: echo '${{ join(steps.second.outputs.*) }}'
     - run: echo '${{ steps.nested.outputs.a }}'
 ";
 
@@ -1503,7 +1503,7 @@ jobs:
       if: false
     - run: echo '${{ steps.first.outputs.a }}, ${{ steps.first.outputs.b }}'
     - run: echo '${{ steps.second.outputs.a }}'
-    - run: echo '${{ steps.skipped.outputs.* }}${{ steps.skipped.outputs.b }}'
+    - run: echo '${{ join(steps.skipped.outputs.*) }}${{ steps.skipped.outputs.b }}'
     - run: echo '${{ steps.inner.outputs.a }}${{ steps.nested.outputs.a }}'
 ";
 

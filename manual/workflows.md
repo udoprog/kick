@@ -131,6 +131,14 @@ A few things to know about how jobs run:
   Paths are those of the system the step runs on, such as `/mnt/c/repo` for
   `C:\repo` in WSL. kick warns once about any other name under `github` and
   `runner` which is read, such as `github.sha`, since it is empty.
+* Expressions follow the rules of GitHub: text is compared without case, values
+  of different types are compared as numbers, and `!` applies only to what comes
+  right after it. The functions are `contains`, `startsWith`, `endsWith`,
+  `format`, `join`, `toJSON`, `fromJSON` and `hashFiles`, along with `success()`
+  and `always()`, which hold, and `failure()` and `cancelled()`, which don't.
+* `hashFiles` hashes the files in the directory of the repo as they are, also
+  those which git ignores. It can differ from the hash on GitHub, where there is
+  only what was checked out and what earlier steps made.
 * Numbers and booleans in `env:` and `with:` become text the way they do on
   GitHub. Quote a version such as `"3.10"`, since `3.10` is the number `3.1`.
 * A step whose `if:` doesn't hold is skipped. For an action that covers

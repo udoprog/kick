@@ -281,6 +281,10 @@ pub(crate) enum Message {
     RelativePath(String),
     #[message("Listing {}", .0.tilde())]
     ListingDir(PathBuf),
+    #[message("Unsupported option `{option}` in `hashFiles`")]
+    WorkflowHashFilesOption { option: String },
+    #[message("Expected `{pattern}` in `hashFiles` to have no `.` or `..`")]
+    WorkflowHashFilesRelative { pattern: String },
     #[message("Missing `{key}` in a `[[package]]`")]
     LockedPackageMissingKey { key: &'static str },
     #[message("Missing `[package]`")]

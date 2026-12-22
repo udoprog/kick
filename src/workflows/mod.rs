@@ -2,11 +2,13 @@
 mod tests;
 
 mod fns;
-use self::fns::lookup_function;
+use self::fns::{CustomFunction, lookup_function};
 
 mod eval;
 mod grammar;
+mod hash_files;
 mod lexer;
+mod lookup;
 mod parsing;
 
 mod unset;
@@ -17,15 +19,15 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::mem::take;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::str;
+use std::sync::Arc;
 
 use crate::error::{Context, Message, Result};
 use bstr::ByteSlice;
 use nondestructive::yaml;
 use relative_path::{RelativePath, RelativePathBuf};
-use syntree::Span;
 
 use crate::ctxt::Ctxt;
 use crate::model::Repo;
@@ -33,10 +35,9 @@ use crate::rstr::{RStr, RString};
 use crate::shell::Shell;
 
 use self::eval::{EvalError, Expr};
+use self::lookup::Place;
 
 static EMPTY_TREE: Tree = Tree::new();
-
-type CustomFunction = for<'m> fn(&Span<u32>, &[Expr<'m>]) -> Result<Expr<'m>, eval::EvalError>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(non_camel_case_types)]
@@ -69,7 +70,13 @@ enum Syntax {
     OpenExpr,
     // `}}`.
     CloseExpr,
-    // A lookup expression `<ident> [<dot> <ident>]*`.
+    // `[`.
+    OpenIndex,
+    // `]`.
+    CloseIndex,
+    // The value between `[` and `]`.
+    Index,
+    // A value, and the keys which are looked up in it.
     Lookup,
     // A function call.
     Function,
@@ -91,7 +98,6 @@ pub(crate) enum ExprError {
     MultipleExpressions(Box<str>),
     EvalError(eval::EvalError, Box<str>),
     SynTree(syntree::Error),
-    FormatError,
 }
 
 impl From<syntree::Error> for ExprError {
@@ -111,7 +117,6 @@ impl fmt::Display for ExprError {
                 write!(f, "Evaluation error: {e}: `{source}`")
             }
             ExprError::SynTree(..) => write!(f, "Syntax tree error"),
-            ExprError::FormatError => write!(f, "Failed to format expression"),
         }
     }
 }
@@ -321,7 +326,8 @@ fn build_labels(eval: &Eval, value: yaml::Value<'_>) -> Result<Vec<RString>> {
             }
         }
     } else if let Some(label) = value_to_text(value)? {
-        labels = eval.eval_list(&label).context(Message::WorkflowEvalExpr)?;
+        let values = eval.eval_list(&label).context(Message::WorkflowEvalExpr)?;
+        labels.extend(values.iter().map(|value| value.to_text().into_owned()));
     }
 
     Ok(labels)
@@ -594,9 +600,7 @@ fn matrix_values(eval: &Eval, value: yaml::Value<'_>) -> Result<Vec<(MatrixValue
 
     if let Some(source) = value.as_str() {
         let values = eval.eval_list(source).context(Message::WorkflowEvalExpr)?;
-        let values = values
-            .into_iter()
-            .map(|value| (MatrixValue::Text(value), id));
+        let values = values.iter().map(|value| (MatrixValue::from(value), id));
         return Ok(values.collect());
     }
 
@@ -945,8 +949,8 @@ pub(crate) struct Step {
 struct Node {
     value: Option<RString>,
     children: BTreeMap<String, Node>,
-    /// The items of a list.
-    items: Vec<Node>,
+    /// The items, if this is a list.
+    items: Option<Vec<Node>>,
 }
 
 impl Node {
@@ -954,7 +958,7 @@ impl Node {
         Self {
             value: None,
             children: BTreeMap::new(),
-            items: Vec::new(),
+            items: None,
         }
     }
 }
@@ -965,7 +969,9 @@ impl From<&MatrixValue> for Node {
 
         match value {
             MatrixValue::Text(value) => node.value = Some(value.clone()),
-            MatrixValue::List(values) => node.items = values.iter().map(Node::from).collect(),
+            MatrixValue::List(values) => {
+                node.items = Some(values.iter().map(Node::from).collect());
+            }
             MatrixValue::Mapping(values) => {
                 let values = values.iter();
                 node.children = values.map(|(k, v)| (k.clone(), Node::from(v))).collect();
@@ -982,6 +988,8 @@ pub(crate) struct Tree {
     root: Node,
     /// Where to keep the names which expressions read but aren't set.
     unset: Option<Unset>,
+    /// The directory whose files expressions can hash.
+    workspace: Option<Arc<Path>>,
 }
 
 impl Tree {
@@ -990,12 +998,23 @@ impl Tree {
         Tree {
             root: Node::new(),
             unset: None,
+            workspace: None,
         }
     }
 
     /// Keep the names which expressions read but aren't set in `unset`.
     pub(crate) fn set_unset(&mut self, unset: Option<Unset>) {
         self.unset = unset;
+    }
+
+    /// Set the directory whose files expressions can hash, as this system names
+    /// it.
+    pub(crate) fn set_workspace(&mut self, workspace: &Path) {
+        self.workspace = Some(Arc::from(workspace));
+    }
+
+    fn workspace(&self) -> Option<&Path> {
+        self.workspace.as_deref()
     }
 
     /// Where the names which expressions read but aren't set are kept.
@@ -1053,13 +1072,17 @@ impl Tree {
             self.root.value.clone_from(&other.root.value);
         }
 
+        if self.workspace.is_none() {
+            self.workspace.clone_from(&other.workspace);
+        }
+
         queue.push_back((&mut self.root, &other.root));
 
         while let Some((this, other)) = queue.pop_front() {
             for (key, other) in other.children.iter() {
                 let node = this.children.entry(key.clone()).or_default();
 
-                if node.value.is_none() && node.items.is_empty() {
+                if node.value.is_none() && node.items.is_none() {
                     node.value.clone_from(&other.value);
                     node.items.clone_from(&other.items);
                 }
@@ -1129,36 +1152,15 @@ impl Tree {
             .collect()
     }
 
-    /// Get a value from the tree, or the values in a list.
-    pub(crate) fn get<K>(&self, key: K) -> Vec<&RStr>
-    where
-        K: IntoIterator<Item: AsRef<str>, IntoIter: Clone>,
-    {
-        let key = key.into_iter();
+    /// Get text from the tree.
+    pub(crate) fn get(&self, key: impl IntoIterator<Item: AsRef<str>>) -> Option<&RStr> {
+        let mut current = &self.root;
 
-        let mut output = Vec::new();
-
-        let mut queue = VecDeque::new();
-        queue.push_back((&self.root, key));
-
-        while let Some((node, mut keys)) = queue.pop_front() {
-            let Some(head) = keys.next() else {
-                output.extend(node.value.as_deref());
-                output.extend(node.items.iter().filter_map(|item| item.value.as_deref()));
-                continue;
-            };
-
-            let head = head.as_ref();
-
-            if head == "*" {
-                let nodes = node.children.values().chain(&node.items);
-                queue.extend(nodes.map(|n| (n, keys.clone())));
-            } else {
-                queue.extend(node.children.get(head).map(|n| (n, keys.clone())));
-            }
+        for key in key {
+            current = current.children.get(key.as_ref())?;
         }
 
-        output
+        current.value.as_deref()
     }
 }
 
@@ -1214,8 +1216,6 @@ impl Eval {
     }
 
     fn eval_inner<'s>(&self, source: &'s str) -> Result<Cow<'s, RStr>, ExprError> {
-        use std::fmt::Write;
-
         let Some(i) = source.find("${{") else {
             return Ok(Cow::Borrowed(RStr::new(source)));
         };
@@ -1238,34 +1238,7 @@ impl Eval {
                 continue;
             };
 
-            let mut e = 0;
-            let mut level = 2usize;
-
-            let expr = 'expr: {
-                let mut it = rest.chars();
-
-                loop {
-                    if level == 2
-                        && let Some(o) = it.as_str().strip_prefix("}}")
-                    {
-                        current = o;
-                        found = true;
-                        break 'expr &rest[..e];
-                    };
-
-                    let Some(c) = it.next() else {
-                        break;
-                    };
-
-                    level = level.wrapping_add_signed(match c {
-                        '{' => 1,
-                        '}' => -1,
-                        _ => 0,
-                    });
-
-                    e += c.len_utf8();
-                }
-
+            let Some((expr, rest)) = split_expression(rest) else {
                 if !found {
                     return Ok(Cow::Borrowed(RStr::new(source)));
                 }
@@ -1275,37 +1248,27 @@ impl Eval {
                 return Ok(Cow::Owned(result));
             };
 
+            current = rest;
+            found = true;
             result.push_rstr(take(&mut head));
-
-            match self.expr(expr)? {
-                Expr::Array(..) => {}
-                Expr::String(s) => result.push_rstr(s.as_ref()),
-                Expr::Float(f) => {
-                    write!(result, "{f}").map_err(|_| ExprError::FormatError)?;
-                }
-                Expr::Bool(b) => {
-                    result.push_rstr(if b { "true" } else { "false" });
-                }
-                Expr::Null => {}
-            }
+            result.push_rstr(self.expr(expr)?.to_text());
         }
     }
 
     /// Evaluate text which might be nothing but an expression that gives a
     /// list, such as `${{ fromJSON('["a", "b"]') }}`.
-    fn eval_list(&self, source: &str) -> Result<Vec<RString>, ExprError> {
+    fn eval_list<'s>(&'s self, source: &'s str) -> Result<Vec<Expr<'s>>, ExprError> {
         let expr = source.trim().strip_prefix("${{");
-        let expr = expr.and_then(|expr| expr.strip_suffix("}}"));
-        let expr = expr.filter(|expr| !expr.contains("${{"));
+        let expr = expr.and_then(split_expression);
 
-        if let Some(expr) = expr
-            && let Expr::Array(values) = self.expr(expr)?
-        {
-            let values = values.iter().filter_map(Expr::as_str);
-            return Ok(values.map(RStr::to_owned).collect());
+        if let Some((expr, "")) = expr {
+            return Ok(match self.expr(expr)? {
+                Expr::Array(values) => values.into_vec(),
+                value => vec![value],
+            });
         }
 
-        Ok(vec![self.eval(source)?.into_owned()])
+        Ok(vec![Expr::String(self.eval(source)?)])
     }
 
     fn expr<'expr>(&'expr self, source: &'expr str) -> Result<Expr<'expr>, ExprError> {
@@ -1326,7 +1289,7 @@ impl Eval {
         match expr {
             Ok(expr) => Ok(expr),
             Err(e) => {
-                let source = source[e.span.range()].into();
+                let source = source.get(e.span.range()).unwrap_or(source).into();
                 Err(ExprError::EvalError(e, source))
             }
         }
@@ -1336,22 +1299,40 @@ impl Eval {
         Ok(self.expr(source)?.as_bool())
     }
 
-    /// Get a variable from the matrix.
-    fn lookup<I>(&self, key: I) -> Vec<&RStr>
-    where
-        I: IntoIterator<Item: AsRef<str>, IntoIter: Clone>,
-    {
-        let key = key.into_iter();
-        let values = self.tree.get(key.clone());
+    /// Get what has the given name, such as `github`.
+    fn context(&self, name: &str) -> Place<'_> {
+        let node = self.tree.root.children.get(name);
+        node.map_or(Place::Value(Expr::Null), Place::Node)
+    }
 
-        if values.is_empty()
-            && let Some(unset) = &self.tree.unset
-        {
-            unset.read(key);
+    /// Note that something which isn't set has been read.
+    fn read_unset(&self, path: &[Cow<'_, str>]) {
+        if let Some(unset) = &self.tree.unset {
+            unset.read(path.iter());
+        }
+    }
+}
+
+/// Split what comes after `${{` at the `}}` which ends the expression, which
+/// isn't one in a string.
+fn split_expression(source: &str) -> Option<(&str, &str)> {
+    let mut in_string = false;
+
+    for (i, c) in source.char_indices() {
+        if c == '\'' {
+            in_string = !in_string;
         }
 
-        values
+        if !in_string
+            && let Some((expr, rest)) = source.split_at_checked(i)
+            && let Some(rest) = rest.strip_prefix("}}")
+        {
+            return Some((expr, rest));
+        }
     }
+
+    // The string has no end, which is told when it is evaluated.
+    source.split_once("}}")
 }
 
 /// The value of a matrix variable.
@@ -1360,6 +1341,20 @@ pub(crate) enum MatrixValue {
     Text(RString),
     List(Vec<MatrixValue>),
     Mapping(BTreeMap<String, MatrixValue>),
+}
+
+impl From<&Expr<'_>> for MatrixValue {
+    fn from(value: &Expr<'_>) -> Self {
+        match value {
+            Expr::Array(values) => Self::List(values.iter().map(Self::from).collect()),
+            Expr::Object(values) => {
+                let values = values.iter();
+                let values = values.map(|(k, v)| (k.to_string_lossy().into_owned(), Self::from(v)));
+                Self::Mapping(values.collect())
+            }
+            value => Self::Text(value.to_text().into_owned()),
+        }
+    }
 }
 
 impl MatrixValue {

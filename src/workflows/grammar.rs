@@ -21,11 +21,13 @@ impl BitAndAssign<Outcome> for Outcome {
     }
 }
 
+/// How tight a binary operator binds to its left and right.
 fn op(syntax: Syntax) -> Option<(u8, u8)> {
     let prio = match syntax {
-        And | Or => (1, 2),
-        Eq | Neq => (3, 4),
-        Less | LessEqual | Greater | GreaterEqual => (5, 6),
+        Or => (1, 2),
+        And => (3, 4),
+        Eq | Neq => (5, 6),
+        Less | LessEqual | Greater | GreaterEqual => (7, 8),
         _ => return None,
     };
 
@@ -40,46 +42,11 @@ fn is_expr_start(syntax: Syntax) -> bool {
 }
 
 fn expr(p: &mut Parser<'_>, min: u8) -> Result<Outcome, ExprError> {
-    let mut ok = Outcome::Ok;
-
     // Eat all available whitespace before getting a checkpoint.
-    let tok = p.peek()?;
+    p.peek()?;
 
     let c = p.tree.checkpoint()?;
-
-    match tok.syntax {
-        Not => {
-            p.bump(Not)?;
-            ok &= expr(p, 0)?;
-            p.tree.close_at(c, Unary)?;
-        }
-        OpenParen => {
-            ok &= group(p, CloseParen)?;
-        }
-        OpenExpr => {
-            ok &= group(p, CloseExpr)?;
-        }
-        Ident => {
-            p.bump(Ident)?;
-
-            if p.eat(OpenParen)? {
-                ok &= function(p)?;
-                p.tree.close_at(c, Function)?;
-            } else if lookup(p)? {
-                p.tree.close_at(c, Lookup)?;
-            } else {
-                p.tree.close_at(c, Error)?;
-            }
-        }
-        tok @ (Number | Null | Bool | SingleString | DoubleString) => {
-            p.bump(tok)?;
-        }
-        _ => {
-            p.token()?;
-            return Ok(Outcome::Error);
-        }
-    }
-
+    let mut ok = operand(p)?;
     let mut operation = false;
 
     loop {
@@ -102,49 +69,119 @@ fn expr(p: &mut Parser<'_>, min: u8) -> Result<Outcome, ExprError> {
     Ok(ok)
 }
 
-fn lookup(p: &mut Parser) -> Result<bool, ExprError> {
-    let mut ok = true;
+/// Parse what an operator applies to.
+fn operand(p: &mut Parser<'_>) -> Result<Outcome, ExprError> {
+    let mut ok = Outcome::Ok;
 
-    while p.eat(Dot)? {
-        let what = p.peek()?.syntax;
-        ok &= matches!(what, Ident | Star);
-        // Bump whatever is there anyway in the hope that we can "keep going",
-        // but treat the expression as an error.
-        p.bump(what)?;
+    let tok = p.peek()?;
+    let c = p.tree.checkpoint()?;
+
+    let is_name = match tok.syntax {
+        Not => {
+            p.bump(Not)?;
+            ok &= operand(p)?;
+            p.tree.close_at(c, Unary)?;
+            return Ok(ok);
+        }
+        OpenParen => {
+            ok &= group(p, CloseParen)?;
+            false
+        }
+        OpenExpr => {
+            ok &= group(p, CloseExpr)?;
+            false
+        }
+        Ident => {
+            p.bump(Ident)?;
+
+            if p.eat(OpenParen)? {
+                ok &= function(p)?;
+                p.tree.close_at(c, Function)?;
+                false
+            } else {
+                true
+            }
+        }
+        tok @ (Number | Null | Bool | SingleString | DoubleString) => {
+            p.bump(tok)?;
+            return Ok(ok);
+        }
+        _ => {
+            p.token()?;
+            return Ok(Outcome::Error);
+        }
+    };
+
+    let mut has_keys = false;
+
+    while matches!(p.peek()?.syntax, Dot | OpenIndex) {
+        ok &= key(p)?;
+        has_keys = true;
+    }
+
+    if is_name || has_keys {
+        p.tree.close_at(c, Lookup)?;
     }
 
     Ok(ok)
 }
 
-fn function(p: &mut Parser) -> Result<Outcome, ExprError> {
+/// Parse `.name`, `.*`, `[value]` or `[*]`.
+fn key(p: &mut Parser<'_>) -> Result<Outcome, ExprError> {
     let mut ok = Outcome::Ok;
-    let mut end = false;
 
-    loop {
-        match p.peek()?.syntax {
-            CloseParen => {
-                p.token()?;
-                break;
-            }
-            _ => {
-                ok &= expr(p, 0)?;
-            }
+    if p.eat(Dot)? {
+        let what = p.peek()?.syntax;
+
+        if !matches!(what, Ident | Star) {
+            ok = Outcome::Error;
         }
 
-        if end {
-            if !p.eat(CloseParen)? {
-                ok = Outcome::Error;
-            }
+        // Bump whatever is there anyway in the hope that we can "keep going",
+        // but treat the expression as an error.
+        p.bump(what)?;
+        return Ok(ok);
+    }
 
-            break;
-        }
+    p.token()?;
+    let what = p.peek()?.syntax;
+    let c = p.tree.checkpoint()?;
 
-        if !p.eat(Comma)? {
-            end = true;
-        }
+    if what == Star {
+        p.bump(Star)?;
+    } else {
+        ok &= expr(p, 0)?;
+        p.tree.close_at(c, Index)?;
+    }
+
+    if !p.eat(CloseIndex)? {
+        ok = Outcome::Error;
     }
 
     Ok(ok)
+}
+
+/// Parse the arguments of a function and what closes them.
+fn function(p: &mut Parser<'_>) -> Result<Outcome, ExprError> {
+    let mut ok = Outcome::Ok;
+
+    if p.eat(CloseParen)? {
+        return Ok(ok);
+    }
+
+    loop {
+        ok &= expr(p, 0)?;
+
+        if p.eat(Comma)? {
+            continue;
+        }
+
+        if !p.eat(CloseParen)? {
+            ok = Outcome::Error;
+        }
+
+        return Ok(ok);
+    }
 }
 
 fn group(p: &mut Parser, until: Syntax) -> Result<Outcome, ExprError> {

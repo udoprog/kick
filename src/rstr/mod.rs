@@ -8,6 +8,7 @@ pub(crate) use self::secrets::Secrets;
 mod tests;
 
 use std::borrow::{Borrow, Cow};
+#[cfg(test)]
 use std::cmp::Ordering;
 use std::fmt;
 #[cfg(test)]
@@ -168,8 +169,24 @@ impl RStr {
         self.exposed_chars().eq(other.exposed_chars())
     }
 
-    /// Test if the exposed content of this string equals the exposed other
+    /// Get the exposed string in uppercase, for comparing without case like
+    /// .NET does: characters which become several are left alone.
+    pub(crate) fn to_exposed_uppercase(&self) -> String {
+        let uppercase = |c: char| {
+            let mut it = c.to_uppercase();
+
+            match (it.next(), it.next()) {
+                (Some(c), None) => c,
+                _ => c,
+            }
+        };
+
+        self.exposed_chars().map(uppercase).collect()
+    }
+
+    /// Compare the exposed content of this string with the exposed other
     /// string.
+    #[cfg(test)]
     pub(crate) fn exposed_cmp(&self, other: &Self) -> Ordering {
         self.exposed_chars().cmp(other.exposed_chars())
     }

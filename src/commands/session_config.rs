@@ -121,6 +121,7 @@ impl<'a, 'cx> SessionConfig<'a, 'cx> {
         }
 
         tree.set_unset(Some(self.unset.clone()));
+        tree.set_workspace(&self.workspace);
         tree
     }
 

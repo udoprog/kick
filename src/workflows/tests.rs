@@ -1,3 +1,5 @@
+use syntree::Span;
+
 use super::*;
 
 #[test]
@@ -458,6 +460,318 @@ fn lists_in_a_matrix_are_arrays() {
             assert_eq!(eval.test(&source), Ok(expected));
         }
     }
+
+    // Also those with a single item, or none.
+    let mut matrix = Matrix::new();
+    let list = MatrixValue::List(vec![value("abc")]);
+    matrix.insert("one", list, doc.as_ref().id());
+    matrix.insert("none", MatrixValue::List(Vec::new()), doc.as_ref().id());
+    let tree = Tree::new().with_matrix(&matrix);
+
+    assert_texts(
+        &tree,
+        &[
+            ("contains(matrix.one, 'a')", "false"),
+            ("contains(matrix.one, 'ABC')", "true"),
+            ("contains(matrix.one[0], 'a')", "true"),
+            ("join(matrix.one)", "abc"),
+            ("toJSON(matrix.one)", "[\n  \"abc\"\n]"),
+            ("contains(matrix.none, '')", "false"),
+            ("toJSON(matrix.none)", "[]"),
+            ("matrix.one[1]", ""),
+        ],
+    );
+}
+
+/// Check what expressions are as text.
+#[track_caller]
+fn assert_texts(tree: &Tree, cases: &[(&str, &str)]) {
+    let eval = Eval::new(tree);
+
+    for &(source, expected) in cases {
+        let value = eval
+            .expr(source)
+            .unwrap_or_else(|e| panic!("{source}: {e}"));
+        assert_eq!(value.to_text().to_exposed(), expected, "{source}");
+    }
+}
+
+fn context() -> Tree {
+    let mut tree = Tree::new();
+    tree.insert(["github", "ref"], "refs/heads/main");
+    tree.insert(["github", "token"], RString::redacted("a\"b").unwrap());
+    tree.insert(["steps", "x", "outcome"], "failure");
+    tree.insert(["steps", "x", "outputs", "a-b"], "1");
+    tree.insert(["steps", "y", "outputs", "a-b"], "2");
+    tree.insert(["env", "KEY"], "ref");
+    tree
+}
+
+#[test]
+fn conditions_hold_like_on_github() {
+    let tree = context();
+    let eval = Eval::new(&tree);
+
+    for (condition, expected) in [
+        // Precedence.
+        ("true || false && false", true),
+        ("false && false || true", true),
+        ("false && true == false", false),
+        ("true == 1 < 2", true),
+        ("1 < 2 == true", true),
+        ("(true || false) && false", false),
+        ("!cancelled() && false", false),
+        ("!cancelled() && steps.x.outcome == 'success'", false),
+        ("!false == true", true),
+        ("!true || true", true),
+        ("!(true || true)", false),
+        ("!!steps.x.outcome", true),
+        // Text ignores case.
+        ("'ABC' == 'abc'", true),
+        ("'ABC' != 'abc'", false),
+        ("'a' < 'B'", true),
+        ("'\u{e9}' == '\u{c9}'", true),
+        ("contains('ABC', 'b')", true),
+        ("startsWith('ABC', 'ab')", true),
+        ("endsWith('ABC', 'bc')", true),
+        ("endsWith('ABC', 'ab')", false),
+        // Values of different types are compared as numbers.
+        ("'1' == 1", true),
+        ("' 1.50 ' == 1.5", true),
+        ("'0x10' == 16", true),
+        ("'1' == '1.0'", false),
+        ("'' == 0", true),
+        ("'2' > 1", true),
+        ("'foo' != 0", true),
+        ("'foo' == 0", false),
+        ("'true' == true", false),
+        ("'inf' == Infinity", false),
+        ("NaN != NaN", true),
+        ("github.none == ''", true),
+        ("github.none != 'a'", true),
+        ("null <= null", true),
+        ("null < null", false),
+        // Functions.
+        ("always()", true),
+        ("ALWAYS() && Contains('ab', 'B')", true),
+        ("success ()", true),
+        ("failure()", false),
+        ("contains(10, 1)", true),
+        ("contains(fromJSON('[1, 2]'), '2')", true),
+        ("contains(fromJSON('[12]'), 2)", false),
+        ("contains(github.event.labels.*.name, 'bug')", false),
+        ("startsWith(github.none, 'a')", false),
+        // Lists and mappings hold, but aren't equal to anything.
+        ("fromJSON('[]')", true),
+        ("fromJSON('{}')", true),
+        ("fromJSON('[]') == ''", false),
+        ("fromJSON('[]') != ''", true),
+    ] {
+        assert_eq!(eval.test(condition), Ok(expected), "{condition}");
+    }
+}
+
+#[test]
+fn operators_give_an_operand() {
+    assert_texts(
+        &context(),
+        &[
+            ("'' && 'a'", ""),
+            ("0 && 'a'", "0"),
+            ("false && 'a'", "false"),
+            ("'a' && 'b'", "b"),
+            ("'' || 0", "0"),
+            ("'a' || 'b'", "a"),
+            // What isn't needed isn't evaluated.
+            ("false && fromJSON('')", "false"),
+            ("'a' || fromJSON('')", "a"),
+        ],
+    );
+}
+
+#[test]
+fn literals_are_read_like_on_github() {
+    assert_texts(
+        &Tree::new(),
+        &[
+            ("'it''s'", "it's"),
+            ("''''", "'"),
+            ("''", ""),
+            (r"'a\nb\'", r"a\nb\"),
+            ("711", "711"),
+            ("-9.2", "-9.2"),
+            ("+1", "1"),
+            (".5", "0.5"),
+            ("0xff", "255"),
+            ("0o17", "15"),
+            ("-2.99e-2", "-0.0299"),
+            ("1e+20", "1E+20"),
+            ("-Infinity", "-Infinity"),
+        ],
+    );
+
+    let error = Eval::empty().expr("0xfg").unwrap_err();
+    assert_eq!(error.to_string(), "Evaluation error: Bad number: `0xfg`");
+}
+
+#[test]
+fn values_are_indexed() {
+    assert_texts(
+        &context(),
+        &[
+            ("github['ref']", "refs/heads/main"),
+            ("github[ env.KEY ]", "refs/heads/main"),
+            ("steps['x'].outputs['a-b']", "1"),
+            ("steps.x['outputs'].a-b", "1"),
+            ("join(steps.*.outputs.a-b)", "1,2"),
+            ("join(steps[*].outputs['a-b'], '')", "12"),
+            ("github['none']", ""),
+            ("github.none.none['a']", ""),
+            ("env.KEY.none", ""),
+            ("fromJSON('[\"a\", \"b\"]')[1]", "b"),
+            ("fromJSON('[\"a\"]')[1]", ""),
+            ("fromJSON('[\"a\"]')[-1]", ""),
+            ("fromJSON('[\"a\"]')['a']", ""),
+            ("fromJSON('{\"a\": {\"b\": [1, 2]}}').a.b[1]", "2"),
+            ("fromJSON('{\"true\": 1}').true", "1"),
+            ("(github).ref", "refs/heads/main"),
+            ("join(fromJSON('[{\"a\": 1}, {}, {\"a\": 2}]').*.a)", "1,2"),
+        ],
+    );
+
+    for source in ["github[", "github['ref'", "github[]", "github.", "'a'['b']"] {
+        assert!(Eval::empty().expr(source).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn functions_give_text_like_on_github() {
+    let tree = context();
+
+    assert_texts(
+        &tree,
+        &[
+            ("format('Hello {0} {1} {0}', 'a', 2)", "Hello a 2 a"),
+            ("format('{{Hello {0}!}}', 'a')", "{Hello a!}"),
+            ("format('{{{0}}}', null)", "{}"),
+            ("format('{0}', fromJSON('[]'))", "Array"),
+            ("format('plain')", "plain"),
+            (
+                "join(fromJSON('[\"a\", 1, true, null]'), ', ')",
+                "a, 1, true, ",
+            ),
+            ("join(fromJSON('[1, 2]'))", "1,2"),
+            ("join('a', 'b')", "a"),
+            ("join(fromJSON('{\"a\": 1}'))", ""),
+            ("toJSON(github.none)", "null"),
+            ("toJSON('a\"\n')", r#""a\"\n""#),
+            ("toJSON(1.50)", "1.5"),
+            ("toJSON(fromJSON('{}'))", "{}"),
+            (
+                "toJSON(fromJSON('{\"a\": [1, []], \"b\": {\"c\": false}}'))",
+                "{\n  \"a\": [\n    1,\n    []\n  ],\n  \"b\": {\n    \"c\": false\n  }\n}",
+            ),
+            (
+                "toJSON(steps.x)",
+                "{\n  \"outcome\": \"failure\",\n  \"outputs\": {\n    \"a-b\": \"1\"\n  }\n}",
+            ),
+            ("fromJSON(toJSON(github)).token", "a\"b"),
+        ],
+    );
+
+    let eval = Eval::new(&tree);
+
+    for (source, expected) in [
+        (
+            "format('{0} {1}', 'a')",
+            "Missing argument for `{1}` in `{0} {1}`",
+        ),
+        ("format('{a}', 'a')", "Bad format string `{a}`"),
+        ("format('}', 'a')", "Bad format string `}`"),
+        ("format('{', 'a')", "Bad format string `{`"),
+        ("always(1)", "Expected no arguments"),
+        ("endsWith('a')", "Expected two arguments"),
+        ("nothing()", "Missing function `nothing`"),
+        (
+            "hashFiles('a')",
+            "`hashFiles` needs the files of a repository",
+        ),
+    ] {
+        let error = eval.expr(source).unwrap_err();
+        let expected = format!("Evaluation error: {expected}: `{source}`");
+        assert_eq!(error.to_string(), expected);
+    }
+}
+
+#[test]
+fn functions_keep_secrets_redacted() {
+    let tree = context();
+    let eval = Eval::new(&tree);
+
+    for (source, expected) in [
+        ("format('a {0}', github.token)", "a ***"),
+        ("join(github.*, ' ')", "refs/heads/main ***"),
+        ("toJSON(github.token)", "\"***\""),
+        ("github.token || 'a'", "***"),
+    ] {
+        let value = eval.expr(source).unwrap();
+        assert_eq!(value.to_text().to_string(), expected);
+    }
+}
+
+#[test]
+fn files_of_the_workspace_are_hashed() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a"), "a").unwrap();
+
+    let mut tree = Tree::new();
+    tree.insert(["github", "workspace"], "/mnt/c/repo");
+    tree.set_workspace(dir.path());
+
+    let hash = "bf5d3affb73efd2ec6c36ad3112dd933efed63c4e1cbffcfa88e2759c144f2d8";
+
+    assert_texts(
+        &tree,
+        &[
+            ("hashFiles('a')", hash),
+            ("hashfiles('*', '!b')", hash),
+            ("hashFiles(format('{0}/a', github.workspace))", hash),
+            ("hashFiles('b')", ""),
+        ],
+    );
+
+    let error = Eval::new(&tree).expr("hashFiles('../a')").unwrap_err();
+    assert!(error.to_string().contains("no `.` or `..`"), "{error}");
+}
+
+#[test]
+fn expressions_end_outside_of_strings() {
+    let eval = Eval::empty();
+
+    for (source, expected) in [
+        ("a ${{ format('{0}}}', 1) }} b", "a 1} b"),
+        ("${{ '}}' }}${{ '''}}' }}", "}}'}}"),
+        ("${{ fromJSON('[1, 2]') }}", "Array"),
+        ("${{ 1.10 }}", "1.1"),
+    ] {
+        assert_eq!(eval.eval(source).unwrap().to_exposed(), expected);
+    }
+
+    assert!(eval.eval("${{ 'a }}").is_err());
+}
+
+#[test]
+fn matrix_variables_come_from_json() {
+    let values = r#"["a", 1, ["b"], {"c": "d"}]"#;
+    let matrix = format!(
+        "{{v: \"${{{{ fromJSON('{}') }}}}\"}}",
+        values.replace('"', "\\\"")
+    );
+
+    assert_eq!(
+        combinations(&matrix, &[], &[]),
+        ["{v=a}", "{v=1}", "{v=[b]}", "{v={c=d}}"]
+    );
 }
 
 #[test]
@@ -580,9 +894,9 @@ fn env_of_a_job_becomes_text() {
     let mapping = doc.as_ref().as_mapping().unwrap();
     let (_, _, tree) = load_steps(&mapping, Eval::empty()).unwrap();
 
-    assert_eq!(tree.get(["env", "CI"]), [RStr::new("true")]);
-    assert_eq!(tree.get(["env", "JOBS"]), [RStr::new("4")]);
-    assert_eq!(tree.get(["env", "NONE"]), [RStr::new("")]);
+    assert_eq!(tree.get(["env", "CI"]), Some(RStr::new("true")));
+    assert_eq!(tree.get(["env", "JOBS"]), Some(RStr::new("4")));
+    assert_eq!(tree.get(["env", "NONE"]), Some(RStr::new("")));
 }
 
 #[test]

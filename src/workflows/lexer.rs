@@ -15,17 +15,26 @@ pub(super) struct Token {
 pub(super) struct Lexer<'a> {
     source: &'a str,
     cursor: usize,
+    /// Whether the last token was a dot, so that a keyword is a name.
+    after_dot: bool,
+}
+
+/// Test if a character ends a number.
+fn is_boundary(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '(' | ')' | '[' | ']' | '}' | ',' | '.' | '!' | '<' | '>' | '=' | '&' | '|'
+        )
 }
 
 impl<'a> Lexer<'a> {
     pub(super) fn new(source: &'a str) -> Self {
-        Self { source, cursor: 0 }
-    }
-
-    /// Peek a single character.
-    fn peek1(&self) -> char {
-        let [c] = self.peek::<1>();
-        c
+        Self {
+            source,
+            cursor: 0,
+            after_dot: false,
+        }
     }
 
     /// Peek `N` characters of input.
@@ -46,58 +55,26 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Step over a string, where `''` is a quote in one with single quotes.
     fn string(&mut self, delim: char) -> bool {
         self.step(1);
 
         loop {
-            let [c] = self.peek();
-
-            match c {
-                NUL => return false,
-                '\\' => {
-                    self.step(2);
-                }
-                c if c == delim => {
+            match self.peek() {
+                [NUL, _] => return false,
+                ['\'', '\''] if delim == '\'' => self.step(2),
+                [c, _] => {
                     self.step(1);
-                    break;
-                }
-                _ => self.step(1),
-            }
-        }
 
-        true
-    }
-
-    fn number(&mut self) {
-        if self.peek1() == '-' {
-            self.step(1);
-        }
-
-        let mut has_dot = false;
-        let mut has_e = false;
-
-        loop {
-            match self.peek1() {
-                '0'..='9' => self.step(1),
-                '.' if !has_dot => {
-                    self.step(1);
-                    has_dot = true;
-                }
-                'e' | 'E' if !has_e => {
-                    self.step(1);
-                    has_dot = true;
-                    has_e = true;
-
-                    if self.peek1() == '-' {
-                        self.step(1);
+                    if c == delim {
+                        return true;
                     }
                 }
-                _ => break,
             }
         }
     }
 
-    /// Consume input until we hit non-numerics.
+    /// Consume input for as long as it matches a condition.
     fn consume_while(&mut self, cond: fn(char) -> bool) {
         loop {
             let [c] = self.peek();
@@ -112,6 +89,16 @@ impl<'a> Lexer<'a> {
 
     /// Get the next token.
     pub(super) fn next(&mut self) -> Token {
+        let token = self.token();
+
+        if token.syntax != Whitespace {
+            self.after_dot = token.syntax == Dot;
+        }
+
+        token
+    }
+
+    fn token(&mut self) -> Token {
         let [a, b, c] = self.peek();
         let start = self.cursor;
 
@@ -133,6 +120,11 @@ impl<'a> Lexer<'a> {
             (',', _, _) => {
                 self.step(1);
                 Comma
+            }
+            ('-' | '+' | '0'..='9', _, _) | ('.', '0'..='9', _) => {
+                self.step(1);
+                self.consume_while(|c| c == '.' || !is_boundary(c));
+                Number
             }
             ('.', _, _) => {
                 self.step(1);
@@ -182,16 +174,21 @@ impl<'a> Lexer<'a> {
                 self.step(1);
                 CloseParen
             }
-            ('-' | '0'..='9', _, _) => {
-                self.number();
-                Number
+            ('[', _, _) => {
+                self.step(1);
+                OpenIndex
             }
-            ('a'..='z' | 'A'..='Z', _, _) => {
+            (']', _, _) => {
+                self.step(1);
+                CloseIndex
+            }
+            ('a'..='z' | 'A'..='Z' | '_', _, _) => {
                 self.consume_while(|c| matches!(c, 'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '-'));
 
-                match &self.source[start..self.cursor] {
+                match self.source.get(start..self.cursor).unwrap_or_default() {
+                    _ if self.after_dot => Ident,
                     "true" | "false" => Bool,
-                    "nan" | "NaN" => Number,
+                    "nan" | "NaN" | "Infinity" => Number,
                     "null" => Null,
                     _ => Ident,
                 }
