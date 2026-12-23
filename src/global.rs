@@ -1404,6 +1404,18 @@ impl Projects {
             .into());
         }
 
+        // NB: Nothing in a file with only comments depends on the version.
+        if self
+            .doc
+            .as_ref()
+            .as_table()
+            .is_some_and(|root| root.iter().next().is_none())
+        {
+            let string = manifest::fix::with_version_below(&self.doc.to_string());
+            self.doc = nondestructive::toml::from_slice(&string)
+                .with_context(|| Message::ParsingFile(self.path.clone()))?;
+        }
+
         let key = repo_storage_key(&self.home, self.root.as_deref(), path);
         let mut repos =
             repos_mut(&mut self.doc, &self.path, true)?.context(Message::GlobalRepoNotTable)?;

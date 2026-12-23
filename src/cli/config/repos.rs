@@ -12,6 +12,7 @@ use fanfare::Scope;
 use crate::KICK_TOML;
 use crate::error::{Context, Error, Message, Result};
 use crate::global::{self, Global, Location, REPOS_D, TOP_LEVEL_ID};
+use crate::manifest;
 use crate::system::Git;
 use crate::system::git::Tracking;
 use crate::tilde::Tilde;
@@ -211,9 +212,9 @@ fn add(ui: &Scope, cx: &Cx<'_>, global: &Global, name: &str, url: Option<&str>) 
 
 /// The `Kick.toml` of a new configuration repo named `name`.
 fn new_kick_toml(name: &str) -> String {
-    format!(
+    manifest::fix::with_version_below(&format!(
         "# The global kick configuration repo `{name}`.\n#\n# Repos are loaded by ascending priority, after the top-level configuration.\n# priority = 0\n"
-    )
+    ))
 }
 
 /// Point out that the top-level checkout sees the new repo `dir` as

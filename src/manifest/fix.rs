@@ -90,11 +90,7 @@ pub(crate) fn update(path: &Path, home: Option<&Path>) -> Result<Vec<UpdatedFile
 
 /// Add the latest version to the top of a configuration file without one.
 pub(crate) fn with_version(source: &str) -> String {
-    let newline = if source.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
+    let newline = newline(source);
 
     // NB: A comment or header which the file starts with would otherwise look
     // like it belongs to the version.
@@ -107,6 +103,29 @@ pub(crate) fn with_version(source: &str) -> String {
         "{VERSION_KEY} = \"{}\"{newline}{separator}{source}",
         ManifestVersion::LATEST
     )
+}
+
+/// Add the latest version below `comments`, the source of a file with nothing
+/// else in it.
+///
+/// Tables are inserted right after the last setting, so comments below the
+/// version would end up in the first table added to the file.
+pub(crate) fn with_version_below(comments: &str) -> String {
+    let newline = newline(comments);
+
+    format!(
+        "{}{newline}{newline}{VERSION_KEY} = \"{}\"{newline}",
+        comments.trim_end(),
+        ManifestVersion::LATEST
+    )
+}
+
+fn newline(source: &str) -> &'static str {
+    if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    }
 }
 
 /// Test if any of the settings in the root of a file or in a `[repo]` section

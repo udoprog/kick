@@ -2251,6 +2251,48 @@ mod tests {
     }
 
     #[test]
+    fn projects_in_new_repo_are_not_outdated() {
+        let is_outdated = |path: &Path| {
+            let updated = crate::manifest::fix::update(path, None).unwrap();
+            !updated.is_empty()
+        };
+
+        let f = Fixture::new();
+        f.run(None, repos_add("work", None)).unwrap();
+
+        let work = f.dir().join("repos.d/work/Kick.toml");
+        assert!(!is_outdated(&work), "{}", read(&work));
+
+        f.run_id(None, "work", add("a")).unwrap();
+        let written = read(&work);
+        assert!(!is_outdated(&work), "{written}");
+        // The comments stay above, so that `priority` is not in the table of the
+        // project if it is uncommented.
+        assert!(
+            written.ends_with("\n# priority = 0\n\nkick = \"1.0\"\n\n[repo.\"~/a\"]\nurl = \"https://example.com/a\"\n"),
+            "{written}"
+        );
+
+        // Only has comments, so that there is nothing which depends on the
+        // version.
+        let old = f.repo("old", "# Comment.\n# priority = 0\n");
+        f.run_id(None, "old", add("b")).unwrap();
+        let written = read(&old);
+        assert!(
+            written.starts_with("# Comment.\n# priority = 0\n\nkick = \"1.0\"\n\n[repo.\"~/b\"]\n"),
+            "{written}"
+        );
+        assert!(!is_outdated(&old), "{written}");
+
+        // Has a setting, so it is left to `kick config fix`.
+        let unversioned = f.repo("unversioned", "priority = 1\n");
+        f.run_id(None, "unversioned", add("c")).unwrap();
+        let written = read(&unversioned);
+        assert!(written.starts_with("priority = 1\n"), "{written}");
+        assert!(is_outdated(&unversioned), "{written}");
+    }
+
+    #[test]
     fn repos_add_clones_and_remove_checks_changes() {
         let f = Fixture::new();
         let g = Git::new("git".into());
