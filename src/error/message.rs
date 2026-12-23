@@ -1105,6 +1105,7 @@ pub(crate) enum Message {
     InvalidFileModeBits { raw: u32 },
     #[message("not an octal mode string `{input}`")]
     InvalidOctalMode { input: String },
+    #[cfg(unix)]
     #[message("not a file")]
     NotAFile,
     #[message("Path must be either absolute or relative")]
