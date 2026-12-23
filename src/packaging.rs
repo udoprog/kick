@@ -2,11 +2,11 @@ use core::fmt;
 use core::str::FromStr;
 
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 #[cfg(not(unix))]
 use std::env::consts::EXE_EXTENSION;
 use std::env::consts::EXE_SUFFIX;
 use std::fs::{self, Metadata};
+use std::iter;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -179,22 +179,35 @@ fn collect_files(
     Ok((files, missing))
 }
 
+/// Something which is installed at a path of a package.
+#[derive(Clone)]
+struct Installed {
+    dest: RelativePathBuf,
+    what: String,
+}
+
 /// What is installed at each path of a package.
 struct Destinations {
     ignore_case: bool,
-    installed: HashMap<String, String>,
+    files: HashMap<String, Installed>,
+    /// The first file in each directory, including those further down.
+    directories: HashMap<String, Installed>,
 }
 
 impl Destinations {
     fn new(ignore_case: bool) -> Self {
         Self {
             ignore_case,
-            installed: HashMap::new(),
+            files: HashMap::new(),
+            directories: HashMap::new(),
         }
     }
 
     /// Add `what` at `dest`, which fails if there already is something there.
     /// One would otherwise replace the other when the package is installed.
+    ///
+    /// Also fails if a file would have to be a directory for another one, since
+    /// such a package can't be installed.
     fn insert(&mut self, dest: &RelativePath, what: String) -> Result<()> {
         let dest = dest.normalize();
 
@@ -204,19 +217,49 @@ impl Destinations {
             dest.as_str().to_owned()
         };
 
-        match self.installed.entry(key) {
-            Entry::Occupied(first) => Err(Message::PackageDuplicateDestination {
-                dest: dest.into_string(),
-                first: first.get().clone(),
-                second: what,
+        let new = Installed { dest, what };
+
+        if let Some(first) = self.files.get(&key) {
+            return Err(Message::PackageDuplicateDestination {
+                dest: new.dest.into_string(),
+                first: first.what.clone(),
+                second: new.what,
             }
-            .into()),
-            Entry::Vacant(entry) => {
-                entry.insert(what);
-                Ok(())
-            }
+            .into());
         }
+
+        if let Some(nested) = self.directories.get(&key) {
+            return Err(file_and_directory(&new, nested));
+        }
+
+        let directories = iter::successors(RelativePath::new(&key).parent(), |dir| dir.parent())
+            .take_while(|dir| !dir.as_str().is_empty());
+
+        for dir in directories {
+            if let Some(file) = self.files.get(dir.as_str()) {
+                return Err(file_and_directory(file, &new));
+            }
+
+            self.directories
+                .entry(dir.as_str().to_owned())
+                .or_insert_with(|| new.clone());
+        }
+
+        self.files.insert(key, new);
+        Ok(())
     }
+}
+
+/// The error for a `file` which is at the path of a directory that `nested` is
+/// in.
+fn file_and_directory(file: &Installed, nested: &Installed) -> Error {
+    Message::PackageFileAndDirectory {
+        dest: file.dest.to_string(),
+        file: file.what.clone(),
+        nested_dest: nested.dest.to_string(),
+        nested: nested.what.clone(),
+    }
+    .into()
 }
 
 /// Where a file is installed, which is in the directory `dest` for a wildcard

@@ -1104,6 +1104,15 @@ pub(crate) enum Message {
         first: String,
         second: String,
     },
+    #[message(
+        "`{dest}` would be both a file and a directory in the package: {file} is packaged as `{dest}` and {nested} as `{nested_dest}`"
+    )]
+    PackageFileAndDirectory {
+        dest: String,
+        file: String,
+        nested_dest: String,
+        nested: String,
+    },
     #[message("file mode `{raw:o}` contains invalid bits")]
     InvalidFileModeBits { raw: u32 },
     #[message("not an octal mode string `{input}`")]

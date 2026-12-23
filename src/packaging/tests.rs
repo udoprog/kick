@@ -316,3 +316,59 @@ fn case_only_matters_where_the_package_is_installed() {
         "Multiple files would be packaged as `share/tool`: a.txt and b.txt"
     );
 }
+
+#[test]
+fn file_at_the_path_of_a_directory_is_refused() {
+    let error = |dest: &str, file: &str, nested: &str, nested_dest: &str| {
+        format!(
+            "`{dest}` would be both a file and a directory in the package: {file} is packaged as `{dest}` and {nested} as `{nested_dest}`"
+        )
+    };
+
+    for (files, expected) in [
+        (
+            [("a.txt", "share/a"), ("b.txt", "share/a/b")],
+            error("share/a", "a.txt", "b.txt", "share/a/b"),
+        ),
+        // The directory comes first.
+        (
+            [("b.txt", "share/a/b"), ("a.txt", "share/a")],
+            error("share/a", "a.txt", "b.txt", "share/a/b"),
+        ),
+        // Further down, and spelled in another way.
+        (
+            [("a.txt", "./share//a"), ("b.txt", "share/a/b/c/")],
+            error("share/a", "a.txt", "b.txt", "share/a/b/c/b.txt"),
+        ),
+        (
+            [("b.txt", "share/a/b/c/"), ("a.txt", "share/a")],
+            error("share/a", "a.txt", "b.txt", "share/a/b/c/b.txt"),
+        ),
+    ] {
+        for ignores_case in [false, true] {
+            assert_eq!(duplicate(&files, ignores_case).unwrap(), expected);
+        }
+    }
+
+    // Only starts with the same characters.
+    let distinct = [("a.txt", "share/a"), ("b.txt", "share/a.d/b")];
+    assert_eq!(duplicate(&distinct, true), None);
+
+    let case = [("a.txt", "share/A"), ("b.txt", "share/a/b")];
+    assert_eq!(duplicate(&case, false), None);
+    assert_eq!(
+        duplicate(&case, true).unwrap(),
+        error("share/A", "a.txt", "b.txt", "share/a/b")
+    );
+
+    let binary = format!("usr/bin/{}", exe("tool"));
+    let nested = format!("{binary}/b");
+    assert_eq!(
+        duplicate(&[("b.txt", &nested)], false).unwrap(),
+        error(&binary, "the binary `tool` of `tool`", "b.txt", &nested)
+    );
+    assert_eq!(
+        duplicate(&[("a.txt", "usr/bin")], false).unwrap(),
+        error("usr/bin", "a.txt", "the binary `tool` of `tool`", &binary)
+    );
+}
