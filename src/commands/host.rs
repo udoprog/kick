@@ -1,5 +1,7 @@
-use std::fs::{self, File};
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::ExitStatus;
 
@@ -41,7 +43,7 @@ impl Host for System {
                 make_dir(parent)?;
             }
 
-            File::create(path).with_context(|| Message::TruncatingTempFile(path.to_owned()))?;
+            create_file(path).with_context(|| Message::TruncatingTempFile(path.to_owned()))?;
         }
 
         for path in run.dirs() {
@@ -55,7 +57,8 @@ impl Host for System {
 
             tracing::trace!(?path, "Writing temporary script");
 
-            fs::write(path, contents.to_exposed().as_bytes())
+            create_file(path)
+                .and_then(|mut file| file.write_all(contents.to_exposed().as_bytes()))
                 .with_context(|| Message::WritingScriptFile(path.to_owned()))?;
         }
 
@@ -89,4 +92,48 @@ impl Host for System {
 
 fn make_dir(path: &Path) -> Result<()> {
     fs::create_dir_all(path).with_context(|| Message::CreatingDir(path.to_owned()))
+}
+
+/// Create an empty file which only its owner can access, since scripts and what
+/// steps write can have secrets.
+fn create_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+
+    #[cfg(unix)]
+    options.mode(0o600);
+
+    options.open(path)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::rc::Rc;
+
+    use crate::rstr::RStr;
+
+    use super::super::Interpreter;
+    use super::{Host, Run, System};
+
+    #[test]
+    fn files_are_only_accessible_by_their_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("session/script");
+        let env = dir.path().join("session/env");
+
+        let run = Run::script("echo", Interpreter::Bash { pipefail: false });
+        let run = run.with_env_file(Some(Rc::from(env.as_path())));
+
+        System
+            .prepare(&run, Some((&script, RStr::new("echo"))))
+            .unwrap();
+
+        for (path, contents) in [(script, "echo"), (env, "")] {
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", path.display());
+            assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+        }
+    }
 }

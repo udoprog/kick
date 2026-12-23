@@ -846,12 +846,12 @@ fn more_verbose_job_shows_what_runs_the_script() {
     assert!(command.starts_with("$ GITHUB_ENV="), "{output}");
 
     assert!(
-        command.ends_with("bash -i /nonexistent/cache/sessions/1/kick-0.bash"),
+        command.ends_with("bash +o history -i /nonexistent/cache/sessions/1/kick-0.bash"),
         "{output}"
     );
 
     assert!(
-        output.contains("\n# bash script:\nset -e; cargo build\n"),
+        output.contains("\n# bash script:\nunset HISTFILE; set -e; cargo build\n"),
         "{output}"
     );
 }
@@ -877,14 +877,15 @@ jobs:
     assert_eq!(
         *host.scripts.lock().unwrap(),
         [
-            "set -e; false | true\necho\n",
-            "set -eo pipefail; asks for it",
-            "set -eo pipefail; echo action",
+            "unset HISTFILE; set -e; false | true\necho\n",
+            "unset HISTFILE; set -eo pipefail; asks for it",
+            "unset HISTFILE; set -eo pipefail; echo action",
         ]
     );
 
     // What kick adds is only of interest when showing how the script is run.
     assert!(!shown.to_string().contains("set -e"), "{shown}");
+    assert!(!shown.to_string().contains("HISTFILE"), "{shown}");
 }
 
 #[test]
@@ -1516,10 +1517,10 @@ jobs:
     assert_eq!(
         scripts,
         [
-            "set -eo pipefail; echo job",
+            "unset HISTFILE; set -eo pipefail; echo job",
             "echo step",
             // The steps of an action are left alone.
-            "set -e; echo nobody",
+            "unset HISTFILE; set -e; echo nobody",
         ]
     );
 

@@ -114,7 +114,8 @@ A few things to know about how jobs run:
 * A `run:` step stops at the first command which fails, and fails with it. As on
   GitHub this goes for every command of a pipeline if the step has
   `shell: bash`, and otherwise only for the last one. Bash still loads your
-  startup files first, so that steps have your `PATH`.
+  startup files first, so that steps have your `PATH`, and what a step runs isn't
+  saved to your history.
 * The shells are `bash`, `sh`, `pwsh` and `powershell`. A step which asks for
   another one, such as `python` or a command with `{0}`, fails.
 * `defaults.run` of the workflow and of the job set the `shell` and the

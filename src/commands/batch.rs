@@ -969,17 +969,25 @@ fn as_same_dist_specific(c: &SessionConfig<'_, '_>, command: &str) -> Option<Vec
     }
 }
 
+/// What bash is given to run a script.
+///
+/// An interactive bash keeps a history, which it would save the script to with
+/// its secrets filled in. It is turned off here since [`bash_script`] is too
+/// late if bash can't parse the first line of the script.
+const BASH_ARGS: [&str; 3] = ["+o", "history", "-i"];
+
 /// The script as it is written for bash, which stops at the first command that
 /// fails like it does on GitHub.
 ///
 /// Bash is interactive so that the startup files of the user set up `PATH`. The
 /// options are set by the script since these files aren't written for them, and
-/// on its first line so that errors name the right one.
+/// on its first line so that errors name the right one. The same goes for
+/// `HISTFILE`, in case these files turn the history back on.
 fn bash_script(script: &RStr, pipefail: bool) -> Box<RStr> {
     let mut out = RString::from(if pipefail {
-        "set -eo pipefail; "
+        "unset HISTFILE; set -eo pipefail; "
     } else {
-        "set -e; "
+        "unset HISTFILE; set -e; "
     });
 
     out.push_rstr(script);
@@ -1024,7 +1032,7 @@ fn setup_same<'a>(
             Interpreter::Bash { pipefail } => {
                 let bash = find_bash(c)?;
                 let mut c = bash.command_in(path);
-                c.args(["-i"]);
+                c.args(BASH_ARGS);
                 let script_file =
                     ScriptFile::inline(None, true, bash_script(script, pipefail), "bash");
                 Ok((c, &bash.paths, Some(script_file)))
@@ -1087,7 +1095,8 @@ fn setup_wsl<'run, 'a>(
                 }
                 Interpreter::Bash { pipefail } => {
                     c = Command::new("bash");
-                    c.args(["-i", "$KICK_SCRIPT_FILE"]);
+                    c.args(BASH_ARGS);
+                    c.arg("$KICK_SCRIPT_FILE");
                     script_file = Some(ScriptFile::inline(
                         Some("KICK_SCRIPT_FILE"),
                         false,
@@ -1118,6 +1127,7 @@ fn setup_wsl<'run, 'a>(
             ..
         } => {
             c = Command::new("bash");
+            // NB: What is given to `-c` isn't saved to the history.
             c.args(["-i", "-c", "exec node $KICK_SCRIPT_FILE"]);
             script_file = Some(ScriptFile::path(
                 Some("KICK_SCRIPT_FILE"),
@@ -1231,14 +1241,14 @@ mod tests {
     #[test]
     fn scripts_stop_at_the_first_failure() {
         for (pipefail, expected) in [
-            (false, "set -e; false\necho"),
-            (true, "set -eo pipefail; false\necho"),
+            (false, "unset HISTFILE; set -e; false\necho"),
+            (true, "unset HISTFILE; set -eo pipefail; false\necho"),
         ] {
             let run = Run::script("false\necho", Interpreter::Bash { pipefail });
             let (command, _, script_file, _) = setup_wsl(&run, []);
 
             let args = command.args.iter().map(|arg| arg.to_exposed_lossy());
-            assert!(args.eq(["-i", "$KICK_SCRIPT_FILE"]));
+            assert!(args.eq(["+o", "history", "-i", "$KICK_SCRIPT_FILE"]));
 
             let Some(ScriptFileKind::Inline { contents, .. }) = script_file.map(|f| f.kind) else {
                 panic!("expected a script");
