@@ -542,9 +542,58 @@ struct Planned<'a> {
 }
 
 struct Node<'a> {
+    id: usize,
     manifest: &'a Manifest,
     name: &'a str,
-    deps: Vec<Dep<'a>>,
+    deps: Vec<Edge<'a>>,
+}
+
+impl<'a> Node<'a> {
+    /// The dependencies which have to be published first and aren't yet.
+    fn remaining(&self, published: &HashSet<usize>) -> impl Iterator<Item = &Edge<'a>> {
+        self.deps
+            .iter()
+            .filter(|e| !e.is_broken && !published.contains(&e.to))
+    }
+
+    /// Test if the crate only waits on dev-dependencies.
+    fn is_only_dev(&self, published: &HashSet<usize>) -> bool {
+        self.remaining(published)
+            .all(|e| matches!(e.dep.kind, DepKind::Dev))
+    }
+
+    /// Test if the crate waits on itself through the `pending` crates.
+    fn is_on_cycle(&self, pending: &[Node<'_>]) -> bool {
+        let mut visited = HashSet::new();
+        let mut queue = vec![self.deps.as_slice()];
+
+        while let Some(deps) = queue.pop() {
+            let next = pending
+                .iter()
+                .filter(|n| deps.iter().any(|e| !e.is_broken && e.to == n.id));
+
+            for node in next {
+                if node.id == self.id {
+                    return true;
+                }
+
+                if visited.insert(node.id) {
+                    queue.push(&node.deps);
+                }
+            }
+        }
+
+        false
+    }
+}
+
+/// A dependency on another crate which is published.
+struct Edge<'a> {
+    dep: Dep<'a>,
+    /// The id of the node it refers to.
+    to: usize,
+    /// It is a dev-dependency which was dropped to break a cycle.
+    is_broken: bool,
 }
 
 /// Order the publishable crates in the workspace so that every crate is
@@ -568,6 +617,7 @@ fn plan(workspace: &Crates) -> Result<Vec<Planned<'_>>> {
         }
 
         nodes.push(Node {
+            id: nodes.len(),
             manifest,
             name: p.name()?,
             deps: Vec::new(),
@@ -576,54 +626,46 @@ fn plan(workspace: &Crates) -> Result<Vec<Planned<'_>>> {
 
     let index = nodes
         .iter()
-        .enumerate()
-        .map(|(i, n)| (n.name, i))
+        .map(|n| (n.name, n.id))
         .collect::<HashMap<_, _>>();
 
     for node in &mut nodes {
         node.deps = collect_deps(node.manifest, workspace)?
             .into_iter()
-            .filter(|d| d.name != node.name && index.contains_key(d.name))
+            .filter(|d| d.name != node.name)
+            .filter_map(|dep| {
+                Some(Edge {
+                    to: *index.get(dep.name)?,
+                    dep,
+                    is_broken: false,
+                })
+            })
             .collect();
 
-        for dep in &node.deps {
-            tracing::trace!("{} -> {dep}", node.name);
+        for edge in &node.deps {
+            tracing::trace!("{} -> {}", node.name, edge.dep);
         }
     }
 
-    let n = nodes.len();
-    let edge = |i: usize, d: usize| index[nodes[i].deps[d].name];
+    let mut pending = nodes;
+    let mut published = HashSet::new();
+    let mut ordered = Vec::with_capacity(pending.len());
 
-    // Dependencies which have not been published yet, as indexes into the
-    // deps of each node.
-    let mut remaining = nodes
-        .iter()
-        .map(|n| (0..n.deps.len()).collect::<Vec<_>>())
-        .collect::<Vec<_>>();
+    while !pending.is_empty() {
+        let count = pending.len();
 
-    let mut broken = vec![Vec::new(); n];
-    let mut pending = vec![true; n];
-    let mut ordered = Vec::with_capacity(n);
-
-    while ordered.len() < n {
-        let mut progress = false;
-
-        for i in 0..n {
-            if !pending[i] || !remaining[i].is_empty() {
+        for node in std::mem::take(&mut pending) {
+            if node.remaining(&published).next().is_some() {
+                pending.push(node);
                 continue;
             }
 
-            tracing::trace!("Adding: {}", nodes[i].name);
-            pending[i] = false;
-            ordered.push(i);
-            progress = true;
-
-            for (j, remaining) in remaining.iter_mut().enumerate() {
-                remaining.retain(|&d| edge(j, d) != i);
-            }
+            tracing::trace!("Adding: {}", node.name);
+            published.insert(node.id);
+            ordered.push(node);
         }
 
-        if progress {
+        if pending.len() < count {
             continue;
         }
 
@@ -631,52 +673,24 @@ fn plan(workspace: &Crates) -> Result<Vec<Planned<'_>>> {
         // cycle. Break it by dropping the dev-dependencies of a crate which
         // only waits on dev-dependencies, preferring one which is part of a
         // cycle itself so that unrelated dev-dependencies are kept.
-        let only_dev = |i: usize| {
-            pending[i]
-                && remaining[i]
-                    .iter()
-                    .all(|&d| matches!(nodes[i].deps[d].kind, DepKind::Dev))
-        };
+        let candidate = pending
+            .iter()
+            .position(|n| n.is_only_dev(&published) && n.is_on_cycle(&pending))
+            .or_else(|| pending.iter().position(|n| n.is_only_dev(&published)));
 
-        let on_cycle = |start: usize| {
-            let mut visited = vec![false; n];
-            let mut queue = remaining[start]
+        let Some(node) = candidate.and_then(|i| pending.get_mut(i)) else {
+            let pending = pending
                 .iter()
-                .map(|&d| edge(start, d))
-                .collect::<Vec<_>>();
-
-            while let Some(i) = queue.pop() {
-                if i == start {
-                    return true;
-                }
-
-                if std::mem::replace(&mut visited[i], true) {
-                    continue;
-                }
-
-                queue.extend(remaining[i].iter().map(|&d| edge(i, d)));
-            }
-
-            false
-        };
-
-        let candidate = (0..n)
-            .find(|&i| only_dev(i) && on_cycle(i))
-            .or_else(|| (0..n).find(|&i| only_dev(i)));
-
-        let Some(i) = candidate else {
-            let pending = (0..n)
-                .filter(|&i| pending[i])
-                .map(|i| {
-                    let deps = remaining[i]
-                        .iter()
-                        .map(|&d| nodes[i].deps[d].to_string())
+                .map(|node| {
+                    let deps = node
+                        .remaining(&published)
+                        .map(|e| e.dep.to_string())
                         .collect::<Vec<_>>();
-                    format!("{} -> [{}]", nodes[i].name, deps.join(", "))
+                    format!("{} -> [{}]", node.name, deps.join(", "))
                 })
                 .collect::<Vec<_>>();
 
-            let ordered = ordered.iter().map(|&i| nodes[i].name).collect::<Vec<_>>();
+            let ordered = ordered.iter().map(|n| n.name).collect::<Vec<_>>();
 
             return Err(Message::PublishCyclicDependencies {
                 pending: pending.join(", "),
@@ -685,36 +699,29 @@ fn plan(workspace: &Crates) -> Result<Vec<Planned<'_>>> {
             .into());
         };
 
-        tracing::trace!("Breaking dev-dependencies of: {}", nodes[i].name);
-        let mut deps = std::mem::take(&mut remaining[i]);
-        broken[i].append(&mut deps);
+        tracing::trace!("Breaking dev-dependencies of: {}", node.name);
+
+        for edge in &mut node.deps {
+            edge.is_broken = !published.contains(&edge.to);
+        }
     }
 
-    let mut output = Vec::with_capacity(n);
+    let mut output = Vec::with_capacity(ordered.len());
 
-    for i in ordered {
-        let node = &nodes[i];
-
+    for node in ordered {
         let mut circular_dev = Vec::new();
-
-        for &d in &broken[i] {
-            let dep = &node.deps[d];
-
-            circular_dev.push(CircularDev {
-                target: dep.target.map(str::to_owned),
-                key: dep.key.to_owned(),
-                package: dep.name.to_owned(),
-            });
-        }
-
         let mut depends_on = Vec::<String>::new();
 
-        for (d, dep) in node.deps.iter().enumerate() {
-            if broken[i].contains(&d) || depends_on.iter().any(|n| n == dep.name) {
-                continue;
+        for Edge { dep, is_broken, .. } in node.deps {
+            if is_broken {
+                circular_dev.push(CircularDev {
+                    target: dep.target.map(str::to_owned),
+                    key: dep.key.to_owned(),
+                    package: dep.name.to_owned(),
+                });
+            } else if !depends_on.iter().any(|n| n == dep.name) {
+                depends_on.push(dep.name.to_owned());
             }
-
-            depends_on.push(dep.name.to_owned());
         }
 
         output.push(Planned {

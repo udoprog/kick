@@ -85,7 +85,7 @@ fn parse_spec(input: &str) -> Result<Spec, String> {
         .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
         .unwrap_or(input.len());
 
-    let (name, rest) = input.split_at(split);
+    let (name, rest) = input.split_at_checked(split).unwrap_or(("", input));
 
     if name.is_empty() {
         return Err(format!("missing crate name in `{input}`"));
@@ -284,8 +284,8 @@ async fn outdated_entry(with_repos: &mut WithRepos<'_>, opts: &Opts) -> Result<(
             },
             |lines| {
                 if !lines.is_empty() {
-                    matches += lines.len();
-                    repos += 1;
+                    matches = matches.saturating_add(lines.len());
+                    repos = repos.saturating_add(1);
                 }
 
                 for line in lines {
@@ -309,13 +309,47 @@ async fn outdated_entry(with_repos: &mut WithRepos<'_>, opts: &Opts) -> Result<(
 #[derive(Default)]
 struct Report {
     lines: Vec<String>,
-    counts: [usize; 3],
+    counts: Counts,
+}
+
+/// How many outdated dependencies there are of each kind.
+#[derive(Default, Clone, Copy)]
+struct Counts {
+    requirement: usize,
+    locked: usize,
+    transitive: usize,
+}
+
+impl Counts {
+    fn add(&mut self, found: &Outdated<'_>) {
+        let count = match found {
+            Outdated::Requirement(..) => &mut self.requirement,
+            Outdated::Locked(..) => &mut self.locked,
+            Outdated::Transitive(..) => &mut self.transitive,
+        };
+
+        *count = count.saturating_add(1);
+    }
+
+    fn merge(self, other: Self) -> Self {
+        Self {
+            requirement: self.requirement.saturating_add(other.requirement),
+            locked: self.locked.saturating_add(other.locked),
+            transitive: self.transitive.saturating_add(other.transitive),
+        }
+    }
+
+    fn total(self) -> usize {
+        self.requirement
+            .saturating_add(self.locked)
+            .saturating_add(self.transitive)
+    }
 }
 
 async fn transitive_entry(with_repos: &mut WithRepos<'_>, opts: &Opts) -> Result<()> {
     let spec = optional_spec(opts)?;
     let index = Index::open(&opts.index)?;
-    let (mut counts, mut repos) = ([0usize; 3], 0usize);
+    let (mut counts, mut repos) = (Counts::default(), 0usize);
 
     with_repos
         .run_async(
@@ -346,7 +380,7 @@ async fn transitive_entry(with_repos: &mut WithRepos<'_>, opts: &Opts) -> Result
                 let lock = lock.unwrap_or_default();
 
                 for found in transitive(&crates, &lock, spec.as_ref(), &index).await? {
-                    report.counts[found.category()] += 1;
+                    report.counts.add(&found);
 
                     let line = match &found {
                         Outdated::Requirement(found, latest) => {
@@ -365,13 +399,11 @@ async fn transitive_entry(with_repos: &mut WithRepos<'_>, opts: &Opts) -> Result
                 Ok(report)
             },
             |report| {
-                if report.counts.iter().any(|&n| n > 0) {
-                    repos += 1;
+                if report.counts.total() > 0 {
+                    repos = repos.saturating_add(1);
                 }
 
-                for (count, n) in counts.iter_mut().zip(report.counts) {
-                    *count += n;
-                }
+                counts = counts.merge(report.counts);
 
                 for line in report.lines {
                     println!("{line}");
@@ -383,8 +415,12 @@ async fn transitive_entry(with_repos: &mut WithRepos<'_>, opts: &Opts) -> Result
         .await?;
 
     let s = |n: usize| if n == 1 { "" } else { "s" };
-    let total = counts.iter().sum::<usize>();
-    let [requirement, locked, transitive] = counts;
+    let total = counts.total();
+    let Counts {
+        requirement,
+        locked,
+        transitive,
+    } = counts;
     println!(
         "{total} outdated dependenc{} in {repos} repo{}: {requirement} requirement{}, {locked} locked, {transitive} transitive",
         if total == 1 { "y" } else { "ies" },
@@ -408,6 +444,7 @@ enum Outdated<'a> {
 }
 
 impl Outdated<'_> {
+    /// The order the kinds are reported in.
     fn category(&self) -> usize {
         match self {
             Outdated::Requirement(..) => 0,
@@ -511,9 +548,9 @@ fn parse_lock(input: &str) -> Result<Vec<LockedPackage>> {
             let name = parts.next().unwrap_or_default();
             let version = parts.next();
 
-            for (n, other) in packages.iter().enumerate() {
+            for (other, dependents) in packages.iter().zip(&mut dependents) {
                 if other.name == name && version.is_none_or(|v| v == other.version) {
-                    dependents[n].push(package.name.to_owned());
+                    dependents.push(package.name.to_owned());
                 }
             }
         }
