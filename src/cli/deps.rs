@@ -689,7 +689,9 @@ async fn outdated<'a>(
 
         // A requirement which only admits versions above the latest one is ahead
         // of the index.
-        if !requirement.matches(latest) && *latest > lowest(&requirement) {
+        if !requirement.matches(latest)
+            && lowest(&requirement).is_some_and(|lowest| *latest > lowest)
+        {
             let latest = latest.clone();
             output.push((found, latest));
         }
@@ -934,26 +936,26 @@ fn matches(selector: &VersionReq, requirement: &str) -> bool {
         return false;
     };
 
-    selector.matches(&lowest(&requirement))
+    let Some(lowest) = lowest(&requirement) else {
+        tracing::warn!("Ignoring requirement `{requirement}` which no version matches");
+        return false;
+    };
+
+    selector.matches(&lowest)
 }
 
 /// The lowest version a requirement admits, with missing minor and patch
-/// components taken as 0.
-fn lowest(requirement: &VersionReq) -> Version {
+/// components taken as 0, or `None` if there is no version which is high
+/// enough.
+fn lowest(requirement: &VersionReq) -> Option<Version> {
     let mut lowest = Version::new(0, 0, 0);
 
     for c in &requirement.comparators {
         let (minor, patch) = (c.minor.unwrap_or(0), c.patch.unwrap_or(0));
 
         let version = match c.op {
-            Op::Greater => match (c.minor, c.patch) {
-                (Some(minor), Some(patch)) if c.pre.is_empty() => {
-                    Version::new(c.major, minor, patch + 1)
-                }
-                (Some(_), Some(_)) => Version::new(c.major, minor, patch),
-                (Some(minor), None) => Version::new(c.major, minor + 1, 0),
-                (None, _) => Version::new(c.major + 1, 0, 0),
-            },
+            Op::Greater if c.pre.is_empty() => next_version(c.major, c.minor, c.patch)?,
+            Op::Greater => Version::new(c.major, minor, patch),
             Op::Less | Op::LessEq => continue,
             _ => {
                 let mut version = Version::new(c.major, minor, patch);
@@ -967,7 +969,22 @@ fn lowest(requirement: &VersionReq) -> Version {
         }
     }
 
-    lowest
+    Some(lowest)
+}
+
+/// The version which follows every version with the given components.
+fn next_version(major: u64, minor: Option<u64>, patch: Option<u64>) -> Option<Version> {
+    if let Some(minor) = minor {
+        if let Some(patch) = patch.and_then(|patch| patch.checked_add(1)) {
+            return Some(Version::new(major, minor, patch));
+        }
+
+        if let Some(minor) = minor.checked_add(1) {
+            return Some(Version::new(major, minor, 0));
+        }
+    }
+
+    Some(Version::new(major.checked_add(1)?, 0, 0))
 }
 
 #[cfg(test)]
@@ -1170,7 +1187,11 @@ mod tests {
 
     #[test]
     fn lowest_versions() {
-        let lowest = |req: &str| lowest(&VersionReq::parse(req).unwrap()).to_string();
+        let lowest = |req: &str| {
+            lowest(&VersionReq::parse(req).unwrap())
+                .unwrap()
+                .to_string()
+        };
 
         assert_eq!(lowest("1.2"), "1.2.0");
         assert_eq!(lowest("^0.4.3"), "0.4.3");
@@ -1183,6 +1204,30 @@ mod tests {
         assert_eq!(lowest(">1.2"), "1.3.0");
         assert_eq!(lowest(">1"), "2.0.0");
         assert_eq!(lowest("=1.0.0-beta.1"), "1.0.0-beta.1");
+    }
+
+    #[test]
+    fn lowest_version_after_the_largest_numbers() {
+        const MAX: u64 = u64::MAX;
+
+        let lowest = |req: String| lowest(&VersionReq::parse(&req).unwrap());
+
+        assert_eq!(lowest(format!(">1.2.{MAX}")), Some(Version::new(1, 3, 0)));
+        assert_eq!(lowest(format!(">1.{MAX}")), Some(Version::new(2, 0, 0)));
+        assert_eq!(
+            lowest(format!(">1.{MAX}.{MAX}")),
+            Some(Version::new(2, 0, 0))
+        );
+        assert_eq!(lowest(format!(">{MAX}")), None);
+        assert_eq!(lowest(format!(">{MAX}.{MAX}.{MAX}")), None);
+
+        let crates = crates(&[(
+            "",
+            &format!("[dependencies]\nserde = \">{MAX}\"\nother = \">1.2.{MAX}\"\n"),
+        )]);
+
+        assert!(search(&crates, "serde@>1").is_empty());
+        assert_eq!(search(&crates, "other@>1.2").len(), 1);
     }
 
     #[test]
