@@ -9,6 +9,7 @@ use std::mem;
 
 use crate::error::{Error, Message, Result};
 use crate::templates::quoted;
+use crate::utils::{split_after, split_before};
 
 /// Variables which are always defined in the templates that can use them.
 const DEFINED: &[&str] = &[
@@ -41,17 +42,16 @@ pub(crate) enum Syntax {
 pub(crate) fn convert(source: &str, syntax: Syntax) -> Result<String> {
     let mut converter = Converter {
         source,
+        before: "",
+        rest: source,
         syntax,
-        at: 0,
         out: String::with_capacity(source.len()),
         blocks: Vec::new(),
     };
 
     converter.run().map_err(|reason| {
-        let before = &source[..converter.at];
-
         Error::new(Message::ConvertingTemplate {
-            line: before.matches('\n').count() + 1,
+            line: converter.before.matches('\n').count().saturating_add(1),
             reason,
         })
     })?;
@@ -78,71 +78,74 @@ struct Tag<'a> {
     is_value: bool,
     trim_start: bool,
     trim_end: bool,
-    /// Offset of the end of the tag.
-    end: usize,
+    /// What comes after the tag.
+    rest: &'a str,
 }
 
 struct Converter<'a> {
     source: &'a str,
+    /// What comes before the tag being converted.
+    before: &'a str,
+    /// The source from the tag being converted.
+    rest: &'a str,
     syntax: Syntax,
-    /// Offset of the tag being converted.
-    at: usize,
     out: String,
     blocks: Vec<Block>,
 }
 
 impl<'a> Converter<'a> {
     fn run(&mut self) -> Result<(), String> {
-        let source = self.source;
-        let mut text = 0;
-
-        while let Some(at) = source[self.at..].find("{{") {
-            self.at += at;
-            let before = &source[..self.at];
+        while let Some((mut text, tag)) = split_before(self.rest, "{{") {
+            self.move_to(tag)?;
 
             // A backslash escapes the tag, unless it is escaped itself.
-            if before[text..].ends_with('\\') {
-                let escaped = before[text..].ends_with("\\\\");
-                self.text(&before[text..self.at - 1]);
-                text = self.at;
+            if let Some(escaped) = text.strip_suffix('\\') {
+                self.text(escaped);
+                text = "";
 
-                if !escaped {
-                    let rest = &source[self.at..];
-                    let len = rest.len() - rest.trim_start_matches('{').len();
-                    self.text(&rest[..len]);
-                    self.at += len;
-                    text = self.at;
+                if !escaped.ends_with('\\') {
+                    let rest = tag.trim_start_matches('{');
+                    self.text(tag.strip_suffix(rest).unwrap_or(tag));
+                    self.move_to(rest)?;
                     continue;
                 }
             }
 
-            if self.syntax == Syntax::Workflow && before.ends_with('$') {
-                let end = source[self.at..].find("}}").ok_or("unclosed `${{`")?;
-                self.text(&source[text..self.at]);
-                self.at += end + 2;
-                self.out.push_str(&source[self.at - end - 2..self.at]);
-                text = self.at;
+            self.text(text);
+
+            if self.syntax == Syntax::Workflow && text.ends_with('$') {
+                let (expression, rest) = split_after(tag, "}}").ok_or("unclosed `${{`")?;
+                self.out.push_str(expression);
+                self.move_to(rest)?;
                 continue;
             }
 
-            self.text(&source[text..self.at]);
-
-            self.at = if source[self.at..].starts_with("{{{{") {
+            let rest = if tag.starts_with("{{{{") {
                 self.raw()?
             } else {
                 self.tag()?
             };
 
-            text = self.at;
+            self.move_to(rest)?;
         }
 
-        self.text(&source[text..]);
+        self.text(self.rest);
 
         if let Some(block) = self.blocks.last() {
-            self.at = source.len();
+            self.before = self.source;
             return Err(format!("missing `{{{{/{}}}}}`", block.name));
         }
 
+        Ok(())
+    }
+
+    /// Continue with `rest`, which is the end of the source.
+    fn move_to(&mut self, rest: &'a str) -> Result<(), String> {
+        self.before = self
+            .source
+            .strip_suffix(rest)
+            .ok_or("lost the position in the template")?;
+        self.rest = rest;
         Ok(())
     }
 
@@ -152,20 +155,20 @@ impl<'a> Converter<'a> {
             self.separate();
         }
 
-        while let Some(at) = text.find('{') {
-            let (before, rest) = text.split_at(at);
+        while let Some((before, rest)) = text.split_once('{') {
             self.out.push_str(before);
 
-            match rest.get(..2) {
-                Some(open @ ("{{" | "{%" | "{#")) => {
-                    self.separate();
-                    _ = write!(self.out, "{{{{ {} }}}}", quoted(open));
-                    text = &rest[2..];
-                }
-                _ => {
-                    self.out.push('{');
-                    text = &rest[1..];
-                }
+            let tag = [('{', "{{"), ('%', "{%"), ('#', "{#")]
+                .into_iter()
+                .find_map(|(c, open)| Some((open, rest.strip_prefix(c)?)));
+
+            if let Some((open, rest)) = tag {
+                self.separate();
+                _ = write!(self.out, "{{{{ {} }}}}", quoted(open));
+                text = rest;
+            } else {
+                self.out.push('{');
+                text = rest;
             }
         }
 
@@ -181,19 +184,21 @@ impl<'a> Converter<'a> {
         }
     }
 
-    /// Convert the raw block which starts at the current offset, returning the
-    /// offset of its end.
-    fn raw(&mut self) -> Result<usize, String> {
-        let rest = &self.source[self.at..];
-        let open = rest.find("}}}}").ok_or("unclosed `{{{{`")? + 4;
+    /// Convert the raw block at the current position, returning what comes after
+    /// it.
+    fn raw(&mut self) -> Result<&'a str, String> {
+        let (name, rest) = self
+            .rest
+            .strip_prefix("{{{{")
+            .and_then(|rest| rest.split_once("}}}}"))
+            .ok_or("unclosed `{{{{`")?;
 
-        if rest[4..open - 4].trim() != "raw" {
-            return Err(format!("unsupported raw block `{}`", &rest[..open]));
+        if name.trim() != "raw" {
+            return Err(format!("unsupported raw block `{{{{{{{{{name}}}}}}}}}`"));
         }
 
-        let close = open + rest[open..].find("{{{{/").ok_or("missing `{{{{/raw}}}}`")?;
-        let end = close + rest[close..].find("}}}}").ok_or("unclosed `{{{{/`")? + 4;
-        let content = &rest[open..close];
+        let (content, close) = rest.split_once("{{{{/").ok_or("missing `{{{{/raw}}}}`")?;
+        let (_, end) = close.split_once("}}}}").ok_or("unclosed `{{{{/`")?;
 
         // The expressions of a workflow do not have to be raw.
         let plain = content.replace("${{", "");
@@ -207,8 +212,8 @@ impl<'a> Converter<'a> {
             self.separate();
 
             // NB: The newline after the opening tag is never kept.
-            if let Some(len) = self.blank_line(self.at + open) {
-                content = content.get(len..).unwrap_or_default();
+            if let Some(blank) = blank_line(rest) {
+                content = content.strip_prefix(blank).unwrap_or(content);
 
                 self.out.push_str(match self.starts_line() {
                     true => "{% raw %}",
@@ -220,40 +225,29 @@ impl<'a> Converter<'a> {
 
             self.out.push_str(content);
 
-            if let Some(len) = self.blank_line(self.at + end)
+            if let Some(blank) = blank_line(end)
                 && content
                     .rsplit_once('\n')
                     .is_some_and(|(_, line)| line.trim().is_empty())
             {
                 self.out.push_str("{% endraw %}");
-                return Ok(self.at + end + len);
+                return Ok(end.strip_prefix(blank).unwrap_or(end));
             }
 
             self.out.push_str("{%+ endraw +%}");
         }
 
-        Ok(self.at + end)
+        Ok(end)
     }
 
-    /// Test if there is only whitespace before the current offset on its line.
+    /// Test if there is only whitespace before the current position on its line.
     fn starts_line(&self) -> bool {
-        let before = &self.source[..self.at];
-        let line = before.rfind('\n').map_or(0, |i| i + 1);
-        before[line..].trim().is_empty()
+        let line = self.before.rsplit('\n').next().unwrap_or(self.before);
+        line.trim().is_empty()
     }
 
-    /// If the rest of the line at `offset` is blank, the length of what comes
-    /// before its newline.
-    fn blank_line(&self, offset: usize) -> Option<usize> {
-        let rest = &self.source[offset..];
-        let line = rest.split('\n').next().unwrap_or(rest);
-        let newline = line.strip_suffix('\r').unwrap_or(line);
-        line.trim().is_empty().then_some(newline.len())
-    }
-
-    /// Convert the tag which starts at the current offset, returning the offset
-    /// of its end.
-    fn tag(&mut self) -> Result<usize, String> {
+    /// Convert the tag at the current position, returning what comes after it.
+    fn tag(&mut self) -> Result<&'a str, String> {
         let tag = self.read_tag()?;
         let content = tag.content.trim();
 
@@ -309,8 +303,8 @@ impl<'a> Converter<'a> {
         self.interpolate(&tag)
     }
 
-    /// Write a value, returning the offset to continue from.
-    fn interpolate(&mut self, tag: &Tag<'_>) -> Result<usize, String> {
+    /// Write a value, returning what to continue with.
+    fn interpolate(&mut self, tag: &Tag<'a>) -> Result<&'a str, String> {
         let expr = self.expression(tag.content)?;
 
         let (open, close) = match (tag.trim_start, tag.trim_end) {
@@ -329,55 +323,67 @@ impl<'a> Converter<'a> {
             ""
         };
         _ = write!(self.out, "{open}{space}{expr}{close}");
-        Ok(tag.end)
+        Ok(tag.rest)
     }
 
-    /// Read the tag at the current offset.
+    /// Read the tag at the current position.
     fn read_tag(&self) -> Result<Tag<'a>, String> {
-        let rest = &self.source[self.at..];
-
-        let is_comment = ["{{!--", "{{~!--"].iter().any(|s| rest.starts_with(s));
+        let is_comment = ["{{!--", "{{~!--"].iter().any(|s| self.rest.starts_with(s));
 
         if is_comment {
-            let at = rest.find("--}}").map(|at| (at + 2, 2));
-            let trimmed = rest.find("--~}}").map(|at| (at + 2, 3));
-            let (at, len) = at
+            // NB: The dashes are part of the content.
+            let (content, trim_end, rest) = [("--}}", "}}", false), ("--~}}", "~}}", true)]
                 .into_iter()
-                .chain(trimmed)
-                .min()
+                .filter_map(|(end, close, trim_end)| {
+                    let (content, rest) = split_after(self.rest, end)?;
+                    Some((content.strip_suffix(close)?, trim_end, rest))
+                })
+                .min_by_key(|(content, ..)| content.len())
                 .ok_or("unclosed comment")?;
 
+            let content = content.strip_prefix("{{").unwrap_or(content);
+            let trimmed = content.trim_start_matches('~');
+
             return Ok(Tag {
-                content: rest[2..at].trim_start_matches('~'),
+                content: trimmed,
                 is_value: false,
-                trim_start: rest.starts_with("{{~"),
-                trim_end: len == 3,
-                end: self.at + at + len,
+                trim_start: content.starts_with('~'),
+                trim_end,
+                rest,
             });
         }
 
-        let triple = rest.starts_with("{{{");
-        let (open, close) = if triple { (3, "}}}") } else { (2, "}}") };
-        let is_comment = rest[open..].trim_start_matches('~').starts_with('!');
+        let (body, close, is_value) = match self.rest.strip_prefix("{{{") {
+            Some(body) => (body, "}}}", true),
+            None => (
+                self.rest.strip_prefix("{{").unwrap_or(self.rest),
+                "}}",
+                false,
+            ),
+        };
+
+        let is_comment = body.trim_start_matches('~').starts_with('!');
 
         let mut quote = None;
+        let mut chars = body.chars();
 
-        let len = rest[open..]
-            .char_indices()
-            .find(|&(at, c)| {
-                match quote {
-                    Some(q) if c == q => quote = None,
-                    Some(_) => {}
-                    None if matches!(c, '"' | '\'') && !is_comment => quote = Some(c),
-                    None => return rest[open + at..].starts_with(close),
+        let (end, rest) = loop {
+            let end = chars.as_str();
+            let c = chars.next().ok_or("unclosed `{{`")?;
+
+            match quote {
+                Some(q) if c == q => quote = None,
+                Some(_) => {}
+                None if matches!(c, '"' | '\'') && !is_comment => quote = Some(c),
+                None => {
+                    if let Some(rest) = end.strip_prefix(close) {
+                        break (end, rest);
+                    }
                 }
+            }
+        };
 
-                false
-            })
-            .map(|(at, _)| at)
-            .ok_or("unclosed `{{`")?;
-
-        let content = &rest[open..open + len];
+        let content = body.strip_suffix(end).unwrap_or(body);
         let trimmed = content.strip_prefix('~');
         let trim_start = trimmed.is_some();
         let content = trimmed.unwrap_or(content);
@@ -386,22 +392,22 @@ impl<'a> Converter<'a> {
         Ok(Tag {
             trim_start,
             trim_end: trimmed.is_some(),
-            is_value: triple,
+            is_value,
             content: trimmed.unwrap_or(content),
-            end: self.at + open + len + close.len(),
+            rest,
         })
     }
 
-    /// Write a block or comment, returning the offset to continue from.
+    /// Write a block or comment, returning what to continue with.
     ///
     /// Both engines remove the whole line of a tag which is alone on it. But
     /// minijinja also removes the newline after and the indentation before a
     /// tag which is not, which has to be turned off.
-    fn block(&mut self, tag: &Tag<'_>, open: &str, statement: &str, close: &str) -> usize {
-        let blank = self.blank_line(tag.end);
+    fn block(&mut self, tag: &Tag<'a>, open: &str, statement: &str, close: &str) -> &'a str {
+        let blank = blank_line(tag.rest);
         let starts_line = self.starts_line();
         let is_alone = starts_line && blank.is_some();
-        let is_indented = self.source[..self.at].ends_with([' ', '\t']);
+        let is_indented = self.before.ends_with([' ', '\t']);
 
         let start = match () {
             () if tag.trim_start => "-",
@@ -411,7 +417,7 @@ impl<'a> Converter<'a> {
 
         let end = match () {
             () if tag.trim_end => "-",
-            () if !is_alone && blank == Some(0) && tag.end < self.source.len() => "+",
+            () if !is_alone && blank == Some("") && !tag.rest.is_empty() => "+",
             () => "",
         };
 
@@ -423,8 +429,10 @@ impl<'a> Converter<'a> {
         // Whitespace after the tag would otherwise be kept along with the
         // newline.
         match blank {
-            Some(len) if is_alone && !tag.trim_end => tag.end + len,
-            _ => tag.end,
+            Some(blank) if is_alone && !tag.trim_end => {
+                tag.rest.strip_prefix(blank).unwrap_or(tag.rest)
+            }
+            _ => tag.rest,
         }
     }
 
@@ -520,11 +528,11 @@ impl<'a> Converter<'a> {
         };
 
         let mut out = name.to_owned();
-        let mut n = 2;
+        let mut n = 2u32;
 
         while is_used(&out) {
             out = format!("{name}{n}");
-            n += 1;
+            n = n.saturating_add(1);
         }
 
         out
@@ -560,10 +568,10 @@ impl<'a> Converter<'a> {
 
         match &tokens[..] {
             [] => Err(String::from("expected an expression")),
-            [value] if value.starts_with('(') && value.ends_with(')') => {
-                self.expression(&value[1..value.len() - 1])
-            }
-            [value] => self.value(value),
+            [value] => match value.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+                Some(inner) => self.expression(inner),
+                None => self.value(value),
+            },
             [name, args @ ..] => self.call(name, args),
         }
     }
@@ -711,6 +719,13 @@ impl<'a> Converter<'a> {
     }
 }
 
+/// If the first line of `rest` is blank, what comes before its newline.
+fn blank_line(rest: &str) -> Option<&str> {
+    let line = rest.split('\n').next().unwrap_or(rest);
+    let blank = line.strip_suffix('\r').unwrap_or(line);
+    line.trim().is_empty().then_some(blank)
+}
+
 /// Test if a string is an identifier.
 fn is_identifier(string: &str) -> bool {
     string.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
@@ -755,11 +770,19 @@ fn segments(path: &str) -> Result<Vec<String>, String> {
 /// argument.
 fn tokenize(source: &str) -> Result<Vec<&str>, String> {
     let mut out = Vec::new();
-    let mut start = None;
+    // The source from the start of the current argument.
+    let mut start = None::<&str>;
     let mut depth = 0usize;
     let mut quote = None;
+    let mut chars = source.chars();
 
-    for (at, c) in source.char_indices() {
+    loop {
+        let rest = chars.as_str();
+
+        let Some(c) = chars.next() else {
+            break;
+        };
+
         if let Some(q) = quote {
             if c == q {
                 quote = None;
@@ -770,17 +793,17 @@ fn tokenize(source: &str) -> Result<Vec<&str>, String> {
 
         if c.is_whitespace() && depth == 0 {
             if let Some(start) = start.take() {
-                out.push(&source[start..at]);
+                out.push(start.strip_suffix(rest).unwrap_or(start));
             }
 
             continue;
         }
 
-        start.get_or_insert(at);
+        start.get_or_insert(rest);
 
         match c {
             '"' | '\'' | '[' => quote = Some(if c == '[' { ']' } else { c }),
-            '(' => depth += 1,
+            '(' => depth = depth.saturating_add(1),
             ')' => {
                 depth = depth
                     .checked_sub(1)
@@ -794,7 +817,7 @@ fn tokenize(source: &str) -> Result<Vec<&str>, String> {
         return Err(format!("unclosed argument in `{source}`"));
     }
 
-    out.extend(start.map(|start| &source[start..]));
+    out.extend(start);
     Ok(out)
 }
 

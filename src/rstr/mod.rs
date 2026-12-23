@@ -37,7 +37,7 @@ fn encode(c: char) -> Option<char> {
         return None;
     }
 
-    char::from_u32(c as u32 + START)
+    char::from_u32((c as u32).saturating_add(START))
 }
 
 /// Decode a character from the tag range.
@@ -311,7 +311,7 @@ impl RString {
         S: AsRef<str>,
     {
         let s = s.as_ref();
-        let mut out = Self::with_capacity(s.len() + 2);
+        let mut out = Self::with_capacity(s.len().saturating_add(2));
 
         if !out.push_redacted(s.as_ref()) {
             return None;
@@ -339,8 +339,6 @@ impl RString {
             return false;
         }
 
-        self.0
-            .reserve(TAG_START.len() + s.len() * 4 + TAG_END.len());
         self.0.push_str(TAG_START);
         self.0.extend(s.chars().filter_map(encode));
         self.0.push_str(TAG_END);

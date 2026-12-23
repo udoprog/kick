@@ -51,7 +51,7 @@ impl<'a> Lexer<'a> {
         };
 
         for c in string.chars().take(n) {
-            self.cursor += c.len_utf8();
+            self.cursor = self.cursor.saturating_add(c.len_utf8());
         }
     }
 
@@ -83,7 +83,7 @@ impl<'a> Lexer<'a> {
                 break;
             }
 
-            self.cursor += c.len_utf8();
+            self.cursor = self.cursor.saturating_add(c.len_utf8());
         }
     }
 

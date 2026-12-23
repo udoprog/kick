@@ -87,7 +87,7 @@ impl Shell {
     /// Escape a value so that the shell reads it back as a single, literal
     /// word, always quoting it.
     pub(crate) fn escape_string(&self, source: &str) -> String {
-        let mut out = String::with_capacity(source.len() + 2);
+        let mut out = String::with_capacity(source.len().saturating_add(2));
 
         match *self {
             Shell::Bash => {

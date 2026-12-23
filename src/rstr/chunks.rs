@@ -28,21 +28,10 @@ impl<'a> Iterator for Chunks<'a> {
             return None;
         }
 
-        let (public, redacted) = if let Some(at) = self.string.find(TAG_START) {
-            let (public, rest) = self.string.split_at(at);
-            let rest = &rest[TAG_START.len()..];
-
-            if let Some(at) = rest.find(TAG_END) {
-                let (redacted, string) = rest.split_at(at);
-                self.string = &string[TAG_END.len()..];
-                (public, redacted)
-            } else {
-                self.string = "";
-                (public, rest)
-            }
-        } else {
-            (take(&mut self.string), "")
-        };
+        let string = take(&mut self.string);
+        let (public, rest) = string.split_once(TAG_START).unwrap_or((string, ""));
+        let (redacted, rest) = rest.split_once(TAG_END).unwrap_or((rest, ""));
+        self.string = rest;
 
         Some(Chunk { public, redacted })
     }

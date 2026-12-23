@@ -29,3 +29,13 @@ pub(crate) fn move_paths(from: &Path, to: &Path) -> Result<()> {
 
     Ok(())
 }
+
+/// Split a string before the first occurrence of `pat`.
+pub(crate) fn split_before<'a>(string: &'a str, pat: &str) -> Option<(&'a str, &'a str)> {
+    string.split_at_checked(string.find(pat)?)
+}
+
+/// Split a string after the first occurrence of `pat`.
+pub(crate) fn split_after<'a>(string: &'a str, pat: &str) -> Option<(&'a str, &'a str)> {
+    string.split_at_checked(string.find(pat)?.checked_add(pat.len())?)
+}

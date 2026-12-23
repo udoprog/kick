@@ -492,6 +492,15 @@ impl<'a> Version<'a> {
             Ok(pre)
         }
 
+        /// The last component of a version, which is made up of `value` and a
+        /// pre-release.
+        fn last(value: u32, pre: u32) -> Result<u32> {
+            value
+                .checked_mul(1000)
+                .and_then(|value| value.checked_add(pre))
+                .context(Message::ReleaseMsiPatchOutOfRange { value })
+        }
+
         /// Calculate an MSI-safe version number.
         /// Unfortunately this enforces some unfortunate constraints on the available
         /// version range.
@@ -524,7 +533,7 @@ impl<'a> Version<'a> {
                 999
             };
 
-            let last = patch * 1000 + pre;
+            let last = last(patch, pre)?;
             Ok(format!("{}.{}.{}", version.major, version.minor, last))
         }
 
@@ -535,12 +544,16 @@ impl<'a> Version<'a> {
                 999
             };
 
-            Ok(format!(
-                "{}.{}.{}",
-                ymd.year - BASE_YEAR,
-                ymd.month,
-                ymd.day * 1000 + pre
-            ))
+            let year = ymd
+                .year
+                .checked_sub(BASE_YEAR)
+                .context(Message::ReleaseYearRange {
+                    base: BASE_YEAR,
+                    last: LAST_YEAR,
+                    year: ymd.year,
+                })?;
+
+            Ok(format!("{year}.{}.{}", ymd.month, last(ymd.day, pre)?))
         }
 
         fn from_name(pre: Option<u32>) -> Result<String> {

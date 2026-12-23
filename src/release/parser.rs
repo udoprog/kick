@@ -243,7 +243,7 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
         let b = self.peek();
 
         if b != EOF {
-            self.index += b.len_utf8();
+            self.index = self.index.saturating_add(b.len_utf8());
         }
 
         b
@@ -354,7 +354,7 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
                 return Some(value);
             }
 
-            if self.index - start >= self.max_prefix {
+            if self.index.saturating_sub(start) >= self.max_prefix {
                 self.index = start;
                 return None;
             }
@@ -498,10 +498,8 @@ impl<'vars, 'a, 'b> Parser<'vars, 'a, 'b> {
     fn number_rem(&mut self, start: usize) -> Result<u32> {
         let mut number = 0u32;
 
-        while let digit @ '0'..='9' = self.peek() {
+        while let Some(digit) = self.peek().to_digit(10) {
             self.next();
-
-            let digit = u32::from(digit as u8 - b'0');
 
             let Some(update) = number.checked_mul(10).and_then(|n| n.checked_add(digit)) else {
                 return Err(Error::from(Message::ReleaseNumericalOverflow {

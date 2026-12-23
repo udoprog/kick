@@ -104,9 +104,9 @@ pub(crate) fn string(
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
 
-    while let Some(n) = rest.find('$') {
-        out.push_str(&rest[..n]);
-        rest = &rest[n + 1..];
+    while let Some((before, tail)) = rest.split_once('$') {
+        out.push_str(before);
+        rest = tail;
 
         if let Some(tail) = rest.strip_prefix('$') {
             out.push('$');
@@ -132,14 +132,14 @@ pub(crate) fn string(
             }
 
             if let Some(tail) = tail.strip_prefix(":-") {
-                let close = find_close(tail).ok_or(Error::Unterminated)?;
+                let (default, tail) = split_default(tail).ok_or(Error::Unterminated)?;
 
                 match get(name, lookup)? {
                     Some(value) if !value.is_empty() => out.push_str(&value),
-                    _ => out.push_str(&string(&tail[..close], lookup)?),
+                    _ => out.push_str(&string(default, lookup)?),
                 }
 
-                rest = &tail[close + 1..];
+                rest = tail;
                 continue;
             }
 
@@ -175,47 +175,39 @@ pub(crate) fn escape(value: &str) -> String {
 /// Split a leading variable name off of `input`, which is
 /// `[A-Za-z_][A-Za-z0-9_]*`.
 fn split_name(input: &str) -> (&str, &str) {
-    let mut end = 0;
+    let end = input
+        .char_indices()
+        .find(|&(i, c)| !(c == '_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit())))
+        .map_or(input.len(), |(i, _)| i);
 
-    for (i, b) in input.bytes().enumerate() {
-        let valid = b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit());
-
-        if !valid {
-            break;
-        }
-
-        end = i + 1;
-    }
-
-    input.split_at(end)
+    input.split_at_checked(end).unwrap_or(("", input))
 }
 
-/// Find the `}` closing a default value, skipping over nested `${...}` and
-/// `$$` escapes.
-fn find_close(input: &str) -> Option<usize> {
-    let bytes = input.as_bytes();
+/// Split at the `}` closing a default value, which is in neither part,
+/// skipping over nested `${...}` and `$$` escapes.
+fn split_default(input: &str) -> Option<(&str, &str)> {
     let mut depth = 0usize;
-    let mut i = 0;
+    let mut chars = input.chars();
 
-    while i < bytes.len() {
-        match bytes[i] {
-            b'$' if matches!(bytes.get(i + 1), Some(b'$' | b'{')) => {
-                if bytes[i + 1] == b'{' {
-                    depth += 1;
+    loop {
+        let rest = chars.as_str();
+
+        match chars.next()? {
+            '$' => {
+                if let Some(tail) = chars.as_str().strip_prefix('$') {
+                    chars = tail.chars();
+                } else if let Some(tail) = chars.as_str().strip_prefix('{') {
+                    depth = depth.saturating_add(1);
+                    chars = tail.chars();
                 }
-
-                i += 2;
-                continue;
             }
-            b'}' if depth == 0 => return Some(i),
-            b'}' => depth -= 1,
+            '}' => match depth.checked_sub(1) {
+                Some(n) => depth = n,
+                None => return Some((input.strip_suffix(rest)?, chars.as_str())),
+            },
             _ => {}
         }
-
-        i += 1;
     }
-
-    None
 }
 
 fn get(name: &str, lookup: &impl Fn(&str) -> Option<OsString>) -> Result<Option<String>, Error> {

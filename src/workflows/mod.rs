@@ -25,6 +25,7 @@ use std::str;
 use std::sync::Arc;
 
 use crate::error::{Context, Message, Result};
+use crate::utils::split_before;
 use bstr::ByteSlice;
 use nondestructive::yaml;
 use relative_path::{RelativePath, RelativePathBuf};
@@ -853,7 +854,7 @@ fn number_to_text(n: f64) -> String {
 
     if exponent > -5
         && exponent < DIGITS
-        && let Ok(decimals) = usize::try_from(DIGITS - 1 - exponent)
+        && let Ok(decimals) = usize::try_from(DIGITS.saturating_sub(1).saturating_sub(exponent))
     {
         return trim(&format!("{n:.decimals$}"));
     }
@@ -1351,11 +1352,10 @@ impl Eval {
     }
 
     fn eval_inner<'s>(&self, source: &'s str) -> Result<Cow<'s, RStr>, ExprError> {
-        let Some(i) = source.find("${{") else {
+        let Some((mut head, mut current)) = split_before(source, "${{") else {
             return Ok(Cow::Borrowed(RStr::new(source)));
         };
 
-        let (mut head, mut current) = source.split_at(i);
         let mut result = RString::new();
         let mut found = false;
 

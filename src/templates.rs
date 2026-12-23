@@ -19,6 +19,7 @@ use url::Url;
 
 use crate::error::{Context, Error, Message, Result};
 use crate::manifest::{ManifestVersion, Syntax, convert_template};
+use crate::utils::{split_after, split_before};
 
 /// A template which is known to compile.
 #[derive(Clone, Debug)]
@@ -209,22 +210,25 @@ fn quote_expressions(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     let mut rest = source;
 
-    while let Some(at) = rest.find('{') {
-        let is_expression = rest[..at].ends_with('$') && rest[at..].starts_with("{{");
-
-        if is_expression && let Some(len) = rest[at..].find("}}") {
-            let start = at - 1;
-            let end = at + len + 2;
-            out.push_str(&rest[..start]);
-            _ = write!(out, "{{{{ {} }}}}", quoted(&rest[start..end]));
-            rest = &rest[end..];
+    while let Some((before, tail)) = split_before(rest, "{") {
+        if tail.starts_with("{{")
+            && let Some(before) = before.strip_suffix('$')
+            && let Some((expression, tail)) = split_after(tail, "}}")
+        {
+            out.push_str(before);
+            _ = write!(out, "{{{{ {} }}}}", quoted(&format!("${expression}")));
+            rest = tail;
             continue;
         }
 
+        out.push_str(before);
+
         // NB: What is already part of the template is left alone.
-        let len = tag_len(&rest[at..]).unwrap_or(1);
-        out.push_str(&rest[..at + len]);
-        rest = &rest[at + len..];
+        let (tag, tail) = split_tag(tail)
+            .or_else(|| split_after(tail, "{"))
+            .unwrap_or((tail, ""));
+        out.push_str(tag);
+        rest = tail;
     }
 
     out.push_str(rest);
@@ -233,7 +237,7 @@ fn quote_expressions(source: &str) -> String {
 
 /// Write a string as a literal in a template expression.
 pub(crate) fn quoted(string: &str) -> String {
-    let mut out = String::with_capacity(string.len() + 2);
+    let mut out = String::with_capacity(string.len().saturating_add(2));
     out.push('"');
 
     for c in string.chars() {
@@ -250,24 +254,24 @@ pub(crate) fn quoted(string: &str) -> String {
     out
 }
 
-/// The length of the template tag which `source` starts with, if any. For a
-/// raw block this includes its contents.
-fn tag_len(source: &str) -> Option<usize> {
+/// Split off the template tag which `source` starts with, if any. For a raw
+/// block this includes its contents.
+fn split_tag(source: &str) -> Option<(&str, &str)> {
     if source.starts_with("{#") {
-        return Some(source.find("#}")? + 2);
+        return split_after(source, "#}");
     }
 
-    let end = match source.get(..2)? {
-        "{{" => "}}",
-        "{%" => "%}",
-        _ => return None,
+    let (body, end) = match source.strip_prefix("{{") {
+        Some(body) => (body, "}}"),
+        None => (source.strip_prefix("{%")?, "%}"),
     };
 
     let mut quote = None;
-    let mut chars = source.char_indices().skip(2);
+    let mut chars = body.chars();
 
-    let len = loop {
-        let (at, c) = chars.next()?;
+    let rest = loop {
+        let rest = chars.as_str();
+        let c = chars.next()?;
 
         match quote {
             Some(_) if c == '\\' => {
@@ -279,8 +283,11 @@ fn tag_len(source: &str) -> Option<usize> {
                 }
             }
             None if matches!(c, '"' | '\'') => quote = Some(c),
-            None if source[at..].starts_with(end) => break at + 2,
-            None => {}
+            None => {
+                if let Some(rest) = rest.strip_prefix(end) {
+                    break rest;
+                }
+            }
         }
     };
 
@@ -290,21 +297,23 @@ fn tag_len(source: &str) -> Option<usize> {
             .to_owned()
     };
 
-    if end != "%}" || name(&source[..len]) != "raw" {
-        return Some(len);
+    let tag = source.strip_suffix(rest)?;
+
+    if end != "%}" || name(tag) != "raw" {
+        return Some((tag, rest));
     }
 
-    let mut at = len;
+    let mut content = rest;
 
     loop {
-        at += source[at..].find("{%")?;
-        let tag = at + source[at..].find("%}")? + 2;
+        let (_, tag) = split_before(content, "{%")?;
+        let (end, rest) = split_after(tag, "%}")?;
 
-        if name(&source[at..tag]) == "endraw" {
-            return Some(tag);
+        if name(end) == "endraw" {
+            return Some((source.strip_suffix(rest)?, rest));
         }
 
-        at += 2;
+        content = tag.strip_prefix("{%")?;
     }
 }
 
