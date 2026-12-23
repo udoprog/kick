@@ -9,19 +9,29 @@ use crate::ctxt::Ctxt;
 use crate::error::Result;
 use crate::model::Repo;
 use crate::testing::with_repo;
+use crate::tilde::Tilde;
 
 const PACKAGE: &str = "[package]\nname = \"tool\"\nversion = \"0.1.0\"\n";
 
 /// Keeps where the files would be installed from.
 #[derive(Default)]
 struct Collected {
-    binaries: Vec<(String, PathBuf)>,
+    ignores_case: bool,
+    binaries: Vec<(PathBuf, String)>,
     files: Vec<(PathBuf, String)>,
 }
 
 impl Packager for Collected {
-    fn add_binary(&mut self, name: &str, path: &Path) -> Result<()> {
-        self.binaries.push((name.to_owned(), path.to_owned()));
+    fn binary_dir(&self) -> &'static str {
+        "usr/bin"
+    }
+
+    fn ignores_case(&self) -> bool {
+        self.ignores_case
+    }
+
+    fn add_binary(&mut self, path: &Path, dest: &RelativePath) -> Result<()> {
+        self.binaries.push((path.to_owned(), dest.to_string()));
         Ok(())
     }
 
@@ -69,8 +79,8 @@ fn binaries_of_a_manifest_in_a_subdirectory() {
         assert_eq!(
             packager.binaries,
             [(
-                "tool".to_owned(),
-                cx.to_path("app/rust/target/release").join(exe("tool"))
+                cx.to_path("app/rust/target/release").join(exe("tool")),
+                format!("usr/bin/{}", exe("tool"))
             )]
         );
     });
@@ -98,8 +108,8 @@ fn binaries_in_another_target_directory() {
         assert_eq!(
             packager.binaries,
             [(
-                "tool".to_owned(),
-                elsewhere.join("release").join(exe("tool"))
+                elsewhere.join("release").join(exe("tool")),
+                format!("usr/bin/{}", exe("tool"))
             )]
         );
 
@@ -194,5 +204,115 @@ fn wildcard_has_to_match() {
     assert_eq!(
         error.to_string(),
         "No files matched `source = \"assets/*.png\"` in `[[package.files]]`"
+    );
+}
+
+/// Package `files`, given as `(source, dest)`, together with the binary `tool`,
+/// returning the error without the directory of the repo.
+fn duplicate(files: &[(&str, &str)], ignores_case: bool) -> Option<String> {
+    let mut config = String::from("[repo.app.package]\nbinaries = true\n");
+
+    for (source, dest) in files {
+        config.push_str(&format!(
+            "[[repo.app.package.files]]\nsource = \"{source}\"\ndest = \"{dest}\"\n"
+        ));
+    }
+
+    let built = format!("target/release/{}", exe("tool"));
+
+    let files = [
+        ("Cargo.toml", PACKAGE),
+        ("src/main.rs", ""),
+        (built.as_str(), ""),
+        ("a.txt", ""),
+        ("b.txt", ""),
+        ("assets/a.txt", ""),
+        ("assets/nested/a.txt", ""),
+    ];
+
+    with_repo(&config, &files, |cx, repo| {
+        let mut packager = Collected {
+            ignores_case,
+            ..Collected::default()
+        };
+
+        let result = collect_files(&Recorder::new(), &mut packager, cx, repo, false, |dir| {
+            dir.join("target")
+        });
+
+        let root = format!("{}{}", cx.to_path("app").tilde(), std::path::MAIN_SEPARATOR);
+        let error = result.err()?.to_string();
+        Some(error.replace(&root, "").replace('\\', "/"))
+    })
+}
+
+#[test]
+fn files_with_the_same_destination_are_refused() {
+    let share = "usr/share/tool";
+
+    for (files, dest, first, second) in [
+        (
+            [("a.txt", share), ("b.txt", share)],
+            share,
+            "a.txt",
+            "b.txt",
+        ),
+        // A wildcard next to a file it matches.
+        (
+            [("a.txt", "usr/share/tool/"), ("*.txt", share)],
+            "usr/share/tool/a.txt",
+            "a.txt",
+            "a.txt",
+        ),
+        // Spelled in another way.
+        (
+            [
+                ("a.txt", "usr//share/./tool"),
+                ("b.txt", "./usr/share/tool"),
+            ],
+            share,
+            "a.txt",
+            "b.txt",
+        ),
+        // In different directories.
+        (
+            [("b.txt", "usr/share/tool/"), ("assets/**/*.txt", share)],
+            "usr/share/tool/a.txt",
+            "assets/a.txt",
+            "assets/nested/a.txt",
+        ),
+    ] {
+        for ignores_case in [false, true] {
+            assert_eq!(
+                duplicate(&files, ignores_case).unwrap(),
+                format!("Multiple files would be packaged as `{dest}`: {first} and {second}")
+            );
+        }
+    }
+
+    let distinct = [("a.txt", "usr/share/tool/"), ("b.txt", "usr/share/tool/")];
+    assert_eq!(duplicate(&distinct, true), None);
+}
+
+#[test]
+fn file_with_the_destination_of_a_binary_is_refused() {
+    let dest = format!("usr/bin/{}", exe("tool"));
+
+    assert_eq!(
+        duplicate(&[("a.txt", &dest)], false).unwrap(),
+        format!(
+            "Multiple files would be packaged as `{dest}`: the binary `tool` of `tool` and a.txt"
+        )
+    );
+}
+
+#[test]
+fn case_only_matters_where_the_package_is_installed() {
+    let files = [("a.txt", "share/Tool"), ("b.txt", "share/tool")];
+
+    assert_eq!(duplicate(&files, false), None);
+    assert_eq!(
+        duplicate(&files, true).unwrap(),
+        "Multiple files would be packaged as `share/tool`: a.txt and b.txt"
     );
 }

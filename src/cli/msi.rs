@@ -1,4 +1,4 @@
-use std::env::consts::{self, EXE_SUFFIX};
+use std::env::consts;
 use std::path::Path;
 
 use crate::error::{Context, Message, Result};
@@ -86,9 +86,17 @@ struct MsiPackager<'a> {
 }
 
 impl Packager for MsiPackager<'_> {
-    fn add_binary(&mut self, name: &str, path: &Path) -> Result<()> {
+    fn binary_dir(&self) -> &'static str {
+        "bin"
+    }
+
+    fn ignores_case(&self) -> bool {
+        true
+    }
+
+    fn add_binary(&mut self, path: &Path, dest: &RelativePath) -> Result<()> {
         self.builder
-            .insert_file(RelativePath::new("bin").join(format!("{name}{EXE_SUFFIX}")))
+            .insert_file(dest)
             .from_path(path)
             .context(Message::MsiAddFile)?;
         Ok(())

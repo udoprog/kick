@@ -1095,6 +1095,12 @@ pub(crate) enum Message {
     PackagingErrors { missing: usize },
     #[message("No files matched `source = \"{pattern}\"` in `[[package.files]]`")]
     PackageNoFilesMatched { pattern: String },
+    #[message("Multiple files would be packaged as `{dest}`: {first} and {second}")]
+    PackageDuplicateDestination {
+        dest: String,
+        first: String,
+        second: String,
+    },
     #[message("file mode `{raw:o}` contains invalid bits")]
     InvalidFileModeBits { raw: u32 },
     #[message("not an octal mode string `{input}`")]

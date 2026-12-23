@@ -1,4 +1,4 @@
-use std::env::consts::{self, EXE_SUFFIX};
+use std::env::consts;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Cursor};
@@ -165,12 +165,16 @@ impl CompressPackager {
 }
 
 impl Packager for CompressPackager {
-    fn add_binary(&mut self, name: &str, path: &Path) -> Result<()> {
+    fn binary_dir(&self) -> &'static str {
+        ""
+    }
+
+    fn add_binary(&mut self, path: &Path, dest: &RelativePath) -> Result<()> {
         let infer = infer(path)?;
 
         self.files.push(ArchiveFile {
             path: path.to_owned(),
-            name: format!("{name}{EXE_SUFFIX}"),
+            name: dest.as_str().to_owned(),
             mode: Mode::EXECUTABLE,
             infer,
         });

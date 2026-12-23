@@ -71,6 +71,11 @@ An entry in the array supports the following fields:
 * `mode` which is the file mode being applied, by default this uses the existing
   file mode.
 
+Two files can't have the same path in the package, such as when a wildcard
+matches a file which has an entry of its own, or when `dest` is the path of a
+binary. Packaging fails with an error which names both of them. In `.msi` and
+`.msix` packages, paths which only differ in case are the same.
+
 <br>
 
 #### Examples

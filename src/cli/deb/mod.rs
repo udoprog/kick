@@ -1,4 +1,4 @@
-use std::env::consts::{self, EXE_SUFFIX};
+use std::env::consts;
 use std::path::Path;
 
 use crate::error::{Context, Message, Result};
@@ -113,12 +113,16 @@ struct DebianPackager<'a> {
 }
 
 impl Packager for DebianPackager<'_> {
-    fn add_binary(&mut self, name: &str, path: &Path) -> Result<()> {
+    fn binary_dir(&self) -> &'static str {
+        "usr/bin"
+    }
+
+    fn add_binary(&mut self, path: &Path, dest: &RelativePath) -> Result<()> {
         let infer = packaging::infer(path)?;
 
         let file = self
             .builder
-            .insert_file(RelativePath::new("usr/bin").join(format!("{name}{EXE_SUFFIX}")))
+            .insert_file(dest)
             .from_path(path)
             .context(Message::DebAddFile)?
             .mode(u32::from(Mode::EXECUTABLE.regular_file()));

@@ -1,6 +1,8 @@
 use core::fmt;
 use core::str::FromStr;
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 #[cfg(not(unix))]
 use std::env::consts::EXE_EXTENSION;
 use std::env::consts::EXE_SUFFIX;
@@ -25,10 +27,18 @@ const REGULAR_FILE: u16 = 0o100000;
 
 /// Trait used for interacting with packagers.
 pub(crate) trait Packager {
-    /// Install a binary. Binaries are assumed to be files that should be
-    /// installed into the "default" binary location and have executable
-    /// permissions.
-    fn add_binary(&mut self, name: &str, path: &Path) -> Result<()>;
+    /// The "default" binary location, which is a directory in the package.
+    fn binary_dir(&self) -> &'static str;
+
+    /// Whether paths which only differ in case are the same file once
+    /// installed.
+    fn ignores_case(&self) -> bool {
+        false
+    }
+
+    /// Install a binary at `dest`, which is in the binary location. Binaries are
+    /// assumed to be files that should have executable permissions.
+    fn add_binary(&mut self, source: &Path, dest: &RelativePath) -> Result<()>;
 
     /// Install a single file.
     fn add_file(&mut self, file: &PackageFile, source: &Path, dest: &RelativePath) -> Result<()>;
@@ -86,6 +96,7 @@ fn collect_files(
 
     let config = cx.config.package_binaries(repo);
 
+    let mut dests = Destinations::new(packager.ignores_case());
     let mut files = 0usize;
     let mut missing = 0usize;
 
@@ -111,8 +122,14 @@ fn collect_files(
 
                 add(&path, &format_args!("binary `{name}`"));
 
+                let dest =
+                    RelativePath::new(packager.binary_dir()).join(format!("{name}{EXE_SUFFIX}"));
+
+                let package = manifest.ensure_package()?.name()?;
+                dests.insert(&dest, format!("the binary `{name}` of `{package}`"))?;
+
                 packager
-                    .add_binary(&name, &path)
+                    .add_binary(&path, &dest)
                     .with_context(|| Message::Path(path.clone()))?;
 
                 files = files.saturating_add(1);
@@ -141,6 +158,7 @@ fn collect_files(
             let dest = file_dest(&file.dest, file_name, glob.has_wildcard());
 
             add(&path, &dest);
+            dests.insert(&dest, path.tilde().to_string())?;
 
             packager
                 .add_file(file, &path, &dest)
@@ -159,6 +177,46 @@ fn collect_files(
     }
 
     Ok((files, missing))
+}
+
+/// What is installed at each path of a package.
+struct Destinations {
+    ignore_case: bool,
+    installed: HashMap<String, String>,
+}
+
+impl Destinations {
+    fn new(ignore_case: bool) -> Self {
+        Self {
+            ignore_case,
+            installed: HashMap::new(),
+        }
+    }
+
+    /// Add `what` at `dest`, which fails if there already is something there.
+    /// One would otherwise replace the other when the package is installed.
+    fn insert(&mut self, dest: &RelativePath, what: String) -> Result<()> {
+        let dest = dest.normalize();
+
+        let key = if self.ignore_case {
+            dest.as_str().chars().flat_map(char::to_lowercase).collect()
+        } else {
+            dest.as_str().to_owned()
+        };
+
+        match self.installed.entry(key) {
+            Entry::Occupied(first) => Err(Message::PackageDuplicateDestination {
+                dest: dest.into_string(),
+                first: first.get().clone(),
+                second: what,
+            }
+            .into()),
+            Entry::Vacant(entry) => {
+                entry.insert(what);
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Where a file is installed, which is in the directory `dest` for a wildcard

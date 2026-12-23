@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::env::consts::{ARCH, EXE_SUFFIX};
+use std::env::consts::ARCH;
 use std::path::Path;
 
 use crate::error::{Context, Message, Result};
@@ -132,9 +132,13 @@ struct RpmPackager<'a> {
 }
 
 impl Packager for RpmPackager<'_> {
-    fn add_binary(&mut self, name: &str, path: &Path) -> Result<()> {
+    fn binary_dir(&self) -> &'static str {
+        "usr/bin"
+    }
+
+    fn add_binary(&mut self, path: &Path, dest: &RelativePath) -> Result<()> {
         self.builder
-            .insert_file(RelativePath::new("usr/bin").join(format!("{name}{EXE_SUFFIX}")))
+            .insert_file(dest)
             .from_path(path)
             .context(Message::RpmAddFile)?
             .mode(u32::from(Mode::EXECUTABLE.regular_file()));
