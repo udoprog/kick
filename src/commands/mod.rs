@@ -62,5 +62,6 @@ pub(crate) use self::workflows::LoadedWorkflows;
 
 mod written;
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests;

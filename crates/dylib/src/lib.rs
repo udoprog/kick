@@ -1,4 +1,5 @@
 #![warn(unreachable_pub)]
+#![cfg_attr(test, allow(clippy::arithmetic_side_effects))]
 
 //! Dependency probing for executables.
 

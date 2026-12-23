@@ -3,6 +3,9 @@ name = "dylib"
 edition = "2024"
 publish = false
 
+[lints]
+workspace = true
+
 [dependencies]
 because = "0.2.1"
 bstr = "1.4.0"

@@ -1,6 +1,17 @@
 [workspace]
 members = [".", "crates/dylib", "site"]
 
+[workspace.lints.clippy]
+arithmetic_side_effects = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+string_slice = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+unwrap_used = "deny"
+
 [package]
 name = "kick"
 version = "0.6.0"
@@ -16,6 +27,9 @@ license = "MIT OR Apache-2.0"
 keywords = ["project"]
 categories = ["command-line-utilities"]
 exclude = ["/site"]
+
+[lints]
+workspace = true
 
 [dependencies]
 async-stream = "0.3.5"
