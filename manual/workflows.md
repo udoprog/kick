@@ -115,7 +115,9 @@ A few things to know about how jobs run:
   GitHub this goes for every command of a pipeline if the step has
   `shell: bash`, and otherwise only for the last one. Bash still loads your
   startup files first, so that steps have your `PATH`, and what a step runs isn't
-  saved to your history.
+  saved to your history. This has two exceptions if your startup files set
+  `HISTFILE`: a `shell` which is interactive itself, such as `bash -i {0}`, and
+  with bash 5.0 or older a step whose first command isn't valid syntax.
 * A step with `shell: pwsh` or `powershell` stops at the first cmdlet which
   fails. A program which fails doesn't stop it, as on GitHub, but the step fails
   if the last program did.

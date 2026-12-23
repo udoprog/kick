@@ -871,6 +871,8 @@ fn more_verbose_job_shows_what_runs_the_script() {
         "{output}"
     );
 
+    assert!(command.contains(" HISTFILE='' "), "{output}");
+
     assert!(
         output.contains("\n# bash script:\nunset HISTFILE; set -e; cargo build\n"),
         "{output}"
@@ -1621,7 +1623,7 @@ jobs:
     // The options are up to the command, so nothing is added.
     assert_eq!(scripts, ["conda info", "print(1)", "print 1", "dir"]);
 
-    const START: &str = "bash -i -c 'exec \"$0\" \"$@\"' ";
+    const START: &str = "bash -i -c 'export HISTFILE=; exec \"$0\" \"$@\"' ";
     const DIR: &str = "/nonexistent/cache/sessions/1";
 
     for (command, expected) in commands.iter().zip([

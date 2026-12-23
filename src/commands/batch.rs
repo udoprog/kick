@@ -533,6 +533,11 @@ fn setup<'run>(
                 interpreter,
             } = &run.run
             {
+                // NB: Over what the workflow sets, which the script unsets.
+                if let Interpreter::Bash { .. } = interpreter {
+                    command.env("HISTFILE", "");
+                }
+
                 source = Some((Cow::Borrowed(script.as_ref()), interpreter.clone()));
             }
         }
@@ -987,7 +992,18 @@ fn as_same_dist_specific(c: &SessionConfig<'_, '_>, command: &str) -> Option<Vec
 /// An interactive bash keeps a history, which it would save the script to with
 /// its secrets filled in. It is turned off here since [`bash_script`] is too
 /// late if bash can't parse the first line of the script.
+///
+/// Bash 5.0 and older ignore this if they are interactive. So bash is also
+/// started with an empty `HISTFILE`, which it leaves as it is and saves nothing
+/// to.
 const BASH_ARGS: [&str; 3] = ["+o", "history", "-i"];
+
+/// What an interactive bash does before it starts the command of a step.
+///
+/// The command might be an interactive bash of its own, which is not to save the
+/// script either. This comes after the startup files, which might set
+/// `HISTFILE`.
+const NO_HISTORY: &str = "export HISTFILE=; ";
 
 /// The script as it is written for bash, which stops at the first command that
 /// fails like it does on GitHub.
@@ -1042,7 +1058,7 @@ fn script_extension(words: &[RString]) -> &'static str {
 
 /// The command as a line for bash, with `$KICK_SCRIPT_FILE` in place of `{0}`.
 fn wsl_command_line(words: &[RString]) -> RString {
-    let mut out = RString::from("exec");
+    let mut out = RString::from(format!("{NO_HISTORY}exec"));
 
     for word in words {
         out.push(' ');
@@ -1122,7 +1138,8 @@ fn setup_same<'a>(
             Interpreter::Command(words) => {
                 let bash = find_bash(c)?;
                 let mut c = bash.command_in(path);
-                c.args(["-i", "-c", "exec \"$0\" \"$@\""]);
+                c.args(["-i", "-c"]);
+                c.arg(format!("{NO_HISTORY}exec \"$0\" \"$@\""));
                 let argument = ScriptArgument::Within(words.clone());
                 let ext = script_extension(words);
                 let script_file = ScriptFile::inline(None, argument, script.clone(), ext);
@@ -1183,7 +1200,10 @@ fn setup_wsl<'run, 'a>(
                     ));
                 }
                 Interpreter::Bash { pipefail } => {
-                    c = Command::new("bash");
+                    // NB: Set by `env` since it is up to WSL whether it passes
+                    // on a variable which is empty.
+                    c = Command::new("env");
+                    c.args(["HISTFILE=", "bash"]);
                     c.args(BASH_ARGS);
                     c.arg("$KICK_SCRIPT_FILE");
                     script_file = Some(ScriptFile::inline(
@@ -1348,7 +1368,15 @@ mod tests {
             let (command, _, script_file, _) = setup_wsl(&run, []);
 
             let args = command.args.iter().map(|arg| arg.to_exposed_lossy());
-            assert!(args.eq(["+o", "history", "-i", "$KICK_SCRIPT_FILE"]));
+            assert_eq!(command.command.to_exposed_lossy(), "env");
+            assert!(args.eq([
+                "HISTFILE=",
+                "bash",
+                "+o",
+                "history",
+                "-i",
+                "$KICK_SCRIPT_FILE"
+            ]));
 
             let Some(ScriptFileKind::Inline { contents, .. }) = script_file.map(|f| f.kind) else {
                 panic!("expected a script");
@@ -1412,17 +1440,17 @@ mod tests {
         for (words, line, extension) in [
             (
                 &["bash", "-el", "{0}"][..],
-                "exec bash -el \"$KICK_SCRIPT_FILE\"",
+                "export HISTFILE=; exec bash -el \"$KICK_SCRIPT_FILE\"",
                 "sh",
             ),
             (
                 &["pwsh", "-Command", "& '{0}'"],
-                "exec pwsh -Command '& '\\'''\"$KICK_SCRIPT_FILE\"''\\'''",
+                "export HISTFILE=; exec pwsh -Command '& '\\'''\"$KICK_SCRIPT_FILE\"''\\'''",
                 "ps1",
             ),
             (
                 &["perl", "", "{0}"],
-                "exec perl '' \"$KICK_SCRIPT_FILE\"",
+                "export HISTFILE=; exec perl '' \"$KICK_SCRIPT_FILE\"",
                 "",
             ),
         ] {
