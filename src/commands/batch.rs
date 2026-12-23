@@ -1002,6 +1002,28 @@ fn bash_script(script: &RStr, pipefail: bool) -> Box<RStr> {
     out.into()
 }
 
+/// The script as it is given to PowerShell, which like on GitHub stops at the
+/// first cmdlet that fails, and exits with the code of the last program.
+fn powershell_script(script: &RStr) -> Box<RStr> {
+    // On the first line so that errors name the right one.
+    let mut out = RString::from("$ErrorActionPreference = 'stop'; ");
+    out.push_rstr(script);
+    // The variable isn't set unless a program was run.
+    out.push_rstr("\nif ((Test-Path -LiteralPath variable:\\LASTEXITCODE)) { exit $LASTEXITCODE }");
+    out.into()
+}
+
+/// The command which runs a script with PowerShell.
+///
+/// NB: The script isn't a file, since Windows PowerShell doesn't run any unless
+/// it is set up to.
+fn powershell_command(powershell: &Generic, path: &Path, script: &RStr) -> Command {
+    let mut c = powershell.command_in(path);
+    c.arg("-Command");
+    c.arg(powershell_script(script));
+    c
+}
+
 /// The extension of a script which is run by the given command, which some
 /// programs insist on.
 fn script_extension(words: &[RString]) -> &'static str {
@@ -1068,10 +1090,7 @@ fn setup_same<'a>(
                 };
 
                 let powershell = found.first().context(missing)?;
-                let mut c = powershell.command_in(path);
-                c.arg("-Command");
-                c.arg(script);
-                Ok((c, &[], None))
+                Ok((powershell_command(powershell, path, script), &[], None))
             }
             Interpreter::Bash { pipefail } => {
                 let bash = find_bash(c)?;
@@ -1148,8 +1167,15 @@ fn setup_wsl<'run, 'a>(
             match interpreter {
                 Interpreter::Powershell | Interpreter::Pwsh => {
                     c = Command::new(interpreter.to_string());
-                    c.args(["-Command"]);
-                    c.arg(script);
+                    // NB: The variables of a script given as an argument would
+                    // be replaced by the shell which WSL starts.
+                    c.args(["-Command", ". '$KICK_SCRIPT_FILE'"]);
+                    script_file = Some(ScriptFile::inline(
+                        Some("KICK_SCRIPT_FILE"),
+                        ScriptArgument::None,
+                        powershell_script(script),
+                        "ps1",
+                    ));
                 }
                 Interpreter::Bash { pipefail } => {
                     c = Command::new("bash");
@@ -1327,19 +1353,26 @@ mod tests {
         }
     }
 
+    const POWERSHELL_ECHO: &str = "$ErrorActionPreference = 'stop'; echo\n\
+        if ((Test-Path -LiteralPath variable:\\LASTEXITCODE)) { exit $LASTEXITCODE }";
+
     #[test]
     fn shells_are_started_in_wsl() {
         for (interpreter, expected, contents) in [
             (
                 Interpreter::Sh,
                 &["bash", "-i", "-c", "exec sh -e $KICK_SCRIPT_FILE"][..],
-                Some("echo"),
+                "echo",
             ),
-            (Interpreter::Pwsh, &["pwsh", "-Command", "echo"], None),
+            (
+                Interpreter::Pwsh,
+                &["pwsh", "-Command", ". '$KICK_SCRIPT_FILE'"],
+                POWERSHELL_ECHO,
+            ),
             (
                 Interpreter::Powershell,
-                &["powershell", "-Command", "echo"],
-                None,
+                &["powershell", "-Command", ". '$KICK_SCRIPT_FILE'"],
+                POWERSHELL_ECHO,
             ),
         ] {
             let run = Run::script("echo", interpreter.clone());
@@ -1354,8 +1387,19 @@ mod tests {
                 ScriptFileKind::Existing { .. } => panic!("expected a script"),
             });
 
-            assert_eq!(written.as_deref(), contents, "{interpreter}");
+            assert_eq!(written.as_deref(), Some(contents), "{interpreter}");
         }
+    }
+
+    #[test]
+    fn powershell_stops_at_the_first_failure() {
+        let powershell = Generic::new("pwsh".into());
+        let command = powershell_command(&powershell, Path::new("dir"), RStr::new("echo"));
+
+        assert_eq!(command.command.to_exposed_lossy(), "pwsh");
+        assert_eq!(command.current_dir.as_deref(), Some(Path::new("dir")));
+        let args = command.args.iter().map(|arg| arg.to_exposed_lossy());
+        assert!(args.eq(["-Command", POWERSHELL_ECHO]), "{:?}", command.args);
     }
 
     #[test]

@@ -116,6 +116,9 @@ A few things to know about how jobs run:
   `shell: bash`, and otherwise only for the last one. Bash still loads your
   startup files first, so that steps have your `PATH`, and what a step runs isn't
   saved to your history.
+* A step with `shell: pwsh` or `powershell` stops at the first cmdlet which
+  fails. A program which fails doesn't stop it, as on GitHub, but the step fails
+  if the last program did.
 * The shells are `bash`, `sh`, `pwsh`, `powershell` and `python`. Any other
   command can be used if it has `{0}` where the path of the script goes, such as
   `bash -el {0}` or `perl {0}`. It is looked up in the same `PATH`, and the
