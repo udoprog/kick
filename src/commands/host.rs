@@ -12,9 +12,14 @@ use crate::process::{Command, CommandOutput, MergedOutput};
 use crate::rstr::RStr;
 
 use super::Run;
+use super::sessions::{self, Claim};
 
 /// How a batch runs its commands.
 pub(super) trait Host: Send + Sync {
+    /// Make the directory of a session, which other runs of kick leave alone
+    /// until the claim is dropped, or for good if it is to be kept.
+    fn claim(&self, dir: &Path, keep: bool) -> Result<Claim>;
+
     /// Set up the files and directories used by a run, and write the script
     /// which it runs if there is one.
     fn prepare(&self, run: &Run, script: Option<(&Path, &RStr)>) -> Result<()>;
@@ -37,6 +42,10 @@ pub(super) trait Host: Send + Sync {
 pub(super) struct System;
 
 impl Host for System {
+    fn claim(&self, dir: &Path, keep: bool) -> Result<Claim> {
+        sessions::claim(dir, keep)
+    }
+
     fn prepare(&self, run: &Run, script: Option<(&Path, &RStr)>) -> Result<()> {
         for path in run.files() {
             if let Some(parent) = path.parent() {
@@ -90,13 +99,13 @@ impl Host for System {
     }
 }
 
-fn make_dir(path: &Path) -> Result<()> {
+pub(super) fn make_dir(path: &Path) -> Result<()> {
     fs::create_dir_all(path).with_context(|| Message::CreatingDir(path.to_owned()))
 }
 
 /// Create an empty file which only its owner can access, since scripts and what
 /// steps write can have secrets.
-fn create_file(path: &Path) -> io::Result<File> {
+pub(super) fn create_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);
 

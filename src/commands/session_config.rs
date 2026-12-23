@@ -14,6 +14,7 @@ use crate::shell::Shell;
 use crate::tilde::Tilde;
 use crate::workflows::{Tree, Unset, WorkflowManifest, WorkflowManifests};
 
+use super::sessions::SESSIONS_DIR;
 use super::{LoadedWorkflows, RunOn};
 
 const GITHUB_SERVER: &str = "https://github.com";
@@ -87,7 +88,7 @@ impl<'a, 'cx> SessionConfig<'a, 'cx> {
     /// The directory of everything which is only for this session.
     pub(super) fn session_dir(&self) -> Result<PathBuf> {
         let cache = self.cache_dir()?;
-        Ok(cache.join("sessions").join(&self.id))
+        Ok(cache.join(SESSIONS_DIR).join(&self.id))
     }
 
     pub(super) fn cache_dir(&self) -> Result<&'cx Path> {

@@ -6,7 +6,7 @@ use clap::Parser;
 use fanfare::Scope;
 use relative_path::RelativePathBuf;
 
-use crate::commands::{ActionConfig, BatchOptions, Record, Session, redact_value};
+use crate::commands::{self, ActionConfig, BatchOptions, Record, Session, redact_value};
 use crate::ctxt::Ctxt;
 use crate::execution::{Execution, ExecutionItem, ExecutionSpec, ExecutionStore, GithubActionSpec};
 use crate::model::Repo;
@@ -70,6 +70,8 @@ async fn run_plan<'repo>(
     existing: Option<&mut Execution>,
     global_repos: bool,
 ) -> Result<()> {
+    commands::remove_abandoned(with_repos.cx());
+
     let repos_meta: Vec<(RelativePathBuf, String)> = with_repos
         .cx()
         .repos()

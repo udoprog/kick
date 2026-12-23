@@ -51,6 +51,9 @@ use self::schedule::{
 mod scheduler;
 use self::scheduler::Scheduler;
 
+mod sessions;
+pub(crate) use self::sessions::remove_abandoned;
+
 mod uses;
 use self::uses::{ActionName, Uses};
 

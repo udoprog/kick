@@ -9,7 +9,7 @@ use relative_path::RelativePathBuf;
 use termcolor::{Buffer, WriteColor};
 
 use crate::cli::WithRepos;
-use crate::commands::{Batch, BatchOptions, Colors, LoadedWorkflows, Record, Session};
+use crate::commands::{self, Batch, BatchOptions, Colors, LoadedWorkflows, Record, Session};
 use crate::ctxt::Ctxt;
 use crate::error::{Context, Error, Message, Result};
 use crate::execution::{Execution, ExecutionItem, ExecutionSpec, ExecutionStore, RunSpec};
@@ -317,6 +317,8 @@ async fn run_plan<'repo>(
 ) -> Result<()> {
     let version_env = opts.version_env.as_deref().unwrap_or("KICK_VERSION");
     let version = version_value.map(|v| (version_env, v));
+
+    commands::remove_abandoned(with_repos.cx());
 
     let repos_meta: Vec<(RelativePathBuf, String)> = with_repos
         .cx()

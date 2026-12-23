@@ -143,9 +143,10 @@ A few things to know about how jobs run:
   if there is one, and otherwise your own.
 * These files, `$RUNNER_TEMP` and the scripts of the steps are in a directory
   which is only for that repo and that run, and is removed at the end also if a
-  step fails. `--keep` leaves it, and `-VV` shows where it is. `$RUNNER_TEMP` is
-  emptied as each job starts, so a step can leave files there for later steps of
-  the same job.
+  step fails. If kick is killed, the next `kick run` or `kick github-action`
+  removes it. `--keep` leaves it for good, and `-VV` shows where it is.
+  `$RUNNER_TEMP` is emptied as each job starts, so a step can leave files there
+  for later steps of the same job.
 * Expressions can read `github.workspace`, which is the directory of the repo,
   `github.server_url`, `github.token`, `github.repository` and
   `github.repository_owner` if the repo is on GitHub, `github.action_path` in an

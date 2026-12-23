@@ -30,6 +30,7 @@ use crate::terminal::{self, Shown};
 use crate::workflows::{Matrix, Step, Tree};
 
 use super::host::Host;
+use super::sessions::Claim;
 use super::{
     ActionConfig, ActionRunner, ActionRunners, Batch, Record, Run, RunKind, RunOn, Session,
     SessionConfig, StepEnv, build_steps,
@@ -52,6 +53,8 @@ struct Fake {
     /// The files and directories which were set up for each of the runs.
     made: Mutex<Vec<BTreeSet<PathBuf>>>,
     removed: Mutex<Vec<PathBuf>>,
+    /// The directories which were claimed, and whether they are to be kept.
+    claimed: Mutex<Vec<(PathBuf, bool)>>,
     /// What was in `$RUNNER_TEMP` as each of the runs started.
     temps: Mutex<Vec<Vec<&'static str>>>,
     /// The `PATH` of the commands which were run, if it was set.
@@ -112,6 +115,11 @@ impl Fake {
 }
 
 impl Host for Fake {
+    fn claim(&self, dir: &Path, keep: bool) -> Result<Claim> {
+        self.claimed.lock().unwrap().push((dir.to_owned(), keep));
+        Ok(Claim::default())
+    }
+
     fn prepare(&self, run: &Run, script: Option<(&Path, &RStr)>) -> Result<()> {
         let source = match (&run.run, script) {
             (RunKind::Node { script_file, .. }, _) => {
@@ -627,6 +635,9 @@ fn command_over_several_repos() {
         recorded,
         "$ git status\none\n└ exit code 0\n$ git status\ntwo\n└ exit code 2\n"
     );
+
+    // There is nothing to put in the directory of the session.
+    assert_eq!(*host.claimed.lock().unwrap(), []);
 }
 
 #[test]
@@ -672,6 +683,10 @@ fn command_over_several_repos_not_started() {
     struct Missing;
 
     impl Host for Missing {
+        fn claim(&self, _: &Path, _: bool) -> Result<Claim> {
+            unreachable!()
+        }
+
         fn prepare(&self, _: &Run, _: Option<(&Path, &RStr)>) -> Result<()> {
             Ok(())
         }
@@ -2557,6 +2572,10 @@ fn what_a_session_made_is_removed_unless_kept() {
         let mut removed = vec![session.join("temp")];
         removed.extend((!keep).then(|| session.to_owned()));
         assert_eq!(*host.removed.lock().unwrap(), removed);
+
+        // Once, before the first step.
+        let claimed = [(session.to_owned(), keep)];
+        assert_eq!(*host.claimed.lock().unwrap(), claimed);
 
         let made = host.made.lock().unwrap();
 

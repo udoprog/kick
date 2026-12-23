@@ -14,6 +14,7 @@ use crate::workflows::Eval;
 
 use super::env::TEMP_DIR;
 use super::host::{self, Host};
+use super::sessions::Claim;
 use super::{ActionRunners, Actions, Remediations, SessionConfig};
 
 const CURL: &str = "curl --proto '=https' --tlsv1.2 -sSf";
@@ -38,6 +39,8 @@ pub(crate) struct Session {
     pub(super) runners: ActionRunners,
     /// The directory of the session, which is removed at the end of it.
     dir: Option<PathBuf>,
+    /// Keeps other runs from removing the directory, once there is one.
+    claim: Option<Claim>,
     /// Unique sequence number.
     sequence: u32,
     /// Keep temporary files.
@@ -58,6 +61,7 @@ impl Session {
             actions: Actions::default(),
             runners: ActionRunners::default(),
             dir: c.session_dir().ok(),
+            claim: None,
             sequence: 0,
             keep: c.keep,
             host: Arc::new(host::System),
@@ -71,6 +75,16 @@ impl Session {
             Some(dir) => self.host.remove(&dir.join(TEMP_DIR)),
             None => Ok(()),
         }
+    }
+
+    /// Claim the directory of the session, which is to be done before anything
+    /// is put in it.
+    pub(super) fn claim(&mut self) -> Result<()> {
+        if let (None, Some(dir)) = (&self.claim, &self.dir) {
+            self.claim = Some(self.host.claim(dir, self.keep)?);
+        }
+
+        Ok(())
     }
 
     /// Access a unique sequence number.

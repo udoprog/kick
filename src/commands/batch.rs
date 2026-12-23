@@ -693,6 +693,11 @@ async fn execute(
     let host = session.host.clone();
     let script = script.as_ref().map(|(p, contents)| (&**p, &**contents));
 
+    // NB: Plain commands have nothing in there.
+    if script.is_some() || run.temp_path.is_some() {
+        session.claim()?;
+    }
+
     host.prepare(run, script)?;
 
     let log = if show.buffered {
