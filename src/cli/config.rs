@@ -776,6 +776,7 @@ fn transfer(
     let depends_on_version = src_projects.depends_on_version(&project.key);
     let entry = src_projects.take_entry(&project.key)?;
     let mut dst_projects = Projects::open_global(&dest_file, global)?;
+    dst_projects.version_if_empty()?;
 
     if depends_on_version && src_projects.version()? != dst_projects.version()? {
         return Err(Error::new(Message::ConfigTransferVersions {
@@ -2881,6 +2882,48 @@ mod tests {
 
         f.run(None, transfer_action("a", "b", Some("~/b"))).unwrap();
         assert!(read(&b).contains("[repo.\"~/b\"]"));
+    }
+
+    #[test]
+    fn transfer_adds_the_version_to_a_file_with_only_comments() {
+        let f = Fixture::new();
+        let comments = "# Comment.\n# priority = 0\n";
+
+        let old = "[repo.\"~/a\"]\nurl = \"https://example.com/a\"\n\
+            [repo.\"~/b\"]\ndocumentation = \"{{literal docs}}\"\n";
+        let old = f.repo("old", old);
+        f.repo(
+            "new",
+            "kick = \"1.0\"\n\n[repo.\"~/c\"]\ndocumentation = \"{{docs}}\"\n",
+        );
+        let a = f.repo("a", comments);
+        let b = f.repo("b", comments);
+        let c = f.repo("c", comments);
+
+        f.run(None, transfer_action("old", "a", Some("~/a")))
+            .unwrap();
+        assert_eq!(
+            read(&a),
+            format!(
+                "{comments}\nkick = \"1.0\"\n\n[repo.\"~/a\"]\nurl = \"https://example.com/a\"\n"
+            )
+        );
+
+        // The template would be read with the syntax of the added version.
+        let before = read(&old);
+        let e = error(f.run(None, transfer_action("old", "b", Some("~/b"))));
+        assert!(e.contains("kick config fix"), "{e}");
+        assert_eq!(read(&old), before);
+        assert_eq!(read(&b), comments);
+
+        f.run(None, transfer_action("new", "c", Some("~/c")))
+            .unwrap();
+        assert_eq!(
+            read(&c),
+            format!(
+                "{comments}\nkick = \"1.0\"\n\n[repo.\"~/c\"]\ndocumentation = \"{{{{docs}}}}\"\n"
+            )
+        );
     }
 
     #[test]
