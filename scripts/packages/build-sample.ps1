@@ -30,16 +30,18 @@ fn main() {
 "@ | Set-Content -Path (Join-Path $sample "src\main.rs") -Encoding UTF8
 
     @"
+kick = "1.0"
+
 [package]
 binaries = true
 
 [[package.files]]
 source = "sample.txt"
-dest = "share/sample-app"
+dest = "share/sample-app/"
 
 [[package.files]]
 source = "sample.conf"
-dest = "etc/sample-app"
+dest = "etc/sample-app/"
 "@ | Set-Content -Path (Join-Path $sample "Kick.toml") -Encoding UTF8
 
     "hello from sample-app" | Set-Content -Path (Join-Path $sample "sample.txt") -Encoding UTF8

@@ -31,22 +31,24 @@ fn main() {
 EOF
 
 cat > "$SAMPLE/Kick.toml" <<'EOF'
+kick = "1.0"
+
 [package]
 binaries = true
 
 [[package.files]]
 source = "sample.txt"
-dest = "usr/share/sample-app"
+dest = "usr/share/sample-app/"
 mode = "0644"
 
 [[package.files]]
 source = "helper.sh"
-dest = "usr/share/sample-app"
+dest = "usr/share/sample-app/"
 mode = "0755"
 
 [[package.files]]
 source = "sample.conf"
-dest = "etc/sample-app"
+dest = "etc/sample-app/"
 mode = "0640"
 
 [package.deb.depends]
