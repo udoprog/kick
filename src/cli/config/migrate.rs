@@ -153,12 +153,13 @@ pub(super) fn entry(ui: &Scope, cx: &Cx<'_>, opts: &Options<'_>) -> Result<()> {
     }
 
     if let Err(error) = fs::rename(&staging, &target) {
-        let error = Err::<(), _>(error)
-            .with_context(|| Message::RenamingPath {
+        let error = Error::with_source(
+            Message::RenamingPath {
                 from: staging.clone(),
                 to: target.clone(),
-            })
-            .unwrap_err();
+            },
+            error,
+        );
         return Err(unstage(&top, &staging, &moves, error));
     }
 
@@ -208,16 +209,18 @@ fn plan(top: &Path) -> Result<(Vec<OsString>, Vec<OsString>)> {
 /// Move every entry in `moves` from `top` into `staging`, moving them back
 /// and removing `staging` if any move fails.
 fn stage(top: &Path, staging: &Path, moves: &[OsString]) -> Result<()> {
-    for (n, entry) in moves.iter().enumerate() {
+    let mut moved = Vec::with_capacity(moves.len());
+
+    for entry in moves {
         let from = top.join(entry);
         let to = staging.join(entry);
 
         if let Err(error) = fs::rename(&from, &to) {
-            let error = Err::<(), _>(error)
-                .with_context(|| Message::MovingFile { from, to })
-                .unwrap_err();
-            return Err(unstage(top, staging, &moves[..n], error));
+            let error = Error::with_source(Message::MovingFile { from, to }, error);
+            return Err(unstage(top, staging, &moved, error));
         }
+
+        moved.push(entry.clone());
     }
 
     Ok(())
@@ -237,9 +240,7 @@ fn unstage(top: &Path, staging: &Path, moved: &[OsString], error: Error) -> Erro
 
     if stuck.is_empty() {
         let _ = fs::remove_dir(staging);
-        return Err::<(), _>(error)
-            .context(Message::ConfigMigrateNothingMoved)
-            .unwrap_err();
+        return Error::with_source(Message::ConfigMigrateNothingMoved, error);
     }
 
     let stuck = stuck
@@ -247,10 +248,11 @@ fn unstage(top: &Path, staging: &Path, moved: &[OsString], error: Error) -> Erro
         .map(|p| p.tilde().to_string())
         .collect::<Vec<_>>();
 
-    Err::<(), _>(error)
-        .context(Message::ConfigMigrateUnstageFailed {
+    Error::with_source(
+        Message::ConfigMigrateUnstageFailed {
             top: top.to_owned(),
             stuck: stuck.join(", "),
-        })
-        .unwrap_err()
+        },
+        error,
+    )
 }

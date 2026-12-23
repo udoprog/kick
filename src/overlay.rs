@@ -516,14 +516,18 @@ fn create_parents(path: &Path) -> Result<Vec<PathBuf>> {
 
     missing.reverse();
 
-    for (n, dir) in missing.iter().enumerate() {
-        if let Err(error) = fs::create_dir(dir) {
-            remove_dirs(&missing[..n]);
-            return Err(error).with_context(|| Message::Path(dir.to_owned()));
+    let mut created = Vec::with_capacity(missing.len());
+
+    for dir in missing {
+        if let Err(error) = fs::create_dir(&dir) {
+            remove_dirs(&created);
+            return Err(error).with_context(|| Message::Path(dir));
         }
+
+        created.push(dir);
     }
 
-    Ok(missing)
+    Ok(created)
 }
 
 /// Remove directories created by [`create_parents`] if they are empty.

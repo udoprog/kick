@@ -203,17 +203,17 @@ fn tail(text: &str, n: usize) -> Tail<'_> {
         };
     }
 
-    let mut seen = 0;
+    let mut seen = 0usize;
 
     for (index, b) in body.bytes().enumerate().rev() {
         if b != b'\n' {
             continue;
         }
 
-        seen += 1;
+        seen = seen.saturating_add(1);
 
         if seen == n {
-            let start = index + 1;
+            let start = index.saturating_add(1);
             // Every omitted line is terminated by a newline.
             let omitted = body.get(..start).map_or(0, |s| s.matches('\n').count());
             let text = text.get(start..).unwrap_or_default();

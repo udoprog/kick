@@ -436,12 +436,12 @@ impl RepoSets {
         let existing = load_file(&path)?.unwrap_or_default();
         let mut lines = existing.raw;
         let mut present: HashSet<RelativePathBuf> = existing.order.into_iter().collect();
-        let mut added = 0;
+        let mut added = 0usize;
 
         for repo in repos {
             if present.insert(repo.clone()) {
                 lines.push(repo.as_str().to_owned());
-                added += 1;
+                added = added.saturating_add(1);
             }
         }
 
@@ -469,7 +469,7 @@ impl RepoSets {
         let to_remove: HashSet<&RelativePath> =
             repos.iter().map(|r| r.as_relative_path()).collect();
         let mut lines = Vec::with_capacity(existing.raw.len());
-        let mut removed = 0;
+        let mut removed = 0usize;
 
         for line in existing.raw {
             let trimmed = line.trim();
@@ -479,7 +479,7 @@ impl RepoSets {
             }
 
             if to_remove.contains(RelativePath::new(trimmed)) {
-                removed += 1;
+                removed = removed.saturating_add(1);
             } else {
                 lines.push(line);
             }
@@ -773,7 +773,7 @@ impl RepoSet {
 
     /// Number of unique repos in the set.
     pub(crate) fn len(&self) -> usize {
-        self.order.len() + self.added.len()
+        self.order.len().saturating_add(self.added.len())
     }
 
     /// Iterate over all repos in the set in deterministic order.

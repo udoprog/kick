@@ -163,15 +163,18 @@ pub(crate) fn parse_uses(uses: &str) -> Option<(&str, &str)> {
         return None;
     }
 
-    let mut it = path.splitn(3, '/');
-    let owner = it.next()?;
-    let repo = it.next()?;
+    let (owner, rest) = path.split_once('/')?;
+
+    let (repo, name) = match rest.split_once('/') {
+        Some((repo, rest)) => (repo, path.strip_suffix(rest)?.strip_suffix('/')?),
+        None => (rest, path),
+    };
 
     if owner.is_empty() || repo.is_empty() {
         return None;
     }
 
-    Some((&path[..owner.len() + 1 + repo.len()], version))
+    Some((name, version))
 }
 
 /// The latest versions found among the refs of an action repo.
@@ -386,7 +389,8 @@ fn refresh(scope: &Scope, options: &Options<'_>, tally: Tally) -> Result<LatestV
         .filter(|name| {
             options.force
                 || cache.actions.get(name.as_str()).is_none_or(|e| {
-                    options.now - e.fetched_at >= MAX_AGE || e.fetched_at > options.now
+                    options.now.signed_duration_since(e.fetched_at) >= MAX_AGE
+                        || e.fetched_at > options.now
                 })
         })
         .cloned()

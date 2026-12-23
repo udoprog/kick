@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 use std::path::PathBuf;
 
-use crate::error::{Context, Message, Result};
+use crate::error::{Context, Error, Message, Result};
 use sha2::{Digest, Sha256};
 
 use crate::config::{ConfigCommand, Deploy, SystemdScope};
@@ -1076,7 +1076,7 @@ impl Steps {
     pub(super) fn script(&self, marker: &Marker) -> Result<String> {
         let mut script = String::from("set -eu\n");
         self.write_script(&mut script, marker)
-            .expect("writing to String cannot fail");
+            .map_err(|fmt::Error| Error::new(Message::DeployWritingScript))?;
         Ok(script)
     }
 

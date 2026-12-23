@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::error::Result;
+use crate::error::{Context, Message, Result};
 use musli::{Decode, Encode};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -62,7 +62,7 @@ impl File {
             self.line_starts.push(self.data.len());
         }
 
-        write!(self.data, "{line}").unwrap();
+        _ = write!(self.data, "{line}");
     }
 
     /// Ensure that file has a trailing newline.
@@ -79,21 +79,24 @@ impl File {
             return Ok(Default::default());
         }
 
-        let line = match self.line_starts.binary_search(&offset) {
-            Ok(exact) => exact,
-            Err(0) => return Ok(Default::default()),
-            Err(n) => n - 1,
+        let next = self.line_starts.partition_point(|&start| start <= offset);
+
+        let Some(line) = next.checked_sub(1) else {
+            return Ok(Default::default());
         };
 
-        let line_start = self.line_starts[line];
+        let start = self.line_starts.get(line).copied();
+        let end = self.line_starts.get(next).copied();
 
-        let rest = match self.line_starts.get(line + 1) {
-            Some(next) => self.data[line_start..*next].trim_end(),
-            None => self.data[line_start..].trim_end(),
-        };
+        let (start, string) = start
+            .and_then(|start| {
+                let end = end.unwrap_or(self.data.len());
+                Some((start, self.data.get(start..end)?))
+            })
+            .context(Message::FileOffsetOutOfRange { offset })?;
 
-        let column = offset.saturating_sub(line_start);
-        Ok((LineColumn { line, column }, rest))
+        let column = offset.saturating_sub(start);
+        Ok((LineColumn { line, column }, string.trim_end()))
     }
 }
 
@@ -169,7 +172,7 @@ fn line_starts(source: &str) -> Vec<usize> {
 
     for (index, n) in source.bytes().enumerate() {
         if n == b'\n' {
-            output.push(index + 1);
+            output.push(index.saturating_add(1));
         }
     }
 

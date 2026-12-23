@@ -826,7 +826,7 @@ impl Paginate for PagedWorkflowRuns {
 
     #[inline]
     fn next_page(&mut self) -> usize {
-        let page = self.page + 1;
+        let page = self.page.saturating_add(1);
         self.page = page;
         page
     }
@@ -875,7 +875,7 @@ where
 
     #[inline]
     fn next_page(&mut self) -> usize {
-        let page = self.page + 1;
+        let page = self.page.saturating_add(1);
         self.page = page;
         page
     }

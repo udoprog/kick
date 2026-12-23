@@ -699,7 +699,11 @@ fn list_jobs(
 
         let len = entries.len();
         for (idx, (job_id, name, matrix_str)) in entries.into_iter().enumerate() {
-            let connector = if idx + 1 == len { "└─" } else { "├─" };
+            let connector = if idx.saturating_add(1) == len {
+                "└─"
+            } else {
+                "├─"
+            };
             write!(o, "    ")?;
             o.set_color(&colors.muted)?;
             write!(o, "{connector} ")?;

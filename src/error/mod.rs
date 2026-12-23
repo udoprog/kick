@@ -33,6 +33,14 @@ impl Error {
         }
     }
 
+    /// Construct an error with a message and what caused it.
+    pub(crate) fn with_source(message: Message, source: impl Into<Source>) -> Self {
+        Self {
+            message: Box::new(message),
+            source: Some(Box::new(source.into())),
+        }
+    }
+
     /// The outermost typed message of this error.
     pub(crate) fn message(&self) -> &Message {
         &self.message

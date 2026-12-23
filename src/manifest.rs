@@ -124,16 +124,16 @@ impl FromStr for ManifestVersion {
 /// Parse a TOML file, where an error shows the line it is on.
 pub(crate) fn parse(source: &str) -> Result<Document> {
     nondestructive::toml::from_slice(source).map_err(|error| {
-        let at = error.span().start.min(source.len());
-        let at = (0..=at).rev().find(|&i| source.is_char_boundary(i));
-        let before = &source[..at.unwrap_or_default()];
+        let at = source.floor_char_boundary(error.span().start);
+        let before = source.get(..at).unwrap_or(source);
 
-        let start = before.rfind('\n').map_or(0, |i| i + 1);
-        let text = source[start..].lines().next().unwrap_or_default();
+        let lines = before.matches('\n').count();
+        let start = before.rsplit('\n').next().unwrap_or(before);
+        let text = source.lines().nth(lines).unwrap_or_default();
 
         Error::new(Message::ParsingManifest {
-            line: before.matches('\n').count() + 1,
-            column: before[start..].chars().count() + 1,
+            line: lines.saturating_add(1),
+            column: start.chars().count().saturating_add(1),
             text: text.to_owned(),
             detail: error.kind().to_string(),
         })
@@ -142,22 +142,22 @@ pub(crate) fn parse(source: &str) -> Result<Document> {
 
 /// Parse a TOML file into a table, which is independent of the document.
 pub(crate) fn parse_table(source: &str) -> Result<Table> {
-    Ok(settings(&parse(source)?))
+    settings(&parse(source)?)
 }
 
 /// All the keys in the root of a document.
-pub(crate) fn settings(doc: &Document) -> Table {
-    match Value::new(doc.as_ref()) {
+pub(crate) fn settings(doc: &Document) -> Result<Table> {
+    Ok(match Value::new(doc.as_ref())? {
         Value::Table(table) => table,
         _ => Table::new(),
-    }
+    })
 }
 
 /// The settings in the root of a configuration file, without its version.
-pub(crate) fn root(doc: &Document) -> Table {
-    let mut table = settings(doc);
+pub(crate) fn root(doc: &Document) -> Result<Table> {
+    let mut table = settings(doc)?;
     table.remove(VERSION_KEY);
-    table
+    Ok(table)
 }
 
 #[cfg(test)]
@@ -196,7 +196,7 @@ mod tests {
     #[test]
     fn root_does_not_include_the_version() {
         let doc = parse("kick = \"1.0\"\nlicense = \"MIT\"\n").unwrap();
-        assert_eq!(root(&doc).keys().collect::<Vec<_>>(), ["license"]);
+        assert_eq!(root(&doc).unwrap().keys().collect::<Vec<_>>(), ["license"]);
     }
 
     #[test]

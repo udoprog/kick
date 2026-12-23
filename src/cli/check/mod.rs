@@ -86,10 +86,11 @@ pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts)
     )?;
 
     if opts.url_checks && urls.check_urls() > 0 {
-        problems += scope
+        let bad = scope
             .step("checking urls")
             .run_async(|step| async move { url_checks(&step, paths, urls).await })
             .await?;
+        problems = problems.saturating_add(bad);
     }
 
     Ok(problems)
@@ -103,7 +104,7 @@ pub(crate) const FINDINGS: u8 = 3;
 /// which are staged but not saved, or problems which kick doesn't fix, of which
 /// `problems` are those returned by [`entry`].
 pub(crate) fn leaves_work(cx: &Ctxt<'_>, problems: usize) -> bool {
-    cx.can_save() || problems + changes::unfixed_problems(cx) > 0
+    cx.can_save() || problems > 0 || changes::unfixed_problems(cx) > 0
 }
 
 /// Get the latest versions of the actions used by the repos which are checked
@@ -298,7 +299,7 @@ pub(crate) fn check_crates(
     scope.step("checking Cargo.toml").run(|step| {
         for (idx, manifest) in packages.iter().enumerate() {
             if pkg_total > 1 {
-                step.progress(idx + 1, pkg_total);
+                step.progress(idx.saturating_add(1), pkg_total);
             }
 
             let rust_version = primary_package.rust_version(crates);
@@ -353,7 +354,7 @@ pub(crate) fn check_crates(
                 }
 
                 if pkg_total > 1 {
-                    step.progress(idx + 1, pkg_total);
+                    step.progress(idx.saturating_add(1), pkg_total);
                 }
 
                 let params = cx.repo_params(crates, package, repo)?;
@@ -453,7 +454,7 @@ async fn url_checks(scope: &Scope, paths: Paths<'_>, urls: Urls) -> Result<usize
                 failed.extend(result);
 
                 scope.progress(count, total);
-                count += 1;
+                count = count.saturating_add(1);
             }
         }
     }

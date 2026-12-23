@@ -7,7 +7,7 @@ use std::str;
 use std::sync::Mutex;
 use std::thread;
 
-use crate::error::{Context, Message, Result};
+use crate::error::{Context, Error, Message, Result};
 use bstr::BString;
 use fanfare::Scope;
 use gix::ObjectId;
@@ -129,9 +129,7 @@ impl Actions {
             match open_repo(&group.repo_dir) {
                 Ok(repo) => opened.push(Some(repo)),
                 Err(error) => {
-                    let error = ActionError::from(
-                        Err::<(), _>(error).context(group.context()).unwrap_err(),
-                    );
+                    let error = ActionError::from(Error::with_source(group.context(), error));
 
                     for action in &group.actions {
                         runners.insert_error(action.to_string(), error.clone());
@@ -142,7 +140,7 @@ impl Actions {
             }
         }
 
-        let fetched = fetch_all(scope, &groups, &opened);
+        let fetched = fetch_all(scope, &groups, &opened)?;
 
         // Load, export and register in a deterministic order.
         for (index, action) in order {
@@ -164,11 +162,12 @@ impl Actions {
 
             if let Err(error) = result {
                 let key = action.to_string();
-                let error = Err::<(), _>(error)
-                    .context(Message::SyncingGithubAction {
+                let error = Error::with_source(
+                    Message::SyncingGithubAction {
                         action: key.clone(),
-                    })
-                    .unwrap_err();
+                    },
+                    error,
+                );
                 runners.insert_error(key, error);
             }
         }
@@ -330,7 +329,7 @@ fn fetch_all(
     scope: &Scope,
     groups: &[RepoGroup<'_>],
     opened: &[Option<(gix::ThreadSafeRepository, bool)>],
-) -> Vec<Fetched> {
+) -> Result<Vec<Fetched>> {
     let jobs = groups
         .iter()
         .zip(opened)
@@ -338,10 +337,8 @@ fn fetch_all(
         .filter_map(|(index, (group, opened))| Some((index, group, opened.as_ref()?)))
         .collect::<Vec<_>>();
 
-    let mut results = (0..groups.len()).map(|_| None).collect::<Vec<Fetched>>();
-
     if jobs.is_empty() {
-        return results;
+        return Ok(groups.iter().map(|_| None).collect());
     }
 
     let progress = scope.group("fetching actions", jobs.len());
@@ -350,7 +347,7 @@ fn fetch_all(
 
     let parent = tracing::Span::current();
 
-    let done = thread::scope(|s| {
+    let results = thread::scope(|s| {
         let handles = (0..workers)
             .map(|_| {
                 let next = &next;
@@ -378,19 +375,21 @@ fn fetch_all(
 
         handles
             .into_iter()
-            .flat_map(|handle| {
+            .map(|handle| {
                 handle
                     .join()
-                    .unwrap_or_else(|e| std::panic::resume_unwind(e))
+                    .map_err(|_| Error::new(Message::ActionFetchWorkerPanicked))
             })
             .collect::<Vec<_>>()
     });
 
-    for (index, result) in done {
-        results[index] = Some(result);
+    let mut done = HashMap::new();
+
+    for result in results {
+        done.extend(result?);
     }
 
-    results
+    Ok((0..groups.len()).map(|index| done.remove(&index)).collect())
 }
 
 /// Fetch every version of a repo group in one call.

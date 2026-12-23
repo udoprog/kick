@@ -1211,11 +1211,7 @@ impl Git {
         let username = username.context(Message::GitMissingUsername)?;
         let password = password.context(Message::GitMissingPassword)?;
 
-        let mut combined = Vec::with_capacity(username.len() + password.len() + 1);
-        combined.extend_from_slice(&username);
-        combined.push(b':');
-        combined.extend_from_slice(&password);
-
+        let combined = [&username[..], b":", &password[..]].concat();
         Ok(Credentials { combined })
     }
 }

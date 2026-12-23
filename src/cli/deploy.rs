@@ -445,7 +445,8 @@ fn ask_profile<'a>(label: &str, names: &[&'a str]) -> Result<&'a str> {
         .context(ErrorMessage::WritingOutput)?;
 
     for (index, name) in names.iter().enumerate() {
-        writeln!(stderr, "  {}) {name}", index + 1).context(ErrorMessage::WritingOutput)?;
+        writeln!(stderr, "  {}) {name}", index.saturating_add(1))
+            .context(ErrorMessage::WritingOutput)?;
     }
 
     loop {
@@ -2741,7 +2742,7 @@ fn remote_command(script: &str) -> String {
 /// quotes and backslashes are escaped outside of the quotes, where both read
 /// them the same.
 fn quote_portable(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
+    let mut out = String::with_capacity(value.len().saturating_add(2));
     let mut open = false;
 
     for c in value.chars() {

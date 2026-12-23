@@ -432,7 +432,11 @@ pub(crate) fn entry(ui: &Scope, cx: &Cx<'_>, opts: &Opts) -> Result<()> {
 
             root(cx, &global, path.as_deref(), *clear)?;
         }
-        Action::Repos(..) | Action::Migrate { .. } => unreachable!("handled above"),
+        Action::Repos(..) | Action::Migrate { .. } => {
+            return Err(Error::new(Message::Bug {
+                what: "`kick config` did not handle a command early",
+            }));
+        }
     }
 
     Ok(())
@@ -990,7 +994,10 @@ fn sync_locations(
 
         handles
             .into_iter()
-            .map(|h| h.join().expect("sync worker panicked"))
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(Error::new(Message::ConfigSyncWorkerPanicked)))
+            })
             .collect()
     });
 
@@ -1059,10 +1066,10 @@ fn sync_checkout(scope: &Scope, git: &Git, dir: &Path) -> Result<SyncOutcome> {
             // an empty remote (such as a newly added `origin` with no commits)
             // so the initial push can set up tracking automatically.
             let remotes = git.remotes(scope, dir)?;
-            let candidate = remotes
-                .iter()
-                .find(|r| r.as_str() == "origin")
-                .or_else(|| (remotes.len() == 1).then(|| &remotes[0]));
+            let candidate = match &remotes[..] {
+                [remote] => Some(remote),
+                remotes => remotes.iter().find(|r| r.as_str() == "origin"),
+            };
 
             let Some(remote) = candidate else {
                 return Err(Error::new(Message::ConfigNoUpstreamBranch {
@@ -1228,7 +1235,7 @@ pub(super) fn commits(n: usize) -> String {
 /// replace its settings with them.
 fn apply(projects: &mut Projects, global: &Global, key: &str, edited: &str) -> Result<()> {
     let doc = manifest::parse(edited).context(Message::InvalidToml)?;
-    let table = manifest::settings(&doc);
+    let table = manifest::settings(&doc).context(Message::InvalidToml)?;
     let errors = config::validate_global_repo(global, projects.version()?, table)?;
 
     if !errors.is_empty() {

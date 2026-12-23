@@ -242,15 +242,15 @@ impl Execution {
 
     /// Count `(succeeded, failed, pending)` items.
     pub(crate) fn counts(&self) -> (usize, usize, usize) {
-        let mut succeeded = 0;
-        let mut failed = 0;
-        let mut pending = 0;
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+        let mut pending = 0usize;
 
         for item in &self.items {
             match item.status {
-                ItemStatus::Succeeded => succeeded += 1,
-                ItemStatus::Failed => failed += 1,
-                ItemStatus::Pending => pending += 1,
+                ItemStatus::Succeeded => succeeded = succeeded.saturating_add(1),
+                ItemStatus::Failed => failed = failed.saturating_add(1),
+                ItemStatus::Pending => pending = pending.saturating_add(1),
             }
         }
 
@@ -616,7 +616,7 @@ impl ExecutionStore {
     pub(crate) fn gc(&self, max_keep: usize, max_age: Duration) -> Result<usize> {
         let ids = self.list_ids()?;
         let now = SystemTime::now();
-        let mut removed = 0;
+        let mut removed = 0usize;
 
         self.remove_temporary(now, max_age);
 
@@ -640,7 +640,7 @@ impl ExecutionStore {
 
             if fs::remove_file(&path).is_ok() {
                 tracing::trace!(path = %path.tilde(), "Removed old execution");
-                removed += 1;
+                removed = removed.saturating_add(1);
             }
         }
 
@@ -696,7 +696,7 @@ pub(crate) fn gc_old_changes(state_base: Option<&Path>, max_age: Duration) -> Re
     };
 
     let now = SystemTime::now();
-    let mut removed = 0;
+    let mut removed = 0usize;
 
     let global_changes = base.join("global-changes.gz");
     if global_changes.is_file()
@@ -704,7 +704,7 @@ pub(crate) fn gc_old_changes(state_base: Option<&Path>, max_age: Duration) -> Re
         && fs::remove_file(&global_changes).is_ok()
     {
         tracing::trace!(path = %global_changes.tilde(), "Removed old global changes");
-        removed += 1;
+        removed = removed.saturating_add(1);
     }
 
     let projects_dir = base.join("projects");
@@ -730,7 +730,7 @@ pub(crate) fn gc_old_changes(state_base: Option<&Path>, max_age: Duration) -> Re
 
         if is_older_than(&path, now, max_age) && fs::remove_file(&path).is_ok() {
             tracing::trace!(path = %path.tilde(), "Removed old staged changes");
-            removed += 1;
+            removed = removed.saturating_add(1);
         }
     }
 

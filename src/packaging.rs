@@ -366,7 +366,6 @@ fn infer_mode_from_meta(m: &Metadata, _: &Path) -> Result<(Mode, bool)> {
         return Err(Message::NotAFile.into());
     }
     let mode = m.permissions().mode() as u16;
-    debug_assert!(mode & REGULAR_FILE == REGULAR_FILE);
     Ok((Mode { raw: mode & 0o777 }, mode & 0o111 != 0))
 }
 

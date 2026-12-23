@@ -1221,7 +1221,7 @@ fn write_text(o: &mut impl Write, r: &Report) -> io::Result<()> {
     writeln!(o, "Configuration, in load order:")?;
 
     for (index, source) in r.config.iter().enumerate() {
-        let n = index + 1;
+        let n = index.saturating_add(1);
 
         match &source.path {
             Some(path) => writeln!(o, "  {n}. {} ({})", path.tilde(), source.state)?,
@@ -1319,7 +1319,7 @@ fn write_text(o: &mut impl Write, r: &Report) -> io::Result<()> {
 
     for (index, layer) in r.user_config.layers.iter().enumerate() {
         let indent = if r.user_config.layers.len() > 1 {
-            let n = index + 1;
+            let n = index.saturating_add(1);
 
             match &layer.config_repo {
                 Some(repo) => writeln!(

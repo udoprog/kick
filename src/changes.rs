@@ -651,6 +651,11 @@ where
     write_warning(o, cx, warning, loc).context(Message::WritingOutput)
 }
 
+/// The location of a warning which can't be shown without one.
+fn location<T>(loc: Option<T>) -> io::Result<T> {
+    loc.ok_or_else(|| io::Error::other("the location of the warning is missing"))
+}
+
 fn write_warning<W>(
     o: &mut W,
     cx: &Ctxt<'_>,
@@ -700,7 +705,7 @@ where
             )?;
         }
         Warning::ToplevelHeadings { path, .. } => {
-            let (line, column, string) = loc.unwrap();
+            let (line, column, string) = location(loc)?;
             let path = cx.to_path(path);
             write_warning_head(
                 o,
@@ -710,7 +715,7 @@ where
             write_snippet(o, string)?;
         }
         Warning::MissingPreceedingBr { path, .. } => {
-            let (line, column, string) = loc.unwrap();
+            let (line, column, string) = location(loc)?;
             let path = cx.to_path(path);
             write_warning_head(
                 o,
@@ -988,7 +993,7 @@ pub(crate) fn apply_all(
     save: bool,
     mut apply: impl FnMut(&Change, Option<&str>) -> Result<()>,
 ) -> usize {
-    let mut failed = 0;
+    let mut failed = 0usize;
     let mut failed_crates = Vec::<&str>::new();
 
     for change in changes.iter_mut() {
@@ -1011,7 +1016,7 @@ pub(crate) fn apply_all(
                 }
             }
             Err(error) => {
-                failed += 1;
+                failed = failed.saturating_add(1);
 
                 if let Change::Publish { name, .. } = &change.change {
                     failed_crates.push(name);
@@ -1075,7 +1080,7 @@ where
     let warnings = cx.warnings();
     let mut changes = cx.changes_mut();
     let writes = cx.overlay.pending();
-    let mut failed = 0;
+    let mut failed = 0usize;
     let mut emitted_repo = false;
 
     for repo_idx in &buckets {
@@ -1187,7 +1192,7 @@ where
             }
 
             if unsaved.contains(&index) {
-                failed += 1;
+                failed = failed.saturating_add(1);
             } else {
                 change.written = true;
             }
@@ -1202,7 +1207,7 @@ where
 
         if actions > 0 {
             tracing::error!("Not applying {actions} action(s) since files failed to save");
-            failed += actions;
+            failed = failed.saturating_add(actions);
         }
     } else {
         // NB: This includes the files of changes saved by an earlier attempt
@@ -1218,16 +1223,17 @@ where
         if save {
             let mut actions = Actions::new(scope, cx, cargo, &matcher, &changes, files);
 
-            failed += apply_all(scope, &mut changes, save, |change, blocked| {
-                actions.apply(change, blocked)
-            });
+            failed =
+                failed.saturating_add(apply_all(scope, &mut changes, save, |change, blocked| {
+                    actions.apply(change, blocked)
+                }));
 
             // NB: What was applied still has to be recorded after this.
             if let Err(error) = actions.finish().write(o).context(Message::WritingOutput) {
                 log_error(scope, "Failed to tell what was published", &error);
             }
         } else {
-            failed += apply_all(scope, &mut changes, save, |change, _| {
+            failed = failed.saturating_add(apply_all(scope, &mut changes, save, |change, _| {
                 let repo = matcher.match_path(&change.repo_path(cx));
 
                 let files = files
@@ -1237,7 +1243,7 @@ where
                     .collect::<Vec<_>>();
 
                 preview_action(scope, cx, &matcher, change, &files)
-            });
+            }));
         }
     }
 
@@ -1369,7 +1375,10 @@ pub(crate) fn stage(cx: &Ctxt<'_>, change: &Change) -> Result<Vec<(PathBuf, Vec<
             writes.push((path, manifest.to_toml_string().into_bytes()));
         }
         Change::Replace { replaced } => {
-            writes.push((replaced.path().to_owned(), replaced.to_bytes()));
+            let content = replaced
+                .to_bytes()
+                .with_context(|| Message::Path(replaced.path().to_owned()))?;
+            writes.push((replaced.path().to_owned(), content));
         }
         Change::Upgrade { files, .. } => {
             for file in files {
@@ -1589,7 +1598,7 @@ fn ensure_blank_line_before_top_level_key(text: &mut String, key: &str) -> bool 
     let needle = format!("{key}:");
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
 
-    let mut offset = 0;
+    let mut offset = 0usize;
     let mut prev_line: Option<&str> = None;
 
     for line in text.split_inclusive('\n') {
@@ -1597,13 +1606,17 @@ fn ensure_blank_line_before_top_level_key(text: &mut String, key: &str) -> bool 
             if let Some(prev) = prev_line
                 && !prev.trim().is_empty()
             {
-                text.insert_str(offset, eol);
+                let Some((before, after)) = text.split_at_checked(offset) else {
+                    return false;
+                };
+
+                *text = format!("{before}{eol}{after}");
                 return true;
             }
             return false;
         }
         prev_line = Some(line);
-        offset += line.len();
+        offset = offset.saturating_add(line.len());
     }
 
     false
@@ -1854,8 +1867,8 @@ pub(crate) fn temporary_line_fix(
     line_offset: usize,
 ) -> Result<(usize, usize, &str)> {
     let (LineColumn { line, column }, string) = file.line_column(pos)?;
-    let line = line_offset + line;
-    let column = column + 4;
+    let line = line_offset.saturating_add(line);
+    let column = column.saturating_add(4);
     Ok((line, column, string))
 }
 
@@ -1949,7 +1962,7 @@ impl CargoIssue {
 /// [`Ctxt::can_save`].
 pub(crate) fn unfixed_problems(cx: &Ctxt<'_>) -> usize {
     let changes = cx.changes();
-    let mut count = 0;
+    let mut count = 0usize;
 
     for warning in cx.warnings().iter() {
         // A missing readme is fixed by generating it.
@@ -1961,16 +1974,17 @@ pub(crate) fn unfixed_problems(cx: &Ctxt<'_>) -> usize {
             continue;
         }
 
-        count += 1;
+        count = count.saturating_add(1);
     }
 
     for change in changes.iter() {
         match &change.change {
             Change::CargoTomlIssues { issues, .. } => {
-                count += issues.iter().filter(|issue| !issue.is_fixable()).count();
+                count =
+                    count.saturating_add(issues.iter().filter(|issue| !issue.is_fixable()).count());
             }
             Change::BadWorkflow { errors, .. } => {
-                count += errors.len();
+                count = count.saturating_add(errors.len());
             }
             _ => {}
         }
@@ -2685,7 +2699,7 @@ impl fmt::Display for Line {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self.0 {
             None => write!(f, "    "),
-            Some(idx) => write!(f, "{:<4}", idx + 1),
+            Some(idx) => write!(f, "{:<4}", idx.saturating_add(1)),
         }
     }
 }

@@ -37,6 +37,11 @@ pub(crate) enum Message {
     #[message("{path}: changed while kick had temporarily modified it, so it was kept as it is; its original content is in {kept}", path = .path.tilde(), kept = .kept.tilde())]
     RestoreFileChanged { path: PathBuf, kept: PathBuf },
 
+    #[message("Position {offset} is outside of the file")]
+    FileOffsetOutOfRange { offset: usize },
+    #[message("This is a bug in kick, please report it: {what}")]
+    Bug { what: &'static str },
+
     // --- Processes ---
     #[message("Spawning `{command}`")]
     Spawning { program: String, command: String },
@@ -762,6 +767,8 @@ pub(crate) enum Message {
     ActionNoBranchOrTag { version: String },
     #[message("It could not be fetched, and is not in the cache")]
     ActionNotFetchedOrCached,
+    #[message("Worker fetching actions panicked")]
+    ActionFetchWorkerPanicked,
     #[message("No action found")]
     NoActionFound,
     #[message("{}: Failed to create kick meta", .0.tilde())]
@@ -1020,6 +1027,8 @@ pub(crate) enum Message {
     SendingFiles,
     #[message("Failed on `{host}` at the end: {status}")]
     DeployFailedAtEnd { host: String, status: String },
+    #[message("Writing the script of the deployment")]
+    DeployWritingScript,
     #[message("Failed on `{host}` while {action}: {status}")]
     DeployStepFailed {
         host: String,
@@ -1236,6 +1245,8 @@ pub(crate) enum Message {
     // --- Sync ---
     #[message("unknown repository kind: {kind}")]
     SyncUnknownKind { kind: String },
+    #[message("Worker synchronizing the configuration panicked")]
+    ConfigSyncWorkerPanicked,
     #[message("Sync worker panicked")]
     SyncWorkerPanicked,
     #[message("no branch configured")]

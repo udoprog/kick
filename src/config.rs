@@ -13,7 +13,6 @@ use std::str::{self, FromStr};
 
 use crate::error::{Context, Error, Message, Result};
 use musli::{Decode, Encode};
-use nondestructive::toml::Document;
 use relative_path::{RelativePath, RelativePathBuf};
 use url::Url;
 
@@ -83,24 +82,25 @@ impl Replaced {
     where
         O: Write,
     {
+        let outside = || io::Error::other("what is replaced is outside of the file");
         let mut last = 0;
 
         for range in &self.ranges {
-            out.write_all(&self.content[last..range.start])?;
+            let before = self.content.get(last..range.start).ok_or_else(outside)?;
+            out.write_all(before)?;
             out.write_all(self.replacement.as_bytes())?;
             last = range.end;
         }
 
-        out.write_all(&self.content[last..])?;
+        out.write_all(self.content.get(last..).ok_or_else(outside)?)?;
         Ok(())
     }
 
     /// The content with every replacement performed.
-    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+    pub(crate) fn to_bytes(&self) -> io::Result<Vec<u8>> {
         let mut out = Vec::with_capacity(self.content.len());
-        self.write_ranges(&mut out)
-            .expect("writing to a vector cannot fail");
-        out
+        self.write_ranges(&mut out)?;
+        Ok(out)
     }
 }
 
@@ -903,8 +903,8 @@ fn is_replaced(content: &[u8], start: usize, from: &str, replacement: &str) -> b
 /// Test if `range` is part of a longer dotted number, like `0.0.0` is in
 /// `0.0.0.0:3004`.
 fn is_inside_number(content: &[u8], range: Range<usize>) -> bool {
-    let before = content[..range.start].last();
-    let mut after = content[range.end..].iter();
+    let before = content.get(..range.start).and_then(|before| before.last());
+    let mut after = content.get(range.end..).unwrap_or_default().iter();
 
     matches!(before, Some(b) if b.is_ascii_digit() || *b == b'.')
         || match after.next() {
@@ -2094,8 +2094,9 @@ impl<'a> Cx<'a> {
         }
     }
 
-    /// Load the kick config, recording it as a source.
-    fn config(&self) -> Result<Option<Document>, ErrorMarker> {
+    /// Load the settings in the root of the kick config, recording it as a
+    /// source.
+    fn config(&self) -> Result<Option<Table>, ErrorMarker> {
         self.sources.borrow_mut().push(ConfigSource {
             dir: self.current.clone(),
             config_path: self.config_path.clone(),
@@ -2119,7 +2120,7 @@ impl<'a> Cx<'a> {
                 Ok(Some(value)) => {
                     source.state = SourceState::Loaded;
                     source.version = self.version.get();
-                    (source.keys, source.repos) = top_level_keys(&manifest::root(value));
+                    (source.keys, source.repos) = top_level_keys(value);
 
                     // The priority of a configuration repo orders it, it
                     // configures nothing.
@@ -2158,7 +2159,7 @@ impl<'a> Cx<'a> {
 
     /// Read the configuration file being loaded, and set the version to the
     /// one it has.
-    fn read_config(&self) -> Result<Option<Document>, ErrorMarker> {
+    fn read_config(&self) -> Result<Option<Table>, ErrorMarker> {
         let string = match &self.global {
             Some(global) => match fs::read_to_string(&global.path) {
                 Ok(string) => Some(string),
@@ -2189,7 +2190,8 @@ impl<'a> Cx<'a> {
             }
         }
 
-        Ok(Some(doc))
+        let root = manifest::root(&doc).map_err(|error| self.fatal(error))?;
+        Ok(Some(root))
     }
 
     fn map<E>(&self) -> impl FnOnce(E) -> ErrorMarker
@@ -3719,7 +3721,7 @@ pub(crate) fn load_all_with<'a>(
             break 'out (RepoConfig::default(), BTreeMap::new());
         };
 
-        let Ok((base, repos)) = load_base(&mut cx, manifest::root(&config)) else {
+        let Ok((base, repos)) = load_base(&mut cx, config) else {
             break 'out (RepoConfig::default(), BTreeMap::new());
         };
 
@@ -3987,7 +3989,7 @@ fn load_global(
         let index = cx.sources.borrow().len();
 
         let config = match cx.config() {
-            Ok(Some(config)) => load_base(cx, manifest::root(&config)).ok(),
+            Ok(Some(config)) => load_base(cx, config).ok(),
             _ => None,
         };
 
@@ -4128,7 +4130,7 @@ fn load_repo(cx: &mut Cx, current: RelativePathBuf) -> Result<RepoConfig, ErrorM
 
     let out = match cx.config() {
         Ok(config) => match config {
-            Some(config) => cx.repo(Value::Table(manifest::root(&config))),
+            Some(config) => cx.repo(Value::Table(config)),
             None => Ok(RepoConfig::default()),
         },
         Err(error) => Err(error),
@@ -4382,7 +4384,7 @@ mod tests {
 
         let cx = Cx::new(paths, RelativePath::new(""), &templating);
         let doc = manifest::parse(source).unwrap();
-        let build = cx.build(Value::Table(manifest::root(&doc))).ok();
+        let build = cx.build(Value::Table(manifest::root(&doc).unwrap())).ok();
         let errors = cx.warnings.borrow().len();
         (build, errors)
     }
@@ -4409,7 +4411,9 @@ mod tests {
 
         let cx = Cx::new(paths, RelativePath::new(""), &templating);
         let doc = manifest::parse(source).unwrap();
-        let deploy = cx.target(Value::Table(manifest::root(&doc)), section).ok();
+        let deploy = cx
+            .target(Value::Table(manifest::root(&doc).unwrap()), section)
+            .ok();
         let errors = cx.warnings.borrow().len();
         (deploy, errors)
     }
@@ -4435,7 +4439,10 @@ mod tests {
             r#"latest = { "actions/checkout" = "v4" }"#,
         ] {
             let doc = manifest::parse(source).unwrap();
-            let actions = cx.actions(Value::Table(manifest::root(&doc))).ok().unwrap();
+            let actions = cx
+                .actions(Value::Table(manifest::root(&doc).unwrap()))
+                .ok()
+                .unwrap();
             assert_eq!(actions.latest.len(), 1, "{source}");
             let latest = &actions.latest[0];
             assert_eq!(latest.name, "actions/checkout");
@@ -4446,7 +4453,10 @@ mod tests {
         // A repo's own configuration.
         cx.config_path = relative_path::RelativePathBuf::from("repos/a/Kick.toml");
         let doc = manifest::parse(r#"latest = { "actions/checkout" = "v4" }"#).unwrap();
-        let actions = cx.actions(Value::Table(manifest::root(&doc))).ok().unwrap();
+        let actions = cx
+            .actions(Value::Table(manifest::root(&doc).unwrap()))
+            .ok()
+            .unwrap();
         assert_eq!(actions.latest[0].source, root.join("repos/a/Kick.toml"));
     }
 
@@ -4477,7 +4487,10 @@ mod tests {
         )
         .unwrap();
 
-        let repo = cx.repo(Value::Table(manifest::root(&doc))).ok().unwrap();
+        let repo = cx
+            .repo(Value::Table(manifest::root(&doc).unwrap()))
+            .ok()
+            .unwrap();
         assert!(cx.warnings.borrow().is_empty());
         assert_eq!(repo.version_group.len(), 2);
         assert_eq!(repo.version_group[0].name, None);
@@ -4495,7 +4508,10 @@ mod tests {
         .unwrap();
 
         // The bad name is skipped.
-        let repo = cx.repo(Value::Table(manifest::root(&doc))).ok().unwrap();
+        let repo = cx
+            .repo(Value::Table(manifest::root(&doc).unwrap()))
+            .ok()
+            .unwrap();
         assert_eq!(cx.warnings.borrow().len(), 1);
         assert_eq!(repo.version_group.len(), 1);
         assert_eq!(repo.version_group[0].name, None);
@@ -4510,7 +4526,10 @@ mod tests {
         .unwrap();
 
         // A group without `crates` is skipped.
-        let repo = cx.repo(Value::Table(manifest::root(&doc))).ok().unwrap();
+        let repo = cx
+            .repo(Value::Table(manifest::root(&doc).unwrap()))
+            .ok()
+            .unwrap();
         assert_eq!(cx.warnings.borrow().len(), 3);
         assert!(repo.version_group.is_empty());
     }
@@ -5211,7 +5230,7 @@ host = \"moore\"",
             validate_global_repo(
                 &global,
                 ManifestVersion::LATEST,
-                manifest::settings(&manifest::parse(settings).unwrap()),
+                manifest::settings(&manifest::parse(settings).unwrap()).unwrap(),
             )
             .unwrap()
         };
@@ -5256,7 +5275,7 @@ host = \"moore\"",
         let doc = manifest::parse(config).unwrap();
         cx.version.set(ManifestVersion::of(&doc).unwrap());
 
-        if let Ok((base, repos)) = load_base(&mut cx, manifest::root(&doc)) {
+        if let Ok((base, repos)) = load_base(&mut cx, manifest::root(&doc).unwrap()) {
             let config = super::Config {
                 base,
                 repos: repos.into_iter().map(|(path, (_, c))| (path, c)).collect(),

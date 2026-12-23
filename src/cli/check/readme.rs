@@ -1117,7 +1117,7 @@ fn markdown_checks(readme: &mut Readme<'_, '_>, file: &Arc<File>) -> Result<Mark
 
     for (offset, line) in file.lines().enumerate() {
         if initial {
-            checks.line_offset = offset + 1;
+            checks.line_offset = offset.saturating_add(1);
         }
 
         if let Some(line) = line.as_rust_comment() {
@@ -1142,7 +1142,7 @@ fn markdown_checks(readme: &mut Readme<'_, '_>, file: &Arc<File>) -> Result<Mark
             }
             Event::Start(tag) => match tag {
                 Tag::HtmlBlock => {
-                    block += 1;
+                    block = block.saturating_add(1);
                 }
                 Tag::Heading { level, .. } => {
                     if !preceeding_newline {
@@ -1223,11 +1223,12 @@ fn visit_url(
         Ok(url) => Error::from(Message::UnsupportedUrlScheme {
             url: url.to_string(),
         }),
-        Err(e) => Err::<(), _>(e)
-            .with_context(|| Message::InvalidUrl {
+        Err(e) => Error::with_source(
+            Message::InvalidUrl {
                 url: url.to_owned(),
-            })
-            .unwrap_err(),
+            },
+            e,
+        ),
     };
 
     readme.urls.insert_bad_url(

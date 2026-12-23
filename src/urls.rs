@@ -82,14 +82,14 @@ impl Urls {
             self.urls
                 .entry(url)
                 .or_default()
-                .extend(indices.into_iter().map(|i| i + offset));
+                .extend(indices.into_iter().map(|i| i.saturating_add(offset)));
         }
 
         for (url, indices) in other.bad_urls {
             self.bad_urls
                 .entry(url)
                 .or_default()
-                .extend(indices.into_iter().map(|i| i + offset));
+                .extend(indices.into_iter().map(|i| i.saturating_add(offset)));
         }
     }
 

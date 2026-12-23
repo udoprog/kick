@@ -447,7 +447,7 @@ impl Bisect {
         Self {
             versions: HashMap::new(),
             earliest: earliest.minor,
-            current: midpoint(earliest.minor, latest.minor),
+            current: u64::midpoint(earliest.minor, latest.minor),
             latest: latest.minor,
         }
     }
@@ -473,18 +473,14 @@ impl Bisect {
     fn ok(&mut self) {
         self.versions.insert(self.current, true);
         self.latest = self.current;
-        self.current = midpoint(self.earliest, self.latest);
+        self.current = u64::midpoint(self.earliest, self.latest);
     }
 
     fn fail(&mut self) {
         self.versions.insert(self.current, false);
-        self.earliest = (self.current + 1).min(self.latest);
-        self.current = midpoint(self.earliest, self.latest);
+        self.earliest = self.current.saturating_add(1).min(self.latest);
+        self.current = u64::midpoint(self.earliest, self.latest);
     }
-}
-
-fn midpoint(start: u64, end: u64) -> u64 {
-    (start + (end - start) / 2).clamp(start, end)
 }
 
 #[cfg(test)]

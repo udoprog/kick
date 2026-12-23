@@ -5,7 +5,7 @@ use std::fmt;
 use nondestructive::toml::{self, Any, ArrayMut, Datetime, Format, StringKind, TableMut, ValueMut};
 use serde::{Serialize, Serializer};
 
-use crate::error::{Context, Message, Result};
+use crate::error::{Context, Error, Message, Result};
 
 /// A value.
 #[derive(Debug, Clone, PartialEq)]
@@ -20,23 +20,29 @@ pub(crate) enum Value {
 }
 
 impl Value {
-    pub(super) fn new(value: toml::Value<'_>) -> Self {
-        match value.as_any() {
+    pub(super) fn new(value: toml::Value<'_>) -> Result<Self> {
+        Ok(match value.as_any() {
             Any::String(value) => Value::String(value.to_owned()),
             Any::Integer(value) => Value::Integer(value),
             Any::Float(value) => Value::Float(value),
             Any::Bool(value) => Value::Boolean(value),
             Any::Datetime(value) => Value::Datetime(value),
-            Any::Array(array) => Value::Array(array.into_iter().map(Value::new).collect()),
+            Any::Array(array) => {
+                Value::Array(array.into_iter().map(Value::new).collect::<Result<_>>()?)
+            }
             Any::Table(table) => Value::Table(
                 table
                     .into_iter()
-                    .map(|(key, value)| (key.to_owned(), Value::new(value)))
-                    .collect(),
+                    .map(|(key, value)| Ok((key.to_owned(), Value::new(value)?)))
+                    .collect::<Result<_>>()?,
             ),
             // NB: Every type which TOML has is covered above.
-            other => unreachable!("unsupported value: {other:?}"),
-        }
+            _ => {
+                return Err(Error::new(Message::Bug {
+                    what: "a toml file has a value of an unknown type",
+                }));
+            }
+        })
     }
 
     /// The name of the type of the value.
@@ -203,8 +209,8 @@ impl Table {
 
     /// Remove the value with the given key.
     pub(crate) fn remove(&mut self, key: &str) -> Option<Value> {
-        let index = self.entries.iter().position(|(k, _)| *k == key)?;
-        Some(self.entries.remove(index).1)
+        let mut removed = self.entries.extract_if(.., |(k, _)| *k == key);
+        removed.next().map(|(_, value)| value)
     }
 
     /// Get the value with the given key.

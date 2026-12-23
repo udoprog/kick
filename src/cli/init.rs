@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::error::{Context, Message, Result};
+use crate::error::{Context, Error, Message, Result};
 use chrono::Local;
 use clap::Parser;
 use fanfare::Scope;
@@ -79,12 +79,13 @@ pub(crate) fn entry(scope: &Scope, cx: &Cx<'_>, opts: &Opts) -> Result<()> {
     fs::create_dir_all(parent).with_context(|| Message::CreatingDir(parent.to_owned()))?;
 
     if let Err(error) = git.clone_into(scope, parent, &opts.url, dir) {
-        let error = Err::<(), _>(error)
-            .with_context(|| Message::CloningInto {
+        let error = Error::with_source(
+            Message::CloningInto {
                 url: opts.url.clone(),
                 dir: dir.to_owned(),
-            })
-            .unwrap_err();
+            },
+            error,
+        );
 
         if let Some(backup) = &backup
             && is_missing_or_empty(dir)?

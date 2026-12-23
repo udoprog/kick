@@ -469,7 +469,7 @@ impl<'a> Iterator for Repos<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             let repo = self.repos.get(self.index)?;
-            self.index += 1;
+            self.index = self.index.saturating_add(1);
 
             if repo.is_disabled() {
                 continue;

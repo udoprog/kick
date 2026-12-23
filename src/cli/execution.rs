@@ -7,7 +7,7 @@ use termcolor::{Color, ColorSpec, StandardStream, WriteColor};
 use crate::GITHUB_TOKEN;
 use crate::cli::WithRepos;
 use crate::env::read_secret_string;
-use crate::error::{Context, Message, Result};
+use crate::error::{Context, Error, Message, Result};
 use crate::execution::{
     Execution, ExecutionItem, ExecutionSpec, ExecutionStore, ItemStatus, gc_all,
 };
@@ -132,9 +132,9 @@ pub(crate) fn entry_store(
             );
             Ok(())
         }
-        Some(Action::Continue { .. }) => {
-            unreachable!("continue is handled via continue_execution")
-        }
+        Some(Action::Continue { .. }) => Err(Error::new(Message::Bug {
+            what: "`kick execution continue` only reached the stored executions",
+        })),
     }
 }
 
@@ -362,7 +362,7 @@ fn show_execution(exec: &Execution, show_all_output: bool) -> Result<()> {
                     write_indented(&mut o, &item.stderr)?;
                 }
             } else {
-                hidden_output += 1;
+                hidden_output = hidden_output.saturating_add(1);
             }
         }
 

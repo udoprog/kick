@@ -6,7 +6,7 @@
 //! [minijinja]: https://docs.rs/minijinja
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 use serde::Serialize;
@@ -29,7 +29,7 @@ const NAME: &str = "unit";
 /// This is done when the configuration is loaded so that a broken template is
 /// reported up front instead of in the middle of a deployment.
 pub(crate) fn validate(source: &str) -> Result<()> {
-    let mut env = env();
+    let mut env = env()?;
     env.add_template(NAME, source)
         .context(Message::ParsingSystemdTemplate)?;
     Ok(())
@@ -40,7 +40,7 @@ pub(crate) fn render<T>(source: &str, data: &T) -> Result<String>
 where
     T: Serialize,
 {
-    let mut env = env();
+    let mut env = env()?;
     env.add_template(NAME, source)
         .context(Message::ParsingSystemdTemplate)?;
 
@@ -128,20 +128,14 @@ impl UnitKind {
 /// line per value.
 #[derive(Default, Debug, Clone)]
 pub(crate) struct Directives {
-    sections: Table,
+    sections: BTreeMap<String, Table>,
 }
 
 impl Directives {
     /// Add the directives of a section, replacing any directive which is
     /// already defined.
     pub(crate) fn insert(&mut self, section: &str, directives: Table) {
-        if !self.sections.contains_key(section) {
-            self.sections.insert(section, Table::new());
-        }
-
-        let Some(Value::Table(existing)) = self.sections.get_mut(section) else {
-            unreachable!("sections only contain tables");
-        };
+        let existing = self.sections.entry(section.to_owned()).or_default();
 
         // NB: A more specific layer replaces a directive rather than adding to
         // it, since there would otherwise be no way to get rid of a line. An
@@ -153,16 +147,14 @@ impl Directives {
     }
 
     pub(crate) fn merge_with(&mut self, other: Self) {
-        for (section, value) in other.sections {
-            if let Value::Table(table) = value {
-                self.insert(&section, table);
-            }
+        for (section, table) in other.sections {
+            self.insert(&section, table);
         }
     }
 
     /// The directives configured for the given section.
     pub(crate) fn section(&self, section: &str) -> Option<&Table> {
-        self.sections.get(section).and_then(Value::as_table)
+        self.sections.get(section)
     }
 
     /// Test if the given directive is set in the given section.
@@ -173,16 +165,14 @@ impl Directives {
 
     /// Remove a directive.
     pub(crate) fn remove(&mut self, section: &str, directive: &str) {
-        if let Some(Value::Table(table)) = self.sections.get_mut(section) {
+        if let Some(table) = self.sections.get_mut(section) {
             table.remove(directive);
         }
     }
 
     /// Test if no directives are set.
     pub(crate) fn is_empty(&self) -> bool {
-        self.sections
-            .values()
-            .all(|value| value.as_table().is_none_or(Table::is_empty))
+        self.sections.values().all(Table::is_empty)
     }
 
     /// Iterate over every directive as `(section, directive, values)`, in the
@@ -429,7 +419,7 @@ pub(crate) fn configured(template: Option<&str>, globals: &Table, configured: &T
 
 /// The top-level variables the given template refers to.
 fn referenced(source: &str) -> Result<HashSet<String>> {
-    let mut env = env();
+    let mut env = env()?;
     env.add_template(NAME, source)
         .context(Message::ParsingSystemdTemplate)?;
 
@@ -594,7 +584,7 @@ fn systemd_quote(value: &minijinja::Value) -> Result<String, minijinja::Error> {
     }
 }
 
-fn env() -> minijinja::Environment<'static> {
+fn env() -> Result<minijinja::Environment<'static>> {
     let mut env = minijinja::Environment::new();
     // NB: Unit files are not markup, so values are used exactly as given.
     env.set_auto_escape_callback(|_| minijinja::AutoEscape::None);
@@ -614,9 +604,9 @@ fn env() -> minijinja::Environment<'static> {
         minijinja::syntax::SyntaxConfig::builder()
             .keep_trailing_newline(true)
             .build()
-            .expect("default syntax with a trailing newline is valid"),
+            .context(Message::TemplateSyntax)?,
     );
-    env
+    Ok(env)
 }
 
 #[cfg(test)]

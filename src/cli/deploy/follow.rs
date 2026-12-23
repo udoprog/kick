@@ -504,9 +504,7 @@ impl<'a> Script<'a> {
 
         match self.not_sent.take() {
             // NB: The other end hanging up is only a consequence of the failure.
-            Some(not_sent) if !is_broken_pipe(&not_sent) => {
-                Err::<(), _>(not_sent).context(message).unwrap_err()
-            }
+            Some(not_sent) if !is_broken_pipe(&not_sent) => Error::with_source(message, not_sent),
             _ => Error::from(message),
         }
     }

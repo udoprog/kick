@@ -90,7 +90,7 @@ impl Session {
     /// Access a unique sequence number.
     pub(crate) fn sequence(&mut self) -> u32 {
         let sequence = self.sequence;
-        self.sequence += 1;
+        self.sequence = self.sequence.saturating_add(1);
         sequence
     }
 

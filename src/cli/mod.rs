@@ -1291,7 +1291,9 @@ pub(crate) async fn entry(
             check_problems = Some(self::check::entry(&mut with_repos, &opts.action).await?);
         }
         Command::Inspect(..) => {
-            unreachable!("inspect is handled before repos are processed")
+            return Err(Error::new(Message::Bug {
+                what: "`kick inspect` was not handled before processing repos",
+            }));
         }
         Command::Info(..) => {
             println!("Os: {}", with_repos.cx.os);
@@ -1378,9 +1380,9 @@ pub(crate) async fn entry(
             self::deps::entry(&mut with_repos, &opts.action).await?;
         }
         Command::Execution(opts) => {
-            let exec = continuing_execution
-                .as_mut()
-                .expect("non-continue execution subcommands return early");
+            let exec = continuing_execution.as_mut().context(Message::Bug {
+                what: "`kick execution` has nothing to continue",
+            })?;
             self::execution::continue_execution(
                 &mut with_repos,
                 &execution_store,
@@ -1405,13 +1407,19 @@ pub(crate) async fn entry(
             )?;
         }
         Command::Config(..) => {
-            unreachable!("config is handled before configuration is loaded")
+            return Err(Error::new(Message::Bug {
+                what: "`kick config` was not handled before loading configuration",
+            }));
         }
         Command::Lint(..) => {
-            unreachable!("lint is handled before configuration is loaded")
+            return Err(Error::new(Message::Bug {
+                what: "`kick lint` was not handled before loading configuration",
+            }));
         }
         Command::Init(..) => {
-            unreachable!("init is handled before configuration is loaded")
+            return Err(Error::new(Message::Bug {
+                what: "`kick init` was not handled before loading configuration",
+            }));
         }
         Command::Run(opts) => {
             let mut action = opts.action.clone();

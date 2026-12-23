@@ -964,7 +964,9 @@ impl CommandOutput {
             self.partial.extend_from_slice(bytes);
 
             if let Some(end) = self.partial.iter().rposition(|&b| b == b'\n') {
-                let rest = self.partial.split_off(end.saturating_add(1));
+                let end = end.saturating_add(1);
+                let rest = self.partial.get(end..).unwrap_or_default().to_vec();
+                self.partial.truncate(end);
                 log.scope.output(std::mem::replace(&mut self.partial, rest));
             }
         }

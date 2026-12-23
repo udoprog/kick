@@ -95,7 +95,7 @@ async fn with_repos_async<'repo, T>(
         let (what, f) = (&what, &f);
 
         let mut futures = futures_util::stream::FuturesUnordered::new();
-        let mut count = 0;
+        let mut count = 0usize;
 
         let mut it = cx.repos();
 
@@ -123,14 +123,14 @@ async fn with_repos_async<'repo, T>(
                     (result, fork, repo, span, task)
                 });
 
-                count += 1;
+                count = count.saturating_add(1);
             }
 
             let Some((result, fork, repo, span, task)) = futures.next().await else {
                 break;
             };
 
-            count -= 1;
+            count = count.saturating_sub(1);
 
             let _span = span.enter();
 

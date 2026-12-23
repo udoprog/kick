@@ -31,15 +31,15 @@ pub(super) fn entry(
         None => outdated(cx, global)?,
     };
 
-    let mut fixed = 0;
+    let mut fixed = 0usize;
 
     for path in &files {
         match fix(ui, cx, global, path, dry_run) {
-            Ok(true) => fixed += 1,
+            Ok(true) => fixed = fixed.saturating_add(1),
             Ok(false) => {}
             Err(error) => {
                 tracing::error!("{}", error.display_chain());
-                failed += 1;
+                failed = failed.saturating_add(1);
             }
         }
     }
@@ -102,9 +102,10 @@ fn outdated(cx: &Cx<'_>, global: &Global) -> Result<(BTreeSet<PathBuf>, usize)> 
 fn fix(ui: &Scope, cx: &Cx<'_>, global: &Global, path: &Path, dry_run: bool) -> Result<bool> {
     let files = manifest::fix::update(path, Some(cx.home))?;
 
-    if files.is_empty() {
+    // NB: The first one is the configuration file.
+    let Some((_, templates)) = files.split_first() else {
         return Ok(false);
-    }
+    };
 
     if dry_run {
         for file in &files {
@@ -130,7 +131,7 @@ fn fix(ui: &Scope, cx: &Cx<'_>, global: &Global, path: &Path, dry_run: bool) -> 
         ManifestVersion::LATEST
     );
 
-    for file in &files[1..] {
+    for file in templates {
         println!(
             "Converted template {}",
             global::display(cx.home, &file.path)
@@ -139,7 +140,7 @@ fn fix(ui: &Scope, cx: &Cx<'_>, global: &Global, path: &Path, dry_run: bool) -> 
 
     // NB: Templates might be kept somewhere else.
     if let Some(location) = global.location_of(path) {
-        let templates = files[1..]
+        let templates = templates
             .iter()
             .map(|file| file.path.as_path())
             .filter(|path| path.starts_with(location.dir()))
