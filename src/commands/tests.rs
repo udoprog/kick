@@ -190,6 +190,10 @@ impl Host for Fake {
 /// Why `me/docker@v1` can't be used.
 const UNUSABLE: &str = "Processing action.yml: Unsupported .runs.using: docker";
 
+/// Why `shell: cmd` can't be used.
+const UNSUPPORTED_CMD: &str = "Unsupported shell: cmd, expected `bash`, `sh`, `pwsh`, \
+    `powershell`, `python` or a command with `{0}`";
+
 /// An expression which kick can't evaluate.
 const UNKNOWN: &str = "${{ unknown('Cargo.lock') }}";
 
@@ -1220,7 +1224,12 @@ fn step_which_is_not_skipped_fails_without_what_it_needs() {
     for (first, expected) in [
         (with_shell("powershell"), "PowerShell not available"),
         (with_shell("pwsh"), "PowerShell Core (`pwsh`) not available"),
-        (with_shell("cmd"), "Unsupported shell: cmd"),
+        (with_shell("cmd"), UNSUPPORTED_CMD),
+        (
+            with_shell("bash -e"),
+            "Unsupported shell: bash -e, expected `bash`, `sh`, `pwsh`, `powershell`, `python` \
+             or a command with `{0}`",
+        ),
         (
             uses("me/old@v1", Some("true")),
             "Could not find node 99 on the system, alternatives: 20.0.0",
@@ -1556,22 +1565,81 @@ jobs:
 #[test]
 fn default_shell_which_is_not_supported_fails_only_steps_which_run() {
     const SOURCE: &str = "
-defaults: {run: {shell: python}}
+defaults: {run: {shell: cmd}}
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-    - run: print(1)
+    - run: dir a
       if: false
     - run: echo
       shell: bash
-    - run: print(2)
+    - run: dir b
 ";
 
     let host = Fake::new(&[(0, "")]);
     run(0, &["repo"], &host, |_| {}, workflow(SOURCE));
     assert_eq!(*host.ran.lock().unwrap(), ["echo", "bash"]);
-    assert_eq!(*host.errors.lock().unwrap(), ["Unsupported shell: python"]);
+    assert_eq!(*host.errors.lock().unwrap(), [UNSUPPORTED_CMD]);
+}
+
+#[test]
+fn shell_can_be_a_command() {
+    const SOURCE: &str = "
+defaults: {run: {shell: 'bash -el {0}'}}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy: {matrix: {shell: [perl]}}
+    steps:
+    - run: conda info
+    - run: print(1)
+      shell: python
+    - run: print 1
+      shell: ${{ matrix.shell }}  -w {0} --file={0}
+    - run: dir
+      shell: pwsh -Command \"& '{0}'\" \"\" \\\"
+";
+
+    let (scripts, commands) = run_scripts(SOURCE);
+
+    // The options are up to the command, so nothing is added.
+    assert_eq!(scripts, ["conda info", "print(1)", "print 1", "dir"]);
+
+    const START: &str = "bash -i -c 'exec \"$0\" \"$@\"' ";
+    const DIR: &str = "/nonexistent/cache/sessions/1";
+
+    for (command, expected) in commands.iter().zip([
+        format!("bash -el {DIR}/kick-0.sh"),
+        format!("python {DIR}/kick-1.py"),
+        format!("perl -w {DIR}/kick-2 --file={DIR}/kick-2"),
+        format!("pwsh -Command '& '\\''{DIR}/kick-3.ps1'\\''' '' '\"'"),
+    ]) {
+        let expected = format!("{START}{expected}");
+        assert!(command.contains(&expected), "{command}\n{expected}");
+    }
+
+    assert_eq!(commands.len(), 4);
+}
+
+#[test]
+fn secrets_in_the_command_of_a_shell_are_redacted() {
+    let host = Fake::new(&[(0, "")]);
+    let steps = || {
+        vec![Step {
+            shell: Some(String::from(
+                "${{ github.token }} --with=${{ github.token }} {0}",
+            )),
+            ..step(None, "echo")
+        }]
+    };
+
+    let (shown, recorded) = run(2, &["."], &host, |_| {}, job(steps));
+    let shown = shown.to_string();
+    assert!(shown.contains("--with=***"), "{shown}");
+    assert!(shown.contains("# *** script:"), "{shown}");
+    assert!(!shown.contains("hunter2"), "{shown}");
+    assert!(!recorded.contains("hunter2"), "{recorded}");
 }
 
 const ENV_OF_EVERY_LEVEL: &str = "

@@ -338,11 +338,37 @@ fn to_interpreter(shell: &RStr) -> Result<Interpreter> {
         "sh" => Ok(Interpreter::Sh),
         "powershell" => Ok(Interpreter::Powershell),
         "pwsh" => Ok(Interpreter::Pwsh),
+        "python" => Ok(Interpreter::Command(split_command("python {0}".as_ref()))),
+        _ if shell.as_raw().contains("{0}") => Ok(Interpreter::Command(split_command(shell))),
         _ => Err(Message::UnsupportedShell {
             shell: shell.to_string(),
         }
         .into()),
     }
+}
+
+/// Split a command at whitespace like GitHub does. Double quotes keep what they
+/// surround together, and are only part of it if escaped with a backslash.
+fn split_command(command: &RStr) -> Rc<[RString]> {
+    let mut words = Vec::new();
+    let mut word = None::<RString>;
+    let mut quoted = false;
+    let mut it = command.as_raw().chars().peekable();
+
+    while let Some(c) = it.next() {
+        match c {
+            c if c.is_whitespace() && !quoted => words.extend(word.take()),
+            '"' => {
+                quoted = !quoted;
+                word.get_or_insert_default();
+            }
+            '\\' if it.next_if_eq(&'"').is_some() => word.get_or_insert_default().push('"'),
+            c => word.get_or_insert_default().push(c),
+        }
+    }
+
+    words.extend(word);
+    words.into()
 }
 
 /// Get the environment of a step, and why it is skipped if it is.

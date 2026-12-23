@@ -815,7 +815,10 @@ pub(crate) enum Message {
         current_os: String,
         current_dist: String,
     },
-    #[message("Unsupported shell: {shell}")]
+    #[message(
+        "Unsupported shell: {shell}, expected `bash`, `sh`, `pwsh`, `powershell`, `python` or a \
+         command with `{{0}}`"
+    )]
     UnsupportedShell { shell: String },
 
     // --- Output & crate index ---

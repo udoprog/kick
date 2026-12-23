@@ -8,7 +8,7 @@ use crate::process::OsArg;
 use crate::rstr::{RStr, RString};
 
 /// What runs a script.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(super) enum Interpreter {
     Bash {
         /// Whether it fails if any command of a pipeline does, rather than only
@@ -20,16 +20,22 @@ pub(super) enum Interpreter {
     Powershell,
     /// PowerShell Core.
     Pwsh,
+    /// A program and its arguments, where `{0}` is the path of the script.
+    Command(Rc<[RString]>),
 }
 
 impl fmt::Display for Interpreter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Bash { .. } => "bash",
-            Self::Sh => "sh",
-            Self::Powershell => "powershell",
-            Self::Pwsh => "pwsh",
-        })
+        match self {
+            Self::Bash { .. } => f.write_str("bash"),
+            Self::Sh => f.write_str("sh"),
+            Self::Powershell => f.write_str("powershell"),
+            Self::Pwsh => f.write_str("pwsh"),
+            Self::Command(words) => match words.first() {
+                Some(program) => program.fmt(f),
+                None => Ok(()),
+            },
+        }
     }
 }
 

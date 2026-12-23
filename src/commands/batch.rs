@@ -15,6 +15,7 @@ use crate::config::Os;
 use crate::error::{Context, Error, Message, Result};
 use crate::process::{self, Command, CommandLog, MergedOutput, OsArg};
 use crate::rstr::{RStr, RString, Secrets};
+use crate::shell::Shell;
 use crate::system::Generic;
 use crate::workflows::{Matrix, Step};
 
@@ -430,7 +431,7 @@ impl Prepared<'_> {
                 .source
                 .as_ref()
                 .zip(self.script.as_ref())
-                .map(|((_, shell), (_, script))| (*shell, report::text(c, script)));
+                .map(|((_, shell), (_, script))| (shell.clone(), report::text(c, script)));
 
             return presented;
         }
@@ -532,7 +533,7 @@ fn setup<'run>(
                 interpreter,
             } = &run.run
             {
-                source = Some((Cow::Borrowed(script.as_ref()), *interpreter));
+                source = Some((Cow::Borrowed(script.as_ref()), interpreter.clone()));
             }
         }
         RunOn::Wsl(dist) => {
@@ -578,7 +579,8 @@ fn setup<'run>(
                     None => RString::new(),
                 };
 
-                let name = format!("kick-{id}{sequence}.{ext}");
+                let dot = if ext.is_empty() { "" } else { "." };
+                let name = format!("kick-{id}{sequence}{dot}{ext}");
                 let script_path = Rc::<Path>::from(c.session_dir()?.join(name));
                 script = Some((script_path.clone(), contents));
                 script_path
@@ -590,8 +592,15 @@ fn setup<'run>(
             command.env(variable, script_path.clone());
         }
 
-        if script_file.argument {
-            command.arg(script_path);
+        match script_file.argument {
+            ScriptArgument::None => {}
+            ScriptArgument::Last => {
+                command.arg(script_path);
+            }
+            ScriptArgument::Within(words) => {
+                let script_path = script_path.to_string_lossy();
+                command.args(words.iter().map(|word| word.replace("{0}", &script_path)));
+            }
         }
     }
 
@@ -906,17 +915,26 @@ enum ScriptFileKind {
     },
 }
 
+/// Where the path of a script goes among the arguments of what runs it.
+#[derive(Debug)]
+enum ScriptArgument {
+    None,
+    Last,
+    /// In place of `{0}` in these arguments, which come last.
+    Within(Rc<[RString]>),
+}
+
 #[derive(Debug)]
 struct ScriptFile {
     variable: Option<&'static str>,
-    argument: bool,
+    argument: ScriptArgument,
     kind: ScriptFileKind,
 }
 
 impl ScriptFile {
     fn inline(
         variable: Option<&'static str>,
-        argument: bool,
+        argument: ScriptArgument,
         contents: Box<RStr>,
         ext: &'static str,
     ) -> Self {
@@ -927,7 +945,7 @@ impl ScriptFile {
         }
     }
 
-    fn path(variable: Option<&'static str>, argument: bool, path: Rc<Path>) -> Self {
+    fn path(variable: Option<&'static str>, argument: ScriptArgument, path: Rc<Path>) -> Self {
         Self {
             variable,
             argument,
@@ -984,6 +1002,42 @@ fn bash_script(script: &RStr, pipefail: bool) -> Box<RStr> {
     out.into()
 }
 
+/// The extension of a script which is run by the given command, which some
+/// programs insist on.
+fn script_extension(words: &[RString]) -> &'static str {
+    match words.first().map(|program| program.as_raw()) {
+        Some("bash" | "sh") => "sh",
+        Some("powershell" | "pwsh") => "ps1",
+        Some("python") => "py",
+        _ => "",
+    }
+}
+
+/// The command as a line for bash, with `$KICK_SCRIPT_FILE` in place of `{0}`.
+fn wsl_command_line(words: &[RString]) -> RString {
+    let mut out = RString::from("exec");
+
+    for word in words {
+        out.push(' ');
+
+        if word.is_empty() {
+            out.push_rstr("''");
+        }
+
+        for (n, literal) in word.as_raw().split("{0}").enumerate() {
+            if n > 0 {
+                out.push_rstr("\"$KICK_SCRIPT_FILE\"");
+            }
+
+            if !literal.is_empty() {
+                out.push_rstr(&*Shell::Bash.escape(literal));
+            }
+        }
+    }
+
+    out
+}
+
 /// Find the bash to use, telling how to install it if there is none.
 fn find_bash<'a>(c: &SessionConfig<'_, 'a>) -> Result<&'a Generic> {
     let Some(bash) = c.cx.system.bash.first() else {
@@ -1006,7 +1060,7 @@ fn setup_same<'a>(
         RunKind::Shell {
             script,
             interpreter,
-        } => match *interpreter {
+        } => match interpreter {
             Interpreter::Powershell | Interpreter::Pwsh => {
                 let (found, missing) = match interpreter {
                     Interpreter::Pwsh => (&c.cx.system.pwsh, Message::PwshNotAvailable),
@@ -1023,8 +1077,12 @@ fn setup_same<'a>(
                 let bash = find_bash(c)?;
                 let mut c = bash.command_in(path);
                 c.args(BASH_ARGS);
-                let script_file =
-                    ScriptFile::inline(None, true, bash_script(script, pipefail), "bash");
+                let script_file = ScriptFile::inline(
+                    None,
+                    ScriptArgument::Last,
+                    bash_script(script, *pipefail),
+                    "bash",
+                );
                 Ok((c, &bash.paths, Some(script_file)))
             }
             // Only an interactive bash reads the startup files which set up
@@ -1033,7 +1091,17 @@ fn setup_same<'a>(
                 let bash = find_bash(c)?;
                 let mut c = bash.command_in(path);
                 c.args(["-i", "-c", "exec sh -e \"$0\""]);
-                let script_file = ScriptFile::inline(None, true, script.clone(), "sh");
+                let script_file =
+                    ScriptFile::inline(None, ScriptArgument::Last, script.clone(), "sh");
+                Ok((c, &bash.paths, Some(script_file)))
+            }
+            Interpreter::Command(words) => {
+                let bash = find_bash(c)?;
+                let mut c = bash.command_in(path);
+                c.args(["-i", "-c", "exec \"$0\" \"$@\""]);
+                let argument = ScriptArgument::Within(words.clone());
+                let ext = script_extension(words);
+                let script_file = ScriptFile::inline(None, argument, script.clone(), ext);
                 Ok((c, &bash.paths, Some(script_file)))
             }
         },
@@ -1077,7 +1145,7 @@ fn setup_wsl<'run, 'a>(
             script,
             interpreter,
         } => {
-            match *interpreter {
+            match interpreter {
                 Interpreter::Powershell | Interpreter::Pwsh => {
                     c = Command::new(interpreter.to_string());
                     c.args(["-Command"]);
@@ -1089,8 +1157,8 @@ fn setup_wsl<'run, 'a>(
                     c.arg("$KICK_SCRIPT_FILE");
                     script_file = Some(ScriptFile::inline(
                         Some("KICK_SCRIPT_FILE"),
-                        false,
-                        bash_script(script, pipefail),
+                        ScriptArgument::None,
+                        bash_script(script, *pipefail),
                         "bash",
                     ));
                 }
@@ -1099,14 +1167,25 @@ fn setup_wsl<'run, 'a>(
                     c.args(["-i", "-c", "exec sh -e $KICK_SCRIPT_FILE"]);
                     script_file = Some(ScriptFile::inline(
                         Some("KICK_SCRIPT_FILE"),
-                        false,
+                        ScriptArgument::None,
                         script.clone(),
                         "sh",
                     ));
                 }
+                Interpreter::Command(words) => {
+                    c = Command::new("bash");
+                    c.args(["-i", "-c"]);
+                    c.arg(wsl_command_line(words));
+                    script_file = Some(ScriptFile::inline(
+                        Some("KICK_SCRIPT_FILE"),
+                        ScriptArgument::None,
+                        script.clone(),
+                        script_extension(words),
+                    ));
+                }
             }
 
-            script_source = Some((Cow::Borrowed(script.as_ref()), *interpreter));
+            script_source = Some((Cow::Borrowed(script.as_ref()), interpreter.clone()));
         }
         RunKind::Command { command, args } => {
             c = Command::new(command);
@@ -1121,7 +1200,7 @@ fn setup_wsl<'run, 'a>(
             c.args(["-i", "-c", "exec node $KICK_SCRIPT_FILE"]);
             script_file = Some(ScriptFile::path(
                 Some("KICK_SCRIPT_FILE"),
-                false,
+                ScriptArgument::None,
                 node_script_file.clone(),
             ));
 
@@ -1263,7 +1342,7 @@ mod tests {
                 None,
             ),
         ] {
-            let run = Run::script("echo", interpreter);
+            let run = Run::script("echo", interpreter.clone());
             let (command, _, script_file, _) = setup_wsl(&run, []);
 
             let line = [&command.command].into_iter().chain(&command.args);
@@ -1276,6 +1355,43 @@ mod tests {
             });
 
             assert_eq!(written.as_deref(), contents, "{interpreter}");
+        }
+    }
+
+    #[test]
+    fn commands_are_started_in_wsl() {
+        for (words, line, extension) in [
+            (
+                &["bash", "-el", "{0}"][..],
+                "exec bash -el \"$KICK_SCRIPT_FILE\"",
+                "sh",
+            ),
+            (
+                &["pwsh", "-Command", "& '{0}'"],
+                "exec pwsh -Command '& '\\'''\"$KICK_SCRIPT_FILE\"''\\'''",
+                "ps1",
+            ),
+            (
+                &["perl", "", "{0}"],
+                "exec perl '' \"$KICK_SCRIPT_FILE\"",
+                "",
+            ),
+        ] {
+            let words = words.iter().map(|&word| RString::from(word)).collect();
+            let run = Run::script("echo", Interpreter::Command(words));
+            let (command, wslenv, script_file, _) = setup_wsl(&run, []);
+
+            assert_eq!(command.command.to_exposed_lossy(), "bash");
+            let args = command.args.iter().map(|arg| arg.to_exposed_lossy());
+            assert!(args.eq(["-i", "-c", line]), "{:?}", command.args);
+            assert_eq!(wslenv, "KICK_SCRIPT_FILE/p");
+
+            let Some(ScriptFileKind::Inline { contents, ext }) = script_file.map(|f| f.kind) else {
+                panic!("expected a script");
+            };
+
+            assert!(contents.str_eq("echo"), "{contents}");
+            assert_eq!(ext, extension);
         }
     }
 

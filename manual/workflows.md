@@ -116,8 +116,12 @@ A few things to know about how jobs run:
   `shell: bash`, and otherwise only for the last one. Bash still loads your
   startup files first, so that steps have your `PATH`, and what a step runs isn't
   saved to your history.
-* The shells are `bash`, `sh`, `pwsh` and `powershell`. A step which asks for
-  another one, such as `python` or a command with `{0}`, fails.
+* The shells are `bash`, `sh`, `pwsh`, `powershell` and `python`. Any other
+  command can be used if it has `{0}` where the path of the script goes, such as
+  `bash -el {0}` or `perl {0}`. It is looked up in the same `PATH`, and the
+  script is left as it is: whether it stops at the first command which fails is
+  up to the options of the command. A step with any other `shell`, such as
+  `cmd`, fails.
 * `defaults.run` of the workflow and of the job set the `shell` and the
   `working-directory` of `run:` steps which don't have their own. The job wins
   over the workflow for each of the two. Steps of an action don't use them.

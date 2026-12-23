@@ -280,7 +280,7 @@ impl fmt::Debug for RStr {
 ///
 /// [`to_redacted`]: Redact::to_redacted
 /// [`chunks`]: Redact::chunks
-#[derive(Clone)]
+#[derive(Clone, Default)]
 #[repr(transparent)]
 pub(crate) struct RString(String);
 
