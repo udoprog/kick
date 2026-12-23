@@ -864,11 +864,14 @@ pub(crate) async fn entry(
     let state_base = project_dirs
         .as_ref()
         .map(|p| p.state_dir().unwrap_or_else(|| p.data_local_dir()));
-    let execution_fallback = project_dirs
-        .as_ref()
-        .map(|p| p.config_dir())
-        .unwrap_or(current_dir.as_path());
-    let execution_store = crate::execution::ExecutionStore::new(state_base, execution_fallback);
+    // NB: Without a home directory they are stored in the root of the project,
+    // like sets and changes are.
+    let execution_fallback = match (&project_dirs, &shared.root) {
+        (Some(dirs), _) => dirs.config_dir().to_owned(),
+        (None, Some(root)) => root.clone(),
+        (None, None) => find_root(&current_dir, None, None).0,
+    };
+    let execution_store = crate::execution::ExecutionStore::new(state_base, &execution_fallback);
 
     if let Err(error) = execution_store.secure() {
         tracing::warn!(

@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::ctxt::Redirect;
 use crate::error::{Context, Error, Message, Result};
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Local, NaiveDateTime, Utc};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -38,6 +38,12 @@ const MAGIC: &[u8] = b"\0kick-exec\x01";
 
 /// What the names of files which are still being written start with.
 const TEMP_PREFIX: &str = ".tmp-";
+
+/// How many random characters follow [`TEMP_PREFIX`].
+const TEMP_RANDOM: usize = 6;
+
+/// How the time in an identifier is written, see [`generate_id`].
+const ID_FORMAT: &str = "%Y%m%d-%H%M%S";
 
 /// Maximum number of stored executions retained by GC.
 pub(crate) const MAX_EXECUTIONS: usize = 20;
@@ -280,7 +286,33 @@ impl Execution {
 fn generate_id(now: DateTime<Utc>) -> String {
     let mut rng = rand::rng();
     let suffix: u16 = rng.random();
-    format!("{}-{suffix:04x}", now.format("%Y%m%d-%H%M%S"))
+    format!("{}-{suffix:04x}", now.format(ID_FORMAT))
+}
+
+/// Whether `id` is one made by [`generate_id`].
+fn is_id(id: &str) -> bool {
+    let Some((time, suffix)) = id.rsplit_once('-') else {
+        return false;
+    };
+
+    time.len() == 15
+        && NaiveDateTime::parse_from_str(time, ID_FORMAT).is_ok()
+        && suffix.len() == 4
+        && suffix.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// The execution which is stored in a file with the given name, if it is named
+/// like one.
+fn record_id(name: &str) -> Option<&str> {
+    name.strip_suffix(".gz").filter(|id| is_id(id))
+}
+
+/// Whether a file with the given name is one which is still being written, or
+/// is left of a save which was cut off.
+fn is_temporary(name: &str) -> bool {
+    name.strip_prefix(TEMP_PREFIX).is_some_and(|random| {
+        random.len() == TEMP_RANDOM && random.chars().all(|c| c.is_ascii_alphanumeric())
+    })
 }
 
 /// Summary of a stored execution for listing.
@@ -354,6 +386,7 @@ impl ExecutionStore {
         // NB: Temporary files are only accessible by the user.
         let mut file = tempfile::Builder::new()
             .prefix(TEMP_PREFIX)
+            .rand_bytes(TEMP_RANDOM)
             .tempfile_in(&self.dir)
             .with_context(|| Message::CreatingTempFile(self.dir.clone()))?;
 
@@ -397,8 +430,13 @@ impl ExecutionStore {
         }
     }
 
-    /// Make a directory which others have access to, and the files in it,
-    /// accessible by the user only.
+    /// Make stored executions which others have access to accessible by the user
+    /// only.
+    ///
+    /// Without a home directory they are stored in the project, where a
+    /// directory of the same name can be there for something else. Files which
+    /// aren't named like kick names them are left alone, and so is the directory
+    /// if it has any.
     #[cfg(unix)]
     pub(crate) fn secure(&self) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
@@ -423,12 +461,28 @@ impl ExecutionStore {
                 _ => Ok(()),
             };
 
+        let mut any = false;
+        let mut all = true;
+
         for entry in fs::read_dir(&self.dir).with_context(|| Message::Path(self.dir.clone()))? {
             let entry = entry.with_context(|| Message::Path(self.dir.clone()))?;
 
-            if entry.file_type().is_ok_and(|ty| ty.is_file()) {
+            let is_stored = entry.file_type().is_ok_and(|ty| ty.is_file())
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| record_id(name).is_some() || is_temporary(name));
+
+            if is_stored {
                 set_mode(&entry.path(), 0o600)?;
             }
+
+            any |= is_stored;
+            all &= is_stored;
+        }
+
+        if !any || !all {
+            return Ok(());
         }
 
         // NB: Last, since the files are left alone once this is done.
@@ -517,7 +571,7 @@ impl ExecutionStore {
                 continue;
             };
 
-            if let Some(id) = name.strip_suffix(".gz") {
+            if let Some(id) = record_id(name) {
                 ids.push(id.to_owned());
             }
         }
@@ -600,10 +654,7 @@ impl ExecutionStore {
         };
 
         for entry in entries.flatten() {
-            let is_temporary = entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with(TEMP_PREFIX));
+            let is_temporary = entry.file_name().to_str().is_some_and(is_temporary);
 
             let path = entry.path();
 
@@ -755,7 +806,8 @@ mod tests {
 
     use super::{
         BatchSpec, ENCODING, Execution, ExecutionItem, ExecutionSpec, ExecutionStore,
-        ExecutionWorktree, ItemStatus, MAGIC, RunSpec, TEMP_PREFIX, gc_old_changes,
+        ExecutionWorktree, ItemStatus, MAGIC, RunSpec, TEMP_PREFIX, Utc, gc_old_changes,
+        generate_id, is_id, is_temporary, record_id,
     };
     use crate::ctxt::Redirect;
     use crate::error::{Error, Message};
@@ -979,14 +1031,95 @@ mod tests {
         assert_eq!((mode(&store.dir), mode(&path)), (0o700, 0o600));
     }
 
+    /// What isn't stored by kick, which can be in a directory of the same name in
+    /// a project.
+    const UNRELATED: &[&str] = &[
+        "run.sh",
+        "backup.gz",
+        "20260104-000000.gz",
+        "20260104-000000-zzzz.gz",
+        "20261304-000000-0004.gz",
+        "20260104-000000-0004.gz.sh",
+        ".tmp-notes.txt",
+        "20260104-000000-\u{f6}\u{f6}.gz",
+    ];
+
+    #[test]
+    fn stored_files_are_told_by_their_name() {
+        for name in UNRELATED {
+            assert!(record_id(name).is_none(), "{name}");
+            assert!(!is_temporary(name), "{name}");
+        }
+
+        assert_eq!(
+            record_id("20260104-000000-0a4f.gz"),
+            Some("20260104-000000-0a4f")
+        );
+        assert!(is_id(&generate_id(Utc::now())));
+        assert!(is_temporary(".tmp-aB3dE6"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_which_are_not_stored_by_kick_are_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ExecutionStore::new(None, dir.path());
+
+        let mode =
+            |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let set_mode = |path: &std::path::Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        // Nothing tells what an empty directory is for.
+        fs::create_dir(&store.dir).unwrap();
+        set_mode(&store.dir, 0o755);
+        store.secure().unwrap();
+        assert_eq!(mode(&store.dir), 0o755);
+
+        for name in UNRELATED {
+            let path = store.dir.join(name);
+            fs::write(&path, b"").unwrap();
+            set_mode(&path, 0o755);
+            let file = fs::File::open(&path).unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        }
+
+        let stored = store.save(&sample(&["a"], None)).unwrap();
+        let temporary = store.dir.join(format!("{TEMP_PREFIX}aB3dE6"));
+        fs::write(&temporary, b"").unwrap();
+        set_mode(&stored, 0o644);
+        set_mode(&temporary, 0o644);
+
+        store.secure().unwrap();
+        assert_eq!((mode(&stored), mode(&temporary)), (0o600, 0o600));
+        assert_eq!(mode(&store.dir), 0o755);
+
+        // Neither are they listed or removed as if they were old executions.
+        assert_eq!(store.list_ids().unwrap().len(), 1);
+        store.gc(0, Duration::from_secs(3600)).unwrap();
+
+        for name in UNRELATED {
+            let path = store.dir.join(name);
+            assert_eq!(mode(&path), 0o755, "{name}");
+            fs::remove_file(&path).unwrap();
+        }
+
+        // Once there is nothing else the directory is only for kick.
+        store.secure().unwrap();
+        assert_eq!(mode(&store.dir), 0o700);
+    }
+
     #[test]
     fn gc_removes_stale_temporary_files() {
         let dir = tempfile::tempdir().unwrap();
         let store = ExecutionStore::new(Some(dir.path()), dir.path());
         store.save(&sample(&["a"], None)).unwrap();
 
-        let old = store.dir.join(format!("{TEMP_PREFIX}old"));
-        let fresh = store.dir.join(format!("{TEMP_PREFIX}fresh"));
+        let old = store.dir.join(format!("{TEMP_PREFIX}0ldOld"));
+        let fresh = store.dir.join(format!("{TEMP_PREFIX}Fresh0"));
 
         fs::write(&fresh, b"").unwrap();
         fs::File::create(&old)
@@ -1017,7 +1150,7 @@ mod tests {
                     String::from("repos/a"),
                 )],
             );
-            exec.id = format!("2026010{i}-000000-000{i}");
+            exec.id = format!("2026011{i}-000000-000{i}");
             if i < 4 {
                 exec.record_outcome(
                     RelativePathBuf::from("repos/a").as_relative_path(),
@@ -1039,7 +1172,7 @@ mod tests {
         // Even with max_keep = 0, the newest execution is preserved because it has a pending item.
         let removed = store.gc(0, Duration::from_secs(3600)).unwrap();
         assert_eq!(removed, 1);
-        assert_eq!(store.list_ids().unwrap(), vec!["20260104-000000-0004"]);
+        assert_eq!(store.list_ids().unwrap(), vec!["20260114-000000-0004"]);
     }
 
     #[test]
