@@ -287,6 +287,7 @@ Any option in the sections below can be set at the top level or overridden per
 repository:
 
 * [Repository configuration](./config/toplevel.md)
+* [Overriding settings for a single crate with `[crate.<name>]`](./config/toplevel.md#cratename)
 * [Defining re-usable `[variables]`](./config/variables.md)
 * [Template syntax used in `Kick.toml`, unit templates and archive names](./config/templates.md)
 * [Managing `[workflows]`](./config/workflows.md)

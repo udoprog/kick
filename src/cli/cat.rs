@@ -63,6 +63,51 @@ mod tests {
     use crate::templates::Templating;
 
     #[test]
+    fn crate_settings_are_merged() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("a")).unwrap();
+
+        fs::write(
+            root.join("Kick.toml"),
+            "[crate.one]\nlicense = \"MIT\"\nauthors = [\"base\"]\n\
+             [repo.\"a\"]\nurl = \"https://example.com/a\"\n",
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("a/Kick.toml"),
+            "[crate.one]\nlicense = \"Zlib\"\n[crate.two]\nlicense = \"ISC\"\n",
+        )
+        .unwrap();
+
+        let templating = Templating::new().unwrap();
+        let defaults = config::defaults();
+
+        let paths = Paths {
+            root: &root,
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+
+        let loaded = config::load_all(paths, &templating, &defaults);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+
+        let repo = crate::model::RepoRef::for_test("a", None);
+        let effective = loaded.config.effective(&repo);
+
+        let expected = parse_table(
+            "[one]\nlicense = \"Zlib\"\nauthors = [\"base\"]\n[two]\nlicense = \"ISC\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(effective["crate"].as_table(), Some(&expected));
+    }
+
+    #[test]
     fn layers_are_merged() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();

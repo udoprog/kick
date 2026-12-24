@@ -45,6 +45,24 @@ ones you're likely to reach for first are [`license`, `authors`, `name` and
 for the README and crate documentation, and [`[actions]`](reference/config/actions.md)
 for CI.
 
+## A crate with its own license
+
+The `license` and `authors` you set apply to every crate of a workspace. If one
+of them differs, such as one which includes data from somewhere else, override
+it in a table named after the crate:
+
+```toml
+license = "MIT OR Apache-2.0"
+
+[crate.hello-data]
+license = "(MIT OR Apache-2.0) AND Unicode-3.0"
+```
+
+`kick check` then expects the combined license in the `Cargo.toml` of
+`hello-data`, and `MIT OR Apache-2.0` in all others. See the
+[reference](reference/config/toplevel.md#cratename) for what can be set for a
+crate.
+
 ## Adding badges
 
 Badges are a good example of configuration using templates—placeholders like

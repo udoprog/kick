@@ -1093,6 +1093,34 @@ fn add_sub_crate(project: &Project, version: &str) {
     fs::write(project.path("Cargo.toml"), manifest).unwrap();
 }
 
+/// Saving writes the license of each crate, after which checking again leaves
+/// them alone.
+#[test]
+fn check_with_save_writes_license_of_each_crate() {
+    let project = Project::new();
+    add_sub_crate(&project, "0.1.0");
+
+    fs::write(
+        project.path("Kick.toml"),
+        "license = \"MIT\"\n\
+         disabled = [\"ci\"]\n\
+         \n\
+         [crate.sub]\n\
+         license = \"MIT AND Unicode-3.0\"\n",
+    )
+    .unwrap();
+
+    for _ in 0..2 {
+        check_leaves_work(&project, true);
+
+        let manifest = project.read("Cargo.toml");
+        assert!(manifest.contains("license = \"MIT\"\n"), "{manifest}");
+
+        let sub = project.read("sub/Cargo.toml");
+        assert!(sub.contains("license = \"MIT AND Unicode-3.0\"\n"), "{sub}");
+    }
+}
+
 /// The version and packages of the release commit staged by a minor bump of
 /// the crates named in `args`.
 fn staged_release(project: &Project, args: &[&str]) -> (String, Vec<String>) {

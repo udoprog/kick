@@ -1095,6 +1095,8 @@ pub(crate) struct RepoConfig {
     pub(crate) deploy: Deploy,
     /// Install configuration.
     pub(crate) install: Deploy,
+    /// Settings for single crates, by the name of the crate.
+    pub(crate) crates: BTreeMap<String, CrateConfig>,
     /// The settings as written, without `[repo."<path>"]` sections.
     pub(crate) table: Table,
 }
@@ -1151,6 +1153,10 @@ impl RepoConfig {
         self.deploy.merge_with(other.deploy);
         self.install.merge_with(other.install);
 
+        for (name, config) in other.crates {
+            self.crates.entry(name).or_default().merge_with(config);
+        }
+
         self.variables.merge_with(other.variables);
         self.table.merge_with(other.table);
     }
@@ -1173,6 +1179,49 @@ impl RepoConfig {
 
         let enabled = self.select_badges.is_enabled(id, enabled);
         self.readme_badges.is_enabled(id, enabled)
+    }
+}
+
+/// The settings of a `[crate.<name>]` table.
+#[derive(Default, Debug, Clone)]
+pub(crate) struct CrateConfig {
+    /// Whether the crate is named by configuration of its own project, rather
+    /// than only by global settings which apply to any number of projects.
+    pub(crate) expected: bool,
+    /// The settings, of which only those allowed by [`CrateKey::of`] are set.
+    pub(crate) config: RepoConfig,
+}
+
+impl CrateConfig {
+    fn merge_with(&mut self, other: Self) {
+        self.expected |= other.expected;
+        self.config.merge_with(other.config);
+    }
+}
+
+/// Where a key of the top level can be used in a `[crate.<name>]` table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CrateKey {
+    /// It can be set for a crate.
+    Allowed,
+    /// It only makes sense for a whole repo.
+    RepoOnly,
+    /// It makes sense for a crate, but nothing reads it from there.
+    Unsupported,
+}
+
+impl CrateKey {
+    /// Classify a key, which is `None` if there is no such key at all.
+    fn of(key: &str) -> Option<Self> {
+        match key {
+            "license" | "authors" => Some(Self::Allowed),
+            "name" | "alias" | "url" | "groups" | "auto_groups" | "branch" | "workflows"
+            | "cargo_toml" | "version_group" | "actions" | "crate" | "repo" => Some(Self::RepoOnly),
+            "documentation" | "lib" | "readme" | "wordmark" | "badge" | "badges" | "lib_badges"
+            | "readme_badges" | "variables" | "disabled" | "lints" | "lint" | "os" | "version"
+            | "upgrade" | "package" | "build" | "deploy" | "install" => Some(Self::Unsupported),
+            _ => None,
+        }
     }
 }
 
@@ -1415,9 +1464,9 @@ impl Config<'_> {
             .next()
     }
 
-    /// Get the current license template.
-    pub(crate) fn license(&self, repo: &Repo) -> &str {
-        self.repos(repo)
+    /// Get the license of the given crate.
+    pub(crate) fn license(&self, repo: &RepoRef, krate: &str) -> &str {
+        self.crate_layers(repo, krate)
             .rev()
             .flat_map(|r| r.license.as_deref())
             .next()
@@ -1429,9 +1478,12 @@ impl Config<'_> {
         self.repos(repo).flat_map(|r| &r.os).collect()
     }
 
-    /// Get the current license template.
-    pub(crate) fn authors(&self, repo: &Repo) -> Vec<String> {
-        self.repos(repo).flat_map(|r| &r.authors).cloned().collect()
+    /// Get the authors of the given crate.
+    pub(crate) fn authors(&self, repo: &RepoRef, krate: &str) -> Vec<String> {
+        self.crate_layers(repo, krate)
+            .flat_map(|r| &r.authors)
+            .cloned()
+            .collect()
     }
 
     /// Get the current license template.
@@ -1765,6 +1817,39 @@ impl Config<'_> {
         self.repos_at(repo.path())
     }
 
+    /// The layers which apply to a crate: those of its repo, followed by the
+    /// settings for the crate itself in the same order.
+    fn crate_layers<'a>(
+        &'a self,
+        repo: &RepoRef,
+        krate: &str,
+    ) -> impl DoubleEndedIterator<Item = &'a RepoConfig> {
+        let crates = self
+            .repos(repo)
+            .filter_map(move |r| Some(&r.crates.get(krate)?.config));
+
+        self.repos(repo).chain(crates)
+    }
+
+    /// Get the crates which the configuration of the given repo has settings
+    /// for, but which are not among its `known` crates.
+    ///
+    /// Settings which apply to several repos are left out, since a crate they
+    /// name can be in any one of them.
+    pub(crate) fn unknown_crates(&self, repo: &RepoRef, known: &BTreeSet<&str>) -> BTreeSet<&str> {
+        let is_root = |path: &RelativePath| path.normalize().as_str().is_empty();
+
+        let base = (is_root(repo.path()) && self.repos.keys().all(|path| is_root(path)))
+            .then_some(&self.base);
+
+        base.into_iter()
+            .chain(self.repos.get(repo.path()))
+            .flat_map(|r| &r.crates)
+            .filter(|(name, krate)| krate.expected && !known.contains(name.as_str()))
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
+
     fn repos_at<'a>(
         &'a self,
         path: &RelativePath,
@@ -1852,7 +1937,8 @@ pub(crate) struct ConfigSource {
     pub(crate) state: SourceState,
     /// The version of the file, if it could be loaded.
     pub(crate) version: ManifestVersion,
-    /// The top-level keys the file sets, except for `repo`.
+    /// The top-level keys the file sets, except for `repo`. Those of a
+    /// `[crate.<name>]` table are listed as `crate.<name>.<key>`.
     pub(crate) keys: Vec<String>,
     /// The `[repo."<path>"]` sections the file declares.
     pub(crate) repos: Vec<SourceRepo>,
@@ -2751,6 +2837,10 @@ impl<'a> Cx<'a> {
             cx.target(value, Section::Install)
         });
 
+        let crates = self.in_table(table, "crate", |cx, name, value| {
+            Ok((name, cx.crate_table(value)?))
+        });
+
         Ok(RepoConfig {
             sources: BTreeSet::from_iter([RepoSource::Config(self.current.to_owned())]),
             name: name?,
@@ -2785,7 +2875,36 @@ impl<'a> Cx<'a> {
             build: build?.unwrap_or_default(),
             deploy: deploy?.unwrap_or_default(),
             install: install?.unwrap_or_default(),
+            crates: crates?,
             table: raw,
+        })
+    }
+
+    /// Parse a `[crate.<name>]` table, skipping the keys which can't be set
+    /// for a single crate after recording them as warnings.
+    fn crate_table(&self, value: Value) -> Result<CrateConfig, ErrorMarker> {
+        self.with_table(value, |cx, table| {
+            let keys = table.keys().map(str::to_owned).collect::<Vec<_>>();
+
+            for key in keys {
+                let problem = match CrateKey::of(&key) {
+                    Some(CrateKey::RepoOnly) => {
+                        "can only be set for the repo, not for a single crate"
+                    }
+                    Some(CrateKey::Unsupported) => "setting this per crate is not supported yet",
+                    Some(CrateKey::Allowed) | None => continue,
+                };
+
+                cx.keys.field(&key);
+                cx.capture(problem);
+                cx.keys.pop();
+                table.remove(&key);
+            }
+
+            Ok(CrateConfig {
+                expected: true,
+                config: cx.repo_table(table)?,
+            })
         })
     }
 
@@ -3816,10 +3935,12 @@ fn top_level_keys(table: &Table) -> (Vec<String>, Vec<SourceRepo>) {
             && let Some(sections) = value.as_table()
         {
             for (path, section) in sections.iter() {
-                let section_keys = section
-                    .as_table()
-                    .map(|t| t.keys().map(str::to_owned).collect())
-                    .unwrap_or_default();
+                let mut section_keys = Vec::new();
+
+                for (key, value) in section.as_table().into_iter().flat_map(Table::iter) {
+                    setting_keys(key, value, &mut section_keys);
+                }
+
                 repos.push(SourceRepo {
                     key: path.to_owned(),
                     path: RelativePathBuf::from(path),
@@ -3831,10 +3952,28 @@ fn top_level_keys(table: &Table) -> (Vec<String>, Vec<SourceRepo>) {
             continue;
         }
 
-        keys.push(key.to_owned());
+        setting_keys(key, value, &mut keys);
     }
 
     (keys, repos)
+}
+
+/// Add the names a top-level setting is reported under, which are separate for
+/// each setting of each crate.
+fn setting_keys(key: &str, value: &Value, out: &mut Vec<String>) {
+    let Some(crates) = value.as_table().filter(|_| key == "crate") else {
+        out.push(key.to_owned());
+        return;
+    };
+
+    for (name, settings) in crates.iter() {
+        match settings.as_table() {
+            Some(settings) => {
+                out.extend(settings.keys().map(|key| format!("crate.{name}.{key}")));
+            }
+            None => out.push(format!("crate.{name}")),
+        }
+    }
 }
 
 /// Load the base configuration and the repos declared in a configuration
@@ -3883,7 +4022,15 @@ fn load_base(
             Ok(())
         };
 
-        let base = cx.repo_table(table);
+        let base = cx.repo_table(table).map(|mut base| {
+            if cx.global.is_some() {
+                for krate in base.crates.values_mut() {
+                    krate.expected = false;
+                }
+            }
+
+            base
+        });
 
         let repos = cx.in_table(table, "repo", |cx, id, value| {
             let path = cx.repo_key(&id);
@@ -5590,6 +5737,231 @@ level = \"standard\"
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(root_state, Some((false, true, Some("pedantic".into()))));
         assert_eq!(sub_state, Some((true, false, Some("standard".into()))));
+    }
+
+    /// The settings for a crate win over those of the repo in every layer, and
+    /// are merged by the rules of each setting.
+    #[test]
+    fn crate_settings_layer_over_repo() {
+        let defaults = Table::new();
+        let config = r#"
+license = "base"
+authors = ["base"]
+
+[crate.a]
+license = "base a"
+authors = ["base a"]
+
+[crate.b]
+license = "base b"
+
+[repo."sub"]
+license = "sub"
+authors = ["sub"]
+
+[repo."sub".crate.a]
+authors = ["sub a"]
+
+[repo."sub".crate.b]
+license = "sub b"
+"#;
+        let mut found = Vec::new();
+
+        let errors = load_badges_config(config, &defaults, |c| {
+            for path in ["", "sub"] {
+                let repo = crate::model::RepoRef::for_test(path, None);
+
+                for name in ["a", "b", "c"] {
+                    found.push((
+                        path,
+                        name,
+                        c.license(&repo, name).to_owned(),
+                        c.authors(&repo, name).join(", "),
+                    ));
+                }
+            }
+        });
+
+        assert!(errors.is_empty(), "{errors:?}");
+
+        let expected = [
+            ("", "a", "base a", "base, base a"),
+            ("", "b", "base b", "base"),
+            ("", "c", "base", "base"),
+            ("sub", "a", "base a", "base, sub, base a, sub a"),
+            ("sub", "b", "sub b", "base, sub"),
+            ("sub", "c", "sub", "base, sub"),
+        ];
+
+        assert_eq!(
+            found,
+            expected.map(|(path, name, license, authors)| (
+                path,
+                name,
+                license.to_owned(),
+                authors.to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn crate_without_any_license_uses_the_default() {
+        let defaults = Table::new();
+
+        let errors = load_badges_config("[crate.a]\nlicense = \"MIT\"\n", &defaults, |c| {
+            let repo = crate::model::RepoRef::for_test("", None);
+            assert_eq!(c.license(&repo, "a"), "MIT");
+            assert_eq!(c.license(&repo, "b"), super::DEFAULT_LICENSE);
+        });
+
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// Settings which can't be set for a crate are skipped with a warning, and
+    /// the rest of the table is kept.
+    #[test]
+    fn crate_tables_refuse_other_settings() {
+        let defaults = Table::new();
+        let repo_only = "can only be set for the repo, not for a single crate";
+        let unsupported = "setting this per crate is not supported yet";
+
+        for (setting, key, expected) in [
+            ("branch = \"main\"", ".branch", repo_only),
+            ("workflows.ci.disable = true", ".workflows", repo_only),
+            ("crate.b.license = \"MIT\"", ".crate", repo_only),
+            ("readme = \"missing.md\"", ".readme", unsupported),
+            ("lints = [\"-readme\"]", ".lints", unsupported),
+            ("licence = \"MIT\"", "", "got unsupported key: licence"),
+        ] {
+            let config = format!("[crate.a]\nlicense = \"MIT\"\n{setting}\n");
+
+            let errors = load_badges_config(&config, &defaults, |c| {
+                let repo = crate::model::RepoRef::for_test("", None);
+                assert_eq!(c.license(&repo, "a"), "MIT");
+                assert_eq!(c.base.crates["a"].config.branch, None);
+            });
+
+            assert_eq!(errors.len(), 1, "{setting}: {errors:?}");
+            assert!(
+                errors[0].contains(&format!("crate.a{key}: {expected}")),
+                "{setting}: {errors:?}"
+            );
+        }
+    }
+
+    /// Every key of the top level is either allowed or refused for a crate
+    /// with a reason.
+    #[test]
+    fn crate_keys_cover_the_top_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let templating = Templating::new().unwrap();
+
+        let paths = Paths {
+            root: dir.path(),
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+
+        let cx = Cx::new(paths, RelativePath::new(""), &templating);
+
+        for key in [
+            "name",
+            "alias",
+            "url",
+            "os",
+            "groups",
+            "auto_groups",
+            "branch",
+            "workflows",
+            "license",
+            "authors",
+            "documentation",
+            "lib",
+            "readme",
+            "wordmark",
+            "badge",
+            "badges",
+            "lib_badges",
+            "readme_badges",
+            "variables",
+            "version",
+            "version_group",
+            "cargo_toml",
+            "upgrade",
+            "disabled",
+            "lints",
+            "lint",
+            "package",
+            "actions",
+            "build",
+            "deploy",
+            "install",
+            "crate",
+        ] {
+            let mut table = Table::from([(key, Value::from(true))]);
+            _ = cx.repo_table(&mut table);
+            assert!(table.is_empty(), "{key} is not a key of the top level");
+            assert!(super::CrateKey::of(key).is_some(), "{key}");
+        }
+    }
+
+    /// A crate which doesn't exist is only reported where the configuration is
+    /// about the repo, since global settings apply to any number of them.
+    #[test]
+    fn unknown_crates_are_those_of_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let root = dir.path().join("project");
+        let global_path = dir.path().join("config/kick/Kick.toml");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(global_path.parent().unwrap()).unwrap();
+
+        std::fs::write(
+            &global_path,
+            "[crate.shared]\nlicense = \"MIT\"\n[crate.both]\nlicense = \"MIT\"\n",
+        )
+        .unwrap();
+
+        let global = Global::new(&global_path, &home, false);
+        let templating = Templating::new().unwrap();
+        let defaults = super::defaults();
+        let known = std::collections::BTreeSet::from(["known"]);
+
+        let unknown = |config: &str, path: &str| {
+            std::fs::write(root.join("Kick.toml"), config).unwrap();
+
+            let paths = Paths {
+                root: &root,
+                current: None,
+                config: None,
+                cache: None,
+                redirect: None,
+                home: None,
+            };
+
+            let loaded = super::load_all_with(paths, &templating, &defaults, Some(&global));
+            assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+            assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+
+            let repo = crate::model::RepoRef::for_test(path, None);
+            let unknown = loaded.config.unknown_crates(&repo, &known);
+            unknown.into_iter().map(str::to_owned).collect::<Vec<_>>()
+        };
+
+        let crates = "[crate.known]\nlicense = \"MIT\"\n\
+                      [crate.both]\nlicense = \"MIT\"\n\
+                      [crate.typo]\nlicense = \"MIT\"\n";
+
+        assert_eq!(unknown("", ""), Vec::<String>::new());
+        assert_eq!(unknown(crates, ""), ["both", "typo"]);
+
+        // The top level applies to every repo of the project.
+        let repo = "[repo.\"sub\"]\nurl = \"https://example.com/sub\"\n\
+                    [repo.\"sub\".crate.gone]\nlicense = \"MIT\"\n";
+        assert_eq!(unknown(&format!("{crates}{repo}"), "sub"), ["gone"]);
     }
 
     #[test]

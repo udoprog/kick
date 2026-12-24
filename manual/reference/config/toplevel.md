@@ -177,7 +177,8 @@ wordmark = { alt = "evalite", src = "https://raw.githubusercontent.com/{{package
 
 ### `license`
 
-Defines the license for the current repo.
+Defines the license for the current repo. Use [`[crate.<name>]`](#cratename) for
+crates which have another one.
 
 <br>
 
@@ -203,6 +204,49 @@ Per-repo options will extend this list.
 ```toml
 [repo."repos/OxidizeBot"]
 authors = ["John-John Tedro <udoprog@tedro.se>"]
+```
+
+<br>
+
+### `[crate.<name>]`
+
+Overrides settings for a single crate of the repo, by the name of its package.
+Crates without a table use the settings of the repo.
+
+These can be set for a crate:
+
+* [`license`](#license) replaces the license of the repo.
+* [`authors`](#authors) extends the authors of the repo.
+
+Any other setting is ignored with a warning, which says whether it can only be
+set for the whole repo, or isn't supported for a single crate yet.
+
+The table can be used wherever `license` can: at the top level, in a
+`[repo."<path>"]` section, and in the global configuration. Those for the same
+crate are merged, and a more specific file wins. What is set for a crate always
+wins over what is set for the repo, so a `license` in a project's `Kick.toml`
+doesn't replace the one a `[crate.<name>]` in your global configuration sets.
+
+`kick check` warns about a crate which the repo doesn't have, if the table is in
+the repo's own `Kick.toml` or in a `[repo."<path>"]` section for it. At the top
+level of the global configuration, or of a project with several repos, a table
+applies to every repo which has the crate, so nothing is said about the others.
+
+A crate which inherits a setting, such as with `license.workspace = true`, is
+only reported if the value differs. `kick check --save` never changes
+`[workspace.package]`, since other crates share it.
+
+<br>
+
+#### Examples
+
+A workspace where one crate contains data under a license of its own:
+
+```toml
+license = "MIT OR Apache-2.0"
+
+[crate.hello-data]
+license = "(MIT OR Apache-2.0) AND Unicode-3.0"
 ```
 
 <br>

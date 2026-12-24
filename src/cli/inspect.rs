@@ -2183,6 +2183,51 @@ mod tests {
     }
 
     #[test]
+    fn crate_settings_are_listed_by_crate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("app")).unwrap();
+
+        fs::write(
+            root.join("Kick.toml"),
+            "[crate.one]\nlicense = \"MIT\"\n\
+             [repo.\"app\"]\nurl = \"https://example.com/app\"\n\
+             [repo.\"app\".crate.two]\nlicense = \"MIT\"\n",
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("app/Kick.toml"),
+            "[crate.one]\nauthors = [\"app\"]\nlicense = \"Zlib\"\n",
+        )
+        .unwrap();
+
+        let report = report(root, &Opts::default());
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(report.config[1].keys, ["crate.one.license"]);
+
+        let layers = &report.repos[0].layers;
+
+        let keys = |index: usize| {
+            layers[index]
+                .keys
+                .iter()
+                .map(|k| (k.key.as_str(), k.merges_over.join(", ")))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+
+        assert_eq!(keys(2), [("crate.two.license", String::new())].into());
+        assert_eq!(
+            keys(3),
+            [
+                ("crate.one.authors", String::new()),
+                ("crate.one.license", String::from("Kick.toml")),
+            ]
+            .into()
+        );
+    }
+
+    #[test]
     fn nested_hierarchy() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();

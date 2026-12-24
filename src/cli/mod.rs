@@ -3403,8 +3403,8 @@ groups = ["rust"]
         );
 
         // The repo's own configuration takes precedence over the global one.
-        assert_eq!(config.license(a), "own");
-        assert_eq!(config.license(b), "global");
+        assert_eq!(config.license(a, "any"), "own");
+        assert_eq!(config.license(b, "any"), "global");
         assert_eq!(config.deploy(a).user.as_deref(), Some("global"));
         assert!(config.lib(b).is_some());
 
@@ -3505,7 +3505,7 @@ license = \"private\"\n",
         let a = repos.iter().find(|r| r.path() == "a").unwrap();
 
         // Later layers override earlier ones.
-        assert_eq!(config.license(a), "private");
+        assert_eq!(config.license(a, "any"), "private");
         assert_eq!(config.deploy(a).user.as_deref(), Some("private"));
         assert_eq!(
             config.repos[RelativePath::new("a")].branch.as_deref(),
@@ -3518,7 +3518,7 @@ license = \"private\"\n",
             .iter()
             .find(|r| r.path() == "repo/projects/b")
             .unwrap();
-        assert_eq!(config.license(b), "public");
+        assert_eq!(config.license(b, "any"), "public");
     }
 
     #[test]
@@ -3618,10 +3618,10 @@ license = \"private\"\n",
         let pub_repo = repos.iter().find(|r| r.path() == "pub").unwrap();
         let priv_repo = repos.iter().find(|r| r.path() == "priv").unwrap();
 
-        assert_eq!(config.license(pub_repo), "public");
+        assert_eq!(config.license(pub_repo, "any"), "public");
         assert_eq!(badge_ids(&config, pub_repo), ["crates-io", "docs-rs"]);
 
-        assert_eq!(config.license(priv_repo), "private");
+        assert_eq!(config.license(priv_repo, "any"), "private");
         assert_eq!(badge_ids(&config, priv_repo), ["github"]);
 
         // 2. Running inside `~/priv`: only `private` applies, not `public`.
@@ -3872,9 +3872,9 @@ license = \"private\"\n",
         let a = repos.iter().find(|r| r.path() == "a").unwrap();
 
         // A repo declared in two files merges, the later file winning.
-        assert_eq!(config.license(a), "private");
+        assert_eq!(config.license(a, "any"), "private");
         assert_eq!(config.branch(a), Some("main"));
-        assert_eq!(config.license(army), "global");
+        assert_eq!(config.license(army, "any"), "global");
 
         // Relative paths resolve against the directory of the file setting
         // them.
@@ -3945,7 +3945,7 @@ license = \"private\"\n",
             None,
         )
         .unwrap();
-        assert_eq!(loaded.config.license(&repos[0]), "c");
+        assert_eq!(loaded.config.license(&repos[0], "any"), "c");
     }
 
     #[test]
@@ -3997,7 +3997,7 @@ license = \"private\"\n",
         let x = &repos[0];
 
         assert_eq!(config.deploy(x).user.as_deref(), Some("project"));
-        assert_eq!(config.license(x), "global");
+        assert_eq!(config.license(x, "any"), "global");
         assert_eq!(config.branch(x), Some("trunk"));
     }
 
@@ -4063,7 +4063,7 @@ license = \"private\"\n",
 
         // Later global files are merged over earlier ones.
         assert_eq!(config.branch(rune), Some("rune"));
-        assert_eq!(config.license(rune), "user.d");
+        assert_eq!(config.license(rune, "any"), "user.d");
     }
 
     #[test]
@@ -4106,7 +4106,7 @@ license = \"private\"\n",
 
             let repo = &Repo::new([RepoSource::Git], Default::default(), None);
             let branch = loaded.config.branch(repo).map(str::to_owned);
-            (branch, loaded.config.license(repo).to_owned())
+            (branch, loaded.config.license(repo, "any").to_owned())
         };
 
         let expected = |branch: &str, license: &str| (Some(branch.to_owned()), license.to_owned());
@@ -4178,10 +4178,10 @@ license = \"private\"\n",
 
         // The project's configuration takes precedence over the section.
         assert_eq!(config.branch(root_repo), Some("root"));
-        assert_eq!(config.license(root_repo), "project");
+        assert_eq!(config.license(root_repo, "any"), "project");
 
         assert_eq!(config.branch(x), Some("own"));
-        assert_eq!(config.license(x), "x");
+        assert_eq!(config.license(x, "any"), "x");
 
         // The url is the project's.
         let urls = config.repos[RelativePath::new("x")]
@@ -4995,7 +4995,7 @@ license = \"private\"\n",
             .map(|repo| {
                 [
                     repo.path().to_string(),
-                    loaded.config.license(repo).to_owned(),
+                    loaded.config.license(repo, "any").to_owned(),
                     repo.sources().to_string(),
                 ]
             })
@@ -5012,7 +5012,7 @@ license = \"private\"\n",
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
         let repo = Repo::new([RepoSource::Git], ".".into(), None);
-        loaded.config.license(&repo).to_owned()
+        loaded.config.license(&repo, "any").to_owned()
     }
 
     fn root_paths(root: &Path) -> Paths<'_> {
@@ -5248,7 +5248,7 @@ license = \"private\"\n",
         let loaded =
             config::load_all_with(root_paths(&home), &templating, &defaults, Some(&global));
         let repo = Repo::new([RepoSource::Git], "repo/p".into(), None);
-        assert_eq!(loaded.config.authors(&repo), Vec::<String>::new());
+        assert_eq!(loaded.config.authors(&repo, "any"), Vec::<String>::new());
     }
 
     #[test]

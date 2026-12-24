@@ -282,19 +282,12 @@ pub(crate) fn check_crates(
 
     let repo_url = repo.web_url().map(|url| url.to_string());
 
-    let update_params = UpdateParams {
-        license: Some(cx.config.license(repo)),
-        readme: Some(readme::README_MD),
-        repository: repo_url.as_deref(),
-        documentation: documentation.as_deref(),
-        replace_documentation,
-        authors: cx.config.authors(repo),
-    };
-
     let group_versions = version_group_mismatches(cx, repo, crates)?;
 
     let packages: Vec<_> = crates.packages().collect();
     let pkg_total = packages.len();
+
+    warn_unknown_crates(cx, repo, crates)?;
 
     scope.step("checking Cargo.toml").run(|step| {
         for (idx, manifest) in packages.iter().enumerate() {
@@ -304,9 +297,15 @@ pub(crate) fn check_crates(
 
             let rust_version = primary_package.rust_version(crates);
 
-            let group_version = match manifest.as_package() {
-                Some(package) => group_versions.get(package.name()?),
-                None => None,
+            let name = manifest.ensure_package()?.name()?;
+
+            let update_params = UpdateParams {
+                license: Some(cx.config.license(repo, name)),
+                readme: Some(readme::README_MD),
+                repository: repo_url.as_deref(),
+                documentation: documentation.as_deref(),
+                replace_documentation,
+                authors: cx.config.authors(repo, name),
             };
 
             cargo::work_cargo_toml(
@@ -315,7 +314,7 @@ pub(crate) fn check_crates(
                 manifest,
                 &update_params,
                 rust_version,
-                group_version,
+                group_versions.get(name),
             )?;
         }
 
@@ -376,6 +375,26 @@ pub(crate) fn check_crates(
 
             Ok::<_, Error>(())
         })?;
+    }
+
+    Ok(())
+}
+
+/// Warn about crates which are configured, but which the repo doesn't have.
+fn warn_unknown_crates(cx: &Ctxt<'_>, repo: &Repo, crates: &Crates) -> Result<()> {
+    let mut known = BTreeSet::new();
+
+    for package in crates.packages().filter_map(|m| m.as_package()) {
+        known.insert(package.name()?);
+    }
+
+    for name in cx.config.unknown_crates(repo, &known) {
+        let known = known.iter().copied().collect::<Vec<_>>().join(", ");
+
+        tracing::warn!(
+            "{}: configuration for unknown crate `{name}`, the crates are: {known}",
+            cx.display(repo.path()),
+        );
     }
 
     Ok(())
@@ -1064,6 +1083,94 @@ jobs:
         ] {
             assert!(!site_badge(package), "{package}");
         }
+    }
+
+    /// Each crate is checked against its own license and authors, and one
+    /// which inherits its license only has it reported.
+    #[test]
+    fn crates_are_checked_against_their_own_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("main");
+
+        for (name, license) in [
+            ("main", "license = \"MIT\""),
+            ("data", "license = \"MIT\""),
+            ("right", "license = \"Zlib\""),
+            ("inherits", "license.workspace = true"),
+        ] {
+            fs::create_dir_all(root.join(name).join("src")).unwrap();
+            fs::write(root.join(name).join("src/lib.rs"), "").unwrap();
+            fs::write(
+                root.join(name).join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{license}\n"),
+            )
+            .unwrap();
+        }
+
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"main\", \"data\", \"right\", \"inherits\"]\n\
+             [workspace.package]\nlicense = \"MIT\"\n",
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("Kick.toml"),
+            "license = \"MIT\"\nauthors = [\"one\"]\ndisabled = [\"ci\", \"readme\"]\n\
+             [crate.data]\nlicense = \"MIT AND Unicode-3.0\"\nauthors = [\"two\"]\n\
+             [crate.right]\nlicense = \"Zlib\"\n\
+             [crate.inherits]\nlicense = \"ISC\"\n",
+        )
+        .unwrap();
+
+        git(dir.path(), &["init", "-q", root.to_str().unwrap()]);
+
+        let mut found = BTreeMap::new();
+
+        with_repo(&root, |cx, repo| {
+            super::check(&Recorder::new(), cx, repo, &mut Urls::default(), None).unwrap();
+
+            for change in cx.changes.lock().unwrap().iter() {
+                if let Change::CargoTomlIssues {
+                    path,
+                    cargo: Some(cargo),
+                    issues,
+                } = &change.change
+                {
+                    let license = issues
+                        .iter()
+                        .map(|issue| issue.to_string())
+                        .filter(|issue| issue.starts_with("package.license"))
+                        .collect::<Vec<_>>();
+
+                    found.insert(path.to_string(), (license, cargo.to_toml_string()));
+                }
+            }
+        });
+
+        let (issues, main) = &found["main/Cargo.toml"];
+        assert!(issues.is_empty(), "{issues:?}");
+        assert!(main.contains("license = \"MIT\"\n"), "{main}");
+        assert!(main.contains("authors = [\"one\"]\n"), "{main}");
+
+        let (issues, data) = &found["data/Cargo.toml"];
+        assert_eq!(issues, &["package.license: wrong"]);
+        assert!(
+            data.contains("license = \"MIT AND Unicode-3.0\"\n"),
+            "{data}"
+        );
+        assert!(data.contains("authors = [\"one\", \"two\"]\n"), "{data}");
+
+        let (issues, right) = &found["right/Cargo.toml"];
+        assert!(issues.is_empty(), "{issues:?}");
+        assert!(right.contains("license = \"Zlib\"\n"), "{right}");
+
+        let (issues, inherits) = &found["inherits/Cargo.toml"];
+        assert_eq!(issues, &["package.license: wrong in `[workspace.package]`"]);
+        assert!(
+            inherits.contains("license.workspace = true\n"),
+            "{inherits}"
+        );
     }
 
     /// Check the single repo loaded from `root`, returning its `Cargo.toml` if
