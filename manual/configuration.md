@@ -60,8 +60,8 @@ license = "(MIT OR Apache-2.0) AND Unicode-3.0"
 
 `kick check` then expects the combined license in the `Cargo.toml` of
 `hello-data`, and `MIT OR Apache-2.0` in all others. See the
-[reference](reference/config/toplevel.md#cratename) for what can be set for a
-crate.
+[reference](reference/config/toplevel.md#cratename) for what else can be set for
+a crate, such as its badges.
 
 ## Adding badges
 

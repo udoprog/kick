@@ -407,14 +407,21 @@ fn validate(cx: &Ctxt<'_>, rm: &mut Readme<'_, '_>) -> Result<()> {
         return Ok(());
     }
 
-    let lib_badges = render_badges(cx.config.lib_badges(rm.repo.path()), rm.params)?;
+    let name = rm.params.name();
+    let lib_badges = render_badges(cx.config.lib_badges(rm.repo, name), rm.params)?;
 
-    let wordmark = match cx.config.wordmark(rm.repo) {
-        Some(wordmark) if rm.primary => Some(WordmarkParams {
+    // NB: The wordmark of the repo is only for its primary crate.
+    let wordmark = cx.config.crate_wordmark(rm.repo, name).or_else(|| {
+        let wordmark = cx.config.wordmark(rm.repo)?;
+        rm.primary.then_some(wordmark)
+    });
+
+    let wordmark = match wordmark {
+        Some(wordmark) => Some(WordmarkParams {
             markdown: wordmark.markdown(rm.params)?,
             html: wordmark.html(rm.params)?,
         }),
-        _ => None,
+        None => None,
     };
 
     let (file, lib_rs, comments) = process_lib_rs(cx, rm, wordmark.as_ref(), &lib_badges)?;
@@ -446,7 +453,7 @@ fn validate(cx: &Ctxt<'_>, rm: &mut Readme<'_, '_>) -> Result<()> {
         });
     }
 
-    let readme_badges = render_badges(cx.config.readme_badges(rm.repo.path()), rm.params)?;
+    let readme_badges = render_badges(cx.config.readme_badges(rm.repo, name), rm.params)?;
 
     let comments = rewrite_links(cx, rm, &comments)?;
 
@@ -638,7 +645,7 @@ fn process_lib_rs(
 
     let source = File::from_string(source);
 
-    let (lib_rs, comments) = if let Some(lib) = cx.config.lib(rm.repo) {
+    let (lib_rs, comments) = if let Some(lib) = cx.config.lib(rm.repo, rm.params.name()) {
         let template = LibTemplate {
             render: |body: Option<&str>, header_marker: Option<&str>| {
                 lib.render(&TemplateParams {
@@ -1385,7 +1392,7 @@ fn readme_from_lib_rs(
     let body = code::rewrite(comments.as_str());
     let body = body.lines().collect::<File>();
 
-    let mut readme = if let Some(readme) = cx.config.readme(rm.repo) {
+    let mut readme = if let Some(readme) = cx.config.readme(rm.repo, rm.params.name()) {
         let output = readme.render(&ReadmeParams {
             body: body.as_non_empty_str(),
             header_marker: None,

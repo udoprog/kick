@@ -217,9 +217,28 @@ These can be set for a crate:
 
 * [`license`](#license) replaces the license of the repo.
 * [`authors`](#authors) extends the authors of the repo.
+* [`documentation`](#documentation) replaces the link of the repo, and is
+  expanded with the package variables of the crate itself. That of the repo is
+  expanded with those of the primary crate.
+* [`lib` and `readme`](#lib-and-readme) replace the templates of the repo.
+* [`wordmark`](#wordmark) replaces the wordmark of the repo. Unlike that of the
+  repo, it is also shown for a crate which isn't the primary one.
+* [`[[badge]]`](./badges.md) defines more badges, only for the crate.
+* [`badges`, `lib_badges` and `readme_badges`](#badges-lib_badges-and-readme_badges)
+  are applied over the selection of the repo.
+* [`[variables]`](./variables.md) extends the variables of the repo, only in the
+  templates of the crate.
+* [`lints`, `[lint.<id>]`](#lints-and-lintid) and [`disabled`](#disabled) for
+  the lints `cargo-documentation` and `readme`. All others check the repo as a
+  whole, so they are ignored with a warning.
 
 Any other setting is ignored with a warning, which says whether it can only be
 set for the whole repo, or isn't supported for a single crate yet.
+
+The `README.md` in the root of the repo is that of the primary crate, so it uses
+the settings of that crate, including its badges and whether its `readme` lint is
+enabled. [Workflow](./workflows.md) templates and deployments are about the repo,
+so they never use the variables of a crate.
 
 The table can be used wherever `license` can: at the top level, in a
 `[repo."<path>"]` section, and in the global configuration. Those for the same
@@ -247,6 +266,18 @@ license = "MIT OR Apache-2.0"
 
 [crate.hello-data]
 license = "(MIT OR Apache-2.0) AND Unicode-3.0"
+```
+
+A crate with a manual of its own, without a badge for docs.rs, and one whose
+README is written by hand:
+
+```toml
+[crate.hello-cli]
+documentation = "https://example.com/{{package.name}}/"
+badges = ["-docs.rs"]
+
+[crate.hello-macros]
+lints = ["-readme"]
 ```
 
 <br>

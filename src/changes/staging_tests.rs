@@ -1121,6 +1121,95 @@ fn check_with_save_writes_license_of_each_crate() {
     }
 }
 
+/// Saving uses the templates, variables, wordmark and lints of each crate, and
+/// the root README those of the primary crate.
+#[test]
+fn check_with_save_uses_settings_of_each_crate() {
+    let project = Project::new();
+    add_sub_crate(&project, "0.1.0");
+
+    let other = project.path("other");
+    fs::create_dir_all(other.join("src")).unwrap();
+    fs::write(
+        other.join("Cargo.toml"),
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(other.join("src/lib.rs"), "").unwrap();
+
+    let manifest = project.read("Cargo.toml");
+    let manifest = manifest.replace("[\"sub\"]", "[\"sub\", \"other\"]");
+    fs::write(project.path("Cargo.toml"), manifest).unwrap();
+
+    fs::write(
+        project.path("readme.md"),
+        "{{package.name}} from {{site}}{% for b in badges %} {{b.markdown}}{% endfor %}\
+         {% if wordmark %} {{wordmark.markdown}}{% endif %}\n",
+    )
+    .unwrap();
+
+    fs::write(
+        project.path("Kick.toml"),
+        r#"kick = "1.0"
+documentation = "{{site}}/{{package.name}}"
+readme = "readme.md"
+disabled = ["ci"]
+
+[variables]
+site = "repo"
+
+[[badge]]
+id = "build"
+alt = "build"
+src = "{{site}}-build.svg"
+href = "{{site}}"
+height = "20"
+
+[crate.proj]
+badges = ["-build"]
+
+[crate.sub]
+documentation = "{{site}}/{{package.name}}"
+wordmark = { src = "{{site}}-logo.svg" }
+variables.site = "sub-site"
+
+[crate.other]
+lints = ["-readme"]
+variables.site = "other-site"
+"#,
+    )
+    .unwrap();
+
+    for _ in 0..2 {
+        check_leaves_work(&project, true);
+
+        for (path, documentation) in [
+            ("Cargo.toml", "repo/proj"),
+            ("sub/Cargo.toml", "sub-site/sub"),
+            // The link of the repo is that of its primary crate.
+            ("other/Cargo.toml", "other-site/proj"),
+        ] {
+            let manifest = project.read(path);
+            let expected = format!("documentation = \"{documentation}\"\n");
+            assert!(manifest.contains(&expected), "{path}: {manifest}");
+        }
+
+        assert_eq!(project.read("README.md").trim(), "proj from repo");
+
+        let readme = project.read("sub/README.md");
+        assert!(readme.starts_with("sub from sub-site "), "{readme}");
+        assert!(readme.contains("sub-site-build.svg"), "{readme}");
+        assert!(readme.contains("sub-site-logo.svg"), "{readme}");
+
+        let lib = project.read("sub/src/lib.rs");
+        assert!(lib.contains("sub-site-build.svg"), "{lib}");
+        assert!(lib.contains("sub-site-logo.svg"), "{lib}");
+
+        assert!(!project.path("other/README.md").exists());
+        assert_eq!(project.read("other/src/lib.rs"), "");
+    }
+}
+
 /// The version and packages of the release commit staged by a minor bump of
 /// the crates named in `args`.
 fn staged_release(project: &Project, args: &[&str]) -> (String, Vec<String>) {

@@ -14,6 +14,7 @@ use semver::Version;
 
 use crate::KICK_TOML;
 use crate::actions::latest::{self, LatestVersions};
+use crate::cargo::Package;
 use crate::changes::{self, Change};
 use crate::ctxt::{Ctxt, Paths};
 use crate::manifest;
@@ -262,24 +263,7 @@ pub(crate) fn check_crates(
 ) -> Result<()> {
     let primary_manifest = crates.primary_package()?;
     let primary_package = primary_manifest.ensure_package()?;
-    let primary_params = cx.repo_params(crates, primary_package, repo)?;
-
-    let documentation = match cx.config.documentation(repo) {
-        Some(documentation)
-            if cx
-                .config
-                .is_enabled(repo, crate::lints::CARGO_DOCUMENTATION) =>
-        {
-            Some(documentation.render(&primary_params)?)
-        }
-        _ => None,
-    };
-
-    let replace_documentation =
-        cx.config
-            .lint_str(repo, crate::lints::CARGO_DOCUMENTATION, "existing")
-            == Some("replace");
-
+    let primary_params = cx.crate_params(crates, primary_package, repo)?;
     let repo_url = repo.web_url().map(|url| url.to_string());
 
     let group_versions = version_group_mismatches(cx, repo, crates)?;
@@ -297,14 +281,20 @@ pub(crate) fn check_crates(
 
             let rust_version = primary_package.rust_version(crates);
 
-            let name = manifest.ensure_package()?.name()?;
+            let package = manifest.ensure_package()?;
+            let name = package.name()?;
+            let documentation = documentation(cx, repo, crates, primary_package, package)?;
+
+            let existing =
+                cx.config
+                    .crate_lint_str(repo, name, crate::lints::CARGO_DOCUMENTATION, "existing");
 
             let update_params = UpdateParams {
                 license: Some(cx.config.license(repo, name)),
                 readme: Some(readme::README_MD),
                 repository: repo_url.as_deref(),
                 documentation: documentation.as_deref(),
-                replace_documentation,
+                replace_documentation: existing == Some("replace"),
                 authors: cx.config.authors(repo, name),
             };
 
@@ -327,36 +317,44 @@ pub(crate) fn check_crates(
         })?;
     }
 
-    if cx.config.is_enabled(repo, crate::lints::README) {
+    let is_readme_enabled = |name| cx.config.is_crate_enabled(repo, name, crate::lints::README);
+    let root_readme = is_readme_enabled(primary_package.name()?);
+    let mut readmes = Vec::new();
+
+    for (idx, manifest) in packages.iter().enumerate() {
+        let Some(package) = manifest.as_package() else {
+            continue;
+        };
+
+        if package.is_publish(crates) && is_readme_enabled(package.name()?) {
+            readmes.push((idx, manifest, package));
+        }
+    }
+
+    if root_readme || !readmes.is_empty() {
         scope.step("checking README.md").run(|step| {
-            readme::build(
-                step,
-                cx,
-                repo.path(),
-                repo,
-                crates,
-                primary_manifest,
-                &primary_params,
-                urls,
-                true,
-                false,
-                true,
-            )?;
+            if root_readme {
+                readme::build(
+                    step,
+                    cx,
+                    repo.path(),
+                    repo,
+                    crates,
+                    primary_manifest,
+                    &primary_params,
+                    urls,
+                    true,
+                    false,
+                    true,
+                )?;
+            }
 
-            for (idx, manifest) in packages.iter().enumerate() {
-                let Some(package) = manifest.as_package() else {
-                    continue;
-                };
-
-                if !package.is_publish(crates) {
-                    continue;
-                }
-
+            for (idx, manifest, package) in readmes {
                 if pkg_total > 1 {
                     step.progress(idx.saturating_add(1), pkg_total);
                 }
 
-                let params = cx.repo_params(crates, package, repo)?;
+                let params = cx.crate_params(crates, package, repo)?;
 
                 readme::build(
                     step,
@@ -378,6 +376,40 @@ pub(crate) fn check_crates(
     }
 
     Ok(())
+}
+
+/// The documentation link configured for a package, `None` if there is none or
+/// the lint is disabled for it.
+///
+/// One which is set for the whole repo names the `primary` package, whichever
+/// package it is for.
+fn documentation(
+    cx: &Ctxt<'_>,
+    repo: &Repo,
+    crates: &Crates,
+    primary: Package<'_>,
+    package: Package<'_>,
+) -> Result<Option<String>> {
+    let name = package.name()?;
+
+    if !cx
+        .config
+        .is_crate_enabled(repo, name, crate::lints::CARGO_DOCUMENTATION)
+    {
+        return Ok(None);
+    }
+
+    let (template, package) = if let Some(template) = cx.config.crate_documentation(repo, name) {
+        (template, package)
+    } else if let Some(template) = cx.config.documentation(repo) {
+        (template, primary)
+    } else {
+        return Ok(None);
+    };
+
+    let variables = cx.config.crate_variables(repo, name);
+    let params = cx.params(crates, package, repo, variables)?;
+    Ok(Some(template.render(&params)?))
 }
 
 /// Warn about crates which are configured, but which the repo doesn't have.

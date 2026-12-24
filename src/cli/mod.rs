@@ -3406,7 +3406,7 @@ groups = ["rust"]
         assert_eq!(config.license(a, "any"), "own");
         assert_eq!(config.license(b, "any"), "global");
         assert_eq!(config.deploy(a).user.as_deref(), Some("global"));
-        assert!(config.lib(b).is_some());
+        assert!(config.lib(b, "any").is_some());
 
         // The global configuration is reported as a source.
         let global_source = loaded.sources.iter().find(|s| s.global).unwrap();
@@ -3592,7 +3592,7 @@ license = \"private\"\n",
 
         let badge_ids = |config: &config::Config<'_>, repo: &Repo| -> Vec<String> {
             config
-                .lib_badges(repo.path())
+                .lib_badges(repo, "any")
                 .filter_map(|b| b.id.clone())
                 .collect()
         };
@@ -3641,7 +3641,7 @@ license = \"private\"\n",
         assert_eq!(loaded.config.base.license.as_deref(), Some("private"));
         let priv_badges: Vec<_> = loaded
             .config
-            .lib_badges(RelativePath::new(""))
+            .lib_badges(&crate::model::RepoRef::for_test("", None), "any")
             .filter_map(|b| b.id.as_deref())
             .collect();
         assert_eq!(priv_badges, ["github"]);
@@ -3666,7 +3666,7 @@ license = \"private\"\n",
         assert_eq!(loaded.config.base.license.as_deref(), Some("top"));
         let unlisted_badges: Vec<_> = loaded
             .config
-            .lib_badges(RelativePath::new(""))
+            .lib_badges(&crate::model::RepoRef::for_test("", None), "any")
             .filter_map(|b| b.id.as_deref())
             .collect();
         assert!(unlisted_badges.is_empty());
@@ -3796,7 +3796,7 @@ license = \"private\"\n",
         assert_eq!(a.path(), "sync-root/repos/a");
 
         // The template is still read from the directory of the global `Kick.toml`.
-        let lib = config.lib(a).expect("lib template");
+        let lib = config.lib(a, "any").expect("lib template");
         let rendered = lib.render(&serde_json::json!({})).unwrap();
         assert_eq!(rendered, "lib template\n");
     }
@@ -3878,7 +3878,7 @@ license = \"private\"\n",
 
         // Relative paths resolve against the directory of the file setting
         // them.
-        let lib = config.lib(army).expect("lib template");
+        let lib = config.lib(army, "any").expect("lib template");
         let rendered = lib.render(&serde_json::json!({})).unwrap();
         assert_eq!(rendered, "private lib\n");
 
@@ -4260,7 +4260,7 @@ license = \"private\"\n",
         );
 
         // The fallback is used for the unset variable.
-        assert!(config.lib(kick).is_some());
+        assert!(config.lib(kick, "any").is_some());
     }
 
     #[test]
@@ -4324,7 +4324,7 @@ license = \"private\"\n",
                 .any(|s| *s == RepoSource::Global(String::from("~/src/$CARGO_PKG_NAME")))
         );
 
-        assert!(config.lib(kick).is_some());
+        assert!(config.lib(kick, "any").is_some());
 
         // The source lists the repos by the path they resolve to.
         let source = loaded.sources.iter().find(|s| s.global).unwrap();

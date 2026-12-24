@@ -38,7 +38,8 @@ pub(crate) fn entry(with_repos: &mut WithRepos<'_>, _: &Opts) -> Result<()> {
 }
 
 /// The variables templates are rendered with, which for a repo without a
-/// Cargo package are only those configured.
+/// Cargo package are only those configured. Those which are set for a single
+/// crate are left out.
 pub(crate) fn variables(cx: &Ctxt<'_>, repo: &Repo) -> Result<Table> {
     let Some(crates) = repo.try_workspace(cx)? else {
         return Ok(cx.config.variables(repo));

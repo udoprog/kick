@@ -15,11 +15,21 @@ pub(crate) struct LintVar {
     pub(crate) description: &'static str,
 }
 
+/// What a [`Lint`] checks, which is what it can be configured for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LintScope {
+    /// It checks the repo as a whole.
+    Repo,
+    /// It checks each crate, so it can be used in `[crate.<name>]`.
+    Crate,
+}
+
 /// A named kick check lint that can be enabled or disabled via `lints = [...]`
 /// and configured via `[lint.<id>]`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Lint {
     pub(crate) id: &'static str,
+    pub(crate) scope: LintScope,
     pub(crate) default_enabled: bool,
     pub(crate) summary: &'static str,
     pub(crate) docs: &'static str,
@@ -94,6 +104,7 @@ const CI_FEATURE_COMBOS_VARS: &[LintVar] = &[
 pub(crate) const ALL: &[Lint] = &[
     Lint {
         id: CI,
+        scope: LintScope::Repo,
         default_enabled: true,
         summary: "Check GitHub Actions workflows.",
         docs: "\
@@ -105,6 +116,7 @@ Disabling `ci` skips all workflow checks, including all `ci-*` lints.",
     },
     Lint {
         id: CI_ACTION_VERSIONS,
+        scope: LintScope::Repo,
         default_enabled: true,
         summary: "Upgrade GitHub Actions in workflows to their latest versions.",
         docs: "\
@@ -119,6 +131,7 @@ is not an action version (such as `dtolnay/rust-toolchain`).",
     },
     Lint {
         id: CI_FEATURE_EXISTS,
+        scope: LintScope::Repo,
         default_enabled: true,
         summary: "Verify cargo features referenced in CI exist in Cargo.toml.",
         docs: "\
@@ -133,6 +146,7 @@ matrix entries or `--features` lists.",
     },
     Lint {
         id: CI_FEATURE_EXISTS_FIX,
+        scope: LintScope::Repo,
         default_enabled: false,
         summary: "Remove unknown cargo features from CI workflows.",
         docs: "\
@@ -145,6 +159,7 @@ deleted feature.",
     },
     Lint {
         id: CI_FEATURE_COMBOS,
+        scope: LintScope::Repo,
         default_enabled: true,
         summary: "Check `--lib` feature combination coverage across all CI jobs.",
         docs: "\
@@ -169,6 +184,7 @@ matrix job when many features are uncovered.",
     },
     Lint {
         id: CI_FEATURE_MATRIX,
+        scope: LintScope::Repo,
         default_enabled: false,
         summary: "Insert a `feature` matrix job when many features are uncovered.",
         docs: "\
@@ -181,6 +197,7 @@ Disabled by default because adding a new CI job is opinionated.",
     },
     Lint {
         id: CI_NON_LIB_FEATURE_COMBOS,
+        scope: LintScope::Repo,
         default_enabled: true,
         summary: "Warn when tests or non-`--lib` builds use feature combinations.",
         docs: "\
@@ -195,6 +212,7 @@ tests and other targets should run with `--all-features` instead. Enable
     },
     Lint {
         id: CI_NON_LIB_FEATURE_COMBOS_FIX,
+        scope: LintScope::Repo,
         default_enabled: false,
         summary: "Rewrite or remove non-`--lib` commands that use feature combinations.",
         docs: "\
@@ -209,6 +227,7 @@ Disabled by default because the intended replacement can be ambiguous.",
     },
     Lint {
         id: CI_NON_LIB_ALL_FEATURES,
+        scope: LintScope::Repo,
         default_enabled: true,
         summary: "Warn when tests or non-`--lib` builds omit `--all-features`.",
         docs: "\
@@ -223,6 +242,7 @@ feature-gated tests and targets are always compiled and executed.",
     },
     Lint {
         id: CI_DENY_WARNINGS,
+        scope: LintScope::Repo,
         default_enabled: true,
         summary: "Require top-level `RUSTFLAGS` and `RUSTDOCFLAGS` to deny warnings in CI.",
         docs: "\
@@ -238,6 +258,7 @@ pages/deploy or release-only workflows) are skipped.",
     },
     Lint {
         id: CI_NO_MANUAL_DENY_WARNINGS,
+        scope: LintScope::Repo,
         default_enabled: true,
         summary: "Remove manual `-D warnings` flags from CI cargo commands.",
         docs: "\
@@ -252,6 +273,7 @@ when no other arguments remain) in favor of global `RUSTFLAGS` and
     },
     Lint {
         id: CARGO_DOCUMENTATION,
+        scope: LintScope::Crate,
         default_enabled: true,
         summary: "Set a missing `package.documentation` in Cargo.toml.",
         docs: "\
@@ -266,6 +288,7 @@ is always kept.",
     },
     Lint {
         id: README,
+        scope: LintScope::Crate,
         default_enabled: true,
         summary: "Check and generate README.md from crate documentation.",
         docs: "\
@@ -276,6 +299,7 @@ toplevel headings and formatting issues.",
     },
     Lint {
         id: CONFIG,
+        scope: LintScope::Repo,
         default_enabled: true,
         summary: "Update an outdated `Kick.toml` to the latest version.",
         docs: "\

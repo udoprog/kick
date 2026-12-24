@@ -15,6 +15,7 @@ use crate::changes::{self, Change, ChangeWrapper, Warning};
 use crate::config::{Config, Distribution, Os};
 use crate::env::{Env, SecretString};
 use crate::error::{Context, Message, Result};
+use crate::manifest::Table;
 use crate::model::{RenderRustVersions, Repo, RepoParams, RepoRef, State};
 use crate::overlay::Overlay;
 use crate::process::Command;
@@ -298,14 +299,36 @@ impl<'a> Ctxt<'a> {
         self.paths.display(path)
     }
 
-    /// Get repo parameters for the given package.
+    /// Get parameters for the given package with the variables of the repo, for
+    /// templates which are about the repo as a whole.
     pub(crate) fn repo_params<'m>(
         &'m self,
         crates: &'m Crates,
         package: Package<'m>,
         repo: &'m RepoRef,
     ) -> Result<RepoParams<'m>> {
-        let variables = self.config.variables(repo);
+        self.params(crates, package, repo, self.config.variables(repo))
+    }
+
+    /// Get parameters for the given package with its own variables.
+    pub(crate) fn crate_params<'m>(
+        &'m self,
+        crates: &'m Crates,
+        package: Package<'m>,
+        repo: &'m RepoRef,
+    ) -> Result<RepoParams<'m>> {
+        let variables = self.config.crate_variables(repo, package.name()?);
+        self.params(crates, package, repo, variables)
+    }
+
+    /// Get parameters for the given package with the given variables.
+    pub(crate) fn params<'m>(
+        &'m self,
+        crates: &'m Crates,
+        package: Package<'m>,
+        repo: &'m RepoRef,
+        variables: Table,
+    ) -> Result<RepoParams<'m>> {
         let package_params = package.package_params(crates, repo)?;
         let random = repo.random();
 

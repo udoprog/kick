@@ -22,6 +22,7 @@ use crate::glob::Glob;
 use crate::global::{self, Global};
 use crate::interpolate;
 use crate::keys::Keys;
+use crate::lints::LintScope;
 use crate::manifest::{self, Detected, ManifestVersion, Syntax, Table, Value};
 use crate::model::{Repo, RepoParams, RepoRef, RepoSource};
 use crate::overlay::Overlay;
@@ -1214,12 +1215,14 @@ impl CrateKey {
     /// Classify a key, which is `None` if there is no such key at all.
     fn of(key: &str) -> Option<Self> {
         match key {
-            "license" | "authors" => Some(Self::Allowed),
+            "license" | "authors" | "documentation" | "lib" | "readme" | "wordmark" | "badge"
+            | "badges" | "lib_badges" | "readme_badges" | "variables" | "disabled" | "lints"
+            | "lint" => Some(Self::Allowed),
             "name" | "alias" | "url" | "groups" | "auto_groups" | "branch" | "workflows"
             | "cargo_toml" | "version_group" | "actions" | "crate" | "repo" => Some(Self::RepoOnly),
-            "documentation" | "lib" | "readme" | "wordmark" | "badge" | "badges" | "lib_badges"
-            | "readme_badges" | "variables" | "disabled" | "lints" | "lint" | "os" | "version"
-            | "upgrade" | "package" | "build" | "deploy" | "install" => Some(Self::Unsupported),
+            "os" | "version" | "upgrade" | "package" | "build" | "deploy" | "install" => {
+                Some(Self::Unsupported)
+            }
             _ => None,
         }
     }
@@ -1456,12 +1459,19 @@ impl Config<'_> {
         Ok(None)
     }
 
-    /// Get the current documentation template.
+    /// Get the documentation template of the given repo.
     pub(crate) fn documentation(&self, repo: &Repo) -> Option<&Template> {
         self.repos(repo)
             .rev()
             .flat_map(|r| r.documentation.as_ref())
             .next()
+    }
+
+    /// Get the documentation template which is set for the crate itself.
+    pub(crate) fn crate_documentation(&self, repo: &RepoRef, krate: &str) -> Option<&Template> {
+        self.crate_tables(repo, krate)
+            .rev()
+            .find_map(|r| r.documentation.as_ref())
     }
 
     /// Get the license of the given crate.
@@ -1486,14 +1496,23 @@ impl Config<'_> {
             .collect()
     }
 
-    /// Get the current license template.
+    /// Get the variables of the given repo, without those of single crates.
     pub(crate) fn variables(&self, repo: &RepoRef) -> Table {
+        self.merge_variables(self.repos(repo))
+    }
+
+    /// Get the variables of the given crate.
+    pub(crate) fn crate_variables(&self, repo: &RepoRef, krate: &str) -> Table {
+        self.merge_variables(self.crate_layers(repo, krate))
+    }
+
+    fn merge_variables<'a>(&self, layers: impl Iterator<Item = &'a RepoConfig>) -> Table {
         let mut variables = self.defaults.clone();
 
-        for repo in self.repos(repo) {
-            let mut current = repo.variables.clone();
+        for layer in layers {
+            let mut current = layer.variables.clone();
 
-            if let Some(branch) = &repo.branch {
+            if let Some(branch) = &layer.branch {
                 current.insert(String::from("branch"), Value::String(branch.to_owned()));
             }
 
@@ -1588,43 +1607,53 @@ impl Config<'_> {
         a.chain(self.repos.get(repo.path()).into_iter().flat_map(get))
     }
 
-    fn badges<F>(&self, path: &RelativePath, mut filter: F) -> impl Iterator<Item = &'_ ConfigBadge>
-    where
-        F: FnMut(&RepoConfig, &ConfigBadge, bool) -> bool,
-    {
-        let repo = self.repos.get(path);
-        let repos = repo.into_iter().flat_map(|repo| repo.badges.iter());
+    fn badges<'a>(
+        &'a self,
+        repo: &RepoRef,
+        krate: &str,
+        filter: impl Fn(&RepoConfig, &ConfigBadge, bool) -> bool,
+    ) -> impl Iterator<Item = &'a ConfigBadge> {
+        let layers = self.crate_layers(repo, krate).collect::<Vec<_>>();
 
-        self.base.badges.iter().chain(repos).filter(move |b| {
-            let enabled = filter(&self.base, b, b.enabled);
-            repo.map(|repo| filter(repo, b, enabled)).unwrap_or(enabled)
-        })
+        self.crate_layers(repo, krate)
+            .flat_map(|layer| &layer.badges)
+            .filter(move |b| {
+                layers
+                    .iter()
+                    .fold(b.enabled, |enabled, layer| filter(layer, b, enabled))
+            })
     }
 
-    /// Iterator over lib badges for the given repo.
-    pub(crate) fn lib_badges(&self, path: &RelativePath) -> impl Iterator<Item = &'_ ConfigBadge> {
-        self.badges(path, |repo, b, enabled| repo.wants_lib_badge(b, enabled))
+    /// Iterator over lib badges for the given crate.
+    pub(crate) fn lib_badges<'a>(
+        &'a self,
+        repo: &RepoRef,
+        krate: &str,
+    ) -> impl Iterator<Item = &'a ConfigBadge> {
+        self.badges(repo, krate, RepoConfig::wants_lib_badge)
     }
 
-    /// Iterator over readme badges for the given repo.
-    pub(crate) fn readme_badges(
-        &self,
-        path: &RelativePath,
-    ) -> impl Iterator<Item = &'_ ConfigBadge> {
-        self.badges(path, |repo, b, enabled| repo.wants_readme_badge(b, enabled))
+    /// Iterator over readme badges for the given crate.
+    pub(crate) fn readme_badges<'a>(
+        &'a self,
+        repo: &RepoRef,
+        krate: &str,
+    ) -> impl Iterator<Item = &'a ConfigBadge> {
+        self.badges(repo, krate, RepoConfig::wants_readme_badge)
     }
 
-    /// Get the header for the given repo.
-    pub(crate) fn lib(&self, repo: &RepoRef) -> Option<&Template> {
-        self.repos(repo).rev().flat_map(|r| r.lib.as_ref()).next()
-    }
-
-    /// Get readme template for the given repo.
-    pub(crate) fn readme(&self, repo: &RepoRef) -> Option<&Template> {
-        self.repos(repo)
+    /// Get the header for the given crate.
+    pub(crate) fn lib(&self, repo: &RepoRef, krate: &str) -> Option<&Template> {
+        self.crate_layers(repo, krate)
             .rev()
-            .flat_map(|r| r.readme.as_ref())
-            .next()
+            .find_map(|r| r.lib.as_ref())
+    }
+
+    /// Get readme template for the given crate.
+    pub(crate) fn readme(&self, repo: &RepoRef, krate: &str) -> Option<&Template> {
+        self.crate_layers(repo, krate)
+            .rev()
+            .find_map(|r| r.readme.as_ref())
     }
 
     /// Get the wordmark for the given repo.
@@ -1633,6 +1662,13 @@ impl Config<'_> {
             .rev()
             .flat_map(|r| r.wordmark.as_ref())
             .next()
+    }
+
+    /// Get the wordmark which is set for the crate itself.
+    pub(crate) fn crate_wordmark(&self, repo: &RepoRef, krate: &str) -> Option<&ConfigWordmark> {
+        self.crate_tables(repo, krate)
+            .rev()
+            .find_map(|r| r.wordmark.as_ref())
     }
 
     /// Get crate for the given repo.
@@ -1715,9 +1751,18 @@ impl Config<'_> {
 
     /// Test if a named lint is enabled for the given repo.
     pub(crate) fn is_enabled(&self, repo: &RepoRef, lint: &str) -> bool {
+        self.is_enabled_in(self.repos(repo), lint)
+    }
+
+    /// Test if a named lint is enabled for the given crate.
+    pub(crate) fn is_crate_enabled(&self, repo: &RepoRef, krate: &str, lint: &str) -> bool {
+        self.is_enabled_in(self.crate_layers(repo, krate), lint)
+    }
+
+    fn is_enabled_in<'a>(&self, layers: impl Iterator<Item = &'a RepoConfig>, lint: &str) -> bool {
         let mut enabled = crate::lints::get(lint).is_none_or(|l| l.default_enabled);
 
-        for layer in self.repos(repo) {
+        for layer in layers {
             if layer.disabled.contains(lint) {
                 enabled = false;
             }
@@ -1780,6 +1825,20 @@ impl Config<'_> {
         self.lint_var(repo, id, key)?.as_str()
     }
 
+    /// Get a string variable configured under `[lint.<id>]` for the given crate.
+    pub(crate) fn crate_lint_str(
+        &self,
+        repo: &RepoRef,
+        krate: &str,
+        id: &str,
+        key: &str,
+    ) -> Option<&str> {
+        self.crate_layers(repo, krate)
+            .rev()
+            .find_map(|r| r.lint.get(id)?.get(key))?
+            .as_str()
+    }
+
     /// Get a string list variable configured under `[lint.<id>]` for the given repo.
     pub(crate) fn lint_string_list(&self, repo: &RepoRef, id: &str, key: &str) -> Vec<String> {
         self.lint_var(repo, id, key)
@@ -1824,11 +1883,17 @@ impl Config<'_> {
         repo: &RepoRef,
         krate: &str,
     ) -> impl DoubleEndedIterator<Item = &'a RepoConfig> {
-        let crates = self
-            .repos(repo)
-            .filter_map(move |r| Some(&r.crates.get(krate)?.config));
+        self.repos(repo).chain(self.crate_tables(repo, krate))
+    }
 
-        self.repos(repo).chain(crates)
+    /// The settings for the crate itself, without those of its repo.
+    fn crate_tables<'a>(
+        &'a self,
+        repo: &RepoRef,
+        krate: &str,
+    ) -> impl DoubleEndedIterator<Item = &'a RepoConfig> {
+        self.repos(repo)
+            .filter_map(move |r| Some(&r.crates.get(krate)?.config))
     }
 
     /// Get the crates which the configuration of the given repo has settings
@@ -2078,6 +2143,8 @@ struct Cx<'a> {
     templating: &'a Templating,
     /// The version of the configuration file being loaded.
     version: Cell<ManifestVersion>,
+    /// Whether a `[crate.<name>]` table is being loaded.
+    in_crate: Cell<bool>,
     /// Configuration files which could not be loaded.
     errors: RefCell<Vec<Error>>,
     /// Problems with settings, which are skipped.
@@ -2101,6 +2168,7 @@ impl<'a> Cx<'a> {
             keys: Keys::default(),
             templating,
             version: Cell::new(ManifestVersion::default()),
+            in_crate: Cell::new(false),
             errors: RefCell::new(Vec::new()),
             warnings: RefCell::new(Vec::new()),
             notices: RefCell::new(Vec::new()),
@@ -2819,7 +2887,11 @@ impl<'a> Cx<'a> {
 
         let upgrade = self.in_key(table, "upgrade", Self::upgrade);
 
-        let disabled = self.in_array(table, "disabled", None, Self::string);
+        let disabled = self.in_array(table, "disabled", None, |cx, value| {
+            let id = cx.string(value)?;
+            cx.check_lint_scope(&id)?;
+            Ok(id)
+        });
         let lints = self.in_array(table, "lints", None, Self::lint_id);
         let lint = self.in_key(table, "lint", Self::lint_tables);
 
@@ -2901,11 +2973,29 @@ impl<'a> Cx<'a> {
                 table.remove(&key);
             }
 
+            cx.in_crate.set(true);
+            let config = cx.repo_table(table);
+            cx.in_crate.set(false);
+
             Ok(CrateConfig {
                 expected: true,
-                config: cx.repo_table(table)?,
+                config: config?,
             })
         })
+    }
+
+    /// Refuse a lint which checks the repo as a whole in a `[crate.<name>]`
+    /// table.
+    fn check_lint_scope(&self, id: &str) -> Result<(), ErrorMarker> {
+        let is_repo = crate::lints::get(id).is_some_and(|lint| lint.scope == LintScope::Repo);
+
+        if self.in_crate.get() && is_repo {
+            return Err(self.capture(format_args!(
+                "lint `{id}` checks the repo as a whole, so it can't be set for a single crate"
+            )));
+        }
+
+        Ok(())
     }
 
     /// Parse a single `+id` / `-id` entry in `lints = [...]`.
@@ -2921,6 +3011,7 @@ impl<'a> Cx<'a> {
             )));
         }
 
+        self.check_lint_scope(name)?;
         Ok(id)
     }
 
@@ -2939,6 +3030,10 @@ impl<'a> Cx<'a> {
                     );
                     continue;
                 };
+
+                if cx.check_lint_scope(&id).is_err() {
+                    continue;
+                }
 
                 let Value::Table(vars) = value else {
                     cx.capture(format_args!(
@@ -5439,10 +5534,19 @@ host = \"moore\"",
 
     /// The ids of the lib and readme badges for the repo at `path`.
     fn badge_ids(config: &super::Config<'_>, path: &str) -> (Vec<String>, Vec<String>) {
-        let path = RelativePath::new(path);
+        crate_badge_ids(config, path, "any")
+    }
+
+    /// The ids of the lib and readme badges for a crate of the repo at `path`.
+    fn crate_badge_ids(
+        config: &super::Config<'_>,
+        path: &str,
+        krate: &str,
+    ) -> (Vec<String>, Vec<String>) {
+        let repo = crate::model::RepoRef::for_test(path, None);
         let ids = |b: &super::ConfigBadge| b.id.clone().unwrap_or_default();
-        let lib = config.lib_badges(path).map(ids).collect();
-        let readme = config.readme_badges(path).map(ids).collect();
+        let lib = config.lib_badges(&repo, krate).map(ids).collect();
+        let readme = config.readme_badges(&repo, krate).map(ids).collect();
         (lib, readme)
     }
 
@@ -5829,8 +5933,8 @@ license = "sub b"
             ("branch = \"main\"", ".branch", repo_only),
             ("workflows.ci.disable = true", ".workflows", repo_only),
             ("crate.b.license = \"MIT\"", ".crate", repo_only),
-            ("readme = \"missing.md\"", ".readme", unsupported),
-            ("lints = [\"-readme\"]", ".lints", unsupported),
+            ("os = [\"linux\"]", ".os", unsupported),
+            ("build.binary = \"app\"", ".build", unsupported),
             ("licence = \"MIT\"", "", "got unsupported key: licence"),
         ] {
             let config = format!("[crate.a]\nlicense = \"MIT\"\n{setting}\n");
@@ -5846,6 +5950,108 @@ license = "sub b"
                 errors[0].contains(&format!("crate.a{key}: {expected}")),
                 "{setting}: {errors:?}"
             );
+        }
+    }
+
+    /// The `badges` of a crate override the `lib_badges` and `readme_badges`
+    /// of its repo, and badges can be defined for a single crate.
+    #[test]
+    fn crate_badges_layer_over_repo() {
+        let defaults = Table::new();
+
+        let config = format!(
+            "lib_badges = [\"-a\"]\nreadme_badges = [\"+c\"]\n{BADGE_DEFINITIONS}\n\
+             [crate.one]\nbadges = [\"+a\", \"-c\"]\nlib_badges = [\"-b\"]\n\
+             [[crate.one.badge]]\nid = \"d\"\n\
+             [repo.\"sub\".crate.one]\nreadme_badges = [\"-d\"]\n"
+        );
+
+        let mut out = Vec::new();
+
+        let errors = load_badges_config(&config, &defaults, |c| {
+            for (path, krate) in [("", "one"), ("sub", "one"), ("", "two")] {
+                let (lib, readme) = crate_badge_ids(c, path, krate);
+                out.push((lib.concat(), readme.concat()));
+            }
+        });
+
+        assert_eq!(errors, Vec::<String>::new());
+
+        let expected = [("ad", "abd"), ("ad", "ab"), ("b", "abc")];
+        assert_eq!(
+            out,
+            expected.map(|(lib, readme)| (lib.to_owned(), readme.to_owned()))
+        );
+    }
+
+    #[test]
+    fn crate_lints_layer_over_repo() {
+        let defaults = Table::new();
+        let config = r#"
+disabled = ["readme"]
+
+[lint.cargo-documentation]
+existing = "replace"
+
+[crate.one]
+lints = ["+readme"]
+lint.cargo-documentation.existing = "keep"
+
+[crate.two]
+disabled = ["cargo-documentation"]
+"#;
+
+        let errors = load_badges_config(config, &defaults, |c| {
+            let repo = crate::model::RepoRef::for_test("", None);
+
+            for (krate, readme, documentation, existing) in [
+                ("one", true, true, "keep"),
+                ("two", false, false, "replace"),
+                ("three", false, true, "replace"),
+            ] {
+                assert_eq!(c.is_crate_enabled(&repo, krate, "readme"), readme);
+                assert_eq!(
+                    c.is_crate_enabled(&repo, krate, "cargo-documentation"),
+                    documentation
+                );
+                assert_eq!(
+                    c.crate_lint_str(&repo, krate, "cargo-documentation", "existing"),
+                    Some(existing)
+                );
+            }
+
+            assert!(!c.is_enabled(&repo, "readme"));
+        });
+
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// Lints which check the repo as a whole are skipped with a warning, and
+    /// the others in the same setting are kept.
+    #[test]
+    fn crate_tables_refuse_repo_lints() {
+        let defaults = Table::new();
+
+        for (setting, key) in [
+            ("disabled = [\"ci\", \"readme\"]", ".disabled[0]"),
+            ("lints = [\"-readme\", \"-ci\"]", ".lints[1]"),
+            (
+                "disabled = [\"readme\"]\nlint.ci.level = \"pedantic\"",
+                ".lint",
+            ),
+        ] {
+            let config = format!("[crate.a]\n{setting}\n");
+
+            let errors = load_badges_config(&config, &defaults, |c| {
+                let repo = crate::model::RepoRef::for_test("", None);
+                assert!(!c.is_crate_enabled(&repo, "a", "readme"), "{setting}");
+                assert!(c.is_crate_enabled(&repo, "a", "ci"), "{setting}");
+                assert!(c.base.crates["a"].config.lint.is_empty(), "{setting}");
+            });
+
+            assert_eq!(errors.len(), 1, "{setting}: {errors:?}");
+            let expected = format!("crate.a{key}: lint `ci` checks the repo as a whole");
+            assert!(errors[0].contains(&expected), "{setting}: {errors:?}");
         }
     }
 

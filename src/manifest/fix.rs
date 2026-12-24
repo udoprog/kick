@@ -133,7 +133,18 @@ fn newline(source: &str) -> &'static str {
 pub(crate) fn depends_on_version(table: &toml::Table<'_>) -> bool {
     const KEYS: &[&str] = &["lib", "readme", "wordmark", "badge", "badges", "workflows"];
     let mut keys = TEMPLATES.iter().chain(KEYS);
-    keys.any(|key| table.get(key).is_some())
+
+    if keys.any(|key| table.get(key).is_some()) {
+        return true;
+    }
+
+    let crates = table.get("crate").and_then(|crates| crates.as_table());
+
+    crates.is_some_and(|crates| {
+        crates
+            .iter()
+            .any(|(_, krate)| krate.as_table().is_some_and(|t| depends_on_version(&t)))
+    })
 }
 
 /// Read a file, `None` if it does not exist.
@@ -192,6 +203,14 @@ impl Cx<'_> {
             for key in keys(&workflows) {
                 if let Some(workflow) = table_at(&mut workflows, &key) {
                     self.template(&workflow, "template", Syntax::Workflow)?;
+                }
+            }
+        }
+
+        if let Some(mut crates) = table_at(table, "crate") {
+            for key in keys(&crates) {
+                if let Some(mut krate) = table_at(&mut crates, &key) {
+                    self.settings(&mut krate)?;
                 }
             }
         }
@@ -358,6 +377,31 @@ lib = "./lib.md"
         }
 
         assert_eq!(update(&path, None).unwrap(), []);
+    }
+
+    #[test]
+    fn updates_settings_of_crates() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("Kick.toml");
+
+        let source = "[crate.a]\n\
+            documentation = \"{{{url}}}\"\n\
+            readme = \"readme.md\"\n\
+            [repo.\"b\".crate.c]\n\
+            wordmark = { src = \"{{{logo}}}\" }\n";
+
+        fs::write(&path, source).unwrap();
+        fs::write(root.join("readme.md"), "{{#if body}}{{body}}{{/if}}\n").unwrap();
+
+        let files = update(&path, None).unwrap();
+        assert_eq!(files.len(), 2, "{files:?}");
+
+        let expected = source
+            .replace("{{{url}}}", "{{url}}")
+            .replace("{{{logo}}}", "{{logo}}");
+        assert_eq!(files[0].content, with_version(&expected));
+        assert!(files[1].content.contains("{% if body %}"), "{files:?}");
     }
 
     /// A template which is shared is only converted along with the first file.

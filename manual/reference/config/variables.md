@@ -8,6 +8,10 @@ These are overridden on a per-repo basis in the following ways:
 * Maps are extended; conflicting keys are overridden in the order in which they
   are defined.
 
+Variables for a single crate are set in
+[`[crate.<name>.variables]`](./toplevel.md#cratename), and are merged over those
+of the repo in the same way.
+
 <br>
 
 #### Examples
@@ -45,4 +49,5 @@ The following don't come from the `Cargo.toml`:
   picked per repo and stay the same, such as for the `schedule` of a
   [workflow](./workflows.md).
 
-Run `kick variables` to see the variables of each repo.
+Run `kick variables` to see the variables of each repo, without those set for a
+single crate.
