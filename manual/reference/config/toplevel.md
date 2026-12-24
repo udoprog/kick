@@ -231,9 +231,31 @@ These can be set for a crate:
 * [`lints`, `[lint.<id>]`](#lints-and-lintid) and [`disabled`](#disabled) for
   the lints `cargo-documentation` and `readme`. All others check the repo as a
   whole, so they are ignored with a warning.
+* [`[[version]]`](./versions.md#version) adds replacements beside those of the
+  repo, made only when the version of the crate is bumped. The table already
+  names the crate, so a `crate` key is ignored with a warning and the
+  replacement is kept.
 
-Any other setting is ignored with a warning, which says whether it can only be
-set for the whole repo, or isn't supported for a single crate yet.
+The rest can only be set for the repo, and are ignored with a warning in the
+table of a crate:
+
+* [`url`](#url), [`branch`](#branch), [`name`](#name), [`alias`](#alias),
+  [`groups`](#groups), [`auto_groups`](#auto_groups) and
+  [`cargo_toml`](#cargo_toml) describe the repo.
+* [`[workflows]`](./workflows.md) and [`[actions]`](./actions.md) are about the
+  CI of the repo.
+* [`[[version_group]]`](./versions.md#version_group) names the crates it is
+  made of.
+* [`os`](#os) picks the repos, and the systems `kick run` uses for them.
+* [`[upgrade]`](#upgrade) is used by the one run of `cargo upgrade` for the
+  whole workspace.
+* [`[package]`](./package.md) describes the packages of the repo, of which
+  there is one in each format, named after the primary crate. It takes the
+  binaries of every crate, and `binaries.exclude` leaves out any by name.
+* [`[build]`](./build.md), [`[deploy]`](./deploy.md) and
+  [`[install]`](./install.md) describe what is built and where it goes. Use
+  `package` in [`[build]`](./build.md#build-section) to pick the crate.
+* Tables for crates can't be nested.
 
 The `README.md` in the root of the repo is that of the primary crate, so it uses
 the settings of that crate, including its badges and whether its `readme` lint is

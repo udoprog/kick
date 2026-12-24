@@ -1207,8 +1207,6 @@ enum CrateKey {
     Allowed,
     /// It only makes sense for a whole repo.
     RepoOnly,
-    /// It makes sense for a crate, but nothing reads it from there.
-    Unsupported,
 }
 
 impl CrateKey {
@@ -1217,12 +1215,10 @@ impl CrateKey {
         match key {
             "license" | "authors" | "documentation" | "lib" | "readme" | "wordmark" | "badge"
             | "badges" | "lib_badges" | "readme_badges" | "variables" | "disabled" | "lints"
-            | "lint" => Some(Self::Allowed),
-            "name" | "alias" | "url" | "groups" | "auto_groups" | "branch" | "workflows"
-            | "cargo_toml" | "version_group" | "actions" | "crate" | "repo" => Some(Self::RepoOnly),
-            "os" | "version" | "upgrade" | "package" | "build" | "deploy" | "install" => {
-                Some(Self::Unsupported)
-            }
+            | "lint" | "version" => Some(Self::Allowed),
+            "name" | "alias" | "url" | "os" | "groups" | "auto_groups" | "branch" | "workflows"
+            | "cargo_toml" | "version_group" | "upgrade" | "package" | "actions" | "build"
+            | "deploy" | "install" | "crate" | "repo" => Some(Self::RepoOnly),
             _ => None,
         }
     }
@@ -1851,9 +1847,11 @@ impl Config<'_> {
             .unwrap_or_default()
     }
 
-    /// Get version replacements.
-    pub(crate) fn version<'a>(&'a self, repo: &RepoRef) -> Vec<&'a Replacement> {
-        self.repos(repo).flat_map(|r| &r.version).collect()
+    /// Get the version replacements of the given crate.
+    pub(crate) fn version<'a>(&'a self, repo: &RepoRef, krate: &str) -> Vec<&'a Replacement> {
+        self.crate_layers(repo, krate)
+            .flat_map(|r| &r.version)
+            .collect()
     }
 
     /// Get groups of crates which should be versioned together.
@@ -2858,7 +2856,21 @@ impl<'a> Cx<'a> {
 
         let version = self.in_array(table, "version", None, |cx, value| {
             cx.with_table(value, |cx, table| {
-                let package_name = cx.in_key(table, "crate", Self::string);
+                // NB: In a `[crate.<name>]` table the replacement is for that
+                // crate. It is kept without the key, since naming another one
+                // would disable it.
+                let package_name = if cx.in_crate.get() {
+                    if table.remove("crate").is_some() {
+                        cx.keys.field("crate");
+                        cx.capture("the crate is already named by the `[crate.<name>]` table");
+                        cx.keys.pop();
+                    }
+
+                    Ok(None)
+                } else {
+                    cx.in_key(table, "crate", Self::string)
+                };
+
                 let paths = cx.in_array(table, "paths", None, Self::relative_path);
                 let pattern = cx.require_in_key(table, "pattern", Self::parse);
 
@@ -2959,16 +2971,12 @@ impl<'a> Cx<'a> {
             let keys = table.keys().map(str::to_owned).collect::<Vec<_>>();
 
             for key in keys {
-                let problem = match CrateKey::of(&key) {
-                    Some(CrateKey::RepoOnly) => {
-                        "can only be set for the repo, not for a single crate"
-                    }
-                    Some(CrateKey::Unsupported) => "setting this per crate is not supported yet",
-                    Some(CrateKey::Allowed) | None => continue,
-                };
+                if CrateKey::of(&key) != Some(CrateKey::RepoOnly) {
+                    continue;
+                }
 
                 cx.keys.field(&key);
-                cx.capture(problem);
+                cx.capture("can only be set for the repo, not for a single crate");
                 cx.keys.pop();
                 table.remove(&key);
             }
@@ -5927,14 +5935,17 @@ license = "sub b"
     fn crate_tables_refuse_other_settings() {
         let defaults = Table::new();
         let repo_only = "can only be set for the repo, not for a single crate";
-        let unsupported = "setting this per crate is not supported yet";
 
         for (setting, key, expected) in [
             ("branch = \"main\"", ".branch", repo_only),
             ("workflows.ci.disable = true", ".workflows", repo_only),
             ("crate.b.license = \"MIT\"", ".crate", repo_only),
-            ("os = [\"linux\"]", ".os", unsupported),
-            ("build.binary = \"app\"", ".build", unsupported),
+            ("os = [\"linux\"]", ".os", repo_only),
+            ("upgrade.exclude = [\"serde\"]", ".upgrade", repo_only),
+            ("package.binaries = true", ".package", repo_only),
+            ("build.binary = \"app\"", ".build", repo_only),
+            ("deploy.user = \"app\"", ".deploy", repo_only),
+            ("install.binary = \"app\"", ".install", repo_only),
             ("licence = \"MIT\"", "", "got unsupported key: licence"),
         ] {
             let config = format!("[crate.a]\nlicense = \"MIT\"\n{setting}\n");
@@ -5951,6 +5962,54 @@ license = "sub b"
                 "{setting}: {errors:?}"
             );
         }
+    }
+
+    /// The replacements of a crate are made beside those of its repo. A
+    /// `crate` key in its table is refused without losing the replacement.
+    #[test]
+    fn crate_version_replacements_extend_those_of_repo() {
+        let defaults = Table::new();
+        let config = r#"
+[[version]]
+paths = ["repo"]
+pattern = "(?P<version>.+)"
+
+[[version]]
+crate = "b"
+paths = ["named"]
+pattern = "(?P<version>.+)"
+
+[[crate.a.version]]
+crate = "b"
+paths = ["own"]
+pattern = "(?P<version>.+)"
+"#;
+
+        let errors = load_badges_config(config, &defaults, |c| {
+            let repo = crate::model::RepoRef::for_test("", None);
+
+            let replacements = |krate| {
+                c.version(&repo, krate)
+                    .into_iter()
+                    .map(|r| {
+                        let paths = r.paths.iter().map(|p| p.as_str()).collect::<String>();
+                        (paths, r.package_name.as_deref())
+                    })
+                    .collect::<Vec<_>>()
+            };
+
+            let repo_wide = [("repo".to_owned(), None), ("named".to_owned(), Some("b"))];
+            let own = ("own".to_owned(), None);
+
+            assert_eq!(replacements("a"), [&repo_wide[..], &[own]].concat());
+            assert_eq!(replacements("b"), repo_wide);
+        });
+
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("crate.a.version[0].crate: the crate is already named"),
+            "{errors:?}"
+        );
     }
 
     /// The `badges` of a crate override the `lib_badges` and `readme_badges`

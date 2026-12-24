@@ -814,7 +814,7 @@ fn version(
         let old = old.to_string();
         let new = new.to_string();
 
-        for replacement in cx.config.version(repo) {
+        for replacement in cx.config.version(repo, name) {
             if matches!(&replacement.package_name, Some(id) if id != name) {
                 continue;
             }

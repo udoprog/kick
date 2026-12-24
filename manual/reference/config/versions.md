@@ -22,6 +22,10 @@ Available fields are:
 * `crate` - Optional name of the crate whose version is replaced. Without it, a
   replacement is made for every crate which is bumped.
 
+A replacement for a single crate can also be written as
+`[[crate.<name>.version]]`, in the [table of the
+crate](./toplevel.md#cratename).
+
 <br>
 
 #### Examples

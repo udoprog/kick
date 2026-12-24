@@ -399,6 +399,29 @@ fn version_replacement_in_manifest_of_another_crate_is_kept() {
     );
 }
 
+/// The replacements in the table of a crate are made in its directory, and only
+/// when it is bumped.
+#[test]
+fn version_replacement_of_a_crate_is_made_for_it_only() {
+    let project = Project::new();
+    add_sub_crate(&project, "0.1.0");
+    let note = "note = \"0.1.0\"\n";
+    fs::write(project.path("note.txt"), note).unwrap();
+    fs::write(project.path("sub/note.txt"), note).unwrap();
+
+    let replaced = save_version(
+        &project,
+        "[[crate.sub.version]]\n\
+         paths = [\"note.txt\"]\n\
+         pattern = 'note = \"(?P<version>[^\"]+)\"'\n",
+        &["--minor"],
+    );
+
+    assert_eq!(replaced, 1);
+    assert_eq!(project.read("sub/note.txt"), "note = \"0.2.0\"\n");
+    assert_eq!(project.read("note.txt"), note);
+}
+
 /// The new version of `sub` is the old version of `proj`, whose pattern also
 /// matches the dependency on `sub`.
 #[test]
@@ -1142,7 +1165,7 @@ fn check_with_save_uses_settings_of_each_crate() {
     fs::write(project.path("Cargo.toml"), manifest).unwrap();
 
     fs::write(
-        project.path("readme.md"),
+        project.path("readme.tmpl.md"),
         "{{package.name}} from {{site}}{% for b in badges %} {{b.markdown}}{% endfor %}\
          {% if wordmark %} {{wordmark.markdown}}{% endif %}\n",
     )
@@ -1152,7 +1175,7 @@ fn check_with_save_uses_settings_of_each_crate() {
         project.path("Kick.toml"),
         r#"kick = "1.0"
 documentation = "{{site}}/{{package.name}}"
-readme = "readme.md"
+readme = "readme.tmpl.md"
 disabled = ["ci"]
 
 [variables]
