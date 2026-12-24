@@ -16,7 +16,7 @@ use relative_path::{RelativePath, RelativePathBuf};
 use semver::Version;
 use similar::{ChangeTag, TextDiff};
 use termcolor::{Color, ColorSpec, WriteColor};
-use terrarium::{Filesystem, OpenOptions};
+use terrarium::Filesystem;
 
 use crate::cargo::{Manifest, Package, RustVersion};
 use crate::cli::check::cargo::CargoKey;
@@ -256,13 +256,6 @@ pub(crate) fn escape_path(path: &Path) -> String {
     out
 }
 
-fn create(fs: &Filesystem, path: &Path) -> io::Result<terrarium::File> {
-    fs.open_with(
-        path,
-        OpenOptions::new().write(true).create(true).truncate(true),
-    )
-}
-
 /// Load staged changes from the given path.
 pub(crate) fn load_changes(fs: &Filesystem, path: &Path) -> Result<Option<Staged>> {
     use std::io::Read;
@@ -362,8 +355,7 @@ pub(crate) fn save_changes(
         target: &'a Target,
     }
 
-    let f = create(fs, path).with_context(|| Message::WritingChanges(path.to_owned()))?;
-    let mut w = GzEncoder::new(f, Compression::default());
+    let mut w = GzEncoder::new(Vec::new(), Compression::default());
     w.write_all(MAGIC)
         .with_context(|| Message::WritingChanges(path.to_owned()))?;
     ENCODING
@@ -376,12 +368,12 @@ pub(crate) fn save_changes(
             },
         )
         .with_context(|| Message::EncodingChanges(path.to_owned()))?;
-    let mut f = w
+    let content = w
         .finish()
         .with_context(|| Message::WritingChanges(path.to_owned()))?;
-    f.flush()
-        .with_context(|| Message::WritingChanges(path.to_owned()))?;
-    Ok(())
+
+    overlay::write_atomic(fs, path, &content)
+        .with_context(|| Message::WritingChanges(path.to_owned()))
 }
 
 /// Save staged changes as older versions of kick did, without the checkout
@@ -402,16 +394,16 @@ pub(crate) fn save_changes_v2(
         expected: &'a [Expected],
     }
 
-    let mut w = GzEncoder::new(
-        create(fs, path).with_context(|| Message::WritingChanges(path.to_owned()))?,
-        Compression::default(),
-    );
+    let mut w = GzEncoder::new(Vec::new(), Compression::default());
     w.write_all(MAGIC_V2)
         .with_context(|| Message::WritingChanges(path.to_owned()))?;
     ENCODING
         .to_writer(&mut w, &StagedRef { changes, expected })
         .with_context(|| Message::EncodingChanges(path.to_owned()))?;
-    w.finish()
+    let content = w
+        .finish()
+        .with_context(|| Message::WritingChanges(path.to_owned()))?;
+    fs.write(path, content)
         .with_context(|| Message::WritingChanges(path.to_owned()))?;
     Ok(())
 }
@@ -3374,6 +3366,39 @@ mod tests {
         assert!(cause.contains("(at byte"), "{cause}");
     }
 
+    /// A save which fails leaves what was staged before as it was.
+    #[test]
+    fn failing_to_save_keeps_staged_changes() {
+        for after in 0.. {
+            let memory = Memory::new();
+            let fs = Filesystem::from(memory.clone());
+            let dir = Path::new("/dir");
+            fs.create_dir_all(dir).unwrap();
+            let path = dir.join("changes.gz");
+            let target = Target::new(&fs, dir, None);
+            save_changes(&fs, &sample_changes(), &[], &target, &path).unwrap();
+
+            let _ = memory.fail(after, 1);
+            let result = save_changes(&fs, &[], &[], &target, &path);
+            let failed = memory.fail(0, 0);
+
+            assert_eq!(result.is_err(), failed, "{after}");
+            assert_eq!(fs.read_dir(dir).unwrap().count(), 1, "{after}");
+
+            let staged = load_changes(&fs, &path).unwrap().unwrap();
+            let expected = if failed { sample_changes() } else { Vec::new() };
+            assert_eq!(
+                ENCODING.to_vec(&staged.changes).unwrap(),
+                ENCODING.to_vec(&expected).unwrap(),
+                "{after}"
+            );
+
+            if !failed {
+                break;
+            }
+        }
+    }
+
     /// What is staged is only removed from where older versions of kick kept it
     /// once it is saved.
     #[test]
@@ -3391,14 +3416,32 @@ mod tests {
             let file = ChangesFile::new(&fs, Some(state), target, false, root);
 
             let _ = memory.fail(after, 1);
-            let result = file.save(&sample_changes(), &[]);
+            let result = file.save(&[], &[]);
             let failed = memory.fail(0, 0);
 
             assert_eq!(result.is_err(), failed, "{after}");
             assert_eq!(fs.exists(&legacy), failed, "{after}");
 
+            // The new changes are in place once written, which is also so if
+            // removing the legacy file is what failed.
+            let saved = fs.exists(&file.path);
+            let staged = file.load().unwrap().unwrap();
+            assert_eq!(staged.verified, saved, "{after}");
+
+            let expected = if saved { Vec::new() } else { sample_changes() };
+            assert_eq!(
+                ENCODING.to_vec(&staged.changes).unwrap(),
+                ENCODING.to_vec(&expected).unwrap(),
+                "{after}"
+            );
+
+            let files = fs
+                .read_dir(file.path.parent().unwrap())
+                .map_or(0, |dir| dir.count());
+            assert_eq!(files, usize::from(saved), "{after}");
+
             if !failed {
-                assert!(file.load().unwrap().unwrap().verified);
+                assert!(saved);
                 break;
             }
         }
