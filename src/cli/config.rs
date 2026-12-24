@@ -19,6 +19,7 @@ use std::thread;
 
 use clap::{Parser, Subcommand};
 use fanfare::{List, Scope};
+use terrarium::Filesystem;
 
 use crate::config;
 use crate::error::{Context, Error, Message, Result};
@@ -215,6 +216,7 @@ enum Action {
 
 /// What the `config` command needs to run.
 pub(crate) struct Cx<'a> {
+    pub(crate) fs: &'a Filesystem,
     /// The path of the global `Kick.toml`.
     pub(crate) config: &'a Path,
     /// The home directory.
@@ -314,7 +316,7 @@ pub(crate) fn entry(ui: &Scope, cx: &Cx<'_>, opts: &Opts) -> Result<()> {
 
             let mut projects = Projects::open_global(&file, &global)?;
             let key = projects.add(&dir, &url)?;
-            projects.save()?;
+            projects.save(cx.fs)?;
             commit(ui, cx, &file, &format!("kick config add {key}"))?;
             println!(
                 "Registered {key} ({url}) in {}",
@@ -333,7 +335,7 @@ pub(crate) fn entry(ui: &Scope, cx: &Cx<'_>, opts: &Opts) -> Result<()> {
                 &dir,
             )?;
             let removed = projects.remove(&project.key, &dir)?;
-            projects.save()?;
+            projects.save(cx.fs)?;
             commit(
                 ui,
                 cx,
@@ -371,7 +373,7 @@ pub(crate) fn entry(ui: &Scope, cx: &Cx<'_>, opts: &Opts) -> Result<()> {
             }
 
             let key = projects.rename(&project.key, &new_dir)?;
-            projects.save()?;
+            projects.save(cx.fs)?;
             commit(
                 ui,
                 cx,
@@ -681,7 +683,7 @@ fn edit(
 
     let global = global.layer(projects.path());
 
-    if let Err(error) = apply(&mut projects, &global, &project.key, &edited) {
+    if let Err(error) = apply(cx.fs, &mut projects, &global, &project.key, &edited) {
         let kept = file.keep().context(Message::KeepingTempFile)?;
 
         return Err(error).with_context(|| Message::ConfigEditsNotSaved {
@@ -690,7 +692,7 @@ fn edit(
         });
     }
 
-    projects.save()?;
+    projects.save(cx.fs)?;
     commit(
         ui,
         cx,
@@ -792,8 +794,8 @@ fn transfer(
     dst_projects.insert_entry(&project.key, &entry)?;
 
     // Save the destination first so a failure doesn't lose the entry.
-    dst_projects.save()?;
-    src_projects.save()?;
+    dst_projects.save(cx.fs)?;
+    src_projects.save(cx.fs)?;
 
     let message = format!(
         "kick config transfer {} {} {}",
@@ -821,7 +823,7 @@ fn root(cx: &Cx<'_>, global: &Global, path: Option<&Path>, clear: bool) -> Resul
     let config_toml = global::display(cx.home, &global.config_toml());
 
     if clear {
-        global.set_root(None)?;
+        global.set_root(cx.fs, None)?;
         println!("Cleared `root` in {config_toml}");
         return Ok(());
     }
@@ -839,7 +841,7 @@ fn root(cx: &Cx<'_>, global: &Global, path: Option<&Path>, clear: bool) -> Resul
 
     let resolved = resolve_arg(cx, &path.to_string_lossy());
     let stored = global::storage_key(cx.home, &resolved);
-    global.set_root(Some(&stored))?;
+    global.set_root(cx.fs, Some(&stored))?;
     println!("Set `root = \"{stored}\"` in {config_toml}");
     Ok(())
 }
@@ -1233,10 +1235,16 @@ pub(super) fn commits(n: usize) -> String {
 
 /// Validate the edited settings of the project registered under `key` and
 /// replace its settings with them.
-fn apply(projects: &mut Projects, global: &Global, key: &str, edited: &str) -> Result<()> {
+fn apply(
+    fs: &Filesystem,
+    projects: &mut Projects,
+    global: &Global,
+    key: &str,
+    edited: &str,
+) -> Result<()> {
     let doc = manifest::parse(edited).context(Message::InvalidToml)?;
     let table = manifest::settings(&doc).context(Message::InvalidToml)?;
-    let errors = config::validate_global_repo(global, projects.version()?, table)?;
+    let errors = config::validate_global_repo(fs, global, projects.version()?, table)?;
 
     if !errors.is_empty() {
         let mut details = String::new();
@@ -1360,6 +1368,7 @@ mod tests {
     use super::{Action, Cx, Opts, entry, repos};
     use crate::global::Global;
     use crate::system::Git;
+    use crate::testing::real;
     use crate::worktree::tests::git;
 
     struct Fixture {
@@ -1402,6 +1411,7 @@ mod tests {
             action: Action,
         ) -> crate::error::Result<()> {
             let cx = Cx {
+                fs: &real(),
                 config: &self.config,
                 home: &self.home,
                 current_dir: &self.home,
@@ -1417,6 +1427,7 @@ mod tests {
 
         fn run_id(&self, git: Option<&Git>, id: &str, action: Action) -> crate::error::Result<()> {
             let cx = Cx {
+                fs: &real(),
                 config: &self.config,
                 home: &self.home,
                 current_dir: &self.home,
@@ -1874,6 +1885,7 @@ mod tests {
         let ls = || {
             let global = Global::new(&f.config, &f.home, false);
             let cx = Cx {
+                fs: &real(),
                 config: &f.config,
                 home: &f.home,
                 current_dir: &f.home,
@@ -1921,6 +1933,7 @@ mod tests {
         let a = f.repo("a", "discover = [\"~/repo\"]\n");
 
         let cx = Cx {
+            fs: &real(),
             config: &f.config,
             home: &f.home,
             current_dir: &f.home,
@@ -2800,6 +2813,7 @@ mod tests {
         fs::write(&kick, "license = \"MIT\"\n").unwrap();
 
         let cx = Cx {
+            fs: &real(),
             config: &f.config,
             home: &f.home,
             current_dir: &current_dir,
@@ -2826,6 +2840,7 @@ mod tests {
         fs::write(&kick, "license = \"MIT\"\n").unwrap();
 
         let cx = Cx {
+            fs: &real(),
             config: &f.config,
             home: &f.home,
             current_dir: &project,
@@ -3014,6 +3029,7 @@ mod tests {
         let checkout = f.home.join("a");
         fs::create_dir_all(checkout.join(".git")).unwrap();
         let cx = Cx {
+            fs: &real(),
             config: &f.config,
             home: &f.home,
             current_dir: &checkout,

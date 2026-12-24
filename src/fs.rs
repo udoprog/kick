@@ -6,10 +6,8 @@ use std::path::{Path, PathBuf};
 
 use rand::distr::{Alphanumeric, SampleString};
 #[cfg(unix)]
-use terrarium::Permissions;
-#[cfg(unix)]
 use terrarium::unix::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use terrarium::{File, Filesystem, OpenOptions};
+use terrarium::{File, Filesystem, OpenOptions, Permissions};
 
 use crate::error::{Context, Error, Message, Result};
 
@@ -175,6 +173,10 @@ impl<'a> TempFile<'a> {
 
     pub(crate) fn sync_all(&self) -> io::Result<()> {
         self.file.sync_all()
+    }
+
+    pub(crate) fn set_permissions(&self, permissions: Permissions) -> io::Result<()> {
+        self.fs.set_permissions(&self.path, permissions)
     }
 
     /// Move the file to `path`, replacing a file which is there.

@@ -22,6 +22,7 @@ use crate::repo_sets::RepoSets;
 use crate::system::{Git, System};
 use crate::templates::Templating;
 use crate::terminal;
+use crate::testing::real;
 use crate::worktree::tests::git;
 
 const LIB_RS: &str = "\
@@ -168,9 +169,10 @@ impl Project {
         let worktree = worktree.then(|| self.worktree());
 
         super::ChangesFile {
+            fs: real(),
             path: self.dir.path().join("changes.gz"),
             legacy: None,
-            target: super::Target::new(&self.home, worktree.as_deref()),
+            target: super::Target::new(&real(), &self.home, worktree.as_deref()),
         }
     }
 
@@ -186,6 +188,7 @@ impl Project {
         let defaults = Box::leak(Box::new(config::defaults()));
         let root: &Path = Box::leak(self.home.clone().into_boxed_path());
         let global = Box::leak(Box::new(self.global.clone()));
+        let fs = Box::leak(Box::new(real()));
 
         let paths = Paths {
             root,
@@ -199,7 +202,7 @@ impl Project {
             home: None,
         };
 
-        let loaded = config::load_all_with(paths, templating, defaults, Some(global));
+        let loaded = config::load_all_with(fs, paths, templating, defaults, Some(global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let config = Box::leak(Box::new(loaded.config));
@@ -224,6 +227,7 @@ impl Project {
         }
 
         let cx = Ctxt {
+            fs,
             term: Arc::new(AtomicBool::new(false)),
             system: Box::leak(Box::new(system)),
             git_credentials: &None,
@@ -236,7 +240,7 @@ impl Project {
             warnings: Mutex::new(Vec::new()),
             changes: Mutex::new(Vec::new()),
             env: Box::leak(Box::new(Env::new())),
-            overlay: Overlay::new(),
+            overlay: Overlay::new(fs),
         };
 
         let mut with_repos = WithRepos::new(&Recorder::new(), cx, sets, 1);
@@ -1080,7 +1084,13 @@ fn older_worktree_changes_are_refused_in_another_checkout() {
     // Staged by an older version of kick, which recorded the files of the
     // worktree but not the checkout, under the key of the main checkout.
     let changes_file = project.changes_file(false);
-    super::save_changes_v2(&staged.changes, &staged.expected, &changes_file.path).unwrap();
+    super::save_changes_v2(
+        &changes_file.fs,
+        &staged.changes,
+        &staged.expected,
+        &changes_file.path,
+    )
+    .unwrap();
 
     let error = save_staged(&project, false, &changes_file).unwrap_err();
     assert!(error.contains("Changes were not staged against"), "{error}");
@@ -2115,7 +2125,8 @@ fn release_files_are_found_through_symbolic_links() {
     let files = ["new/a[b].txt", "new/a.log", "new/Cargo.lock"].map(|path| link.join(path));
     let git = Git::new("git".into());
 
-    let release = super::ReleaseFiles::find(&Recorder::new(), &git, &link, &files).unwrap();
+    let release =
+        super::ReleaseFiles::find(&Recorder::new(), &real(), &git, &link, &files).unwrap();
     assert!(release.commit.is_empty());
     assert_eq!(release.ignored, ["new/a.log"]);
 
@@ -2125,7 +2136,8 @@ fn release_files_are_found_through_symbolic_links() {
         fs::write(path, "").unwrap();
     }
 
-    let release = super::ReleaseFiles::find(&Recorder::new(), &git, &link, &files).unwrap();
+    let release =
+        super::ReleaseFiles::find(&Recorder::new(), &real(), &git, &link, &files).unwrap();
     assert_eq!(release.commit, ["new/a[b].txt"]);
     assert_eq!(release.untracked, ["new/a[b].txt"]);
     assert_eq!(release.ignored, ["new/a.log"]);

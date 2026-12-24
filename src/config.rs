@@ -14,6 +14,7 @@ use std::str::{self, FromStr};
 use crate::error::{Context, Error, Message, Result};
 use musli::{Decode, Encode};
 use relative_path::{RelativePath, RelativePathBuf};
+use terrarium::Filesystem;
 use url::Url;
 
 use crate::KICK_TOML;
@@ -2134,6 +2135,7 @@ pub(crate) struct Loaded<'a> {
 
 /// Context used when parsing configuration.
 struct Cx<'a> {
+    fs: &'a Filesystem,
     paths: Paths<'a>,
     current: RelativePathBuf,
     config_path: RelativePathBuf,
@@ -2158,8 +2160,14 @@ struct Cx<'a> {
 }
 
 impl<'a> Cx<'a> {
-    fn new(paths: Paths<'a>, current: &RelativePath, templating: &'a Templating) -> Self {
+    fn new(
+        fs: &'a Filesystem,
+        paths: Paths<'a>,
+        current: &RelativePath,
+        templating: &'a Templating,
+    ) -> Self {
         Self {
+            fs,
             paths,
             current: current.to_owned(),
             config_path: current.join_normalized(KICK_TOML),
@@ -2322,7 +2330,7 @@ impl<'a> Cx<'a> {
             },
             None => self
                 .paths
-                .read_to_string(&self.config_path)
+                .read_to_string(self.fs, &self.config_path)
                 .map_err(|error| self.fatal(error))?,
         };
 
@@ -3787,7 +3795,13 @@ pub(crate) fn load_with<'a>(
     defaults: &'a Table,
     global: Option<&'a Global>,
 ) -> Result<Config<'a>> {
-    finish_load(load_all_with(paths, templating, defaults, global))
+    finish_load(load_all_with(
+        &crate::testing::real(),
+        paths,
+        templating,
+        defaults,
+        global,
+    ))
 }
 
 /// Turn the result of [`load_all_with`] into a configuration.
@@ -3856,6 +3870,7 @@ fn outdated_warning(sources: &[ConfigSource]) -> Option<String> {
 /// the global configuration file at `global.path`, which has the given
 /// `version`.
 pub(crate) fn validate_global_repo(
+    fs: &Filesystem,
     global: &Global,
     version: ManifestVersion,
     table: Table,
@@ -3873,7 +3888,7 @@ pub(crate) fn validate_global_repo(
         home: None,
     };
 
-    let mut cx = Cx::new(paths, RelativePath::new(""), &templating);
+    let mut cx = Cx::new(fs, paths, RelativePath::new(""), &templating);
     cx.global = Some(global.clone());
     cx.version.set(version);
     let _ = cx.repo(Value::Table(table));
@@ -3905,7 +3920,7 @@ pub(crate) fn load_all<'a>(
     templating: &Templating,
     defaults: &'a Table,
 ) -> Loaded<'a> {
-    load_all_with(paths, templating, defaults, None)
+    load_all_with(&crate::testing::real(), paths, templating, defaults, None)
 }
 
 /// Load configuration like [`load_all`], also loading the user-global
@@ -3920,12 +3935,13 @@ pub(crate) fn load_all<'a>(
 /// repo, over the global base configuration and under the project's own, and
 /// the remaining sections are ignored.
 pub(crate) fn load_all_with<'a>(
+    fs: &Filesystem,
     paths: Paths<'a>,
     templating: &Templating,
     defaults: &'a Table,
     global: Option<&'a Global>,
 ) -> Loaded<'a> {
-    let mut cx = Cx::new(paths, RelativePath::new(""), templating);
+    let mut cx = Cx::new(fs, paths, RelativePath::new(""), templating);
     cx.home = match global {
         Some(global) => Some(global.home.clone()),
         None => directories::BaseDirs::new().map(|d| d.home_dir().to_owned()),
@@ -4582,7 +4598,7 @@ mod tests {
             .unwrap(),
         };
 
-        let overlay = crate::overlay::Overlay::new();
+        let overlay = crate::overlay::Overlay::new(&crate::testing::real());
         let mut replaced = Vec::new();
 
         replacement
@@ -4632,7 +4648,8 @@ mod tests {
             home: None,
         };
 
-        let cx = Cx::new(paths, RelativePath::new(""), &templating);
+        let fs = crate::testing::real();
+        let cx = Cx::new(&fs, paths, RelativePath::new(""), &templating);
         let doc = manifest::parse(source).unwrap();
         let build = cx.build(Value::Table(manifest::root(&doc).unwrap())).ok();
         let errors = cx.warnings.borrow().len();
@@ -4659,7 +4676,8 @@ mod tests {
             home: None,
         };
 
-        let cx = Cx::new(paths, RelativePath::new(""), &templating);
+        let fs = crate::testing::real();
+        let cx = Cx::new(&fs, paths, RelativePath::new(""), &templating);
         let doc = manifest::parse(source).unwrap();
         let deploy = cx
             .target(Value::Table(manifest::root(&doc).unwrap()), section)
@@ -4682,7 +4700,8 @@ mod tests {
             home: None,
         };
 
-        let mut cx = Cx::new(paths, RelativePath::new(""), &templating);
+        let fs = crate::testing::real();
+        let mut cx = Cx::new(&fs, paths, RelativePath::new(""), &templating);
 
         for source in [
             r#"latest = [{ name = "actions/checkout", version = "v4" }]"#,
@@ -4723,7 +4742,8 @@ mod tests {
             home: None,
         };
 
-        let cx = Cx::new(paths, RelativePath::new(""), &templating);
+        let fs = crate::testing::real();
+        let cx = Cx::new(&fs, paths, RelativePath::new(""), &templating);
 
         let doc = manifest::parse(
             r#"
@@ -5430,7 +5450,8 @@ host = \"moore\"",
             home: None,
         };
 
-        let mut cx = Cx::new(paths, RelativePath::new(""), &templating);
+        let fs = crate::testing::real();
+        let mut cx = Cx::new(&fs, paths, RelativePath::new(""), &templating);
         cx.home = Some(dir.path().to_owned());
 
         let mut table = Table::new();
@@ -5478,6 +5499,7 @@ host = \"moore\"",
 
         let validate = |settings: &str| {
             validate_global_repo(
+                &crate::testing::real(),
                 &global,
                 ManifestVersion::LATEST,
                 manifest::settings(&manifest::parse(settings).unwrap()).unwrap(),
@@ -5519,7 +5541,8 @@ host = \"moore\"",
             home: None,
         };
 
-        let mut cx = Cx::new(paths, RelativePath::new(""), &templating);
+        let fs = crate::testing::real();
+        let mut cx = Cx::new(&fs, paths, RelativePath::new(""), &templating);
         cx.home = Some(dir.path().to_owned());
 
         let doc = manifest::parse(config).unwrap();
@@ -6130,7 +6153,8 @@ disabled = ["cargo-documentation"]
             home: None,
         };
 
-        let cx = Cx::new(paths, RelativePath::new(""), &templating);
+        let fs = crate::testing::real();
+        let cx = Cx::new(&fs, paths, RelativePath::new(""), &templating);
 
         for key in [
             "name",
@@ -6207,7 +6231,13 @@ disabled = ["cargo-documentation"]
                 home: None,
             };
 
-            let loaded = super::load_all_with(paths, &templating, &defaults, Some(&global));
+            let loaded = super::load_all_with(
+                &crate::testing::real(),
+                paths,
+                &templating,
+                &defaults,
+                Some(&global),
+            );
             assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
             assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 

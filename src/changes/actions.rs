@@ -3,7 +3,6 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -362,7 +361,7 @@ impl Clean {
         let mut except = Vec::new();
         except.extend(c.trug_wasm.as_deref().map(RelativePath::as_str));
 
-        if self.is_lock_ours(&c.path.join(CARGO_LOCK)) {
+        if self.is_lock_ours(cx, &c.path.join(CARGO_LOCK)) {
             except.push(CARGO_LOCK);
         }
 
@@ -374,10 +373,10 @@ impl Clean {
     }
 
     /// If a lock file is as publishing a crate left it.
-    fn is_lock_ours(&self, lock: &Path) -> bool {
+    fn is_lock_ours(&self, cx: &Ctxt<'_>, lock: &Path) -> bool {
         self.locks
             .get(lock)
-            .is_some_and(|ours| fs::read(lock).is_ok_and(|now| now == *ours))
+            .is_some_and(|ours| cx.fs.read(lock).is_ok_and(|now| now == *ours))
     }
 
     /// Run `f`, which publishes the crate in `path`, noting which lock files
@@ -398,13 +397,13 @@ impl Clean {
         for c in self.crates.iter().filter(|c| path.starts_with(&c.path)) {
             let lock = c.path.join(CARGO_LOCK);
 
-            let Ok(content) = fs::read(&lock) else {
+            let Ok(content) = cx.fs.read(&lock) else {
                 continue;
             };
 
             // NB: Changes which were there to begin with are not ours, even if
             // cargo makes more of them.
-            let clean = self.is_lock_ours(&lock)
+            let clean = self.is_lock_ours(cx, &lock)
                 || cx
                     .require_git()
                     .and_then(|git| git.is_path_dirty(scope, &c.path, CARGO_LOCK))
@@ -418,7 +417,7 @@ impl Clean {
         let result = f();
 
         for (lock, before) in before {
-            if let Ok(after) = fs::read(&lock)
+            if let Ok(after) = cx.fs.read(&lock)
                 && after != before
             {
                 self.locks.insert(lock, after);
@@ -589,7 +588,7 @@ where
         let rel = path;
         let path = self.cx.to_path(path);
         let git = self.cx.require_git()?;
-        let repo = self.matcher.match_path(&overlay::key(&path));
+        let repo = self.matcher.match_path(&overlay::key(self.cx.fs, &path));
 
         let tags = step(scope, "committing", |step| {
             step.result(format!("`{message}`"));
@@ -601,7 +600,7 @@ where
                 .map(|(_, path)| path.clone())
                 .collect::<Vec<_>>();
 
-            let release = ReleaseFiles::find(step, git, &path, &files)?;
+            let release = ReleaseFiles::find(step, self.cx.fs, git, &path, &files)?;
             release.warn_left_out(&dir);
 
             let left = ReleaseLeft::find(
@@ -903,7 +902,7 @@ fn remove_dev_dependencies(
         return Ok(None);
     }
 
-    let backup = ManifestBackup::replace(path, &manifest)?;
+    let backup = ManifestBackup::replace(cx.fs, path, &manifest)?;
     scope.result(removed.join(", "));
     Ok(Some(backup))
 }

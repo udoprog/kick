@@ -44,6 +44,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::error::{Context, Message, Result};
 use nondestructive::toml::{Document, Entry, Table, TableMut};
 use relative_path::RelativePathBuf;
+use terrarium::Filesystem;
 
 use crate::interpolate;
 use crate::manifest::{self, ManifestVersion};
@@ -703,17 +704,17 @@ impl Global {
     ///
     /// The file is created if missing. The id is not checked against the
     /// locations which exist.
-    pub(crate) fn set_default(&self, id: Option<&str>) -> Result<()> {
-        self.set_local_key(DEFAULT, id)
+    pub(crate) fn set_default(&self, fs: &Filesystem, id: Option<&str>) -> Result<()> {
+        self.set_local_key(fs, DEFAULT, id)
     }
 
     /// Set the sync `root` directory in `config.toml` to `root`, or remove the
     /// setting if `None`, keeping anything else in the file.
-    pub(crate) fn set_root(&self, root: Option<&str>) -> Result<()> {
-        self.set_local_key(ROOT, root)
+    pub(crate) fn set_root(&self, fs: &Filesystem, root: Option<&str>) -> Result<()> {
+        self.set_local_key(fs, ROOT, root)
     }
 
-    fn set_local_key(&self, key: &str, value: Option<&str>) -> Result<()> {
+    fn set_local_key(&self, fs: &Filesystem, key: &str, value: Option<&str>) -> Result<()> {
         let read_path = self.local_config_path();
         let write_path = if value.is_some() {
             self.config_toml()
@@ -721,7 +722,7 @@ impl Global {
             read_path.clone()
         };
 
-        let string = match fs::read_to_string(&read_path) {
+        let string = match fs.read_to_string(&read_path) {
             Ok(string) => string,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 if value.is_none() {
@@ -757,10 +758,11 @@ impl Global {
         }
 
         if let Some(parent) = write_path.parent() {
-            fs::create_dir_all(parent).with_context(|| Message::CreatingDir(parent.to_owned()))?;
+            fs.create_dir_all(parent)
+                .with_context(|| Message::CreatingDir(parent.to_owned()))?;
         }
 
-        overlay::write_atomic(&write_path, doc.to_string().as_bytes())
+        overlay::write_atomic(fs, &write_path, doc.to_string().as_bytes())
     }
 }
 
@@ -1617,12 +1619,13 @@ impl Projects {
 
     /// Write the configuration back to disk, creating its directory if
     /// needed.
-    pub(crate) fn save(&self) -> Result<()> {
+    pub(crate) fn save(&self, fs: &Filesystem) -> Result<()> {
         if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).with_context(|| Message::CreatingDir(parent.to_owned()))?;
+            fs.create_dir_all(parent)
+                .with_context(|| Message::CreatingDir(parent.to_owned()))?;
         }
 
-        overlay::write_atomic(&self.path, self.doc.to_string().as_bytes())
+        overlay::write_atomic(fs, &self.path, self.doc.to_string().as_bytes())
     }
 }
 
@@ -1876,6 +1879,7 @@ mod tests {
         Global, Projects, config_repos, declared_repos, display, normalize, relative_to, resolve,
         user_d_files,
     };
+    use crate::testing::real;
 
     #[test]
     fn resolves_paths() {
@@ -1959,7 +1963,7 @@ mod tests {
                 .is_err()
         );
 
-        projects.save().unwrap();
+        projects.save(&real()).unwrap();
 
         let written = fs::read_to_string(&config).unwrap();
         assert!(written.contains("[repo.\"~/projects/a\"]"), "{written}");
@@ -1987,7 +1991,7 @@ mod tests {
         assert_eq!(removed.key, "/opt/b");
 
         assert!(projects.remove("/opt/b", Path::new("/opt/b")).is_err());
-        projects.save().unwrap();
+        projects.save(&real()).unwrap();
         assert!(Projects::open(&config, &home).unwrap().list().is_empty());
     }
 
@@ -2002,7 +2006,7 @@ mod tests {
         let global = Global::new(&config, &home, false);
         let stored = super::storage_key(&home, &root);
         assert_eq!(stored, "~/$$root");
-        global.set_root(Some(&stored)).unwrap();
+        global.set_root(&real(), Some(&stored)).unwrap();
 
         let global = Global::new(&config, &home, false);
         assert_eq!(global.root.as_deref(), Some(root.as_path()));
@@ -2021,7 +2025,7 @@ mod tests {
             assert!(projects.add(path, "https://example.com").is_err());
         }
 
-        projects.save().unwrap();
+        projects.save(&real()).unwrap();
 
         let mut projects = Projects::open_global(&config, &global).unwrap();
         let list = projects.list();
@@ -2081,7 +2085,7 @@ mod tests {
         fs::create_dir_all(config.parent().unwrap()).unwrap();
 
         let global = Global::new(&config, &home, false);
-        global.set_root(Some("~/repo")).unwrap();
+        global.set_root(&real(), Some("~/repo")).unwrap();
         let content = fs::read_to_string(&config_toml).unwrap();
         assert!(content.contains("version = \"1.0\""), "{content}");
         assert!(content.contains("root = \"~/repo\""), "{content}");
@@ -2120,13 +2124,13 @@ mod tests {
 
         let global = Global::new(&config, &home, false);
 
-        global.set_root(Some("~/repo")).unwrap();
+        global.set_root(&real(), Some("~/repo")).unwrap();
         assert_eq!(
             fs::read_to_string(&config_toml).unwrap(),
             before.replace("~/old", "~/repo")
         );
 
-        global.set_default(Some("work")).unwrap();
+        global.set_default(&real(), Some("work")).unwrap();
         assert_eq!(
             fs::read_to_string(&config_toml).unwrap(),
             concat!(
@@ -2139,14 +2143,14 @@ mod tests {
             )
         );
 
-        global.set_default(None).unwrap();
+        global.set_default(&real(), None).unwrap();
         assert_eq!(
             fs::read_to_string(&config_toml).unwrap(),
             before.replace("~/old", "~/repo")
         );
 
         // Unsetting a key which is not set leaves the file alone.
-        global.set_default(None).unwrap();
+        global.set_default(&real(), None).unwrap();
         assert_eq!(
             fs::read_to_string(&config_toml).unwrap(),
             before.replace("~/old", "~/repo")
@@ -2169,7 +2173,7 @@ mod tests {
         projects
             .add(&home.join("b"), "https://example.com/b")
             .unwrap();
-        projects.save().unwrap();
+        projects.save(&real()).unwrap();
 
         let written = fs::read_to_string(&config).unwrap();
         assert!(written.starts_with("# My settings\nlicense = \"MIT\" # keep this\n"));
@@ -2222,7 +2226,7 @@ mod tests {
 
         // Writing back the settings unchanged leaves the file untouched.
         projects.set_settings("~/a", &settings).unwrap();
-        projects.save().unwrap();
+        projects.save(&real()).unwrap();
         assert_eq!(fs::read_to_string(&config).unwrap(), before);
 
         let edited = concat!(
@@ -2237,7 +2241,7 @@ mod tests {
         );
 
         projects.set_settings("~/a", edited).unwrap();
-        projects.save().unwrap();
+        projects.save(&real()).unwrap();
 
         assert_eq!(
             fs::read_to_string(&config).unwrap(),
@@ -2308,7 +2312,7 @@ mod tests {
                 "url = \"https://example.com/a2\"\nbranch = \"main\"\n",
             )
             .unwrap();
-        projects.save().unwrap();
+        projects.save(&real()).unwrap();
 
         let list = Projects::open(&config, &home).unwrap().list();
         assert_eq!(list[0].url.as_deref(), Some("https://example.com/a2"));
@@ -2334,7 +2338,7 @@ mod tests {
         );
 
         projects.set_settings("~/a", &settings).unwrap();
-        projects.save().unwrap();
+        projects.save(&real()).unwrap();
 
         let written = fs::read_to_string(&config).unwrap();
         let table = crate::manifest::parse_table(&written).unwrap();
@@ -2368,7 +2372,7 @@ mod tests {
         assert_eq!(projects.rename("~/a", &home.join("b")).unwrap(), "~/b");
         assert!(projects.rename("~/missing", &home.join("d")).is_err());
         assert!(projects.rename("~/b", &home.join("c")).is_err());
-        projects.save().unwrap();
+        projects.save(&real()).unwrap();
 
         assert_eq!(
             fs::read_to_string(&config).unwrap(),
@@ -2406,8 +2410,8 @@ mod tests {
         let entry = src.take_entry("~/b").unwrap();
         assert!(src.take_entry("~/b").is_err());
         dst.insert_entry("~/b", &entry).unwrap();
-        src.save().unwrap();
-        dst.save().unwrap();
+        src.save(&real()).unwrap();
+        dst.save(&real()).unwrap();
 
         assert_eq!(
             fs::read_to_string(&from).unwrap(),
@@ -2440,7 +2444,7 @@ mod tests {
         let mut projects = Projects::open(&config, &home).unwrap();
         assert!(projects.set_settings("~/a", "url = ").is_err());
         assert!(projects.set_settings("~/missing", "").is_err());
-        projects.save().unwrap();
+        projects.save(&real()).unwrap();
         assert_eq!(fs::read_to_string(&config).unwrap(), before);
 
         // Unregistered projects point at `kick config add`.

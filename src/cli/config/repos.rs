@@ -270,7 +270,7 @@ fn remove(ui: &Scope, cx: &Cx<'_>, global: &Global, name: &str, force: bool) -> 
     println!("Removed {}", dir.tilde());
 
     if global.configured_default()?.as_deref() == Some(name) {
-        global.set_default(None)?;
+        global.set_default(cx.fs, None)?;
         println!(
             "Removed `default = \"{name}\"` from {}",
             global::display(cx.home, &global.config_toml())
@@ -334,7 +334,7 @@ fn default(cx: &Cx<'_>, global: &Global, name: Option<&str>, clear: bool) -> Res
     let config_toml = global::display(cx.home, &global.config_toml());
 
     if clear {
-        global.set_default(None)?;
+        global.set_default(cx.fs, None)?;
         println!("Cleared the default in {config_toml}");
         return Ok(());
     }
@@ -353,7 +353,7 @@ fn default(cx: &Cx<'_>, global: &Global, name: Option<&str>, clear: bool) -> Res
     };
 
     let location = global.location(name)?;
-    global.set_default(Some(location.id()))?;
+    global.set_default(cx.fs, Some(location.id()))?;
     println!(
         "Set the default to {} in {config_toml}",
         location.describe()

@@ -1,7 +1,8 @@
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
-use std::fs;
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,7 @@ use relative_path::{RelativePath, RelativePathBuf};
 use semver::Version;
 use similar::{ChangeTag, TextDiff};
 use termcolor::{Color, ColorSpec, WriteColor};
+use terrarium::{Filesystem, OpenOptions};
 
 use crate::cargo::{Manifest, Package, RustVersion};
 use crate::cli::check::cargo::CargoKey;
@@ -77,10 +79,10 @@ pub(crate) struct Target {
 impl Target {
     /// The target for the project at `root`, with paths of the repo being
     /// worked on redirected to the git worktree at `worktree`.
-    pub(crate) fn new(root: &Path, worktree: Option<&Path>) -> Self {
+    pub(crate) fn new(fs: &Filesystem, root: &Path, worktree: Option<&Path>) -> Self {
         Self {
-            root: canonicalize(root),
-            worktree: worktree.map(canonicalize),
+            root: canonicalize(fs, root),
+            worktree: worktree.map(|path| canonicalize(fs, path)),
         }
     }
 
@@ -90,25 +92,26 @@ impl Target {
     }
 }
 
-fn canonicalize(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_owned())
+fn canonicalize(fs: &Filesystem, path: &Path) -> PathBuf {
+    fs.canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
 
 /// Canonicalize a path to a file which might not exist yet, nor the directories
 /// it is in.
-fn canonicalize_new(path: &Path) -> PathBuf {
-    if let Ok(path) = path.canonicalize() {
+fn canonicalize_new(fs: &Filesystem, path: &Path) -> PathBuf {
+    if let Ok(path) = fs.canonicalize(path) {
         return path;
     }
 
     match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => canonicalize_new(parent).join(name),
+        (Some(parent), Some(name)) => canonicalize_new(fs, parent).join(name),
         _ => path.to_owned(),
     }
 }
 
 /// Where staged changes are kept for a project.
 pub(crate) struct ChangesFile {
+    pub(crate) fs: Filesystem,
     /// The file staged changes are written to.
     pub(crate) path: PathBuf,
     /// Where older versions of kick kept them, read while `path` does not
@@ -125,11 +128,18 @@ impl ChangesFile {
     ///
     /// Changes staged in a git worktree are kept apart from those of the
     /// checkout it is a worktree of, since they are written into it.
-    pub(crate) fn new(state: Option<&Path>, target: Target, global: bool, legacy: &Path) -> Self {
+    pub(crate) fn new(
+        fs: &Filesystem,
+        state: Option<&Path>,
+        target: Target,
+        global: bool,
+        legacy: &Path,
+    ) -> Self {
         let legacy = legacy.join("changes.gz");
 
         let Some(state) = state else {
             return Self {
+                fs: fs.clone(),
                 path: legacy,
                 legacy: None,
                 target,
@@ -154,6 +164,7 @@ impl ChangesFile {
         let legacy = target.worktree.is_none().then_some(legacy);
 
         Self {
+            fs: fs.clone(),
             path,
             legacy,
             target,
@@ -167,11 +178,12 @@ impl ChangesFile {
     /// against.
     pub(crate) fn load(&self) -> Result<Option<Staged>> {
         let path = match &self.legacy {
-            Some(legacy) if !self.path.exists() && legacy.exists() => legacy,
+            Some(legacy) if !self.fs.exists(&self.path) && self.fs.exists(legacy) => legacy,
             _ => &self.path,
         };
 
-        let Some(staged) = load_changes(path).with_context(|| Message::Path(path.to_owned()))?
+        let Some(staged) =
+            load_changes(&self.fs, path).with_context(|| Message::Path(path.to_owned()))?
         else {
             return Ok(None);
         };
@@ -193,30 +205,32 @@ impl ChangesFile {
     /// Save staged changes, removing the legacy file.
     pub(crate) fn save(&self, changes: &[ChangeWrapper], expected: &[Expected]) -> Result<()> {
         if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).with_context(|| Message::CreatingDir(parent.to_owned()))?;
+            self.fs
+                .create_dir_all(parent)
+                .with_context(|| Message::CreatingDir(parent.to_owned()))?;
         }
 
-        save_changes(changes, expected, &self.target, &self.path)
+        save_changes(&self.fs, changes, expected, &self.target, &self.path)
             .with_context(|| Message::Path(self.path.clone()))?;
         self.remove_legacy()
     }
 
     /// Remove any staged changes.
     pub(crate) fn clear(&self) -> Result<()> {
-        remove_if_exists(&self.path)?;
+        remove_if_exists(&self.fs, &self.path)?;
         self.remove_legacy()
     }
 
     fn remove_legacy(&self) -> Result<()> {
         match &self.legacy {
-            Some(legacy) => remove_if_exists(legacy),
+            Some(legacy) => remove_if_exists(&self.fs, legacy),
             None => Ok(()),
         }
     }
 }
 
-fn remove_if_exists(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
+fn remove_if_exists(fs: &Filesystem, path: &Path) -> Result<()> {
+    match fs.remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e).with_context(|| Message::RemovingFile(path.to_owned())),
@@ -242,13 +256,20 @@ pub(crate) fn escape_path(path: &Path) -> String {
     out
 }
 
+fn create(fs: &Filesystem, path: &Path) -> io::Result<terrarium::File> {
+    fs.open_with(
+        path,
+        OpenOptions::new().write(true).create(true).truncate(true),
+    )
+}
+
 /// Load staged changes from the given path.
-pub(crate) fn load_changes(path: &Path) -> Result<Option<Staged>> {
+pub(crate) fn load_changes(fs: &Filesystem, path: &Path) -> Result<Option<Staged>> {
     use std::io::Read;
 
     use flate2::read::GzDecoder;
 
-    let f = match fs::File::open(path) {
+    let f = match fs.open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| Message::ReadingChanges(path.to_owned())),
@@ -325,6 +346,7 @@ struct StagedV2 {
 
 /// Save staged changes to the given path.
 pub(crate) fn save_changes(
+    fs: &Filesystem,
     changes: &[ChangeWrapper],
     expected: &[Expected],
     target: &Target,
@@ -340,7 +362,7 @@ pub(crate) fn save_changes(
         target: &'a Target,
     }
 
-    let f = fs::File::create(path).with_context(|| Message::WritingChanges(path.to_owned()))?;
+    let f = create(fs, path).with_context(|| Message::WritingChanges(path.to_owned()))?;
     let mut w = GzEncoder::new(f, Compression::default());
     w.write_all(MAGIC)
         .with_context(|| Message::WritingChanges(path.to_owned()))?;
@@ -366,6 +388,7 @@ pub(crate) fn save_changes(
 /// they were staged for.
 #[cfg(test)]
 pub(crate) fn save_changes_v2(
+    fs: &Filesystem,
     changes: &[ChangeWrapper],
     expected: &[Expected],
     path: &Path,
@@ -380,7 +403,7 @@ pub(crate) fn save_changes_v2(
     }
 
     let mut w = GzEncoder::new(
-        fs::File::create(path).with_context(|| Message::WritingChanges(path.to_owned()))?,
+        create(fs, path).with_context(|| Message::WritingChanges(path.to_owned()))?,
         Compression::default(),
     );
     w.write_all(MAGIC_V2)
@@ -404,7 +427,7 @@ impl RepoMatcher {
         let dirs = cx
             .repos()
             .enumerate()
-            .map(|(idx, repo)| (idx, overlay::key(&cx.to_path(repo.path()))))
+            .map(|(idx, repo)| (idx, overlay::key(cx.fs, &cx.to_path(repo.path()))))
             .collect();
 
         Self { dirs }
@@ -429,7 +452,7 @@ impl RepoMatcher {
     }
 
     pub(crate) fn match_rel(&self, cx: &Ctxt<'_>, path: &RelativePath) -> Option<usize> {
-        self.match_path(&overlay::key(&cx.to_path(path)))
+        self.match_path(&overlay::key(cx.fs, &cx.to_path(path)))
     }
 
     /// How the repo with the given index is named to the user.
@@ -1279,7 +1302,7 @@ fn save_files(
         })
         .collect::<Vec<_>>();
 
-    let commit = overlay::commit(writes, partial);
+    let commit = overlay::commit(cx.fs, writes, partial);
 
     for (task, paths) in tasks {
         let saved = paths
@@ -1755,7 +1778,7 @@ fn preview_action(
 
             let release = cx
                 .require_git()
-                .and_then(|git| ReleaseFiles::find(scope, git, &cx.to_path(path), files));
+                .and_then(|git| ReleaseFiles::find(scope, cx.fs, git, &cx.to_path(path), files));
 
             let left = match release {
                 Ok(release) => {
@@ -2335,7 +2358,7 @@ impl ReleaseLeft {
     ) -> Result<Self> {
         let git = cx.require_git()?;
         let dir = cx.to_path(path);
-        let repo = matcher.match_path(&overlay::key(&dir));
+        let repo = matcher.match_path(&overlay::key(cx.fs, &dir));
         let message = release_message(version, packages);
 
         let mut tags = release_tags(version, packages);
@@ -2399,7 +2422,7 @@ pub(crate) fn check_release_tags(
         return Ok(());
     }
 
-    let files = ReleaseFiles::find(scope, git, &dir, &[])?;
+    let files = ReleaseFiles::find(scope, cx.fs, git, &dir, &[])?;
     let matcher = RepoMatcher::new(cx);
     ReleaseLeft::find(scope, cx, &matcher, path, version, packages, &files)?;
     Ok(())
@@ -2426,15 +2449,21 @@ impl ReleaseFiles {
     ///
     /// The files may be yet to be written, in which case those which are new
     /// are only looked at to tell if they are ignored.
-    fn find(scope: &Scope, git: &Git, dir: &Path, files: &[PathBuf]) -> Result<Self> {
-        let root = canonicalize(&git.toplevel(scope, dir)?);
+    fn find(
+        scope: &Scope,
+        fs: &Filesystem,
+        git: &Git,
+        dir: &Path,
+        files: &[PathBuf],
+    ) -> Result<Self> {
+        let root = canonicalize(fs, &git.toplevel(scope, dir)?);
 
         let files = files
             .iter()
             .filter_map(|path| {
                 // NB: Files are written through symbolic links, so it is what
                 // they point to which is modified.
-                let path = canonicalize_new(path);
+                let path = canonicalize_new(fs, path);
                 RelativePathBuf::from_path(path.strip_prefix(&root).ok()?).ok()
             })
             .collect::<BTreeSet<_>>();
@@ -2509,20 +2538,20 @@ impl Change {
             | Change::ReleaseCommit { path, .. }
             | Change::Upgrade { path, .. }
             | Change::UpdateLock { path, .. }
-            | Change::UpdateManifest { path, .. } => overlay::key(&cx.to_path(path)),
+            | Change::UpdateManifest { path, .. } => overlay::key(cx.fs, &cx.to_path(path)),
             Change::SetRustVersion { repo, .. } | Change::RemoveRustVersion { repo, .. } => {
-                overlay::key(&cx.to_path(repo.path()))
+                overlay::key(cx.fs, &cx.to_path(repo.path()))
             }
-            Change::SavePackage { manifest } => overlay::key(&cx.to_path(manifest.path())),
-            Change::Replace { replaced } => overlay::key(replaced.path()),
-            Change::Publish { manifest_dir, .. } => overlay::key(&cx.to_path(manifest_dir)),
+            Change::SavePackage { manifest } => overlay::key(cx.fs, &cx.to_path(manifest.path())),
+            Change::Replace { replaced } => overlay::key(cx.fs, replaced.path()),
+            Change::Publish { manifest_dir, .. } => overlay::key(cx.fs, &cx.to_path(manifest_dir)),
         }
     }
 
     /// The normalized paths of the files this change writes, whether or not it
     /// has been written.
     fn files(&self, cx: &Ctxt<'_>) -> Vec<PathBuf> {
-        let file = |path: &RelativePath| vec![overlay::key(&cx.to_path(path))];
+        let file = |path: &RelativePath| vec![overlay::key(cx.fs, &cx.to_path(path))];
 
         match self {
             Change::BadWorkflow { edits, .. } if edits.is_empty() => Vec::new(),
@@ -2534,10 +2563,10 @@ impl Change {
             | Change::CargoTomlIssues { path, .. }
             | Change::UpdateLock { path, .. } => file(path),
             Change::SavePackage { manifest } => file(manifest.path()),
-            Change::Replace { replaced } => vec![overlay::key(replaced.path())],
+            Change::Replace { replaced } => vec![overlay::key(cx.fs, replaced.path())],
             Change::Upgrade { files, .. } => files.iter().flat_map(|f| file(&f.path)).collect(),
             Change::UpdateManifest { files, .. } => {
-                files.iter().map(|f| overlay::key(&f.path)).collect()
+                files.iter().map(|f| overlay::key(cx.fs, &f.path)).collect()
             }
             // NB: Which manifests these write can't be told once they are
             // written. They are never staged along with a release commit, which
@@ -2710,7 +2739,6 @@ mod staging_tests;
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
-    use std::fs;
     use std::io::Write;
     use std::path::Path;
 
@@ -2718,6 +2746,7 @@ mod tests {
     use fanfare::testing::Recorder;
     use relative_path::RelativePathBuf;
     use semver::Version;
+    use terrarium::{Filesystem, Memory};
 
     use super::{
         AllowDirty, Change, ChangeWrapper, ChangesFile, ENCODING, Expected, NoVerify,
@@ -3032,13 +3061,13 @@ mod tests {
         ]
     }
 
-    fn write_gz(path: &std::path::Path, bytes: &[u8]) {
+    fn write_gz(fs: &Filesystem, path: &Path, bytes: &[u8]) {
         use flate2::Compression;
         use flate2::write::GzEncoder;
 
-        let mut w = GzEncoder::new(std::fs::File::create(path).unwrap(), Compression::default());
+        let mut w = GzEncoder::new(Vec::new(), Compression::default());
         w.write_all(bytes).unwrap();
-        w.finish().unwrap();
+        fs.write(path, w.finish().unwrap()).unwrap();
     }
 
     fn bad_workflow_sample() -> Vec<ChangeWrapper> {
@@ -3156,11 +3185,13 @@ mod tests {
 
     #[test]
     fn load_changes_reads_existing_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("changes.gz");
-        write_gz(&path, FIXTURE);
+        let fs = Filesystem::from(Memory::new());
+        let dir = Path::new("/dir");
+        fs.create_dir_all(dir).unwrap();
+        let path = dir.join("changes.gz");
+        write_gz(&fs, &path, FIXTURE);
 
-        let staged = load_changes(&path).unwrap().unwrap();
+        let staged = load_changes(&fs, &path).unwrap().unwrap();
         assert!(staged.expected.is_empty());
         let changes = staged.changes;
         assert_eq!(ENCODING.to_vec(&changes).unwrap(), FIXTURE);
@@ -3177,30 +3208,32 @@ mod tests {
 
     #[test]
     fn save_changes_records_expected_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("changes.gz");
+        let fs = Filesystem::from(Memory::new());
+        let dir = Path::new("/dir");
+        fs.create_dir_all(dir).unwrap();
+        let path = dir.join("changes.gz");
 
         let expected = vec![
             Expected {
-                path: dir.path().join("Cargo.toml"),
+                path: dir.join("Cargo.toml"),
                 original: Some(b"[package]\n".to_vec()),
             },
             Expected {
-                path: dir.path().join("new.yml"),
+                path: dir.join("new.yml"),
                 original: None,
             },
         ];
 
-        let target = Target::new(dir.path(), None);
-        save_changes(&sample_changes(), &expected, &target, &path).unwrap();
+        let target = Target::new(&fs, dir, None);
+        save_changes(&fs, &sample_changes(), &expected, &target, &path).unwrap();
 
-        let staged = load_changes(&path).unwrap().unwrap();
+        let staged = load_changes(&fs, &path).unwrap().unwrap();
         assert_eq!(staged.expected, expected);
         assert_eq!(staged.target, Some(target));
         assert!(staged.verified);
 
-        save_changes_v2(&sample_changes(), &expected, &path).unwrap();
-        let staged = load_changes(&path).unwrap().unwrap();
+        save_changes_v2(&fs, &sample_changes(), &expected, &path).unwrap();
+        let staged = load_changes(&fs, &path).unwrap().unwrap();
         assert_eq!(staged.expected, expected);
         assert_eq!(staged.target, None);
         assert!(staged.verified);
@@ -3218,20 +3251,22 @@ mod tests {
 
     #[test]
     fn changes_file_is_kept_per_project() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("state");
-        let a = dir.path().join("a");
-        let b = dir.path().join("b");
-        fs::create_dir_all(&a).unwrap();
-        fs::create_dir_all(&b).unwrap();
+        let fs = Filesystem::from(Memory::new());
+        let dir = Path::new("/dir");
+        fs.create_dir_all(dir).unwrap();
+        let state = dir.join("state");
+        let a = dir.join("a");
+        let b = dir.join("b");
+        fs.create_dir_all(&a).unwrap();
+        fs.create_dir_all(&b).unwrap();
 
         let wt = a.join("wt");
-        fs::create_dir_all(&wt).unwrap();
+        fs.create_dir_all(&wt).unwrap();
 
-        let target = |root: &Path| Target::new(root, None);
-        let fa = ChangesFile::new(Some(&state), target(&a), false, &a);
-        let fb = ChangesFile::new(Some(&state), target(&b), false, &b);
-        let global = ChangesFile::new(Some(&state), target(&a), true, &state);
+        let target = |root: &Path| Target::new(&fs, root, None);
+        let fa = ChangesFile::new(&fs, Some(&state), target(&a), false, &a);
+        let fb = ChangesFile::new(&fs, Some(&state), target(&b), false, &b);
+        let global = ChangesFile::new(&fs, Some(&state), target(&a), true, &state);
 
         assert_eq!(fa.path.parent().unwrap(), state.join("projects"));
         assert_ne!(fa.path, fb.path);
@@ -3239,9 +3274,9 @@ mod tests {
         assert_eq!(fa.legacy.as_deref(), Some(&*a.join("changes.gz")));
 
         // Changes staged in a worktree are kept apart from its main checkout.
-        let in_wt = Target::new(&a, Some(&wt));
-        let fw = ChangesFile::new(Some(&state), in_wt.clone(), false, &a);
-        let global_wt = ChangesFile::new(Some(&state), in_wt, true, &state);
+        let in_wt = Target::new(&fs, &a, Some(&wt));
+        let fw = ChangesFile::new(&fs, Some(&state), in_wt.clone(), false, &a);
+        let global_wt = ChangesFile::new(&fs, Some(&state), in_wt, true, &state);
 
         assert_eq!(fw.path.parent().unwrap(), state.join("projects"));
         assert_ne!(fw.path, fa.path);
@@ -3250,27 +3285,41 @@ mod tests {
         assert!(fw.legacy.is_none());
         assert!(global_wt.legacy.is_none());
 
-        let without = ChangesFile::new(None, target(&a), false, &a);
+        let without = ChangesFile::new(&fs, None, target(&a), false, &a);
         assert_eq!(without.path, a.join("changes.gz"));
         assert!(without.legacy.is_none());
     }
 
     #[test]
     fn changes_staged_for_another_checkout_are_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("state");
-        let root = dir.path().join("project");
+        let fs = Filesystem::from(Memory::new());
+        let dir = Path::new("/dir");
+        fs.create_dir_all(dir).unwrap();
+        let state = dir.join("state");
+        let root = dir.join("project");
         let wt = root.join("wt");
-        fs::create_dir_all(&wt).unwrap();
+        fs.create_dir_all(&wt).unwrap();
 
-        let in_wt = ChangesFile::new(Some(&state), Target::new(&root, Some(&wt)), false, &root);
+        let in_wt = ChangesFile::new(
+            &fs,
+            Some(&state),
+            Target::new(&fs, &root, Some(&wt)),
+            false,
+            &root,
+        );
         in_wt.save(&sample_changes(), &[]).unwrap();
         assert!(in_wt.load().unwrap().is_some());
 
         // Moved to where the main checkout keeps its changes.
-        let main = ChangesFile::new(Some(&state), Target::new(&root, None), false, &root);
-        fs::create_dir_all(main.path.parent().unwrap()).unwrap();
-        fs::rename(&in_wt.path, &main.path).unwrap();
+        let main = ChangesFile::new(
+            &fs,
+            Some(&state),
+            Target::new(&fs, &root, None),
+            false,
+            &root,
+        );
+        fs.create_dir_all(main.path.parent().unwrap()).unwrap();
+        fs.rename(&in_wt.path, &main.path).unwrap();
 
         let error = main.load().err().unwrap().to_string();
         assert!(error.contains("Changes were staged for"), "{error}");
@@ -3278,41 +3327,101 @@ mod tests {
 
     #[test]
     fn changes_file_moves_legacy_changes() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("state");
-        let root = dir.path().join("project");
-        fs::create_dir_all(&root).unwrap();
+        let fs = Filesystem::from(Memory::new());
+        let dir = Path::new("/dir");
+        fs.create_dir_all(dir).unwrap();
+        let state = dir.join("state");
+        let root = dir.join("project");
+        fs.create_dir_all(&root).unwrap();
         let legacy = root.join("changes.gz");
-        write_gz(&legacy, FIXTURE);
+        write_gz(&fs, &legacy, FIXTURE);
 
-        let file = ChangesFile::new(Some(&state), Target::new(&root, None), false, &root);
+        let file = ChangesFile::new(
+            &fs,
+            Some(&state),
+            Target::new(&fs, &root, None),
+            false,
+            &root,
+        );
         let staged = file.load().unwrap().unwrap();
         assert_eq!(ENCODING.to_vec(&staged.changes).unwrap(), FIXTURE);
 
         file.save(&staged.changes, &staged.expected).unwrap();
-        assert!(file.path.is_file());
-        assert!(!legacy.exists());
+        assert!(fs.is_file(&file.path));
+        assert!(!fs.exists(&legacy));
 
         let staged = file.load().unwrap().unwrap();
         assert_eq!(ENCODING.to_vec(&staged.changes).unwrap(), FIXTURE);
 
-        write_gz(&legacy, FIXTURE);
+        write_gz(&fs, &legacy, FIXTURE);
         file.clear().unwrap();
-        assert!(!file.path.exists());
-        assert!(!legacy.exists());
+        assert!(!fs.exists(&file.path));
+        assert!(!fs.exists(&legacy));
         assert!(file.load().unwrap().is_none());
     }
 
     #[test]
     fn load_changes_reports_field_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("changes.gz");
-        write_gz(&path, &FIXTURE[..FIXTURE.len() - 4]);
+        let fs = Filesystem::from(Memory::new());
+        let dir = Path::new("/dir");
+        fs.create_dir_all(dir).unwrap();
+        let path = dir.join("changes.gz");
+        write_gz(&fs, &path, &FIXTURE[..FIXTURE.len() - 4]);
 
-        let error = load_changes(&path).err().unwrap();
+        let error = load_changes(&fs, &path).err().unwrap();
         let cause = error.root_cause().to_string();
         assert!(cause.starts_with("[2].change"), "{cause}");
         assert!(cause.contains("(at byte"), "{cause}");
+    }
+
+    /// What is staged is only removed from where older versions of kick kept it
+    /// once it is saved.
+    #[test]
+    fn failing_to_save_keeps_legacy_changes() {
+        for after in 0.. {
+            let memory = Memory::new();
+            let fs = Filesystem::from(memory.clone());
+            let state = Path::new("/state");
+            let root = Path::new("/project");
+            let legacy = root.join("changes.gz");
+            fs.create_dir_all(root).unwrap();
+            write_gz(&fs, &legacy, FIXTURE);
+
+            let target = Target::new(&fs, root, None);
+            let file = ChangesFile::new(&fs, Some(state), target, false, root);
+
+            let _ = memory.fail(after, 1);
+            let result = file.save(&sample_changes(), &[]);
+            let failed = memory.fail(0, 0);
+
+            assert_eq!(result.is_err(), failed, "{after}");
+            assert_eq!(fs.exists(&legacy), failed, "{after}");
+
+            if !failed {
+                assert!(file.load().unwrap().unwrap().verified);
+                break;
+            }
+        }
+    }
+
+    /// Changes are kept for the canonical root, however it is reached.
+    #[test]
+    fn target_follows_symbolic_links() {
+        let fs = Filesystem::from(Memory::new());
+        fs.create_dir_all("/real/wt").unwrap();
+        fs.symlink("/real", "/link").unwrap();
+
+        let target = Target::new(&fs, Path::new("/link"), Some(Path::new("/link/wt")));
+        let real = fs.canonicalize("/real").unwrap();
+        assert_eq!(target.worktree, Some(real.join("wt")));
+        assert_eq!(target.root, real);
+        assert_eq!(
+            super::canonicalize_new(&fs, Path::new("/link/new/file.txt")),
+            real.join("new/file.txt")
+        );
+
+        let missing = Target::new(&fs, Path::new("/missing"), None);
+        assert_eq!(missing.root, Path::new("/missing"));
     }
 
     fn crates(manifests: &[(&str, &str)]) -> Crates {

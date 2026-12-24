@@ -7,7 +7,7 @@ use fanfare::testing::Recorder;
 use super::{Opts, run_staged, upgrade};
 use crate::error::{Context, Error, Message, Result};
 use crate::overlay::Overlay;
-use crate::testing::with_repo;
+use crate::testing::{real, with_repo};
 
 struct Files {
     _dir: tempfile::TempDir,
@@ -63,9 +63,9 @@ impl Files {
 #[test]
 fn upgrade_is_restored_and_returned() {
     let files = Files::new();
-    let overlay = Overlay::new();
+    let overlay = Overlay::new(&real());
 
-    let changed = run_staged(&overlay, &files.paths(), || {
+    let changed = run_staged(&real(), &overlay, &files.paths(), || {
         files.upgrade()?;
         // A file which did not exist is created.
         fs::write(&files.member_lock, "new\n")
@@ -112,7 +112,7 @@ fn upgrade_is_restored_and_returned() {
 #[test]
 fn nothing_changed() {
     let files = Files::new();
-    let changed = run_staged(&Overlay::new(), &files.paths(), || Ok(())).unwrap();
+    let changed = run_staged(&real(), &Overlay::new(&real()), &files.paths(), || Ok(())).unwrap();
     assert!(changed.is_empty());
     files.assert_original();
 }
@@ -121,7 +121,7 @@ fn nothing_changed() {
 fn restored_on_error() {
     let files = Files::new();
 
-    let result = run_staged(&Overlay::new(), &files.paths(), || {
+    let result = run_staged(&real(), &Overlay::new(&real()), &files.paths(), || {
         files.upgrade()?;
         Err(Error::new(Message::ReportedStatus {
             status: String::from("exit code 1"),
@@ -137,7 +137,7 @@ fn restored_on_panic() {
     let files = Files::new();
 
     let result = catch_unwind(AssertUnwindSafe(|| {
-        run_staged(&Overlay::new(), &files.paths(), || {
+        run_staged(&real(), &Overlay::new(&real()), &files.paths(), || {
             files.upgrade()?;
             panic!("upgrade panicked");
         })
@@ -150,12 +150,12 @@ fn restored_on_panic() {
 #[test]
 fn refused_with_pending_writes() {
     let files = Files::new();
-    let overlay = Overlay::new();
+    let overlay = Overlay::new(&real());
     overlay.write(&files.toml, b"staged\n".to_vec(), 0).unwrap();
 
     let mut ran = false;
 
-    let result = run_staged(&overlay, &files.paths(), || {
+    let result = run_staged(&real(), &overlay, &files.paths(), || {
         ran = true;
         Ok(())
     });
@@ -175,13 +175,13 @@ fn refused_with_pending_writes() {
 #[test]
 fn refused_if_changed_since_read() {
     let files = Files::new();
-    let overlay = Overlay::new();
+    let overlay = Overlay::new(&real());
     overlay.read(&files.lock).unwrap();
     fs::write(&files.lock, "edited\n").unwrap();
 
     let mut ran = false;
 
-    let result = run_staged(&overlay, &files.paths(), || {
+    let result = run_staged(&real(), &overlay, &files.paths(), || {
         ran = true;
         Ok(())
     });

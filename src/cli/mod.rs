@@ -856,6 +856,7 @@ pub(crate) async fn entry(
         let system = system::detect(scope)?;
 
         let cx = self::config::Cx {
+            fs,
             config: global_path,
             home,
             current_dir: &current_dir,
@@ -965,6 +966,7 @@ pub(crate) async fn entry(
                                 && global.declares_repos())
                                 || selects_global_repos(
                                     scope,
+                                    fs,
                                     &current_dir,
                                     &found.0,
                                     repo_opts,
@@ -1055,6 +1057,7 @@ pub(crate) async fn entry(
     let mut report = self::inspect::Collected::default();
 
     let config = load_config(
+        fs,
         paths,
         global.as_ref(),
         &templating,
@@ -1162,6 +1165,7 @@ pub(crate) async fn entry(
             // Reload the configuration so that repo configuration and
             // templates are read from the worktree.
             let config = load_config(
+                fs,
                 paths,
                 global.as_ref(),
                 &templating,
@@ -1251,8 +1255,9 @@ pub(crate) async fn entry(
         .as_ref()
         .map(|(_, checkout)| checkout.to_path(&root));
     let changes_file = crate::changes::ChangesFile::new(
+        fs,
         state_base,
-        crate::changes::Target::new(&root, worktree_dir.as_deref()),
+        crate::changes::Target::new(fs, &root, worktree_dir.as_deref()),
         global_repos,
         &state_dir,
     );
@@ -1265,6 +1270,7 @@ pub(crate) async fn entry(
     }
 
     let cx = ctxt::Ctxt {
+        fs,
         term,
         system: &system,
         git_credentials: &git_credentials,
@@ -1277,7 +1283,7 @@ pub(crate) async fn entry(
         warnings: std::sync::Mutex::new(Vec::new()),
         changes: std::sync::Mutex::new(Vec::new()),
         env: &env,
-        overlay: overlay::Overlay::new(),
+        overlay: overlay::Overlay::new(fs),
     };
 
     let mut with_repos = WithRepos::new(scope, cx, &mut sets, shared.parallelism());
@@ -1588,6 +1594,7 @@ fn remaining_repos<'a>(repos: impl IntoIterator<Item = &'a Repo>) -> RepoSet {
 /// the files which were looked for, the errors and the warnings are recorded
 /// in `report`.
 fn load_config<'a>(
+    fs: &Filesystem,
     paths: Paths<'a>,
     global: Option<&'a global::Global>,
     templating: &templates::Templating,
@@ -1596,7 +1603,7 @@ fn load_config<'a>(
     verbose: bool,
     report: &mut self::inspect::Collected,
 ) -> Result<Config<'a>> {
-    let loaded = crate::config::load_all_with(paths, templating, defaults, global);
+    let loaded = crate::config::load_all_with(fs, paths, templating, defaults, global);
 
     if verbose {
         eprint!("{}", crate::config::describe_sources(&loaded.sources));
@@ -2364,6 +2371,7 @@ fn repo_containing<'r>(dir: &Path, root: &Path, repos: &'r [Repo]) -> Option<&'r
 /// outside of the project which is inside of one of the global repos.
 fn selects_global_repos(
     scope: &Scope,
+    fs: &Filesystem,
     current_dir: &Path,
     root: &Path,
     repo_opts: Option<&RepoOptions>,
@@ -2402,13 +2410,14 @@ fn selects_global_repos(
         })
     });
 
-    by_path || names_select_global_repos(scope, &opts.names, &root, &global)
+    by_path || names_select_global_repos(scope, fs, &opts.names, &root, &global)
 }
 
 /// Test if a `-n`/`--repo-name` argument matches no repo in the project at `root`
 /// but does match one of the repos declared in the `global` configuration.
 fn names_select_global_repos(
     scope: &Scope,
+    fs: &Filesystem,
     names: &[String],
     root: &Path,
     global: &global::Global,
@@ -2428,7 +2437,7 @@ fn names_select_global_repos(
         ..global.clone()
     };
 
-    let in_project = repo_names(scope, root, &project, &templating, &defaults);
+    let in_project = repo_names(scope, fs, root, &project, &templating, &defaults);
 
     let unmatched = names
         .iter()
@@ -2439,7 +2448,7 @@ fn names_select_global_repos(
         return false;
     }
 
-    let in_global = repo_names(scope, &global.home, global, &templating, &defaults);
+    let in_global = repo_names(scope, fs, &global.home, global, &templating, &defaults);
     unmatched
         .iter()
         .any(|name| in_global.iter().any(|n| n == *name))
@@ -2451,6 +2460,7 @@ fn names_select_global_repos(
 /// the configuration is loaded for real.
 fn repo_names(
     scope: &Scope,
+    fs: &Filesystem,
     root: &Path,
     global: &global::Global,
     templating: &templates::Templating,
@@ -2465,7 +2475,7 @@ fn repo_names(
         home: None,
     };
 
-    let loaded = crate::config::load_all_with(paths, templating, defaults, Some(global));
+    let loaded = crate::config::load_all_with(fs, paths, templating, defaults, Some(global));
 
     let Ok((repos, _)) = collect_repos(scope, &loaded.config, root, None) else {
         return Vec::new();
@@ -2631,6 +2641,7 @@ mod tests {
     use crate::model::{Repo, RepoSource};
     use crate::system::Git;
     use crate::templates::Templating;
+    use crate::testing::real;
     use crate::worktree::tests::{git, init};
 
     #[test]
@@ -3406,7 +3417,7 @@ groups = ["rust"]
             home: None,
         };
 
-        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let config = loaded.config;
@@ -3516,7 +3527,7 @@ license = \"private\"\n",
             home: None,
         };
 
-        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let config = loaded.config;
@@ -3633,7 +3644,7 @@ license = \"private\"\n",
             redirect: None,
             home: None,
         };
-        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let config = loaded.config;
@@ -3659,8 +3670,13 @@ license = \"private\"\n",
             redirect: None,
             home: None,
         };
-        let loaded =
-            config::load_all_with(priv_paths, &templating, &defaults, Some(&global_in_project));
+        let loaded = config::load_all_with(
+            &real(),
+            priv_paths,
+            &templating,
+            &defaults,
+            Some(&global_in_project),
+        );
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         assert_eq!(loaded.config.base.license.as_deref(), Some("private"));
@@ -3681,6 +3697,7 @@ license = \"private\"\n",
             home: None,
         };
         let loaded = config::load_all_with(
+            &real(),
             unlisted_paths,
             &templating,
             &defaults,
@@ -3721,7 +3738,7 @@ license = \"private\"\n",
             home: None,
         };
 
-        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
         let errors = loaded
             .warnings
             .iter()
@@ -3778,7 +3795,7 @@ license = \"private\"\n",
             home: None,
         };
 
-        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
         // Without `root` in `config.toml`, relative repo keys are a warning.
         assert_eq!(loaded.warnings.len(), 1, "{:?}", loaded.warnings);
         assert!(
@@ -3804,7 +3821,7 @@ license = \"private\"\n",
              url = \"https://example.com/a\"\n",
             true,
         );
-        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let config = loaded.config;
@@ -3883,7 +3900,7 @@ license = \"private\"\n",
             home: None,
         };
 
-        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let config = loaded.config;
@@ -3959,7 +3976,7 @@ license = \"private\"\n",
             home: None,
         };
 
-        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
@@ -4004,7 +4021,7 @@ license = \"private\"\n",
             home: None,
         };
 
-        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
@@ -4060,7 +4077,7 @@ license = \"private\"\n",
             home: None,
         };
 
-        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
@@ -4125,7 +4142,8 @@ license = \"private\"\n",
                 home: None,
             };
 
-            let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+            let loaded =
+                config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
             assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
             assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
@@ -4184,7 +4202,7 @@ license = \"private\"\n",
             home: None,
         };
 
-        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
@@ -4264,7 +4282,7 @@ license = \"private\"\n",
             home: None,
         };
 
-        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let config = loaded.config;
@@ -4328,7 +4346,7 @@ license = \"private\"\n",
             home: None,
         };
 
-        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let config = loaded.config;
@@ -4390,7 +4408,7 @@ license = \"private\"\n",
             home: None,
         };
 
-        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
         let errors = loaded
             .warnings
             .iter()
@@ -4644,6 +4662,7 @@ license = \"private\"\n",
         let switch = |opts: &RepoOptions, global: &crate::global::Global| {
             selects_global_repos(
                 &fanfare::testing::Recorder::new(),
+                &real(),
                 &current,
                 &root,
                 Some(opts),
@@ -4699,7 +4718,7 @@ license = \"private\"\n",
             home: None,
         };
 
-        let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let (repos, from_group) = collect_repos(
@@ -4909,6 +4928,7 @@ license = \"private\"\n",
         let switch = |opts: &RepoOptions| {
             selects_global_repos(
                 &fanfare::testing::Recorder::new(),
+                &real(),
                 &current,
                 &root,
                 Some(opts),
@@ -4933,6 +4953,7 @@ license = \"private\"\n",
         let empty = global_config(&base, "license = \"MIT\"\n", true);
         assert!(!selects_global_repos(
             &fanfare::testing::Recorder::new(),
+            &real(),
             &current,
             &root,
             Some(&opts(&["other"])),
@@ -4965,6 +4986,7 @@ license = \"private\"\n",
 
         assert!(!selects_global_repos(
             &fanfare::testing::Recorder::new(),
+            &real(),
             &project,
             &project,
             Some(&opts),
@@ -5003,7 +5025,13 @@ license = \"private\"\n",
         let templating = Templating::new().unwrap();
         let defaults = crate::config::defaults();
 
-        let loaded = config::load_all_with(root_paths(home), &templating, &defaults, Some(global));
+        let loaded = config::load_all_with(
+            &real(),
+            root_paths(home),
+            &templating,
+            &defaults,
+            Some(global),
+        );
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
@@ -5032,7 +5060,13 @@ license = \"private\"\n",
         let templating = Templating::new().unwrap();
         let defaults = crate::config::defaults();
 
-        let loaded = config::load_all_with(root_paths(root), &templating, &defaults, Some(global));
+        let loaded = config::load_all_with(
+            &real(),
+            root_paths(root),
+            &templating,
+            &defaults,
+            Some(global),
+        );
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
@@ -5170,11 +5204,17 @@ license = \"private\"\n",
         let defaults = crate::config::defaults();
 
         let warnings = |root: &Path, global: &crate::global::Global| {
-            config::load_all_with(root_paths(root), &templating, &defaults, Some(global))
-                .warnings
-                .iter()
-                .map(|w| w.to_string())
-                .collect::<Vec<_>>()
+            config::load_all_with(
+                &real(),
+                root_paths(root),
+                &templating,
+                &defaults,
+                Some(global),
+            )
+            .warnings
+            .iter()
+            .map(|w| w.to_string())
+            .collect::<Vec<_>>()
         };
 
         // One bad entry does not affect the others.
@@ -5270,8 +5310,13 @@ license = \"private\"\n",
         // The settings of `b` are not merged in.
         let templating = Templating::new().unwrap();
         let defaults = crate::config::defaults();
-        let loaded =
-            config::load_all_with(root_paths(&home), &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(
+            &real(),
+            root_paths(&home),
+            &templating,
+            &defaults,
+            Some(&global),
+        );
         let repo = Repo::new([RepoSource::Git], "repo/p".into(), None);
         assert_eq!(loaded.config.authors(&repo, "any"), Vec::<String>::new());
     }
@@ -5313,6 +5358,7 @@ license = \"private\"\n",
         assert!(!find(&global));
         assert!(!selects_global_repos(
             &fanfare::testing::Recorder::new(),
+            &real(),
             &project,
             &project,
             Some(&all),
@@ -5327,6 +5373,7 @@ license = \"private\"\n",
             assert!(
                 selects_global_repos(
                     &fanfare::testing::Recorder::new(),
+                    &real(),
                     &project,
                     &project,
                     Some(opts),
@@ -5399,8 +5446,13 @@ license = \"private\"\n",
 
         let templating = Templating::new().unwrap();
         let defaults = crate::config::defaults();
-        let loaded =
-            config::load_all_with(root_paths(&home), &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(
+            &real(),
+            root_paths(&home),
+            &templating,
+            &defaults,
+            Some(&global),
+        );
 
         let (mut repos, _) = collect_repos(
             &fanfare::testing::Recorder::new(),

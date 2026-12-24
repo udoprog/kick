@@ -1,5 +1,6 @@
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 use std::fmt;
-use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::{ExitCode, Stdio};
@@ -8,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use fanfare::Scope;
 use relative_path::{RelativePath, RelativePathBuf};
+use terrarium::Filesystem;
 
 use super::system::{Git, System};
 use crate::cargo::{self, Package, RustVersion};
@@ -150,13 +152,13 @@ impl Paths<'_> {
     /// Read the given path to a string.
     ///
     /// Returns `None` if the given path does not exist.
-    pub(crate) fn read_to_string<P>(self, path: P) -> Result<Option<String>>
+    pub(crate) fn read_to_string<P>(self, fs: &Filesystem, path: P) -> Result<Option<String>>
     where
         P: AsRef<RelativePath>,
     {
         let path = self.to_path(path);
 
-        match fs::read_to_string(&path) {
+        match fs.read_to_string(&path) {
             Ok(input) => Ok(Some(input)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e).with_context(|| Message::ReadingFile(path)),
@@ -176,6 +178,7 @@ impl fmt::Display for DisplayPath {
 }
 
 pub(crate) struct Ctxt<'a> {
+    pub(crate) fs: &'a Filesystem,
     pub(crate) term: Arc<AtomicBool>,
     pub(crate) system: &'a System,
     pub(crate) git_credentials: &'a Option<system::git::Credentials>,
@@ -202,6 +205,7 @@ impl<'a> Ctxt<'a> {
     /// staged in it to itself until it is merged.
     pub(crate) fn fork(&self) -> Self {
         Self {
+            fs: self.fs,
             term: self.term.clone(),
             system: self.system,
             git_credentials: self.git_credentials,

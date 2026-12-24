@@ -3772,7 +3772,8 @@ systemd = { scope = "user", sysusers = {} }
                 home: Some(&root),
             };
 
-            let loaded = config::load_all_with(paths, &templating, &defaults, None);
+            let loaded =
+                config::load_all_with(&crate::testing::real(), paths, &templating, &defaults, None);
             assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
             assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
@@ -3780,6 +3781,7 @@ systemd = { scope = "user", sysusers = {} }
                 RepoSets::new(&terrarium::Memory::new().into(), "/sets", "/tmp-sets").unwrap();
 
             let cx = Ctxt {
+                fs: &crate::testing::real(),
                 term: Arc::new(AtomicBool::new(!live)),
                 system: &System::default(),
                 git_credentials: &None,
@@ -3792,7 +3794,7 @@ systemd = { scope = "user", sysusers = {} }
                 warnings: std::sync::Mutex::new(Vec::new()),
                 changes: std::sync::Mutex::new(Vec::new()),
                 env: &Env::new(),
-                overlay: Overlay::new(),
+                overlay: Overlay::new(&crate::testing::real()),
             };
 
             f(&mut WithRepos::new(

@@ -1,12 +1,12 @@
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use clap::Parser;
 use fanfare::Scope;
 use relative_path::RelativePath;
+use terrarium::Filesystem;
 
 use crate::cargo::rust_version::NO_PUBLISH_VERSION_OMIT;
 use crate::cargo::{self, Manifest, RustVersion};
@@ -116,7 +116,7 @@ fn msrv(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
     tracing::debug!("Testing Rust {earliest}-{latest}");
     let mut candidates = Bisect::new(earliest, latest);
 
-    let mut restore = Restore::default();
+    let mut restore = Restore::new(cx.fs);
 
     let mut packages = Vec::new();
 
@@ -214,12 +214,17 @@ fn msrv(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
             if save {
                 tracing::debug!("Saving {}", manifest.path());
                 let content = manifest.to_toml_string().into_bytes();
-                replace_temporarily(&mut restore, &manifest_path, &original_path, content)?;
+                replace_temporarily(cx.fs, &mut restore, &manifest_path, &original_path, content)?;
             }
         }
 
         for path in cargo_locks.iter().filter(|path| path.is_file()) {
-            move_aside(&mut restore, path, &path.with_extension("lock.original"))?;
+            move_aside(
+                cx.fs,
+                &mut restore,
+                path,
+                &path.with_extension("lock.original"),
+            )?;
         }
 
         let builds = try_version(scope, version, packages.len(), |step, index| {
@@ -374,9 +379,9 @@ fn closest_lock(paths: Paths<'_>, repo: &RelativePath, dir: &RelativePath) -> Op
 }
 
 /// Move `path` aside to `original`, to be moved back by `restore`.
-fn move_aside(restore: &mut Restore, path: &Path, original: &Path) -> Result<()> {
-    check_leftover(path, original)?;
-    move_paths(path, original)?;
+fn move_aside(fs: &Filesystem, restore: &mut Restore, path: &Path, original: &Path) -> Result<()> {
+    check_leftover(fs, path, original)?;
+    move_paths(fs, path, original)?;
     restore.insert(original, path);
     Ok(())
 }
@@ -384,16 +389,17 @@ fn move_aside(restore: &mut Restore, path: &Path, original: &Path) -> Result<()>
 /// Replace `path` with `content` until restored, keeping the original at
 /// `original`. It is only restored if `path` still has `content` by then.
 fn replace_temporarily(
+    fs: &Filesystem,
     restore: &mut Restore,
     path: &Path,
     original: &Path,
     content: Vec<u8>,
 ) -> Result<()> {
-    check_leftover(path, original)?;
-    move_paths(path, original)?;
+    check_leftover(fs, path, original)?;
+    move_paths(fs, path, original)?;
 
-    if let Err(error) = fs::write(path, &content) {
-        if let Err(e) = move_paths(original, path) {
+    if let Err(error) = fs.write(path, &content) {
+        if let Err(e) = move_paths(fs, original, path) {
             tracing::error!("Failed to restore {}: {}", path.tilde(), e.display_chain());
         }
 
@@ -404,8 +410,8 @@ fn replace_temporarily(
     Ok(())
 }
 
-fn check_leftover(path: &Path, original: &Path) -> Result<()> {
-    if original.exists() {
+fn check_leftover(fs: &Filesystem, path: &Path, original: &Path) -> Result<()> {
+    if fs.exists(original) {
         return Err(Error::new(Message::MsrvLeftoverBackup {
             original: original.to_owned(),
             path: path.to_owned(),

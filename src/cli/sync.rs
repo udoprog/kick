@@ -963,7 +963,8 @@ mod tests {
                 home: Some(&self.root),
             };
 
-            let loaded = config::load_all_with(paths, &templating, &defaults, None);
+            let loaded =
+                config::load_all_with(&crate::testing::real(), paths, &templating, &defaults, None);
             assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
 
             let mut sets = RepoSets::new(&self.state, "/sets", "/tmp-sets").unwrap();
@@ -972,6 +973,7 @@ mod tests {
             system.git.push(Git::new("git".into()));
 
             let cx = Ctxt {
+                fs: &crate::testing::real(),
                 term: Arc::new(AtomicBool::new(false)),
                 system: &system,
                 git_credentials: &None,
@@ -984,7 +986,7 @@ mod tests {
                 warnings: std::sync::Mutex::new(Vec::new()),
                 changes: std::sync::Mutex::new(Vec::new()),
                 env: &Env::new(),
-                overlay: Overlay::new(),
+                overlay: Overlay::new(&crate::testing::real()),
             };
 
             let mut with_repos = WithRepos::new(scope, cx, &mut sets, 1);

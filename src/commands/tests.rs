@@ -457,6 +457,7 @@ async fn run_repos(
     batch: impl Fn(&SessionConfig<'_, '_>) -> Batch,
     reported: impl Fn(&Result<()>),
 ) -> String {
+    let fs = terrarium::Filesystem::from(terrarium::Memory::new());
     let root = Path::new("/nonexistent");
     let templating = Templating::new().unwrap();
     let defaults = config::defaults();
@@ -470,8 +471,8 @@ async fn run_repos(
         home: None,
     };
 
-    let loaded = config::load_all_with(paths, &templating, &defaults, None);
-    let mut sets = RepoSets::new(&terrarium::Memory::new().into(), "/sets", "/tmp-sets").unwrap();
+    let loaded = config::load_all_with(&fs, paths, &templating, &defaults, None);
+    let mut sets = RepoSets::new(&fs, "/sets", "/tmp-sets").unwrap();
 
     let repos = repos
         .iter()
@@ -496,6 +497,7 @@ async fn run_repos(
     env.github_tokens.push(GithubToken::cli(token));
 
     let cx = Ctxt {
+        fs: &fs,
         term: Arc::new(AtomicBool::new(false)),
         system: &system,
         git_credentials: &None,
@@ -508,7 +510,7 @@ async fn run_repos(
         warnings: Mutex::default(),
         changes: Mutex::default(),
         env: &env,
-        overlay: Overlay::new(),
+        overlay: Overlay::new(&fs),
     };
 
     terminal::add_secrets(&cx.secrets());

@@ -10,6 +10,7 @@ use relative_path::{RelativePath, RelativePathBuf};
 use crate::cargo::Manifest;
 use crate::ctxt::Paths;
 use crate::system::Git;
+use crate::testing::real;
 use crate::version_groups::{ResolvedGroups, VersionGroup};
 use crate::workspace::Crates;
 
@@ -569,10 +570,10 @@ fn manifest_backup_restores() -> Result<()> {
     strip_dev_dependencies(paths(), &mut manifest, false, &[dev(None, "a", "a")]);
 
     {
-        let _backup = ManifestBackup::replace(dir.path(), &manifest)?;
+        let _backup = ManifestBackup::replace(&real(), dir.path(), &manifest)?;
         assert_ne!(fs::read_to_string(&cargo_toml)?, B);
         // A second publish while the first one is in progress is refused.
-        assert!(ManifestBackup::replace(dir.path(), &manifest).is_err());
+        assert!(ManifestBackup::replace(&real(), dir.path(), &manifest).is_err());
         // Dropped without an explicit restore, like on an error or panic.
     }
 
@@ -592,7 +593,7 @@ fn manifest_backup_keeps_changed_manifest() -> Result<()> {
     let mut manifest = Manifest::parse_for_test("Cargo.toml", B)?;
     strip_dev_dependencies(paths(), &mut manifest, false, &[dev(None, "a", "a")]);
 
-    let mut backup = ManifestBackup::replace(dir.path(), &manifest)?;
+    let mut backup = ManifestBackup::replace(&real(), dir.path(), &manifest)?;
     fs::write(&cargo_toml, "edited")?;
 
     let error = backup.restore().unwrap_err().to_string();
@@ -617,7 +618,7 @@ fn leftover_backup_is_detected() -> Result<()> {
 
     let manifest = Manifest::parse_for_test("Cargo.toml", B)?;
     assert!(check_leftover_backup(dir.path()).is_err());
-    assert!(ManifestBackup::replace(dir.path(), &manifest).is_err());
+    assert!(ManifestBackup::replace(&real(), dir.path(), &manifest).is_err());
     // Nothing is touched.
     assert_eq!(fs::read_to_string(&cargo_toml)?, "modified");
     assert_eq!(fs::read_to_string(dir.path().join("Cargo.toml.keep"))?, B);

@@ -105,10 +105,10 @@ where
 
         match &change.change {
             Change::ReleaseCommit { path, .. } => {
-                affected_paths.push(overlay::key(&cx.to_path(path)));
+                affected_paths.push(overlay::key(cx.fs, &cx.to_path(path)));
             }
             Change::Publish { manifest_dir, .. } => {
-                affected_paths.push(overlay::key(&cx.to_path(manifest_dir)));
+                affected_paths.push(overlay::key(cx.fs, &cx.to_path(manifest_dir)));
             }
             _ => {}
         }
@@ -121,7 +121,7 @@ where
     let repo_dirs: Vec<(usize, PathBuf)> = cx
         .repos()
         .enumerate()
-        .map(|(idx, repo)| (idx, overlay::key(&cx.to_path(repo.path()))))
+        .map(|(idx, repo)| (idx, overlay::key(cx.fs, &cx.to_path(repo.path()))))
         .collect();
 
     let mut matched = HashSet::new();

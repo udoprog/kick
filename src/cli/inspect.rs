@@ -1758,6 +1758,7 @@ mod tests {
     use crate::global::Global;
     use crate::model::{Repo, RepoSource};
     use crate::templates::Templating;
+    use crate::testing::real;
 
     fn paths(root: &Path) -> Paths<'_> {
         Paths {
@@ -1849,7 +1850,8 @@ mod tests {
 
         let templating = Templating::new().unwrap();
         let defaults = config::defaults();
-        let loaded = config::load_all_with(paths(&root), &templating, &defaults, Some(&global));
+        let loaded =
+            config::load_all_with(&real(), paths(&root), &templating, &defaults, Some(&global));
         let repos = repos(&loaded.config);
         let repo_opts = RepoOptions::default();
 
@@ -1989,7 +1991,8 @@ mod tests {
     fn global_text(base: &Path, root: &Path, global: &Global) -> String {
         let templating = Templating::new().unwrap();
         let defaults = config::defaults();
-        let loaded = config::load_all_with(paths(root), &templating, &defaults, Some(global));
+        let loaded =
+            config::load_all_with(&real(), paths(root), &templating, &defaults, Some(global));
         let (repos, from_group) = collect_repos(
             &fanfare::testing::Recorder::new(),
             &loaded.config,
@@ -2107,7 +2110,8 @@ mod tests {
 
         let templating = Templating::new().unwrap();
         let defaults = config::defaults();
-        let loaded = config::load_all_with(paths(&root), &templating, &defaults, Some(&global));
+        let loaded =
+            config::load_all_with(&real(), paths(&root), &templating, &defaults, Some(&global));
         let repos = repos(&loaded.config);
         let repo_opts = RepoOptions::default();
 

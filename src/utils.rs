@@ -1,15 +1,18 @@
-use std::fs;
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 use std::path::Path;
+
+use terrarium::Filesystem;
 
 use crate::error::{Context, Message, Result};
 use crate::tilde::Tilde;
 
 /// Move a path from one location to another.
-pub(crate) fn move_paths(from: &Path, to: &Path) -> Result<()> {
+pub(crate) fn move_paths(fs: &Filesystem, from: &Path, to: &Path) -> Result<()> {
     tracing::debug!("moving {} -> {}", from.tilde(), to.tilde());
 
-    if to.exists() {
-        match fs::remove_file(to) {
+    if fs.exists(to) {
+        match fs.remove_file(to) {
             Ok(()) => {
                 tracing::debug!("Removed existing file: {}", to.tilde());
             }
@@ -20,7 +23,7 @@ pub(crate) fn move_paths(from: &Path, to: &Path) -> Result<()> {
         }
     }
 
-    if let Err(e) = fs::rename(from, to) {
+    if let Err(e) = fs.rename(from, to) {
         return Err(e).with_context(|| Message::MovingPath {
             from: from.to_owned(),
             to: to.to_owned(),

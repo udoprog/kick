@@ -166,7 +166,7 @@ pub(super) fn entry(ui: &Scope, cx: &Cx<'_>, opts: &Options<'_>) -> Result<()> {
     println!("Moved the configuration checkout to {}", target.tilde());
 
     if set_default {
-        global.set_default(Some(name))?;
+        global.set_default(cx.fs, Some(name))?;
         println!("Set `default = \"{name}\"` in {config_toml}");
     }
 

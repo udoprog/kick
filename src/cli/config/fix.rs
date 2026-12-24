@@ -82,7 +82,7 @@ fn outdated(cx: &Cx<'_>, global: &Global) -> Result<(BTreeSet<PathBuf>, usize)> 
 
     let templating = Templating::new()?;
     let defaults = config::defaults();
-    let loaded = config::load_all_with(paths, &templating, &defaults, Some(&global));
+    let loaded = config::load_all_with(cx.fs, paths, &templating, &defaults, Some(&global));
 
     for error in &loaded.errors {
         tracing::error!("{}", error.display_chain());
@@ -122,7 +122,7 @@ fn fix(ui: &Scope, cx: &Cx<'_>, global: &Global, path: &Path, dry_run: bool) -> 
     // NB: The configuration file is written last, so that it is still outdated
     // if a template can't be written.
     for file in files.iter().rev() {
-        overlay::write_atomic(&file.path, file.content.as_bytes())?;
+        overlay::write_atomic(cx.fs, &file.path, file.content.as_bytes())?;
     }
 
     println!(

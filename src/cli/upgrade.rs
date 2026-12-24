@@ -1,10 +1,10 @@
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use fanfare::Scope;
 use relative_path::RelativePathBuf;
+use terrarium::Filesystem;
 
 use crate::changes::{Change, UpgradedFile};
 use crate::cli::WithRepos;
@@ -99,7 +99,7 @@ fn upgrade(
     command.current_dir(workspace::manifest_dir(cx, repo));
 
     let upgraded = scope.step("cargo upgrade").run(|step| {
-        let upgraded = run_staged(&cx.overlay, &paths, || run(step, &mut command))?;
+        let upgraded = run_staged(cx.fs, &cx.overlay, &paths, || run(step, &mut command))?;
 
         step.result(match upgraded.len() {
             0 => String::from("nothing to upgrade"),
@@ -138,11 +138,15 @@ fn upgrade(
 /// running anything if any of the files has a pending write in the overlay,
 /// or differs from what was read through it earlier.
 fn run_staged(
+    fs: &Filesystem,
     overlay: &Overlay,
     paths: &[PathBuf],
     run: impl FnOnce() -> Result<()>,
 ) -> Result<Vec<(usize, Vec<u8>)>> {
-    let mut snapshot = Snapshot::default();
+    let mut snapshot = Snapshot {
+        fs,
+        files: Vec::new(),
+    };
 
     for path in paths {
         if overlay.is_pending(path) {
@@ -152,7 +156,7 @@ fn run_staged(
         let seen = overlay
             .read(path)
             .with_context(|| Message::Path(path.clone()))?;
-        let original = read(path)?;
+        let original = read(fs, path)?;
 
         if seen != original {
             return Err(Error::new(Message::UpgradeFileChanged(path.clone())));
@@ -167,7 +171,7 @@ fn run_staged(
     let mut read_error = None;
 
     for (index, (path, original)) in snapshot.files.iter().enumerate() {
-        match read(path) {
+        match read(fs, path) {
             Ok(current) if current == *original => {}
             Ok(Some(current)) => changed.push((index, current)),
             Ok(None) => {
@@ -190,17 +194,17 @@ fn run_staged(
 }
 
 /// Files with their original content, put back when dropped.
-#[derive(Default)]
-struct Snapshot {
+struct Snapshot<'a> {
+    fs: &'a Filesystem,
     files: Vec<(PathBuf, Option<Vec<u8>>)>,
 }
 
-impl Snapshot {
+impl Snapshot<'_> {
     fn restore(&mut self) -> Result<()> {
         let mut first = None;
 
         for (path, original) in self.files.drain(..) {
-            if let Err(error) = restore(&path, original.as_deref()) {
+            if let Err(error) = restore(self.fs, &path, original.as_deref()) {
                 tracing::error!(
                     "{}: Failed to restore: {}",
                     path.tilde(),
@@ -217,20 +221,20 @@ impl Snapshot {
     }
 }
 
-impl Drop for Snapshot {
+impl Drop for Snapshot<'_> {
     fn drop(&mut self) {
         _ = self.restore();
     }
 }
 
-fn restore(path: &Path, original: Option<&[u8]>) -> Result<()> {
-    if read(path)?.as_deref() == original {
+fn restore(fs: &Filesystem, path: &Path, original: Option<&[u8]>) -> Result<()> {
+    if read(fs, path)?.as_deref() == original {
         return Ok(());
     }
 
     match original {
-        Some(original) => overlay::write_atomic(path, original),
-        None => match fs::remove_file(path) {
+        Some(original) => overlay::write_atomic(fs, path, original),
+        None => match fs.remove_file(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e).with_context(|| Message::Path(path.to_owned())),
@@ -239,8 +243,8 @@ fn restore(path: &Path, original: Option<&[u8]>) -> Result<()> {
     .with_context(|| Message::Path(path.to_owned()))
 }
 
-fn read(path: &Path) -> Result<Option<Vec<u8>>> {
-    overlay::read_original(path).with_context(|| Message::Path(path.to_owned()))
+fn read(fs: &Filesystem, path: &Path) -> Result<Option<Vec<u8>>> {
+    overlay::read_original(fs, path).with_context(|| Message::Path(path.to_owned()))
 }
 
 #[cfg(test)]

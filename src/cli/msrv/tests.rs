@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use fanfare::testing::Outcome;
 use relative_path::RelativePath;
+use terrarium::{Filesystem, Memory};
 
 use super::{cargo_locks, move_aside, replace_temporarily, try_version};
 use crate::cargo::{Manifest, RustVersion};
@@ -13,52 +14,83 @@ use crate::workspace::Crates;
 
 #[test]
 fn temporary_manifest_is_restored() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("Cargo.toml");
-    let original = dir.path().join("Cargo.toml.original");
-    let lock = dir.path().join("Cargo.lock");
-    let lock_original = dir.path().join("Cargo.lock.original");
-    fs::write(&path, "original").unwrap();
-    fs::write(&lock, "lock").unwrap();
+    let fs = Filesystem::from(Memory::new());
+    let path = Path::new("/Cargo.toml");
+    let original = Path::new("/Cargo.toml.original");
+    let lock = Path::new("/Cargo.lock");
+    let lock_original = Path::new("/Cargo.lock.original");
+    fs.write(path, "original").unwrap();
+    fs.write(lock, "lock").unwrap();
 
-    let mut restore = Restore::default();
-    replace_temporarily(&mut restore, &path, &original, b"modified".to_vec()).unwrap();
-    move_aside(&mut restore, &lock, &lock_original).unwrap();
-    assert_eq!(fs::read_to_string(&path).unwrap(), "modified");
-    assert!(!lock.exists());
+    let mut restore = Restore::new(&fs);
+    replace_temporarily(&fs, &mut restore, path, original, b"modified".to_vec()).unwrap();
+    move_aside(&fs, &mut restore, lock, lock_original).unwrap();
+    assert_eq!(fs.read_to_string(path).unwrap(), "modified");
+    assert!(!fs.exists(lock));
 
     // Cargo generates a new lock file, which is replaced.
-    fs::write(&lock, "generated").unwrap();
+    fs.write(lock, "generated").unwrap();
     restore.restore().unwrap();
 
-    assert_eq!(fs::read_to_string(&path).unwrap(), "original");
-    assert_eq!(fs::read_to_string(&lock).unwrap(), "lock");
-    assert!(!original.exists());
-    assert!(!lock_original.exists());
+    assert_eq!(fs.read_to_string(path).unwrap(), "original");
+    assert_eq!(fs.read_to_string(lock).unwrap(), "lock");
+    assert!(!fs.exists(original));
+    assert!(!fs.exists(lock_original));
+}
+
+/// Whatever fails while replacing a manifest, its content is not lost.
+#[test]
+fn failing_to_replace_a_manifest_puts_it_back() {
+    let mut failures = 0;
+
+    for after in 0.. {
+        let memory = Memory::new();
+        let fs = Filesystem::from(memory.clone());
+        let path = Path::new("/Cargo.toml");
+        let original = Path::new("/Cargo.toml.original");
+        fs.write(path, "original").unwrap();
+
+        let mut restore = Restore::new(&fs);
+        let _ = memory.fail(after, 1);
+        let result = replace_temporarily(&fs, &mut restore, path, original, b"modified".to_vec());
+        let failed = memory.fail(0, 0);
+        assert_eq!(result.is_err(), failed, "{after}");
+
+        if !failed {
+            break;
+        }
+
+        assert_eq!(fs.read_to_string(path).unwrap(), "original", "{after}");
+        assert!(!fs.exists(original), "{after}");
+        failures += 1;
+    }
+
+    // Moving it aside and creating the new one, at least.
+    assert!(failures >= 2, "{failures}");
 }
 
 #[test]
 fn changed_temporary_manifest_is_kept() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("Cargo.toml");
-    let original = dir.path().join("Cargo.toml.original");
-    fs::write(&path, "original").unwrap();
+    let fs = Filesystem::from(Memory::new());
+    let path = Path::new("/Cargo.toml");
+    let original = Path::new("/Cargo.toml.original");
+    fs.write(path, "original").unwrap();
 
-    let mut restore = Restore::default();
-    replace_temporarily(&mut restore, &path, &original, b"modified".to_vec()).unwrap();
-    fs::write(&path, "edited").unwrap();
+    let mut restore = Restore::new(&fs);
+    replace_temporarily(&fs, &mut restore, path, original, b"modified".to_vec()).unwrap();
+    fs.write(path, "edited").unwrap();
 
     let error = restore.restore().unwrap_err().to_string();
     assert!(error.contains(&path.display().to_string()), "{error}");
     assert!(error.contains(&original.display().to_string()), "{error}");
-    assert_eq!(fs::read_to_string(&path).unwrap(), "edited");
-    assert_eq!(fs::read_to_string(&original).unwrap(), "original");
+    assert_eq!(fs.read_to_string(path).unwrap(), "edited");
+    assert_eq!(fs.read_to_string(original).unwrap(), "original");
 
     // A leftover original is never overwritten by another run.
-    let mut restore = Restore::default();
-    assert!(replace_temporarily(&mut restore, &path, &original, b"modified".to_vec()).is_err());
-    assert_eq!(fs::read_to_string(&path).unwrap(), "edited");
-    assert_eq!(fs::read_to_string(&original).unwrap(), "original");
+    let mut restore = Restore::new(&fs);
+    assert!(replace_temporarily(&fs, &mut restore, path, original, b"modified".to_vec()).is_err());
+    assert_eq!(fs.read_to_string(path).unwrap(), "edited");
+    assert_eq!(fs.read_to_string(original).unwrap(), "original");
 }
 
 #[test]
@@ -136,13 +168,13 @@ const PACKAGE: &str = "[package]\nname = \"foo\"\n";
 
 #[test]
 fn lock_of_virtual_workspace_is_moved_aside() {
-    let dir = tempfile::tempdir().unwrap();
-    let lock = dir.path().join("repo/Cargo.lock");
-    fs::create_dir_all(dir.path().join("repo/crates/foo")).unwrap();
-    fs::write(&lock, "version = 4").unwrap();
+    let fs = Filesystem::from(Memory::new());
+    let lock = Path::new("/root/repo/Cargo.lock");
+    fs.create_dir_all("/root/repo").unwrap();
+    fs.write(lock, "version = 4").unwrap();
 
     let found = locks(
-        dir.path(),
+        Path::new("/root"),
         "repo",
         &[
             ("repo/Cargo.toml", WORKSPACE),
@@ -150,22 +182,22 @@ fn lock_of_virtual_workspace_is_moved_aside() {
             ("repo/crates/bar/Cargo.toml", PACKAGE),
         ],
     );
-    assert_eq!(found, [lock.as_path()]);
+    assert_eq!(found, [lock]);
 
     let original = lock.with_extension("lock.original");
-    let mut restore = Restore::default();
+    let mut restore = Restore::new(&fs);
 
     for path in &found {
-        move_aside(&mut restore, path, &original).unwrap();
+        move_aside(&fs, &mut restore, path, &original).unwrap();
     }
 
-    assert!(!lock.exists());
-    assert_eq!(fs::read_to_string(&original).unwrap(), "version = 4");
+    assert!(!fs.exists(lock));
+    assert_eq!(fs.read_to_string(&original).unwrap(), "version = 4");
 
-    fs::write(&lock, "version = 3").unwrap();
+    fs.write(lock, "version = 3").unwrap();
     restore.restore().unwrap();
-    assert_eq!(fs::read_to_string(&lock).unwrap(), "version = 4");
-    assert!(!original.exists());
+    assert_eq!(fs.read_to_string(lock).unwrap(), "version = 4");
+    assert!(!fs.exists(&original));
 }
 
 #[test]

@@ -180,7 +180,8 @@ fn check_manifest(cx: &Ctxt<'_>, path: &RelativePath) -> Result<()> {
     }
 
     // NB: Absolute, since staged changes can be saved from another directory.
-    let files = match manifest::fix::update(&overlay::key(&cx.to_path(&path)), cx.paths.home) {
+    let files = match manifest::fix::update(&overlay::key(cx.fs, &cx.to_path(&path)), cx.paths.home)
+    {
         Ok(files) => files,
         // NB: The file still works as far as it can be loaded, so this
         // shouldn't prevent the rest from being checked.
@@ -1240,7 +1241,8 @@ jobs:
             home: None,
         };
 
-        let loaded = config::load_all_with(paths, &templating, &defaults, None);
+        let loaded =
+            config::load_all_with(&crate::testing::real(), paths, &templating, &defaults, None);
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
@@ -1258,6 +1260,7 @@ jobs:
         let env = Env::new();
 
         let cx = Ctxt {
+            fs: &crate::testing::real(),
             term: Arc::new(AtomicBool::new(false)),
             system: &system,
             git_credentials: &None,
@@ -1270,7 +1273,7 @@ jobs:
             warnings: std::sync::Mutex::new(Vec::new()),
             changes: std::sync::Mutex::new(Vec::new()),
             env: &env,
-            overlay: Overlay::new(),
+            overlay: Overlay::new(&crate::testing::real()),
         };
 
         f(&cx, &repos[0]);

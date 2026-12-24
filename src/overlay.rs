@@ -4,17 +4,20 @@
 //! of a file the first time it is read so that a write derived from it can be
 //! verified against the filesystem before it is saved.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::error::{Context, Error, Message, Result};
-use crate::tilde::Tilde;
 use musli::{Decode, Encode};
-use tempfile::NamedTempFile;
+use terrarium::{DirBuilder, Filesystem};
+
+use crate::error::{Context, Error, Message, Result};
+use crate::fs::TempFile;
+use crate::tilde::Tilde;
 
 /// The recorded original content of a file, `None` if it did not exist.
 type Original = Option<Vec<u8>>;
@@ -39,8 +42,8 @@ struct Entry {
 type Files = BTreeMap<PathBuf, Entry>;
 
 /// An in-memory filesystem overlay.
-#[derive(Default)]
 pub(crate) struct Overlay {
+    fs: Filesystem,
     files: Arc<Mutex<Files>>,
     /// The files of the overlay this is a fork of.
     parent: Option<Arc<Mutex<Files>>>,
@@ -82,15 +85,20 @@ impl PendingWrite {
 }
 
 impl Overlay {
-    /// Construct a new empty overlay.
-    pub(crate) fn new() -> Self {
-        Self::default()
+    /// Construct a new empty overlay over the given filesystem.
+    pub(crate) fn new(fs: &Filesystem) -> Self {
+        Self {
+            fs: fs.clone(),
+            files: Arc::default(),
+            parent: None,
+        }
     }
 
     /// Construct an overlay which sees the pending writes of this one, but
     /// whose own writes are only seen here once it is merged.
     pub(crate) fn fork(&self) -> Self {
         Self {
+            fs: self.fs.clone(),
             files: Arc::default(),
             parent: Some(self.files.clone()),
         }
@@ -163,8 +171,8 @@ impl Overlay {
     /// on disk, so that changes are derived from what they were staged
     /// against.
     pub(crate) fn expect(&self, expected: Expected) {
-        let path = key(&expected.path);
-        let display = display(&path);
+        let path = key(&self.fs, &expected.path);
+        let display = display(&self.fs, &path);
         let mut files = self.lock();
         let entry = files.entry(path).or_default();
         entry.display = display;
@@ -188,7 +196,7 @@ impl Overlay {
 
     /// Read a file through the overlay, `None` if it does not exist.
     pub(crate) fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
-        let key = key(path);
+        let key = key(&self.fs, path);
         let mut files = self.lock();
 
         if let Some(entry) = files.get(&key) {
@@ -201,7 +209,7 @@ impl Overlay {
             return Ok(content);
         }
 
-        let original = read_original(path)?;
+        let original = read_original(&self.fs, path)?;
 
         files.insert(
             key,
@@ -228,7 +236,7 @@ impl Overlay {
 
     /// Test if the given path is a file as seen through the overlay.
     pub(crate) fn is_file(&self, path: &Path) -> bool {
-        let key = key(path);
+        let key = key(&self.fs, path);
         let exists = |e: &Entry| e.pending.is_some() || e.original.is_some();
 
         if let Some(entry) = self.lock().get(&key) {
@@ -237,13 +245,13 @@ impl Overlay {
 
         match self.inherit(&key) {
             Some(entry) => exists(&entry),
-            None => path.is_file(),
+            None => self.fs.is_file(path),
         }
     }
 
     /// Test if the given path has a pending write.
     pub(crate) fn is_pending(&self, path: &Path) -> bool {
-        let key = key(path);
+        let key = key(&self.fs, path);
 
         if let Some(entry) = self.lock().get(&key) {
             return entry.pending.is_some();
@@ -255,7 +263,7 @@ impl Overlay {
     /// Get the names of files which are pending to be written directly in
     /// the given directory.
     pub(crate) fn pending_in(&self, dir: &Path) -> Vec<PathBuf> {
-        let dir = key(dir);
+        let dir = key(&self.fs, dir);
 
         let pending = |files: &Files| {
             files
@@ -277,7 +285,7 @@ impl Overlay {
     /// Stage a write of the given content, contributed by the change with the
     /// given index.
     pub(crate) fn write(&self, path: &Path, content: Vec<u8>, change: usize) -> Result<()> {
-        let key = key(path);
+        let key = key(&self.fs, path);
         let mut files = self.lock();
 
         let entry = match files.entry(key) {
@@ -285,7 +293,7 @@ impl Overlay {
             std::collections::btree_map::Entry::Vacant(e) => match self.inherit(e.key()) {
                 Some(entry) => e.insert(entry),
                 None => {
-                    let original = read_original(path)
+                    let original = read_original(&self.fs, path)
                         .with_context(|| Message::ReadingFile(path.to_owned()))?;
 
                     e.insert(Entry {
@@ -326,7 +334,7 @@ impl Overlay {
 
     /// Mark the given write as saved, so its content is the new original.
     pub(crate) fn saved(&self, path: &Path) {
-        if let Some(entry) = self.lock().get_mut(&key(path)) {
+        if let Some(entry) = self.lock().get_mut(&key(&self.fs, path)) {
             entry.original = entry.pending.take();
             entry.changes.clear();
         }
@@ -388,20 +396,12 @@ impl Commit {
 /// derived from. Unless `partial` is set, nothing is written if any file
 /// changed, and if writing one file fails the files already written are
 /// restored. With `partial` set, every write which can be saved is saved.
-pub(crate) fn commit(writes: &[PendingWrite], partial: bool) -> Commit {
-    commit_with(writes, partial, write_atomic)
-}
-
-fn commit_with(
-    writes: &[PendingWrite],
-    partial: bool,
-    mut write: impl FnMut(&Path, &[u8]) -> Result<()>,
-) -> Commit {
+pub(crate) fn commit(fs: &Filesystem, writes: &[PendingWrite], partial: bool) -> Commit {
     let mut commit = Commit::default();
     let mut ready = Vec::new();
 
     for w in writes {
-        match verify(w) {
+        match verify(fs, w) {
             Ok(()) => ready.push(w),
             Err(conflict) => commit.conflicts.push(conflict),
         }
@@ -419,7 +419,7 @@ fn commit_with(
             continue;
         }
 
-        let created = match create_parents(&w.path) {
+        let created = match create_parents(fs, &w.path) {
             Ok(created) => created,
             Err(error) => {
                 commit.errors.push((w.display.clone(), error));
@@ -432,13 +432,15 @@ fn commit_with(
             }
         };
 
-        match write(&w.path, &w.content).with_context(|| Message::Path(w.display.clone())) {
+        match write_atomic(fs, &w.path, &w.content)
+            .with_context(|| Message::Path(w.display.clone()))
+        {
             Ok(()) => {
                 commit.written.push(w.path.clone());
                 done.push((w, created));
             }
             Err(error) => {
-                remove_dirs(&created);
+                remove_dirs(fs, &created);
                 commit.errors.push((w.display.clone(), error));
 
                 if !partial {
@@ -453,14 +455,14 @@ fn commit_with(
 
         for (w, created) in done.into_iter().rev() {
             let result = match &w.original {
-                Some(original) => write(&w.path, original),
-                None => {
-                    fs::remove_file(&w.path).with_context(|| Message::RemovingFile(w.path.clone()))
-                }
+                Some(original) => write_atomic(fs, &w.path, original),
+                None => fs
+                    .remove_file(&w.path)
+                    .with_context(|| Message::RemovingFile(w.path.clone())),
             };
 
             match result {
-                Ok(()) => remove_dirs(&created),
+                Ok(()) => remove_dirs(fs, &created),
                 Err(error) => commit.rollback_errors.push((w.display.clone(), error)),
             }
         }
@@ -470,8 +472,8 @@ fn commit_with(
 }
 
 /// Verify that the file still has the content the write was derived from.
-fn verify(w: &PendingWrite) -> Result<(), Conflict> {
-    let current = match read_original(&w.path) {
+fn verify(fs: &Filesystem, w: &PendingWrite) -> Result<(), Conflict> {
+    let current = match read_original(fs, &w.path) {
         Ok(current) => current,
         Err(..) => {
             return Err(Conflict {
@@ -501,12 +503,12 @@ fn verify(w: &PendingWrite) -> Result<(), Conflict> {
 
 /// Create missing parent directories of the given path, returning the ones
 /// created from the outermost one.
-fn create_parents(path: &Path) -> Result<Vec<PathBuf>> {
+fn create_parents(fs: &Filesystem, path: &Path) -> Result<Vec<PathBuf>> {
     let mut missing = Vec::new();
     let mut current = path.parent();
 
     while let Some(dir) = current {
-        if dir.as_os_str().is_empty() || dir.exists() {
+        if dir.as_os_str().is_empty() || fs.exists(dir) {
             break;
         }
 
@@ -519,8 +521,8 @@ fn create_parents(path: &Path) -> Result<Vec<PathBuf>> {
     let mut created = Vec::with_capacity(missing.len());
 
     for dir in missing {
-        if let Err(error) = fs::create_dir(&dir) {
-            remove_dirs(&created);
+        if let Err(error) = fs.create_dir_with(&dir, &DirBuilder::new()) {
+            remove_dirs(fs, &created);
             return Err(error).with_context(|| Message::Path(dir));
         }
 
@@ -531,16 +533,16 @@ fn create_parents(path: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// Remove directories created by [`create_parents`] if they are empty.
-fn remove_dirs(created: &[PathBuf]) {
+fn remove_dirs(fs: &Filesystem, created: &[PathBuf]) {
     for dir in created.iter().rev() {
-        _ = fs::remove_dir(dir);
+        _ = fs.remove_dir(dir);
     }
 }
 
 /// Write a file by persisting a temporary file next to it, keeping the
 /// permissions of an existing file and writing through symbolic links.
-pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
-    let path = match fs::canonicalize(path) {
+pub(crate) fn write_atomic(fs: &Filesystem, path: &Path, content: &[u8]) -> Result<()> {
+    let path = match fs.canonicalize(path) {
         Ok(path) => path,
         Err(e) if e.kind() == io::ErrorKind::NotFound => path.to_owned(),
         Err(e) => return Err(e).with_context(|| Message::CanonicalizingPath(path.to_owned())),
@@ -551,33 +553,25 @@ pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
 
-    let permissions = match fs::metadata(&path) {
+    let permissions = match fs.metadata(&path) {
         Ok(m) => Some(m.permissions()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e).with_context(|| Message::ReadingMetadata(path.clone())),
     };
 
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".kick-");
+    // An existing file might be private, so nobody else can read the new one
+    // until it has the same permissions. A new file is like any other.
+    let mode = if permissions.is_some() { 0o600 } else { 0o666 };
 
-    #[cfg(unix)]
-    if permissions.is_none() {
-        use std::os::unix::fs::PermissionsExt;
-        // Subject to the umask, as for any other new file.
-        builder.permissions(fs::Permissions::from_mode(0o666));
-    }
-
-    let mut file: NamedTempFile = builder
-        .tempfile_in(parent)
+    let mut file = TempFile::new(fs, parent, ".kick-", mode)
         .with_context(|| Message::CreatingTempFile(parent.to_owned()))?;
     file.write_all(content)
         .with_context(|| Message::WritingFile(path.clone()))?;
-    file.as_file()
-        .sync_all()
+    file.sync_all()
         .with_context(|| Message::SyncingFile(path.clone()))?;
 
     if let Some(permissions) = permissions {
-        fs::set_permissions(file.path(), permissions)
+        file.set_permissions(permissions)
             .with_context(|| Message::SettingPermissions(path.clone()))?;
     }
 
@@ -587,8 +581,8 @@ pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn read_original(path: &Path) -> io::Result<Original> {
-    match fs::read(path) {
+pub(crate) fn read_original(fs: &Filesystem, path: &Path) -> io::Result<Original> {
+    match fs.read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -597,7 +591,14 @@ pub(crate) fn read_original(path: &Path) -> io::Result<Original> {
 
 /// The key a path is stored under: absolute and lexically normalized, so
 /// that it is the same however it was spelled and from wherever kick runs.
-pub(crate) fn key(path: &Path) -> PathBuf {
+pub(crate) fn key(fs: &Filesystem, path: &Path) -> PathBuf {
+    // NB: An empty path is not the current directory.
+    let joined = (!path.is_absolute() && !path.as_os_str().is_empty())
+        .then(|| fs.current_dir().ok())
+        .flatten()
+        .map(|current| current.join(path));
+
+    let path = joined.as_deref().unwrap_or(path);
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
     let mut out = PathBuf::new();
 
@@ -618,8 +619,8 @@ pub(crate) fn key(path: &Path) -> PathBuf {
 
 /// How to display a path stored under its key: relative to the current
 /// directory when it is under it.
-fn display(path: &Path) -> PathBuf {
-    let Ok(current) = std::env::current_dir() else {
+fn display(fs: &Filesystem, path: &Path) -> PathBuf {
+    let Ok(current) = fs.current_dir() else {
         return path.to_owned();
     };
 

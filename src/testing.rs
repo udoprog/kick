@@ -4,6 +4,8 @@ use std::fs;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+use terrarium::{Filesystem, Real};
+
 use crate::config::{self, Distribution, Os};
 use crate::ctxt::{Ctxt, Paths};
 use crate::env::Env;
@@ -12,6 +14,12 @@ use crate::overlay::Overlay;
 use crate::system::System;
 use crate::templates::Templating;
 
+/// The real filesystem, for tests which share files with something which can't be
+/// given another one.
+pub(crate) fn real() -> Filesystem {
+    Filesystem::from(Real)
+}
+
 /// Call `f` with a repo in the directory `app` of a temporary root, which is
 /// configured through the `Kick.toml` in the root and has the given files.
 pub(crate) fn with_repo<T>(
@@ -19,6 +27,7 @@ pub(crate) fn with_repo<T>(
     files: &[(&str, &str)],
     f: impl FnOnce(&Ctxt<'_>, &Repo) -> T,
 ) -> T {
+    let filesystem = real();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
 
@@ -43,7 +52,7 @@ pub(crate) fn with_repo<T>(
         home: None,
     };
 
-    let loaded = config::load_all_with(paths, &templating, &defaults, None);
+    let loaded = config::load_all_with(&filesystem, paths, &templating, &defaults, None);
     assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
     assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
@@ -54,6 +63,7 @@ pub(crate) fn with_repo<T>(
     )];
 
     let cx = Ctxt {
+        fs: &filesystem,
         term: Arc::new(AtomicBool::new(false)),
         system: &System::default(),
         git_credentials: &None,
@@ -66,7 +76,7 @@ pub(crate) fn with_repo<T>(
         warnings: Mutex::new(Vec::new()),
         changes: Mutex::new(Vec::new()),
         env: &Env::new(),
-        overlay: Overlay::new(),
+        overlay: Overlay::new(&filesystem),
     };
 
     f(&cx, &repos[0])

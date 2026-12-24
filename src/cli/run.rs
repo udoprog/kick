@@ -741,6 +741,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use clap::Parser;
+    use terrarium::{Filesystem, Memory};
 
     use super::{ExecutionStore, Opts, available, entry};
     use crate::cli::WithRepos;
@@ -770,6 +771,7 @@ mod tests {
     /// Like [`run`], but with the name and the contents of each workflow, where
     /// those of the same repo come after each other.
     fn run_files(files: &[(&str, String, String)], args: &[&str]) -> (String, Option<String>) {
+        let fs = Filesystem::from(Memory::new());
         let root = Path::new("/nonexistent");
         let templating = Templating::new().unwrap();
         let defaults = config::defaults();
@@ -783,11 +785,10 @@ mod tests {
             home: None,
         };
 
-        let loaded = config::load_all_with(paths, &templating, &defaults, None);
-        let mut sets =
-            RepoSets::new(&terrarium::Memory::new().into(), "/sets", "/tmp-sets").unwrap();
-        let store = ExecutionStore::new(&terrarium::Memory::new().into(), None, root);
-        let overlay = Overlay::new();
+        let loaded = config::load_all_with(&fs, paths, &templating, &defaults, None);
+        let mut sets = RepoSets::new(&fs, "/sets", "/tmp-sets").unwrap();
+        let store = ExecutionStore::new(&fs, None, root);
+        let overlay = Overlay::new(&fs);
 
         for (repo, name, source) in files {
             let path = root.join(format!("{repo}/.github/workflows/{name}"));
@@ -812,6 +813,7 @@ mod tests {
 
         let run = async |scope| {
             let cx = Ctxt {
+                fs: &fs,
                 term: Arc::new(AtomicBool::new(false)),
                 system: &system,
                 git_credentials: &None,

@@ -12,6 +12,7 @@ use musli::{Decode, Encode};
 
 use relative_path::{RelativePath, RelativePathBuf};
 use semver::Version;
+use terrarium::Filesystem;
 
 use crate::cargo::{
     BUILD_DEPENDENCIES, DEPENDENCIES, DEV_DEPENDENCIES, Dependency, Manifest, Package,
@@ -895,6 +896,7 @@ fn backup_dir(dir: &Path) -> PathBuf {
 /// published, and puts it back when dropped. Since kick catches Ctrl-C, this
 /// also happens when publishing is interrupted.
 pub(crate) struct ManifestBackup {
+    fs: Filesystem,
     manifest: PathBuf,
     backup: PathBuf,
     /// Directories which were created for the backup and should be removed.
@@ -907,10 +909,11 @@ pub(crate) struct ManifestBackup {
 
 impl ManifestBackup {
     /// Back up the manifest in `dir` and replace it with `manifest`.
-    pub(crate) fn replace(dir: &Path, manifest: &Manifest) -> Result<Self> {
+    pub(crate) fn replace(fs: &Filesystem, dir: &Path, manifest: &Manifest) -> Result<Self> {
         check_leftover_backup(dir)?;
 
         let mut this = Self {
+            fs: fs.clone(),
             manifest: dir.join(CARGO_TOML),
             backup: backup_dir(dir).join(BACKUP_NAME),
             created: Vec::new(),
@@ -946,7 +949,7 @@ impl ManifestBackup {
     /// something else while it was replaced.
     pub(crate) fn restore(&mut self) -> Result<()> {
         if std::mem::take(&mut self.armed) {
-            restore_written(&self.backup, &self.manifest, &self.written)?;
+            restore_written(&self.fs, &self.backup, &self.manifest, &self.written)?;
         }
 
         for dir in self.created.drain(..).rev() {
