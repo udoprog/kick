@@ -1,9 +1,10 @@
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 use core::cell::{Cell, RefCell};
 use core::mem;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map};
 use std::fmt;
-use std::fs::{self, File};
 use std::hash::Hash;
 use std::io::{self, BufRead, BufReader, Write};
 use std::iter;
@@ -987,8 +988,8 @@ impl Distribution {
     }
 
     /// Get the linux distribution we are currently on.
-    pub(crate) fn linux_distribution() -> Option<Self> {
-        let Ok(f) = File::open("/etc/os-release") else {
+    pub(crate) fn linux_distribution(fs: &Filesystem) -> Option<Self> {
+        let Ok(f) = fs.open("/etc/os-release") else {
             tracing::trace!("No such file: /etc/os-release");
             return None;
         };
@@ -1683,6 +1684,7 @@ impl Config<'_> {
     /// `root` for the repo at the root itself.
     pub(crate) fn selection_name<'a>(
         &'a self,
+        fs: &Filesystem,
         root: &Path,
         path: &RelativePath,
     ) -> Option<Cow<'a, str>> {
@@ -1702,7 +1704,7 @@ impl Config<'_> {
             return Some(Cow::Owned(name.to_owned()));
         }
 
-        let root = root.canonicalize().ok()?;
+        let root = fs.canonicalize(root).ok()?;
         Some(Cow::Owned(root.file_name()?.to_str()?.to_owned()))
     }
 
@@ -1724,7 +1726,13 @@ impl Config<'_> {
 
     /// Test if the given repo is in a group, either through `groups` or
     /// automatically.
-    pub(crate) fn in_group(&self, paths: Paths<'_>, repo: &RepoRef, group: &str) -> bool {
+    pub(crate) fn in_group(
+        &self,
+        fs: &Filesystem,
+        paths: Paths<'_>,
+        repo: &RepoRef,
+        group: &str,
+    ) -> bool {
         if self.repos(repo).any(|r| r.groups.contains(group)) {
             return true;
         }
@@ -1733,7 +1741,7 @@ impl Config<'_> {
 
         group == RUST_GROUP
             && auto_groups.unwrap_or(true)
-            && paths.to_path(self.manifest_path(repo)).is_file()
+            && fs.is_file(paths.to_path(self.manifest_path(repo)))
     }
 
     /// Get the names of all groups, including automatic ones.
@@ -2228,7 +2236,7 @@ impl<'a> Cx<'a> {
 
         let path = if path.is_absolute() {
             let path = global::normalize(&self.base_dir().join(path));
-            global::relative_to(&base, &path)
+            global::relative_to(self.fs, &base, &path)
         } else {
             RelativePathBuf::from_path(&path).map_err(|error| {
                 self.capture(format_args!("in `{key}`: {}: {error}", path.tilde()))
@@ -2321,7 +2329,7 @@ impl<'a> Cx<'a> {
     /// one it has.
     fn read_config(&self) -> Result<Option<Table>, ErrorMarker> {
         let string = match &self.global {
-            Some(global) => match fs::read_to_string(&global.path) {
+            Some(global) => match self.fs.read_to_string(&global.path) {
                 Ok(string) => Some(string),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                 Err(e) => {
@@ -2469,7 +2477,7 @@ impl<'a> Cx<'a> {
             }
         };
 
-        match fs::read_to_string(&path) {
+        match self.fs.read_to_string(&path) {
             Ok(template) => Ok((path, template)),
             Err(err) => Err(self.capture(format_args!("reading {}: {}", path.tilde(), err))),
         }
@@ -3779,29 +3787,25 @@ impl<'a> Cx<'a> {
 /// every error. Use [`load_all`] to inspect partially loaded configuration.
 #[cfg(test)]
 pub(crate) fn load<'a>(
+    fs: &Filesystem,
     paths: Paths<'a>,
     templating: &Templating,
     defaults: &'a Table,
 ) -> Result<Config<'a>> {
-    load_with(paths, templating, defaults, None)
+    load_with(fs, paths, templating, defaults, None)
 }
 
 /// Load configuration like [`load`], also loading the user-global
 /// configuration as described in [`load_all_with`].
 #[cfg(test)]
 pub(crate) fn load_with<'a>(
+    fs: &Filesystem,
     paths: Paths<'a>,
     templating: &Templating,
     defaults: &'a Table,
     global: Option<&'a Global>,
 ) -> Result<Config<'a>> {
-    finish_load(load_all_with(
-        &crate::testing::real(),
-        paths,
-        templating,
-        defaults,
-        global,
-    ))
+    finish_load(load_all_with(fs, paths, templating, defaults, global))
 }
 
 /// Turn the result of [`load_all_with`] into a configuration.
@@ -3916,11 +3920,12 @@ pub(crate) fn validate_global_repo(
 /// recording every configuration file which was looked for.
 #[cfg(test)]
 pub(crate) fn load_all<'a>(
+    fs: &Filesystem,
     paths: Paths<'a>,
     templating: &Templating,
     defaults: &'a Table,
 ) -> Loaded<'a> {
-    load_all_with(&crate::testing::real(), paths, templating, defaults, None)
+    load_all_with(fs, paths, templating, defaults, None)
 }
 
 /// Load configuration like [`load_all`], also loading the user-global
@@ -4219,9 +4224,10 @@ fn load_global(
     };
 
     let main_checkout = loaded
-        .and_then(|_| worktree::main_checkout(cx.paths.root))
+        .and_then(|_| worktree::main_checkout(cx.fs, cx.paths.root))
         .filter(|_| !global.has_section_for(cx.paths.root));
 
+    let fs = cx.fs;
     let root = cx.paths.root;
 
     // The key of the project repo which the directory is, if any.
@@ -4232,7 +4238,7 @@ fn load_global(
             .into_iter()
             .flatten()
             .find_map(|root| {
-                let path = global::relative_to(root, dir);
+                let path = global::relative_to(fs, root, dir);
                 loaded.get(&path.normalize()).cloned()
             })
     };
@@ -4329,7 +4335,7 @@ fn load_global(
             }
 
             let path = if loaded.is_none() {
-                global::relative_to(root, &discovered.dir)
+                global::relative_to(fs, root, &discovered.dir)
             } else if let Some(path) = project_repo(&discovered.dir) {
                 path
             } else {
@@ -4363,7 +4369,7 @@ fn load_global(
     // A section without a url doesn't make a repo, but being discovered does.
     if loaded.is_none() {
         for discovered in global.discovered.iter().filter(|d| d.has_section) {
-            let path = global::relative_to(root, &discovered.dir);
+            let path = global::relative_to(fs, root, &discovered.dir);
             let source = RepoSource::Discovered(discovered.entry.clone());
             repos.entry(path).or_default().sources.insert(source);
         }
@@ -4437,13 +4443,16 @@ pub(crate) fn deb_depends(config: &RepoConfig) -> &[DebDependency] {
 
 #[cfg(test)]
 mod tests {
+    use std::io::ErrorKind;
     use std::path::Path;
 
     use relative_path::RelativePath;
+    use terrarium::{Filesystem, Memory};
 
     use super::{
-        Build, CommandLine, ConfigCommand, Cx, Deploy, DeployKind, Replacement, Section,
-        SystemdScope, Trug, VersionRequirement, load_base, validate_global_repo,
+        Build, CommandLine, ConfigCommand, Cx, Deploy, DeployKind, Distribution, Replacement,
+        Section, SourceState, SystemdScope, Trug, VersionRequirement, load_base,
+        validate_global_repo,
     };
     use crate::ctxt::Paths;
     use crate::global::Global;
@@ -4451,6 +4460,7 @@ mod tests {
     use crate::shell::Shell;
     use crate::systemd;
     use crate::templates::Templating;
+    use crate::testing::memory;
 
     #[test]
     fn version_requirement_keeps_the_version_as_written() {
@@ -4478,12 +4488,12 @@ mod tests {
 
     #[test]
     fn outdated_files_are_reported() {
-        let dir = tempfile::tempdir().unwrap();
+        let (fs, dir) = memory();
         let templating = Templating::new().unwrap();
         let defaults = super::defaults();
 
         let paths = Paths {
-            root: dir.path(),
+            root: &dir,
             current: None,
             config: None,
             cache: None,
@@ -4498,8 +4508,8 @@ mod tests {
             ("[repo.\"a\"]\nurl = \"https://example.com/a\"\n", true),
             ("kick = \"1.0\"\nlicense = \"MIT\"\n", false),
         ] {
-            std::fs::write(dir.path().join("Kick.toml"), source).unwrap();
-            let loaded = super::load_all(paths, &templating, &defaults);
+            fs.write(dir.join("Kick.toml"), source).unwrap();
+            let loaded = super::load_all(&fs, paths, &templating, &defaults);
             assert!(loaded.errors.is_empty(), "{source}: {:?}", loaded.errors);
             assert!(
                 loaded.warnings.is_empty(),
@@ -4512,8 +4522,8 @@ mod tests {
             assert_eq!(warning.is_some(), outdated, "{source}: {warning:?}");
         }
 
-        std::fs::write(dir.path().join("Kick.toml"), "kick = \"2.0\"\n").unwrap();
-        let loaded = super::load_all(paths, &templating, &defaults);
+        fs.write(dir.join("Kick.toml"), "kick = \"2.0\"\n").unwrap();
+        let loaded = super::load_all(&fs, paths, &templating, &defaults);
         assert_eq!(loaded.errors.len(), 1, "{:?}", loaded.errors);
     }
 
@@ -4648,7 +4658,7 @@ mod tests {
             home: None,
         };
 
-        let fs = crate::testing::real();
+        let fs = Filesystem::from(Memory::new());
         let cx = Cx::new(&fs, paths, RelativePath::new(""), &templating);
         let doc = manifest::parse(source).unwrap();
         let build = cx.build(Value::Table(manifest::root(&doc).unwrap())).ok();
@@ -4665,6 +4675,10 @@ mod tests {
     }
 
     fn parse_target(source: &str, section: Section) -> (Option<Deploy>, usize) {
+        parse_target_on(&Memory::new().into(), source, section)
+    }
+
+    fn parse_target_on(fs: &Filesystem, source: &str, section: Section) -> (Option<Deploy>, usize) {
         let templating = Templating::new().unwrap();
 
         let paths = Paths {
@@ -4676,8 +4690,7 @@ mod tests {
             home: None,
         };
 
-        let fs = crate::testing::real();
-        let cx = Cx::new(&fs, paths, RelativePath::new(""), &templating);
+        let cx = Cx::new(fs, paths, RelativePath::new(""), &templating);
         let doc = manifest::parse(source).unwrap();
         let deploy = cx
             .target(Value::Table(manifest::root(&doc).unwrap()), section)
@@ -4700,7 +4713,7 @@ mod tests {
             home: None,
         };
 
-        let fs = crate::testing::real();
+        let fs = Filesystem::from(Memory::new());
         let mut cx = Cx::new(&fs, paths, RelativePath::new(""), &templating);
 
         for source in [
@@ -4742,7 +4755,7 @@ mod tests {
             home: None,
         };
 
-        let fs = crate::testing::real();
+        let fs = Filesystem::from(Memory::new());
         let cx = Cx::new(&fs, paths, RelativePath::new(""), &templating);
 
         let doc = manifest::parse(
@@ -4851,12 +4864,14 @@ host = "moore"
 
     #[test]
     fn deploy_sysusers() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("sysusers.conf");
-        std::fs::write(&file, "u track - \"Track\"\n").unwrap();
+        let (fs, dir) = memory();
+        let file = dir.join("sysusers.conf");
+        fs.write(&file, "u track - \"Track\"\n").unwrap();
 
-        let (deploy, errors) = parse_deploy(&format!(
-            r#"
+        let (deploy, errors) = parse_target_on(
+            &fs,
+            &format!(
+                r#"
 [systemd]
 user = "track"
 
@@ -4874,8 +4889,10 @@ sysusers = {file:?}
 members = ["bob"]
 dir = "/usr/lib/sysusers.d"
 "#,
-            file = file.display().to_string()
-        ));
+                file = file.display().to_string()
+            ),
+            Section::Deploy,
+        );
 
         assert_eq!(errors, 0);
 
@@ -5438,11 +5455,11 @@ host = \"moore\"",
     /// Load the `[repo]` sections of a project configuration at a temporary
     /// root, which is also the home directory, returning the errors.
     fn load_repo_keys(keys: &[&str]) -> Vec<String> {
-        let dir = tempfile::tempdir().unwrap();
+        let (fs, dir) = memory();
         let templating = Templating::new().unwrap();
 
         let paths = Paths {
-            root: dir.path(),
+            root: &dir,
             current: None,
             config: None,
             cache: None,
@@ -5450,14 +5467,13 @@ host = \"moore\"",
             home: None,
         };
 
-        let fs = crate::testing::real();
         let mut cx = Cx::new(&fs, paths, RelativePath::new(""), &templating);
-        cx.home = Some(dir.path().to_owned());
+        cx.home = Some(dir.clone());
 
         let mut table = Table::new();
 
         for key in keys {
-            let key = key.replace("{root}", &dir.path().display().to_string());
+            let key = key.replace("{root}", &dir.display().to_string());
             table.insert(key, Value::Table(Table::new()));
         }
 
@@ -5493,13 +5509,13 @@ host = \"moore\"",
 
     #[test]
     fn validates_global_repo_settings() {
-        let dir = tempfile::tempdir().unwrap();
+        let (fs, dir) = memory();
 
-        let global = Global::new(&dir.path().join("Kick.toml"), dir.path(), false);
+        let global = Global::new(&fs, &dir.join("Kick.toml"), &dir, false);
 
         let validate = |settings: &str| {
             validate_global_repo(
-                &crate::testing::real(),
+                &fs,
                 &global,
                 ManifestVersion::LATEST,
                 manifest::settings(&manifest::parse(settings).unwrap()).unwrap(),
@@ -5529,11 +5545,11 @@ host = \"moore\"",
         defaults: &Table,
         f: impl FnOnce(&super::Config<'_>),
     ) -> Vec<String> {
-        let dir = tempfile::tempdir().unwrap();
+        let (fs, dir) = memory();
         let templating = Templating::new().unwrap();
 
         let paths = Paths {
-            root: dir.path(),
+            root: &dir,
             current: None,
             config: None,
             cache: None,
@@ -5541,9 +5557,8 @@ host = \"moore\"",
             home: None,
         };
 
-        let fs = crate::testing::real();
         let mut cx = Cx::new(&fs, paths, RelativePath::new(""), &templating);
-        cx.home = Some(dir.path().to_owned());
+        cx.home = Some(dir.clone());
 
         let doc = manifest::parse(config).unwrap();
         cx.version.set(ManifestVersion::of(&doc).unwrap());
@@ -6141,11 +6156,11 @@ disabled = ["cargo-documentation"]
     /// with a reason.
     #[test]
     fn crate_keys_cover_the_top_level() {
-        let dir = tempfile::tempdir().unwrap();
+        let (fs, dir) = memory();
         let templating = Templating::new().unwrap();
 
         let paths = Paths {
-            root: dir.path(),
+            root: &dir,
             current: None,
             config: None,
             cache: None,
@@ -6153,7 +6168,6 @@ disabled = ["cargo-documentation"]
             home: None,
         };
 
-        let fs = crate::testing::real();
         let cx = Cx::new(&fs, paths, RelativePath::new(""), &templating);
 
         for key in [
@@ -6201,26 +6215,26 @@ disabled = ["cargo-documentation"]
     /// about the repo, since global settings apply to any number of them.
     #[test]
     fn unknown_crates_are_those_of_the_project() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let root = dir.path().join("project");
-        let global_path = dir.path().join("config/kick/Kick.toml");
-        std::fs::create_dir_all(root.join("sub")).unwrap();
-        std::fs::create_dir_all(global_path.parent().unwrap()).unwrap();
+        let (fs, dir) = memory();
+        let home = dir.join("home");
+        let root = dir.join("project");
+        let global_path = dir.join("config/kick/Kick.toml");
+        fs.create_dir_all(root.join("sub")).unwrap();
+        fs.create_dir_all(global_path.parent().unwrap()).unwrap();
 
-        std::fs::write(
+        fs.write(
             &global_path,
             "[crate.shared]\nlicense = \"MIT\"\n[crate.both]\nlicense = \"MIT\"\n",
         )
         .unwrap();
 
-        let global = Global::new(&global_path, &home, false);
+        let global = Global::new(&fs, &global_path, &home, false);
         let templating = Templating::new().unwrap();
         let defaults = super::defaults();
         let known = std::collections::BTreeSet::from(["known"]);
 
         let unknown = |config: &str, path: &str| {
-            std::fs::write(root.join("Kick.toml"), config).unwrap();
+            fs.write(root.join("Kick.toml"), config).unwrap();
 
             let paths = Paths {
                 root: &root,
@@ -6231,13 +6245,7 @@ disabled = ["cargo-documentation"]
                 home: None,
             };
 
-            let loaded = super::load_all_with(
-                &crate::testing::real(),
-                paths,
-                &templating,
-                &defaults,
-                Some(&global),
-            );
+            let loaded = super::load_all_with(&fs, paths, &templating, &defaults, Some(&global));
             assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
             assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
@@ -6370,12 +6378,12 @@ disabled = ["cargo-documentation"]
     /// as it is written.
     #[test]
     fn converted_template_of_outdated_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let (fs, dir) = memory();
         let templating = Templating::new().unwrap();
         let defaults = super::defaults();
 
         let paths = Paths {
-            root: dir.path(),
+            root: &dir,
             current: None,
             config: None,
             cache: None,
@@ -6383,15 +6391,16 @@ disabled = ["cargo-documentation"]
             home: None,
         };
 
-        std::fs::write(dir.path().join("Kick.toml"), "readme = \"shared.md\"\n").unwrap();
+        fs.write(dir.join("Kick.toml"), "readme = \"shared.md\"\n")
+            .unwrap();
 
         for (template, notices) in [
             ("{% if body %}{{body}}{% endif %}", 1),
             ("{{#if body}}{{body}}{{/if}}", 0),
         ] {
-            std::fs::write(dir.path().join("shared.md"), template).unwrap();
+            fs.write(dir.join("shared.md"), template).unwrap();
 
-            let loaded = super::load_all(paths, &templating, &defaults);
+            let loaded = super::load_all(&fs, paths, &templating, &defaults);
             assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
             assert_eq!(loaded.notices.len(), notices, "{:?}", loaded.notices);
 
@@ -6412,12 +6421,12 @@ disabled = ["cargo-documentation"]
     /// still an error.
     #[test]
     fn bad_settings_are_skipped() {
-        let dir = tempfile::tempdir().unwrap();
+        let (fs, dir) = memory();
         let templating = Templating::new().unwrap();
         let defaults = super::defaults();
 
         let paths = || Paths {
-            root: dir.path(),
+            root: &dir,
             current: None,
             config: None,
             cache: None,
@@ -6425,8 +6434,8 @@ disabled = ["cargo-documentation"]
             home: None,
         };
 
-        std::fs::write(
-            dir.path().join("Kick.toml"),
+        fs.write(
+            dir.join("Kick.toml"),
             r#"
 unknown = 1
 branch = "main"
@@ -6444,7 +6453,7 @@ license = 42
         )
         .unwrap();
 
-        let loaded = super::load_all(paths(), &templating, &defaults);
+        let loaded = super::load_all(&fs, paths(), &templating, &defaults);
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
 
         let warnings = loaded
@@ -6475,7 +6484,7 @@ license = 42
         assert!(loaded.sources[0].errors.is_empty());
         assert_eq!(loaded.sources[0].warnings.len(), expected.len());
 
-        let config = super::load(paths(), &templating, &defaults).unwrap();
+        let config = super::load(&fs, paths(), &templating, &defaults).unwrap();
         assert_eq!(config.base.branch.as_deref(), Some("main"));
 
         let build = &config.base.build;
@@ -6487,11 +6496,72 @@ license = 42
         assert_eq!(repo.urls.len(), 1);
         assert_eq!(repo.license, None);
 
-        std::fs::write(dir.path().join("Kick.toml"), "[build\nbinary = \"app\"\n").unwrap();
+        fs.write(dir.join("Kick.toml"), "[build\nbinary = \"app\"\n")
+            .unwrap();
 
-        let loaded = super::load_all(paths(), &templating, &defaults);
+        let loaded = super::load_all(&fs, paths(), &templating, &defaults);
         assert_eq!(loaded.errors.len(), 1, "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
-        assert!(super::load(paths(), &templating, &defaults).is_err());
+        assert!(super::load(&fs, paths(), &templating, &defaults).is_err());
+    }
+
+    #[test]
+    fn unreadable_files_are_not_missing() {
+        let memory = Memory::new();
+        let fs = Filesystem::from(memory.clone());
+        let templating = Templating::new().unwrap();
+        let defaults = super::defaults();
+
+        let paths = Paths {
+            root: Path::new("/project"),
+            current: None,
+            config: None,
+            cache: None,
+            redirect: None,
+            home: None,
+        };
+
+        let global_path = Path::new("/kick/Kick.toml");
+        let global = Global::new(&fs, global_path, Path::new("/home"), true);
+
+        for (path, global) in [
+            (Path::new("/project/Kick.toml"), None),
+            (global_path, Some(&global)),
+        ] {
+            let load = || super::load_all_with(&fs, paths, &templating, &defaults, global);
+
+            let loaded = load();
+            assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+            assert_eq!(loaded.sources[0].state, SourceState::Missing);
+
+            memory.put(path, b"kick = \"1.0\"\n").unwrap();
+            let _ = memory.fail_reads(0, 1, ErrorKind::PermissionDenied);
+            let loaded = load();
+            assert_eq!(loaded.errors.len(), 1, "{:?}", loaded.errors);
+            assert_eq!(loaded.sources[0].state, SourceState::Invalid);
+
+            let loaded = load();
+            assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+            assert_eq!(loaded.sources[0].state, SourceState::Loaded);
+        }
+    }
+
+    #[test]
+    fn distribution_is_read_from_os_release() {
+        let memory = Memory::new();
+        let fs = Filesystem::from(memory.clone());
+        assert_eq!(Distribution::linux_distribution(&fs), None);
+
+        for (content, expected) in [
+            ("NAME=\"Fedora Linux\"\n", None),
+            (
+                "NAME=\"Fedora Linux\"\nVERSION_ID=43\nID=fedora\n",
+                Some(Distribution::Fedora),
+            ),
+            ("ID=arch\n", Some(Distribution::Other)),
+        ] {
+            memory.put("/etc/os-release", content.as_bytes()).unwrap();
+            assert_eq!(Distribution::linux_distribution(&fs), expected, "{content}");
+        }
     }
 }

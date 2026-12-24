@@ -592,14 +592,7 @@ pub(crate) fn read_original(fs: &Filesystem, path: &Path) -> io::Result<Original
 /// The key a path is stored under: absolute and lexically normalized, so
 /// that it is the same however it was spelled and from wherever kick runs.
 pub(crate) fn key(fs: &Filesystem, path: &Path) -> PathBuf {
-    // NB: An empty path is not the current directory.
-    let joined = (!path.is_absolute() && !path.as_os_str().is_empty())
-        .then(|| fs.current_dir().ok())
-        .flatten()
-        .map(|current| current.join(path));
-
-    let path = joined.as_deref().unwrap_or(path);
-    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let path = crate::fs::absolute(fs, path).unwrap_or_else(|_| path.to_owned());
     let mut out = PathBuf::new();
 
     for c in path.components() {

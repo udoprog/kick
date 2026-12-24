@@ -264,7 +264,7 @@ pub(crate) fn entry(ui: &Scope, cx: &Cx<'_>, opts: &Opts) -> Result<()> {
         );
     }
 
-    let global = Global::new(cx.config, cx.home, false);
+    let global = Global::new(cx.fs, cx.config, cx.home, false);
 
     let scope = match &opts.id {
         Some(id) => Some(global.location(id)?),
@@ -316,7 +316,7 @@ pub(crate) fn entry(ui: &Scope, cx: &Cx<'_>, opts: &Opts) -> Result<()> {
 
             let mut projects = Projects::open_global(&file, &global)?;
             let key = projects.add(&dir, &url)?;
-            projects.save(cx.fs)?;
+            projects.save()?;
             commit(ui, cx, &file, &format!("kick config add {key}"))?;
             println!(
                 "Registered {key} ({url}) in {}",
@@ -335,7 +335,7 @@ pub(crate) fn entry(ui: &Scope, cx: &Cx<'_>, opts: &Opts) -> Result<()> {
                 &dir,
             )?;
             let removed = projects.remove(&project.key, &dir)?;
-            projects.save(cx.fs)?;
+            projects.save()?;
             commit(
                 ui,
                 cx,
@@ -373,7 +373,7 @@ pub(crate) fn entry(ui: &Scope, cx: &Cx<'_>, opts: &Opts) -> Result<()> {
             }
 
             let key = projects.rename(&project.key, &new_dir)?;
-            projects.save(cx.fs)?;
+            projects.save()?;
             commit(
                 ui,
                 cx,
@@ -692,7 +692,7 @@ fn edit(
         });
     }
 
-    projects.save(cx.fs)?;
+    projects.save()?;
     commit(
         ui,
         cx,
@@ -794,8 +794,8 @@ fn transfer(
     dst_projects.insert_entry(&project.key, &entry)?;
 
     // Save the destination first so a failure doesn't lose the entry.
-    dst_projects.save(cx.fs)?;
-    src_projects.save(cx.fs)?;
+    dst_projects.save()?;
+    src_projects.save()?;
 
     let message = format!(
         "kick config transfer {} {} {}",
@@ -823,7 +823,7 @@ fn root(cx: &Cx<'_>, global: &Global, path: Option<&Path>, clear: bool) -> Resul
     let config_toml = global::display(cx.home, &global.config_toml());
 
     if clear {
-        global.set_root(cx.fs, None)?;
+        global.set_root(None)?;
         println!("Cleared `root` in {config_toml}");
         return Ok(());
     }
@@ -841,7 +841,7 @@ fn root(cx: &Cx<'_>, global: &Global, path: Option<&Path>, clear: bool) -> Resul
 
     let resolved = resolve_arg(cx, &path.to_string_lossy());
     let stored = global::storage_key(cx.home, &resolved);
-    global.set_root(cx.fs, Some(&stored))?;
+    global.set_root(Some(&stored))?;
     println!("Set `root = \"{stored}\"` in {config_toml}");
     Ok(())
 }
@@ -1883,7 +1883,7 @@ mod tests {
         fs::create_dir(f.home.join(new)).unwrap();
 
         let ls = || {
-            let global = Global::new(&f.config, &f.home, false);
+            let global = Global::new(&real(), &f.config, &f.home, false);
             let cx = Cx {
                 fs: &real(),
                 config: &f.config,
@@ -1940,7 +1940,7 @@ mod tests {
             git: None,
         };
 
-        let global = Global::new(&f.config, &f.home, false);
+        let global = Global::new(&real(), &f.config, &f.home, false);
 
         let ls = |id: Option<&str>| {
             let scope = id.map(|id| global.location(id).unwrap());
@@ -2256,7 +2256,7 @@ mod tests {
         assert!(repo.join(".git").is_dir());
 
         // It is loaded as a repo and listed.
-        let global = crate::global::Global::new(&f.config, &f.home, false);
+        let global = crate::global::Global::new(&real(), &f.config, &f.home, false);
         assert_eq!(global.repos.len(), 1);
         f.run(Some(&g), Action::Repos(repos::Action::Ls)).unwrap();
 
@@ -2595,7 +2595,7 @@ mod tests {
             config_toml.contains("# machine-local") && config_toml.contains("default = \"main\""),
             "{config_toml}"
         );
-        let global = crate::global::Global::new(&s.f.config, &s.f.home, false);
+        let global = crate::global::Global::new(&real(), &s.f.config, &s.f.home, false);
         assert_eq!(global.default_location().unwrap().id(), "main");
         assert_eq!(global.repos.len(), 2);
 

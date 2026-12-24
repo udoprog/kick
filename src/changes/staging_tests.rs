@@ -92,7 +92,7 @@ impl Project {
         fs::write(proj.join("src/lib.rs"), LIB_RS).unwrap();
         fs::write(proj.join("README.md"), README).unwrap();
 
-        let global = Global::new(&path, &home, true);
+        let global = Global::new(&real(), &path, &home, true);
         Self {
             dir,
             home,
@@ -617,7 +617,7 @@ fn version_updates_lock_in_directory_of_repo() {
 
         let project = Project {
             dir: tempfile::tempdir().unwrap(),
-            global: Global::new(&config, &home, true),
+            global: Global::new(&real(), &config, &home, true),
             home,
             current: Some("proj"),
         };
@@ -1435,7 +1435,7 @@ fn apply_changes_emits_per_repo_not_grouped_by_kind() {
     let project = Project {
         dir,
         home: home.clone(),
-        global: Global::new(&config_path, &home, true),
+        global: Global::new(&real(), &config_path, &home, true),
         current: None,
     };
 

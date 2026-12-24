@@ -9,6 +9,7 @@ use crate::error::{Context, Message, Result};
 use clap::Parser;
 use relative_path::RelativePath;
 use serde::Serialize;
+use terrarium::Filesystem;
 
 use super::{Exclusion, RepoOptions};
 use crate::cli::deploy::plan::{self, Builtins, Plan, local_home};
@@ -56,6 +57,7 @@ pub(crate) struct Collected {
 
 /// Everything `kick inspect` reports on.
 pub(crate) struct Inspect<'a> {
+    pub(crate) fs: &'a Filesystem,
     pub(crate) paths: Paths<'a>,
     pub(crate) worktree: Option<(&'a RelativePath, &'a RelativePath)>,
     pub(crate) config: &'a Config<'a>,
@@ -537,7 +539,7 @@ fn build(cx: &Inspect<'_>, opts: &Opts) -> Report {
             path: display_repo(repo.path()),
             name: cx
                 .config
-                .selection_name(paths.root, repo.path())
+                .selection_name(cx.fs, paths.root, repo.path())
                 .map(|n| n.into_owned()),
             sources,
             urls,
@@ -1789,11 +1791,12 @@ mod tests {
     fn report(root: &Path, opts: &Opts) -> Report {
         let templating = Templating::new().unwrap();
         let defaults = config::defaults();
-        let loaded = config::load_all(paths(root), &templating, &defaults);
+        let loaded = config::load_all(&real(), paths(root), &templating, &defaults);
         let repos = repos(&loaded.config);
         let repo_opts = RepoOptions::default();
 
         let cx = Inspect {
+            fs: &real(),
             paths: paths(root),
             worktree: None,
             config: &loaded.config,
@@ -1846,7 +1849,7 @@ mod tests {
             "license = \"public\"\n",
         );
 
-        let global = Global::new(&kick.join("Kick.toml"), &home, false);
+        let global = Global::new(&real(), &kick.join("Kick.toml"), &home, false);
 
         let templating = Templating::new().unwrap();
         let defaults = config::defaults();
@@ -1856,6 +1859,7 @@ mod tests {
         let repo_opts = RepoOptions::default();
 
         let cx = Inspect {
+            fs: &real(),
             paths: paths(&root),
             worktree: None,
             config: &loaded.config,
@@ -2002,6 +2006,7 @@ mod tests {
         .unwrap();
 
         let cx = Inspect {
+            fs: &real(),
             paths: paths(root),
             worktree: None,
             config: &loaded.config,
@@ -2055,7 +2060,7 @@ mod tests {
         );
         write(&home.join("repo/section/Kick.toml"), "");
 
-        let global = Global::new(&kick.join("Kick.toml"), &home, true);
+        let global = Global::new(&real(), &kick.join("Kick.toml"), &home, true);
         let text = global_text(&base, &home, &global);
 
         for expected in [
@@ -2079,7 +2084,7 @@ mod tests {
         assert_eq!(layers("repo/section"), [false, true], "{text}");
 
         // Inside of a project only the project itself is of interest.
-        let global = Global::new(&kick.join("Kick.toml"), &home, false);
+        let global = Global::new(&real(), &kick.join("Kick.toml"), &home, false);
         let text = global_text(&base, &home.join("repo/plain"), &global);
         assert!(!text.contains("found home/repo/section"), "{text}");
     }
@@ -2106,7 +2111,7 @@ mod tests {
         )
         .unwrap();
 
-        let global = Global::new(&global_path, &home, false);
+        let global = Global::new(&real(), &global_path, &home, false);
 
         let templating = Templating::new().unwrap();
         let defaults = config::defaults();
@@ -2116,6 +2121,7 @@ mod tests {
         let repo_opts = RepoOptions::default();
 
         let cx = Inspect {
+            fs: &real(),
             paths: paths(&root),
             worktree: None,
             config: &loaded.config,
@@ -2642,7 +2648,7 @@ mod tests {
 
         let templating = Templating::new().unwrap();
         let defaults = config::defaults();
-        let loaded = config::load_all(paths(root), &templating, &defaults);
+        let loaded = config::load_all(&real(), paths(root), &templating, &defaults);
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let repos = repos(&loaded.config);
@@ -2650,6 +2656,7 @@ mod tests {
         let config = &loaded.config;
 
         let cx = Inspect {
+            fs: &real(),
             paths: paths(root),
             worktree: None,
             config,
@@ -2784,9 +2791,9 @@ mod tests {
         let defaults = config::defaults();
 
         // Other commands load the configuration without the setting.
-        assert!(config::load(paths(root), &templating, &defaults).is_ok());
+        assert!(config::load(&real(), paths(root), &templating, &defaults).is_ok());
 
-        let loaded = config::load_all(paths(root), &templating, &defaults);
+        let loaded = config::load_all(&real(), paths(root), &templating, &defaults);
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert_eq!(loaded.warnings.len(), 1);
         assert!(
@@ -2810,9 +2817,9 @@ mod tests {
 
         // Invalid TOML in the root fails other commands.
         fs::write(root.join("Kick.toml"), "repo = [\n").unwrap();
-        assert!(config::load(paths(root), &templating, &defaults).is_err());
+        assert!(config::load(&real(), paths(root), &templating, &defaults).is_err());
 
-        let loaded = config::load_all(paths(root), &templating, &defaults);
+        let loaded = config::load_all(&real(), paths(root), &templating, &defaults);
         assert_eq!(loaded.errors.len(), 1);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         assert_eq!(loaded.sources.len(), 1);
@@ -2840,7 +2847,7 @@ mod tests {
 
         let templating = Templating::new().unwrap();
         let defaults = config::defaults();
-        let config = config::load(paths(root), &templating, &defaults).unwrap();
+        let config = config::load(&real(), paths(root), &templating, &defaults).unwrap();
 
         let filter = |opts: &RepoOptions,
                       current: Option<&str>,

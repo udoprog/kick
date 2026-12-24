@@ -852,7 +852,7 @@ pub(crate) async fn entry(
             return Err(Error::new(Message::MissingHomeAndConfigDir));
         };
 
-        let current_dir = std::env::current_dir().context(Message::GettingCurrentDir)?;
+        let current_dir = fs.current_dir().context(Message::GettingCurrentDir)?;
         let system = system::detect(scope)?;
 
         let cx = self::config::Cx {
@@ -867,7 +867,7 @@ pub(crate) async fn entry(
         return Ok(ExitCode::SUCCESS);
     }
 
-    let current_dir = std::env::current_dir().context(Message::GettingCurrentDir)?;
+    let current_dir = fs.current_dir().context(Message::GettingCurrentDir)?;
 
     let state_base = project_dirs
         .as_ref()
@@ -877,7 +877,7 @@ pub(crate) async fn entry(
     let execution_fallback = match (&project_dirs, &shared.root) {
         (Some(dirs), _) => dirs.config_dir().to_owned(),
         (None, Some(root)) => root.clone(),
-        (None, None) => find_root(&current_dir, None, None).0,
+        (None, None) => find_root(fs, &current_dir, None, None).0,
     };
     let execution_store =
         crate::execution::ExecutionStore::new(fs, state_base, &execution_fallback);
@@ -923,7 +923,7 @@ pub(crate) async fn entry(
     };
 
     let mut global = match (&home, &global_path) {
-        (Some(home), Some(path)) => Some(global::Global::new(path, home, false)),
+        (Some(home), Some(path)) => Some(global::Global::new(fs, path, home, false)),
         _ => None,
     };
 
@@ -937,12 +937,12 @@ pub(crate) async fn entry(
     } else {
         match &shared.root {
             Some(root) => {
-                let root = root
-                    .canonicalize()
+                let root = fs
+                    .canonicalize(root)
                     .with_context(|| Message::CanonicalizingPath(root.clone()))?;
-                let current = std::env::current_dir()
-                    .context(Message::GettingCurrentDir)?
-                    .canonicalize()
+                let current = fs.current_dir().context(Message::GettingCurrentDir)?;
+                let current = fs
+                    .canonicalize(current)
                     .with_context(|| Message::CanonicalizingPath(current_dir.clone()))?;
 
                 let current_path = if let Ok(prefix) = current.strip_prefix(&root) {
@@ -957,7 +957,7 @@ pub(crate) async fn entry(
                 (root.to_owned(), current_path, false)
             }
             None => {
-                let found = find_root(&current_dir, home.as_deref(), global.as_ref());
+                let found = find_root(fs, &current_dir, home.as_deref(), global.as_ref());
 
                 match (&home, &global) {
                     (Some(home), Some(global))
@@ -1075,7 +1075,7 @@ pub(crate) async fn entry(
     };
 
     let dist = match &os {
-        Os::Linux => Distribution::linux_distribution().unwrap_or_default(),
+        Os::Linux => Distribution::linux_distribution(fs).unwrap_or_default(),
         _ => Distribution::Other,
     };
 
@@ -1135,8 +1135,8 @@ pub(crate) async fn entry(
     let staged_only = matches!(opts.action, Command::Changes(..));
 
     let worktree = match &continuing_execution {
-        Some(exec) => continued_worktree(&root, exec, &repos, from_group),
-        None => nested_worktree(paths, repo_opts, staged_only, &repos, from_group),
+        Some(exec) => continued_worktree(fs, &root, exec, &repos, from_group),
+        None => nested_worktree(fs, paths, repo_opts, staged_only, &repos, from_group),
     };
 
     let worktree = match worktree {
@@ -1188,6 +1188,7 @@ pub(crate) async fn entry(
     if let Some(opts) = repo_opts {
         let result = apply_repo_options(
             scope,
+            fs,
             opts,
             paths,
             &current_dir,
@@ -1214,11 +1215,12 @@ pub(crate) async fn entry(
     }
 
     if repo_opts.is_some() || continuing_execution.is_some() {
-        load_discovered_urls(scope, &mut repos, &root, system.git.first());
+        load_discovered_urls(scope, fs, &mut repos, &root, system.git.first());
     }
 
     if let Command::Inspect(inspect) = &opts.action {
         let cx = self::inspect::Inspect {
+            fs,
             paths,
             worktree: worktree
                 .as_ref()
@@ -1242,7 +1244,7 @@ pub(crate) async fn entry(
             .any(|r| r.path().normalize() == repo.normalize() && !r.is_disabled())
     {
         let dir = checkout.to_path(&root);
-        let dir = dir.canonicalize().unwrap_or(dir);
+        let dir = fs.canonicalize(&dir).unwrap_or(dir);
         let repo = if repo.as_str().is_empty() {
             RelativePath::new(".")
         } else {
@@ -1333,7 +1335,7 @@ pub(crate) async fn entry(
             }
 
             if let Some(global) = &global {
-                let state = if global.path.is_file() {
+                let state = if fs.is_file(&global.path) {
                     "present"
                 } else {
                     "absent"
@@ -1640,6 +1642,7 @@ fn load_config<'a>(
 /// worktree of it is redirected, with the root as the repo (an empty path),
 /// and any other nested checkout is left alone as before.
 fn nested_worktree(
+    fs: &Filesystem,
     paths: Paths<'_>,
     repo_opts: Option<&RepoOptions>,
     staged_only: bool,
@@ -1667,17 +1670,17 @@ fn nested_worktree(
             return Ok(None);
         }
 
-        let checkout = worktree::detect_root(paths.root, current);
+        let checkout = worktree::detect_root(fs, paths.root, current);
         return Ok(checkout.map(|checkout| (RelativePathBuf::new(), checkout)));
     }
 
-    match worktree::detect(paths.root, current, repos.iter().map(|r| r.path())) {
+    match worktree::detect(fs, paths.root, current, repos.iter().map(|r| r.path())) {
         Some(worktree::Nested::Worktree { repo, checkout }) => Ok(Some((repo, checkout))),
         Some(worktree::Nested::Other { repo, checkout }) if !explicit => {
             Err(Error::new(Message::NestedCheckout {
-                root: canonical_root(paths.root),
-                checkout: canonical(paths.root, &checkout),
-                repo_dir: canonical(paths.root, &repo),
+                root: canonical_root(fs, paths.root),
+                checkout: canonical(fs, paths.root, &checkout),
+                repo_dir: canonical(fs, paths.root, &repo),
                 repo,
             }))
         }
@@ -1686,10 +1689,10 @@ fn nested_worktree(
             checkout,
             gitdir,
         }) if !explicit => Err(Error::new(Message::BrokenWorktree {
-            root: canonical_root(paths.root),
-            checkout: canonical(paths.root, &checkout),
+            root: canonical_root(fs, paths.root),
+            checkout: canonical(fs, paths.root, &checkout),
             gitdir,
-            repo_dir: canonical(paths.root, &repo),
+            repo_dir: canonical(fs, paths.root, &repo),
             repo,
         })),
         _ => Ok(None),
@@ -1699,6 +1702,7 @@ fn nested_worktree(
 /// The `(repo, worktree)` pair to redirect when continuing `exec`, which has to
 /// be the one it was started with.
 fn continued_worktree(
+    fs: &Filesystem,
     root: &Path,
     exec: &Execution,
     repos: &[Repo],
@@ -1716,7 +1720,7 @@ fn continued_worktree(
     }
 
     let is_same = if from_group {
-        match worktree::detect(root, path, repos.iter().map(|r| r.path())) {
+        match worktree::detect(fs, root, path, repos.iter().map(|r| r.path())) {
             Some(worktree::Nested::Worktree {
                 repo: found,
                 checkout,
@@ -1725,27 +1729,27 @@ fn continued_worktree(
         }
     } else {
         is_repo(RelativePath::new(""))
-            && worktree::detect_root(root, path).is_some_and(|checkout| checkout == *path)
+            && worktree::detect_root(fs, root, path).is_some_and(|checkout| checkout == *path)
     };
 
     if !is_same {
         return Err(Error::new(Message::ExecutionWorktreeGone {
             id: exec.id.clone(),
             repo: display_repo_path(repo),
-            worktree: canonical(root, path),
+            worktree: canonical(fs, root, path),
         }));
     }
 
     Ok(Some((repo.clone(), path.clone())))
 }
 
-fn canonical_root(root: &Path) -> PathBuf {
-    root.canonicalize().unwrap_or_else(|_| root.to_owned())
+fn canonical_root(fs: &Filesystem, root: &Path) -> PathBuf {
+    fs.canonicalize(root).unwrap_or_else(|_| root.to_owned())
 }
 
-fn canonical(root: &Path, path: &RelativePath) -> PathBuf {
+fn canonical(fs: &Filesystem, root: &Path, path: &RelativePath) -> PathBuf {
     let dir = path.to_path(root);
-    dir.canonicalize().unwrap_or(dir)
+    fs.canonicalize(&dir).unwrap_or(dir)
 }
 
 enum LoadedPaths<'a, 'path> {
@@ -1788,6 +1792,7 @@ fn missing_sets<'a>(ops: &'a [SetOperations], sets: &repo_sets::RepoSets) -> BTr
 /// the first run saves a set such as `bad`. An unknown `@<group>` is always an
 /// error.
 fn evaluate_sets(
+    fs: &Filesystem,
     ops: &[SetOperations],
     config: &Config<'_>,
     paths: Paths<'_>,
@@ -1848,7 +1853,7 @@ fn evaluate_sets(
                 work.extend(
                     repos
                         .iter()
-                        .filter(|repo| config.in_group(paths, repo, group))
+                        .filter(|repo| config.in_group(fs, paths, repo, group))
                         .map(|repo| repo.path()),
                 );
                 LoadedPaths::Borrowed(&work)
@@ -1912,6 +1917,7 @@ fn evaluate_sets(
 
 fn apply_repo_options(
     scope: &Scope,
+    fs: &Filesystem,
     repo_opts: &RepoOptions,
     paths: Paths<'_>,
     current_dir: &Path,
@@ -1937,9 +1943,9 @@ fn apply_repo_options(
         && repo_opts.names.is_empty()
         && !in_repo_path
         && let Some(current) = paths.current
-        && let Some(checkout) = unregistered_git_checkout(paths.root, current)
+        && let Some(checkout) = unregistered_git_checkout(fs, paths.root, current)
     {
-        let dir = canonical(paths.root, checkout);
+        let dir = canonical(fs, paths.root, checkout);
 
         let url = system
             .git
@@ -1947,7 +1953,7 @@ fn apply_repo_options(
             .and_then(|git| git.get_url(scope, &dir, "origin").ok());
 
         return Err(Error::new(Message::UnregisteredCheckout {
-            root: canonical_root(paths.root),
+            root: canonical_root(fs, paths.root),
             dir,
             checkout: checkout.to_owned(),
             url: url.map(|u| u.to_string()),
@@ -1957,13 +1963,14 @@ fn apply_repo_options(
     let mut filters = repo_opts
         .repos
         .iter()
-        .map(|raw| PathFilter::new(raw, current_dir, home, paths.root, repos))
+        .map(|raw| PathFilter::new(fs, raw, current_dir, home, paths.root, repos))
         .collect::<Result<Vec<_>>>()?;
 
     // A `-p` filter which is neither a directory inside of a repo nor matches
     // any repo path, like `.` at the root, would silently select nothing.
     // Refuse to run in that case.
     check_path_filters(
+        fs,
         paths.root,
         &repo_opts.repos,
         &filters,
@@ -1973,7 +1980,12 @@ fn apply_repo_options(
     if !repo_opts.names.is_empty() {
         let named = repos
             .iter()
-            .filter_map(|repo| Some((config.selection_name(paths.root, repo.path())?, repo.path())))
+            .filter_map(|repo| {
+                Some((
+                    config.selection_name(fs, paths.root, repo.path())?,
+                    repo.path(),
+                ))
+            })
             .collect::<Vec<_>>();
 
         let selected = select_by_name(&repo_opts.names, &named)?;
@@ -1984,6 +1996,7 @@ fn apply_repo_options(
 
     let set = if has_set {
         Some(evaluate_sets(
+            fs,
             &repo_opts.set,
             config,
             paths,
@@ -2016,6 +2029,7 @@ fn apply_repo_options(
 /// Fail if any of the `-p`/`--path` `filters` (with their original spelling in
 /// `raw`) matches none of the configured `repos`.
 fn check_path_filters<'a>(
+    fs: &Filesystem,
     root: &Path,
     raw: &[String],
     filters: &[PathFilter<'_>],
@@ -2035,7 +2049,7 @@ fn check_path_filters<'a>(
     }
 
     Err(Error::new(Message::UnmatchedPathFilters {
-        root: canonical_root(root),
+        root: canonical_root(fs, root),
         unmatched,
         repos: repos.into_iter().map(RelativePath::to_owned).collect(),
     }))
@@ -2044,6 +2058,7 @@ fn check_path_filters<'a>(
 /// Find the nearest git checkout (a directory containing a `.git` directory or
 /// file) at or above `current`, but strictly below `root`.
 pub(crate) fn unregistered_git_checkout<'a>(
+    fs: &Filesystem,
     root: &Path,
     current: &'a RelativePath,
 ) -> Option<&'a RelativePath> {
@@ -2054,7 +2069,7 @@ pub(crate) fn unregistered_git_checkout<'a>(
             break;
         }
 
-        if p.to_path(root).join(".git").exists() {
+        if fs.exists(p.to_path(root).join(".git")) {
             return Some(p);
         }
 
@@ -2171,7 +2186,10 @@ fn filter_repos(
 }
 
 /// Find root path to use.
-fn find_from_current_dir(current_dir: &Path) -> Option<(PathBuf, RelativePathBuf)> {
+fn find_from_current_dir(
+    fs: &Filesystem,
+    current_dir: &Path,
+) -> Option<(PathBuf, RelativePathBuf)> {
     fn clone_or_current(path: &Path) -> PathBuf {
         if path.components().next().is_none() {
             PathBuf::from_iter([Component::CurDir])
@@ -2192,7 +2210,7 @@ fn find_from_current_dir(current_dir: &Path) -> Option<(PathBuf, RelativePathBuf
         if first_git.is_none() {
             let git = parent.join(".git");
 
-            if git.exists() {
+            if fs.exists(&git) {
                 tracing::trace!("Found .git in {}", git.tilde());
                 first_git = Some((clone_or_current(&path), relative.iter().rev().collect()));
             }
@@ -2200,7 +2218,7 @@ fn find_from_current_dir(current_dir: &Path) -> Option<(PathBuf, RelativePathBuf
 
         let kick_toml = parent.join(KICK_TOML);
 
-        if kick_toml.is_file() {
+        if fs.is_file(&kick_toml) {
             tracing::trace!("Found {KICK_TOML} in {}", kick_toml.tilde());
             last_kick_toml = Some((clone_or_current(&path), relative.iter().rev().collect()));
         }
@@ -2306,14 +2324,15 @@ impl<'a> PathFilter<'a> {
     /// which itself may be relative to `current_dir`. One which is the same as
     /// a repo path is never a pattern.
     fn new(
+        fs: &Filesystem,
         raw: &'a str,
         current_dir: &Path,
         home: Option<&Path>,
         root: &Path,
         repos: &[Repo],
     ) -> Result<Self> {
-        if let Some(dir) = resolve_dir(raw, current_dir, home)
-            && let Some(repo) = repo_containing(&dir, &current_dir.join(root), repos)
+        if let Some(dir) = resolve_dir(fs, raw, current_dir, home)
+            && let Some(repo) = repo_containing(fs, &dir, &current_dir.join(root), repos)
         {
             return Ok(Self::Repo(repo.normalize()));
         }
@@ -2336,7 +2355,12 @@ impl<'a> PathFilter<'a> {
 
 /// Resolve a `-p`/`--path` argument to the canonical path of the directory it
 /// names, if it names an existing directory.
-fn resolve_dir(raw: &str, current_dir: &Path, home: Option<&Path>) -> Option<PathBuf> {
+fn resolve_dir(
+    fs: &Filesystem,
+    raw: &str,
+    current_dir: &Path,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
     if raw.is_empty() {
         return None;
     }
@@ -2346,16 +2370,21 @@ fn resolve_dir(raw: &str, current_dir: &Path, home: Option<&Path>) -> Option<Pat
         None => current_dir.join(raw),
     };
 
-    let path = path.canonicalize().ok()?;
-    path.is_dir().then_some(path)
+    let path = fs.canonicalize(path).ok()?;
+    fs.is_dir(&path).then_some(path)
 }
 
 /// Find the innermost of `repos` whose directory contains the canonical `dir`.
-fn repo_containing<'r>(dir: &Path, root: &Path, repos: &'r [Repo]) -> Option<&'r RelativePath> {
+fn repo_containing<'r>(
+    fs: &Filesystem,
+    dir: &Path,
+    root: &Path,
+    repos: &'r [Repo],
+) -> Option<&'r RelativePath> {
     repos
         .iter()
         .filter_map(|repo| {
-            let repo_dir = repo.path().to_path(root).canonicalize().ok()?;
+            let repo_dir = fs.canonicalize(repo.path().to_path(root)).ok()?;
             dir.starts_with(&repo_dir)
                 .then(|| (repo_dir.components().count(), repo.path()))
         })
@@ -2389,7 +2418,7 @@ fn selects_global_repos(
         return true;
     }
 
-    let Ok(root) = current_dir.join(root).canonicalize() else {
+    let Ok(root) = fs.canonicalize(current_dir.join(root)) else {
         return false;
     };
 
@@ -2401,11 +2430,11 @@ fn selects_global_repos(
     let repo_dirs = global
         .repo_dirs()
         .into_iter()
-        .filter_map(|dir| dir.canonicalize().ok())
+        .filter_map(|dir| fs.canonicalize(dir).ok())
         .collect::<Vec<_>>();
 
     let by_path = opts.repos.iter().any(|raw| {
-        resolve_dir(raw, current_dir, Some(&global.home)).is_some_and(|dir| {
+        resolve_dir(fs, raw, current_dir, Some(&global.home)).is_some_and(|dir| {
             !dir.starts_with(&root) && repo_dirs.iter().any(|repo| dir.starts_with(repo))
         })
     });
@@ -2493,7 +2522,7 @@ fn repo_names(
 
     paths
         .iter()
-        .filter_map(|path| Some(loaded.config.selection_name(root, path)?.into_owned()))
+        .filter_map(|path| Some(loaded.config.selection_name(fs, root, path)?.into_owned()))
         .collect()
 }
 
@@ -2506,11 +2535,12 @@ fn repo_names(
 /// the root is the home directory and the global repos are used. Otherwise
 /// the current directory is the root.
 fn find_root(
+    fs: &Filesystem,
     current_dir: &Path,
     home: Option<&Path>,
     global: Option<&global::Global>,
 ) -> (PathBuf, Option<RelativePathBuf>, bool) {
-    if let Some((root, current_path)) = find_from_current_dir(current_dir) {
+    if let Some((root, current_path)) = find_from_current_dir(fs, current_dir) {
         return (root, Some(current_path), false);
     }
 
@@ -2529,7 +2559,13 @@ fn find_root(
 
 /// Set the url of each selected repo which was discovered without one from its
 /// `origin` remote, if it has one.
-fn load_discovered_urls(scope: &Scope, repos: &mut [Repo], root: &Path, git: Option<&system::Git>) {
+fn load_discovered_urls(
+    scope: &Scope,
+    fs: &Filesystem,
+    repos: &mut [Repo],
+    root: &Path,
+    git: Option<&system::Git>,
+) {
     let Some(git) = git else {
         return;
     };
@@ -2547,7 +2583,7 @@ fn load_discovered_urls(scope: &Scope, repos: &mut [Repo], root: &Path, git: Opt
         let dir = repo.path().to_path(root);
 
         // NB: git would otherwise use a checkout which the directory is in.
-        if !dir.join(".git").exists() {
+        if !fs.exists(dir.join(".git")) {
             continue;
         }
 
@@ -2628,6 +2664,7 @@ mod tests {
     use std::path::Path;
 
     use relative_path::RelativePath;
+    use terrarium::{Filesystem, Memory};
 
     use super::{
         PathFilter, RepoOptions, check_path_filters, collect_repos, command, continued_worktree,
@@ -2641,7 +2678,7 @@ mod tests {
     use crate::model::{Repo, RepoSource};
     use crate::system::Git;
     use crate::templates::Templating;
-    use crate::testing::real;
+    use crate::testing::{memory, real};
     use crate::worktree::tests::{git, init};
 
     #[test]
@@ -2709,7 +2746,7 @@ mod tests {
             let recorder = fanfare::testing::Recorder::new();
             let err = super::entry(
                 &recorder,
-                &terrarium::Memory::new().into(),
+                &Memory::new().into(),
                 opts,
                 fanfare::Interrupt::new(),
             )
@@ -2762,12 +2799,7 @@ mod tests {
         use super::{SetOperations, missing_sets};
         use crate::repo_sets::{RepoSet, RepoSets};
 
-        let mut sets = RepoSets::new(
-            &terrarium::Memory::new().into(),
-            "/persistent",
-            "/temporary",
-        )
-        .unwrap();
+        let mut sets = RepoSets::new(&Memory::new().into(), "/persistent", "/temporary").unwrap();
         sets.create_persistent("core", &[], false).unwrap();
         sets.save_temporary("good", RepoSet::default(), "test");
         sets.commit().unwrap();
@@ -2809,13 +2841,9 @@ mod tests {
         use super::{SetOperations, evaluate_sets};
         use crate::{git_cache, repo_sets, system};
 
-        let dir = tempfile::tempdir().unwrap();
-        let mut sets = repo_sets::RepoSets::new(
-            &terrarium::Memory::new().into(),
-            "/persistent",
-            "/temporary",
-        )
-        .unwrap();
+        let (fs, dir) = memory();
+        let mut sets =
+            repo_sets::RepoSets::new(&Memory::new().into(), "/persistent", "/temporary").unwrap();
 
         let url = url::Url::parse("https://example.com/repo").unwrap();
         let repos = ["repos/a", "repos/b", "repos/c"]
@@ -2824,7 +2852,7 @@ mod tests {
             .collect::<Vec<_>>();
 
         let paths = Paths {
-            root: dir.path(),
+            root: &dir,
             current: None,
             config: None,
             cache: None,
@@ -2845,8 +2873,8 @@ mod tests {
         )
         .unwrap();
 
-        std::fs::write(
-            dir.path().join("Kick.toml"),
+        fs.write(
+            dir.join("Kick.toml"),
             r#"
 [repo."repos/a"]
 groups = ["web"]
@@ -2862,13 +2890,13 @@ groups = ["tools"]
 
         let templating = Templating::new().unwrap();
         let defaults = config::defaults();
-        let config = config::load(paths, &templating, &defaults).unwrap();
+        let config = config::load(&fs, paths, &templating, &defaults).unwrap();
 
         let mut eval = |expr: &str, strict: bool| {
             let ops = [expr.parse::<SetOperations>().unwrap()];
             assert_eq!(ops[0].to_string(), expr);
 
-            evaluate_sets(&ops, &config, paths, &repos, &sets, &mut cache, strict).map(|set| {
+            evaluate_sets(&fs, &ops, &config, paths, &repos, &sets, &mut cache, strict).map(|set| {
                 let mut v = set.into_iter().map(|p| p.to_string()).collect::<Vec<_>>();
                 v.sort();
                 v
@@ -2906,13 +2934,13 @@ groups = ["tools"]
 
     #[test]
     fn rust_group() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
+        let (fs, dir) = memory();
+        let root = dir.as_path();
 
         let write = |path: &str, contents: &str| {
             let path = root.join(path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, contents).unwrap();
+            fs.create_dir_all(path.parent().unwrap()).unwrap();
+            fs.write(path, contents).unwrap();
         };
 
         write(
@@ -2952,11 +2980,11 @@ groups = ["rust"]
         let repos = test_repos(&["plain", "nested", "moved", "none", "off", "explicit"]);
 
         let select = |paths: Paths<'_>| {
-            let config = config::load(paths, &templating, &defaults).unwrap();
+            let config = config::load(&fs, paths, &templating, &defaults).unwrap();
 
             repos
                 .iter()
-                .filter(|repo| config.in_group(paths, repo, "rust"))
+                .filter(|repo| config.in_group(&fs, paths, repo, "rust"))
                 .map(|repo| repo.path().to_string())
                 .collect::<Vec<_>>()
         };
@@ -2973,7 +3001,7 @@ groups = ["rust"]
 
         assert_eq!(select(redirected), ["plain", "nested", "none", "explicit"]);
 
-        let config = fs::read_to_string(root.join("Kick.toml")).unwrap();
+        let config = fs.read_to_string(root.join("Kick.toml")).unwrap();
         write("Kick.toml", &format!("auto_groups = false\n{config}"));
         assert_eq!(select(paths), ["explicit"]);
 
@@ -2988,7 +3016,11 @@ groups = ["rust"]
     /// Load the configuration the way `entry` does when running from
     /// `current`, returning the worktree redirect, if any, and the deploy
     /// user of each repo.
-    fn load_from(root: &Path, current: &str) -> (Option<String>, Vec<(String, Option<String>)>) {
+    fn load_from(
+        fs: &Filesystem,
+        root: &Path,
+        current: &str,
+    ) -> (Option<String>, Vec<(String, Option<String>)>) {
         let templating = Templating::new().unwrap();
         let defaults = crate::config::defaults();
 
@@ -3004,7 +3036,7 @@ groups = ["rust"]
             home: None,
         };
 
-        let config = config::load(paths, &templating, &defaults).unwrap();
+        let config = config::load(fs, paths, &templating, &defaults).unwrap();
         let url = url::Url::parse("https://example.com/repo").unwrap();
 
         let mut repos = config
@@ -3031,7 +3063,7 @@ groups = ["rust"]
             ..paths
         };
 
-        let worktree = nested_worktree(detect, Some(&opts), false, &repos, from_group).unwrap();
+        let worktree = nested_worktree(fs, detect, Some(&opts), false, &repos, from_group).unwrap();
 
         let (redirect, config) = match &worktree {
             Some((repo, checkout)) => {
@@ -3043,7 +3075,7 @@ groups = ["rust"]
                     ..paths
                 };
 
-                let config = config::load(paths, &templating, &defaults).unwrap();
+                let config = config::load(fs, paths, &templating, &defaults).unwrap();
                 (Some(format!("{repo} -> {checkout}")), config)
             }
             None => (None, config),
@@ -3107,7 +3139,7 @@ groups = ["rust"]
             home: None,
         };
 
-        let config = config::load(paths, &templating, &defaults).unwrap();
+        let config = config::load(&real(), paths, &templating, &defaults).unwrap();
         let git = Git::new("git".into());
         let (repos, from_group) = collect_repos(
             &fanfare::testing::Recorder::new(),
@@ -3164,23 +3196,26 @@ groups = ["rust"]
         let worktree = Some(String::from(" -> .claude/worktrees/wt"));
 
         assert_eq!(
-            load_from(root, ".claude/worktrees/wt"),
+            load_from(&real(), root, ".claude/worktrees/wt"),
             (worktree.clone(), users(&[(".", "worktree")]))
         );
         assert_eq!(
-            load_from(root, ".claude/worktrees/wt/src"),
+            load_from(&real(), root, ".claude/worktrees/wt/src"),
             (worktree, users(&[(".", "worktree")]))
         );
-        assert_eq!(load_from(root, ""), (None, users(&[(".", "main")])));
         assert_eq!(
-            load_from(root, "vendor/clone"),
+            load_from(&real(), root, ""),
+            (None, users(&[(".", "main")]))
+        );
+        assert_eq!(
+            load_from(&real(), root, "vendor/clone"),
             (None, users(&[(".", "main")]))
         );
 
         // Running from the worktree as root, as with `--root .`.
         let worktree = root.join(".claude/worktrees/wt");
         assert_eq!(
-            load_from(&worktree, ""),
+            load_from(&real(), &worktree, ""),
             (None, users(&[(".", "worktree")]))
         );
     }
@@ -3216,7 +3251,7 @@ groups = ["rust"]
         .unwrap();
 
         assert_eq!(
-            load_from(root, "repos/track/.claude/worktrees/wt"),
+            load_from(&real(), root, "repos/track/.claude/worktrees/wt"),
             (
                 Some(String::from(
                     "repos/track -> repos/track/.claude/worktrees/wt"
@@ -3225,7 +3260,7 @@ groups = ["rust"]
             )
         );
         assert_eq!(
-            load_from(root, "repos/track"),
+            load_from(&real(), root, "repos/track"),
             (
                 None,
                 users(&[("repos/other", "other"), ("repos/track", "main")])
@@ -3241,6 +3276,7 @@ groups = ["rust"]
             .collect::<Vec<_>>();
 
         let result = check_path_filters(
+            &Memory::new().into(),
             Path::new("/nonexistent-kick-root"),
             &raw,
             &fragments,
@@ -3298,19 +3334,21 @@ groups = ["rust"]
 
     #[test]
     fn detects_unregistered_git_checkouts() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
+        let (fs, dir) = memory();
+        let root = dir.as_path();
 
         // A worktree has a `.git` file, a regular clone a `.git` directory.
-        fs::create_dir_all(root.join("worktree/src/nested")).unwrap();
-        fs::write(root.join("worktree/.git"), "gitdir: /elsewhere\n").unwrap();
-        fs::create_dir_all(root.join("clone/.git")).unwrap();
-        fs::create_dir_all(root.join("plain/sub")).unwrap();
+        fs.create_dir_all(root.join("worktree/src/nested")).unwrap();
+        fs.write(root.join("worktree/.git"), "gitdir: /elsewhere\n")
+            .unwrap();
+        fs.create_dir_all(root.join("clone/.git")).unwrap();
+        fs.create_dir_all(root.join("plain/sub")).unwrap();
         // A `.git` in root itself must not count.
-        fs::create_dir_all(root.join(".git")).unwrap();
+        fs.create_dir_all(root.join(".git")).unwrap();
 
         let check = |p: &str| {
-            unregistered_git_checkout(root, RelativePath::new(p)).map(|p| p.as_str().to_owned())
+            unregistered_git_checkout(&fs, root, RelativePath::new(p))
+                .map(|p| p.as_str().to_owned())
         };
 
         assert_eq!(check("worktree").as_deref(), Some("worktree"));
@@ -3322,69 +3360,80 @@ groups = ["rust"]
     }
 
     /// Write the global configuration and return a [`Global`] for it.
-    fn global_config(dir: &Path, contents: &str, provides_repos: bool) -> crate::global::Global {
+    fn global_config(
+        fs: &Filesystem,
+        dir: &Path,
+        contents: &str,
+        provides_repos: bool,
+    ) -> crate::global::Global {
         let path = dir.join("config/kick/Kick.toml");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, contents).unwrap();
+        fs.create_dir_all(path.parent().unwrap()).unwrap();
+        fs.write(&path, contents).unwrap();
 
-        crate::global::Global::new(&path, &dir.join("home"), provides_repos)
+        crate::global::Global::new(fs, &path, &dir.join("home"), provides_repos)
     }
 
     #[test]
     fn outside_project_uses_global_repos() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let outside = dir.path().join("outside");
-        let project = dir.path().join("project");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&outside).unwrap();
-        fs::create_dir_all(project.join("sub")).unwrap();
-        fs::write(project.join("Kick.toml"), "").unwrap();
+        let (fs, dir) = memory();
+        let home = dir.join("home");
+        let outside = dir.join("outside");
+        let project = dir.join("project");
+        fs.create_dir_all(&home).unwrap();
+        fs.create_dir_all(&outside).unwrap();
+        fs.create_dir_all(project.join("sub")).unwrap();
+        fs.write(project.join("Kick.toml"), "").unwrap();
 
         let global = global_config(
-            dir.path(),
+            &fs,
+            &dir,
             "[repo.\"~/a\"]\nurl = \"https://example.com/a\"\n",
             true,
         );
 
-        let (root, current, global_repos) = super::find_root(&outside, Some(&home), Some(&global));
+        let (root, current, global_repos) =
+            super::find_root(&fs, &outside, Some(&home), Some(&global));
         assert_eq!(root, home);
         assert_eq!(current, None);
         assert!(global_repos);
 
         // Inside a project the global repos are not used.
         let (_, current, global_repos) =
-            super::find_root(&project.join("sub"), Some(&home), Some(&global));
+            super::find_root(&fs, &project.join("sub"), Some(&home), Some(&global));
         assert_eq!(current.as_deref().map(|c| c.as_str()), Some("sub"));
         assert!(!global_repos);
 
         // Without global repos, the current directory is the root as before.
-        let empty = global_config(dir.path(), "license = \"MIT\"\n", true);
-        let (root, current, global_repos) = super::find_root(&outside, Some(&home), Some(&empty));
+        let empty = global_config(&fs, &dir, "license = \"MIT\"\n", true);
+        let (root, current, global_repos) =
+            super::find_root(&fs, &outside, Some(&home), Some(&empty));
         assert_eq!(root, outside);
         assert_eq!(current.as_deref().map(|c| c.as_str()), Some(""));
         assert!(!global_repos);
 
         // A repo without a url is not a repo.
-        let no_url = global_config(dir.path(), "[repo.\"~/a\"]\nbranch = \"main\"\n", true);
-        let (_, _, global_repos) = super::find_root(&outside, Some(&home), Some(&no_url));
+        let no_url = global_config(&fs, &dir, "[repo.\"~/a\"]\nbranch = \"main\"\n", true);
+        let (_, _, global_repos) = super::find_root(&fs, &outside, Some(&home), Some(&no_url));
         assert!(!global_repos);
     }
 
     #[test]
     fn global_repos_resolve_against_home() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let elsewhere = dir.path().join("elsewhere/c");
+        let (fs, dir) = memory();
+        let home = dir.join("home");
+        let elsewhere = dir.join("elsewhere/c");
 
-        fs::create_dir_all(home.join("a")).unwrap();
-        fs::create_dir_all(home.join("templates")).unwrap();
-        fs::create_dir_all(&elsewhere).unwrap();
-        fs::write(home.join("a/Kick.toml"), "license = \"own\"\n").unwrap();
-        fs::write(home.join("templates/lib.md"), "lib template\n").unwrap();
+        fs.create_dir_all(home.join("a")).unwrap();
+        fs.create_dir_all(home.join("templates")).unwrap();
+        fs.create_dir_all(&elsewhere).unwrap();
+        fs.write(home.join("a/Kick.toml"), "license = \"own\"\n")
+            .unwrap();
+        fs.write(home.join("templates/lib.md"), "lib template\n")
+            .unwrap();
 
         let global = global_config(
-            dir.path(),
+            &fs,
+            &dir,
             &format!(
                 "license = \"global\"\n\
                  lib = \"~/templates/lib.md\"\n\
@@ -3417,7 +3466,7 @@ groups = ["rust"]
             home: None,
         };
 
-        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&fs, paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let config = loaded.config;
@@ -3456,19 +3505,19 @@ groups = ["rust"]
 
     #[test]
     fn global_config_repos_layer_by_priority() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let outside = dir.path().join("outside");
-        let kick = dir.path().join("config/kick");
+        let (fs, dir) = memory();
+        let home = dir.join("home");
+        let outside = dir.join("outside");
+        let kick = dir.join("config/kick");
         let repos_d = kick.join("repos.d");
 
-        fs::create_dir_all(home.join("a")).unwrap();
-        fs::create_dir_all(&outside).unwrap();
+        fs.create_dir_all(home.join("a")).unwrap();
+        fs.create_dir_all(&outside).unwrap();
 
         let write = |path: &str, contents: &str| {
             let path = repos_d.join(path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, contents).unwrap();
+            fs.create_dir_all(path.parent().unwrap()).unwrap();
+            fs.write(path, contents).unwrap();
         };
 
         // Loaded last despite its name, since it has the highest priority.
@@ -3492,15 +3541,15 @@ license = \"private\"\n",
         );
 
         // Configure sync root so relative `[repo."projects/b"]` resolves under it.
-        fs::create_dir_all(&kick).unwrap();
-        fs::write(
+        fs.create_dir_all(&kick).unwrap();
+        fs.write(
             kick.join("config.toml"),
             "version = \"1.0\"\nroot = \"~/repo\"\n",
         )
         .unwrap();
 
         // Only the repos.d repos declare repos.
-        let global = global_config(dir.path(), "license = \"top\"\npriority = 100\n", true);
+        let global = global_config(&fs, &dir, "license = \"top\"\npriority = 100\n", true);
 
         assert_eq!(
             global
@@ -3511,7 +3560,7 @@ license = \"private\"\n",
             ["other", "public", "a-private"]
         );
 
-        let (root, _, global_repos) = super::find_root(&outside, Some(&home), Some(&global));
+        let (root, _, global_repos) = super::find_root(&fs, &outside, Some(&home), Some(&global));
         assert_eq!(root, home);
         assert!(global_repos);
 
@@ -3527,7 +3576,7 @@ license = \"private\"\n",
             home: None,
         };
 
-        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&fs, paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let config = loaded.config;
@@ -3559,22 +3608,22 @@ license = \"private\"\n",
 
     #[test]
     fn global_config_repo_applies_only_to_listed_repos() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let kick = dir.path().join("config/kick");
+        let (fs, dir) = memory();
+        let home = dir.join("home");
+        let kick = dir.join("config/kick");
         let repos_d = kick.join("repos.d");
 
         let pub_dir = home.join("pub");
         let priv_dir = home.join("priv");
         let unlisted_dir = home.join("unlisted");
-        fs::create_dir_all(&pub_dir).unwrap();
-        fs::create_dir_all(&priv_dir).unwrap();
-        fs::create_dir_all(&unlisted_dir).unwrap();
+        fs.create_dir_all(&pub_dir).unwrap();
+        fs.create_dir_all(&priv_dir).unwrap();
+        fs.create_dir_all(&unlisted_dir).unwrap();
 
         let write = |path: &str, contents: &str| {
             let path = repos_d.join(path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, contents).unwrap();
+            fs.create_dir_all(path.parent().unwrap()).unwrap();
+            fs.write(path, contents).unwrap();
         };
 
         write(
@@ -3635,7 +3684,7 @@ license = \"private\"\n",
 
         // 1. Running globally (outside of any project): each repo only gets
         //    the settings of the config repo(s) listing it.
-        let global = global_config(dir.path(), top_kick, true);
+        let global = global_config(&fs, &dir, top_kick, true);
         let paths = Paths {
             root: &home,
             current: None,
@@ -3644,7 +3693,7 @@ license = \"private\"\n",
             redirect: None,
             home: None,
         };
-        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&fs, paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let config = loaded.config;
@@ -3661,7 +3710,7 @@ license = \"private\"\n",
         assert_eq!(badge_ids(&config, priv_repo), ["github"]);
 
         // 2. Running inside `~/priv`: only `private` applies, not `public`.
-        let global_in_project = global_config(dir.path(), top_kick, false);
+        let global_in_project = global_config(&fs, &dir, top_kick, false);
         let priv_paths = Paths {
             root: &priv_dir,
             current: None,
@@ -3671,7 +3720,7 @@ license = \"private\"\n",
             home: None,
         };
         let loaded = config::load_all_with(
-            &real(),
+            &fs,
             priv_paths,
             &templating,
             &defaults,
@@ -3697,7 +3746,7 @@ license = \"private\"\n",
             home: None,
         };
         let loaded = config::load_all_with(
-            &real(),
+            &fs,
             unlisted_paths,
             &templating,
             &defaults,
@@ -3716,14 +3765,15 @@ license = \"private\"\n",
 
     #[test]
     fn global_config_repo_priority_must_be_an_integer() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let repo = dir.path().join("config/kick/repos.d/bad");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&repo).unwrap();
-        fs::write(repo.join("Kick.toml"), "priority = \"high\"\n").unwrap();
+        let (fs, dir) = memory();
+        let home = dir.join("home");
+        let repo = dir.join("config/kick/repos.d/bad");
+        fs.create_dir_all(&home).unwrap();
+        fs.create_dir_all(&repo).unwrap();
+        fs.write(repo.join("Kick.toml"), "priority = \"high\"\n")
+            .unwrap();
 
-        let global = global_config(dir.path(), "", true);
+        let global = global_config(&fs, &dir, "", true);
         assert_eq!(global.repos[0].priority, 0);
 
         let templating = Templating::new().unwrap();
@@ -3738,7 +3788,7 @@ license = \"private\"\n",
             home: None,
         };
 
-        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&fs, paths, &templating, &defaults, Some(&global));
         let errors = loaded
             .warnings
             .iter()
@@ -3754,22 +3804,25 @@ license = \"private\"\n",
 
     #[test]
     fn global_relative_paths_resolve_against_config_dir() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let config_dir = dir.path().join("config/kick");
+        let (fs, dir) = memory();
+        let home = dir.join("home");
+        let config_dir = dir.join("config/kick");
 
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(config_dir.join("data")).unwrap();
-        fs::create_dir_all(config_dir.join("repos/a")).unwrap();
-        fs::write(config_dir.join("data/lib.md"), "lib template\n").unwrap();
+        fs.create_dir_all(&home).unwrap();
+        fs.create_dir_all(config_dir.join("data")).unwrap();
+        fs.create_dir_all(config_dir.join("repos/a")).unwrap();
+        fs.write(config_dir.join("data/lib.md"), "lib template\n")
+            .unwrap();
 
         // A template with the same relative path under the home directory
         // must not be the one used.
-        fs::create_dir_all(home.join("data")).unwrap();
-        fs::write(home.join("data/lib.md"), "wrong template\n").unwrap();
+        fs.create_dir_all(home.join("data")).unwrap();
+        fs.write(home.join("data/lib.md"), "wrong template\n")
+            .unwrap();
 
         let global = global_config(
-            dir.path(),
+            &fs,
+            &dir,
             "lib = \"data/lib.md\"\n\
              \n\
              [repo.\"repos/a\"]\n\
@@ -3795,7 +3848,7 @@ license = \"private\"\n",
             home: None,
         };
 
-        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&fs, paths, &templating, &defaults, Some(&global));
         // Without `root` in `config.toml`, relative repo keys are a warning.
         assert_eq!(loaded.warnings.len(), 1, "{:?}", loaded.warnings);
         assert!(
@@ -3808,20 +3861,21 @@ license = \"private\"\n",
 
         // With `root` configured, relative repo keys resolve against `root`,
         // while relative template paths still resolve against the config dir.
-        fs::write(
+        fs.write(
             config_dir.join("config.toml"),
             "version = \"1.0\"\nroot = \"~/sync-root\"\n",
         )
         .unwrap();
         let global = global_config(
-            dir.path(),
+            &fs,
+            &dir,
             "lib = \"data/lib.md\"\n\
              \n\
              [repo.\"repos/a\"]\n\
              url = \"https://example.com/a\"\n",
             true,
         );
-        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&fs, paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let config = loaded.config;
@@ -3845,17 +3899,18 @@ license = \"private\"\n",
 
     #[test]
     fn user_d_files_are_global_layers() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let config_dir = dir.path().join("config/kick");
+        let (fs, dir) = memory();
+        let home = dir.join("home");
+        let config_dir = dir.join("config/kick");
         let private = config_dir.join("user.d/private");
 
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(private.join("data")).unwrap();
-        fs::create_dir_all(private.join("repos/army")).unwrap();
-        fs::create_dir_all(config_dir.join("user.d/.git")).unwrap();
-        fs::write(private.join("data/lib.md"), "private lib\n").unwrap();
-        fs::write(
+        fs.create_dir_all(&home).unwrap();
+        fs.create_dir_all(private.join("data")).unwrap();
+        fs.create_dir_all(private.join("repos/army")).unwrap();
+        fs.create_dir_all(config_dir.join("user.d/.git")).unwrap();
+        fs.write(private.join("data/lib.md"), "private lib\n")
+            .unwrap();
+        fs.write(
             private.join("army.toml"),
             "lib = \"data/lib.md\"\n\
              [repo.\"repos/army\"]\n\
@@ -3864,20 +3919,21 @@ license = \"private\"\n",
              license = \"private\"\n",
         )
         .unwrap();
-        fs::write(
+        fs.write(
             config_dir.join("user.d/.git/config.toml"),
             "license = \"hidden\"\n",
         )
         .unwrap();
 
-        fs::write(
+        fs.write(
             config_dir.join("config.toml"),
             "version = \"1.0\"\nroot = \"~/work\"\n",
         )
         .unwrap();
 
         let global = global_config(
-            dir.path(),
+            &fs,
+            &dir,
             "license = \"global\"\n\
              [repo.\"~/a\"]\n\
              url = \"https://example.com/a\"\n\
@@ -3900,7 +3956,7 @@ license = \"private\"\n",
             home: None,
         };
 
-        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&fs, paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let config = loaded.config;
@@ -3933,32 +3989,35 @@ license = \"private\"\n",
         assert_eq!(sources, [global.path.clone(), private.join("army.toml")]);
 
         // Repos declared only under `user.d/` are found outside of a project.
-        let only = global_config(dir.path(), "license = \"global\"\n", true);
+        let only = global_config(&fs, &dir, "license = \"global\"\n", true);
         assert!(only.declares_repos());
         let (root, _, global_repos) =
-            super::find_root(&dir.path().join("config"), Some(&home), Some(&only));
+            super::find_root(&fs, &dir.join("config"), Some(&home), Some(&only));
         assert!(global_repos);
         assert_eq!(root, home);
     }
 
     #[test]
     fn user_d_layers_in_project() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("project");
-        fs::create_dir_all(&root).unwrap();
-        fs::write(
+        let (fs, dir) = memory();
+        let root = dir.join("project");
+        fs.create_dir_all(&root).unwrap();
+        fs.write(
             root.join("Kick.toml"),
             "[repo.\"x\"]\nurl = \"https://example.com/x\"\n",
         )
         .unwrap();
 
-        let user_d = dir.path().join("config/kick/user.d");
-        fs::create_dir_all(user_d.join("b")).unwrap();
-        fs::write(user_d.join("a.toml"), "license = \"a\"\n").unwrap();
-        fs::write(user_d.join("b/c.toml"), "license = \"c\"\n").unwrap();
-        fs::write(user_d.join("ignored.txt"), "license = \"txt\"\n").unwrap();
+        let user_d = dir.join("config/kick/user.d");
+        fs.create_dir_all(user_d.join("b")).unwrap();
+        fs.write(user_d.join("a.toml"), "license = \"a\"\n")
+            .unwrap();
+        fs.write(user_d.join("b/c.toml"), "license = \"c\"\n")
+            .unwrap();
+        fs.write(user_d.join("ignored.txt"), "license = \"txt\"\n")
+            .unwrap();
 
-        let global = global_config(dir.path(), "license = \"global\"\n", false);
+        let global = global_config(&fs, &dir, "license = \"global\"\n", false);
         assert_eq!(
             global.user_d,
             [user_d.join("a.toml"), user_d.join("b/c.toml")]
@@ -3976,7 +4035,7 @@ license = \"private\"\n",
             home: None,
         };
 
-        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&fs, paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
@@ -3992,19 +4051,20 @@ license = \"private\"\n",
 
     #[test]
     fn global_config_is_least_specific_in_project() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("project");
-        fs::create_dir_all(dir.path().join("home")).unwrap();
-        fs::create_dir_all(root.join("x")).unwrap();
+        let (fs, dir) = memory();
+        let root = dir.join("project");
+        fs.create_dir_all(dir.join("home")).unwrap();
+        fs.create_dir_all(root.join("x")).unwrap();
 
-        fs::write(
+        fs.write(
             root.join("Kick.toml"),
             "[deploy]\nuser = \"project\"\n\n[repo.\"x\"]\nurl = \"https://example.com/x\"\n",
         )
         .unwrap();
 
         let global = global_config(
-            dir.path(),
+            &fs,
+            &dir,
             "license = \"global\"\nbranch = \"trunk\"\n\n[deploy]\nuser = \"global\"\n\n[repo.\"~/a\"]\nurl = \"https://example.com/a\"\n",
             false,
         );
@@ -4021,7 +4081,7 @@ license = \"private\"\n",
             home: None,
         };
 
-        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&fs, paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
@@ -4045,20 +4105,21 @@ license = \"private\"\n",
 
     #[test]
     fn global_repo_section_applies_to_project_root() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("home/repo/rune");
-        fs::create_dir_all(&root).unwrap();
+        let (fs, dir) = memory();
+        let root = dir.join("home/repo/rune");
+        fs.create_dir_all(&root).unwrap();
 
-        let user_d = dir.path().join("config/kick/user.d");
-        fs::create_dir_all(&user_d).unwrap();
-        fs::write(
+        let user_d = dir.join("config/kick/user.d");
+        fs.create_dir_all(&user_d).unwrap();
+        fs.write(
             user_d.join("a.toml"),
             "[repo.\"~/repo/rune\"]\nlicense = \"user.d\"\n",
         )
         .unwrap();
 
         let global = global_config(
-            dir.path(),
+            &fs,
+            &dir,
             "branch = \"trunk\"\nlicense = \"global\"\n\n\
              [repo.\"~/repo/rune\"]\nbranch = \"rune\"\nlicense = \"rune\"\n\n\
              [repo.\"~/repo/other\"]\nbranch = \"other\"\n",
@@ -4077,7 +4138,7 @@ license = \"private\"\n",
             home: None,
         };
 
-        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&fs, paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
@@ -4122,6 +4183,7 @@ license = \"private\"\n",
         git(&repo, &["clone", "-q", "rune", "clone"]);
 
         let global = global_config(
+            &real(),
             &base,
             "branch = \"trunk\"\nlicense = \"global\"\n\n\
              [repo.\"~/repo/rune\"]\nbranch = \"rune\"\nlicense = \"rune\"\n\n\
@@ -4167,20 +4229,22 @@ license = \"private\"\n",
 
     #[test]
     fn global_repo_section_applies_under_project_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("project");
-        fs::create_dir_all(dir.path().join("home")).unwrap();
-        fs::create_dir_all(root.join("x")).unwrap();
+        let (fs, dir) = memory();
+        let root = dir.join("project");
+        fs.create_dir_all(dir.join("home")).unwrap();
+        fs.create_dir_all(root.join("x")).unwrap();
 
-        fs::write(
+        fs.write(
             root.join("Kick.toml"),
             "license = \"project\"\n\n[repo.\"x\"]\nurl = \"https://example.com/x\"\n",
         )
         .unwrap();
-        fs::write(root.join("x/Kick.toml"), "branch = \"own\"\n").unwrap();
+        fs.write(root.join("x/Kick.toml"), "branch = \"own\"\n")
+            .unwrap();
 
         let global = global_config(
-            dir.path(),
+            &fs,
+            &dir,
             &format!(
                 "branch = \"trunk\"\nlicense = \"global\"\n\n\
                  [repo.\"{root}\"]\nbranch = \"root\"\nlicense = \"root\"\n\n\
@@ -4202,7 +4266,7 @@ license = \"private\"\n",
             home: None,
         };
 
-        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&fs, paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
@@ -4247,13 +4311,14 @@ license = \"private\"\n",
             Some(env!("CARGO_PKG_NAME"))
         );
 
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("project");
-        fs::create_dir_all(dir.path().join("home")).unwrap();
-        fs::create_dir_all(root.join("templates")).unwrap();
-        fs::write(root.join("templates/lib.md"), "lib template\n").unwrap();
+        let (fs, dir) = memory();
+        let root = dir.join("project");
+        fs.create_dir_all(dir.join("home")).unwrap();
+        fs.create_dir_all(root.join("templates")).unwrap();
+        fs.write(root.join("templates/lib.md"), "lib template\n")
+            .unwrap();
 
-        fs::write(
+        fs.write(
             root.join("Kick.toml"),
             format!(
                 "lib = \"${{{UNSET}:-templates}}/lib.md\"\n\
@@ -4268,7 +4333,7 @@ license = \"private\"\n",
         )
         .unwrap();
 
-        let global = global_config(dir.path(), "", false);
+        let global = global_config(&fs, &dir, "", false);
 
         let templating = Templating::new().unwrap();
         let defaults = crate::config::defaults();
@@ -4282,7 +4347,7 @@ license = \"private\"\n",
             home: None,
         };
 
-        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&fs, paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let config = loaded.config;
@@ -4308,20 +4373,22 @@ license = \"private\"\n",
 
     #[test]
     fn global_paths_are_interpolated() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        fs::create_dir_all(home.join("templates")).unwrap();
-        fs::write(home.join("templates/lib.md"), "lib template\n").unwrap();
+        let (fs, dir) = memory();
+        let home = dir.join("home");
+        fs.create_dir_all(home.join("templates")).unwrap();
+        fs.write(home.join("templates/lib.md"), "lib template\n")
+            .unwrap();
 
-        fs::create_dir_all(dir.path().join("config/kick")).unwrap();
-        fs::write(
-            dir.path().join("config/kick/config.toml"),
+        fs.create_dir_all(dir.join("config/kick")).unwrap();
+        fs.write(
+            dir.join("config/kick/config.toml"),
             "version = \"1.0\"\nroot = \"~/repo\"\n",
         )
         .unwrap();
 
         let global = global_config(
-            dir.path(),
+            &fs,
+            &dir,
             &format!(
                 "lib = \"~/${{{UNSET}:-templates}}/lib.md\"\n\
                  \n\
@@ -4346,7 +4413,7 @@ license = \"private\"\n",
             home: None,
         };
 
-        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&fs, paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let config = loaded.config;
@@ -4376,12 +4443,12 @@ license = \"private\"\n",
 
     #[test]
     fn unset_variables_are_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("project");
-        fs::create_dir_all(dir.path().join("home")).unwrap();
-        fs::create_dir_all(&root).unwrap();
+        let (fs, dir) = memory();
+        let root = dir.join("project");
+        fs.create_dir_all(dir.join("home")).unwrap();
+        fs.create_dir_all(&root).unwrap();
 
-        fs::write(
+        fs.write(
             root.join("Kick.toml"),
             format!(
                 "[repo.\"repos/${UNSET}\"]\n\
@@ -4394,7 +4461,7 @@ license = \"private\"\n",
         )
         .unwrap();
 
-        let global = global_config(dir.path(), &format!("lib = \"~/${UNSET}/lib.md\"\n"), false);
+        let global = global_config(&fs, &dir, &format!("lib = \"~/${UNSET}/lib.md\"\n"), false);
 
         let templating = Templating::new().unwrap();
         let defaults = crate::config::defaults();
@@ -4408,7 +4475,7 @@ license = \"private\"\n",
             home: None,
         };
 
-        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&fs, paths, &templating, &defaults, Some(&global));
         let errors = loaded
             .warnings
             .iter()
@@ -4462,6 +4529,7 @@ license = \"private\"\n",
     /// Resolve `-p` arguments from `current`, returning the paths of the
     /// matching repos for each.
     fn select(
+        fs: &Filesystem,
         raw: &[&str],
         current: &Path,
         home: &Path,
@@ -4470,7 +4538,7 @@ license = \"private\"\n",
     ) -> Vec<Vec<String>> {
         raw.iter()
             .map(|raw| {
-                let filter = PathFilter::new(raw, current, Some(home), root, repos).unwrap();
+                let filter = PathFilter::new(fs, raw, current, Some(home), root, repos).unwrap();
 
                 repos
                     .iter()
@@ -4483,26 +4551,30 @@ license = \"private\"\n",
 
     #[test]
     fn path_filter_spellings() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().canonicalize().unwrap();
+        let (fs, dir) = memory();
+        let home = fs.canonicalize(&dir).unwrap();
         let root = home.join("projects");
 
-        fs::create_dir_all(root.join("repos/a/src/nested")).unwrap();
-        fs::create_dir_all(root.join("repos/ab")).unwrap();
-        fs::create_dir_all(root.join("repos/b")).unwrap();
-        fs::create_dir_all(root.join("other")).unwrap();
+        fs.create_dir_all(root.join("repos/a/src/nested")).unwrap();
+        fs.create_dir_all(root.join("repos/ab")).unwrap();
+        fs.create_dir_all(root.join("repos/b")).unwrap();
+        fs.create_dir_all(root.join("other")).unwrap();
 
         let repos = test_repos(&["repos/a", "repos/ab", "repos/b"]);
         let repos_dir = root.join("repos");
         let a = &[vec![String::from("repos/a")]][..];
 
         // Relative to the current directory.
-        assert_eq!(select(&["a"], &repos_dir, &home, &root, &repos), a);
-        assert_eq!(select(&["./a"], &repos_dir, &home, &root, &repos), a);
-        assert_eq!(select(&["a/"], &repos_dir, &home, &root, &repos), a);
-        assert_eq!(select(&["../repos/a"], &repos_dir, &home, &root, &repos), a);
+        assert_eq!(select(&fs, &["a"], &repos_dir, &home, &root, &repos), a);
+        assert_eq!(select(&fs, &["./a"], &repos_dir, &home, &root, &repos), a);
+        assert_eq!(select(&fs, &["a/"], &repos_dir, &home, &root, &repos), a);
+        assert_eq!(
+            select(&fs, &["../repos/a"], &repos_dir, &home, &root, &repos),
+            a
+        );
         assert_eq!(
             select(
+                &fs,
                 &["../../projects/repos/a/"],
                 &repos_dir,
                 &home,
@@ -4512,60 +4584,67 @@ license = \"private\"\n",
             a
         );
         assert_eq!(
-            select(&[".."], &root.join("repos/a/src"), &home, &root, &repos),
+            select(
+                &fs,
+                &[".."],
+                &root.join("repos/a/src"),
+                &home,
+                &root,
+                &repos
+            ),
             a
         );
         assert_eq!(
-            select(&["."], &root.join("repos/a"), &home, &root, &repos),
+            select(&fs, &["."], &root.join("repos/a"), &home, &root, &repos),
             a
         );
 
         // Absolute and home-relative.
         let absolute = root.join("repos/a");
         let absolute = absolute.to_str().unwrap();
-        assert_eq!(select(&[absolute], &home, &home, &root, &repos), a);
+        assert_eq!(select(&fs, &[absolute], &home, &home, &root, &repos), a);
         assert_eq!(
-            select(&["~/projects/repos/a"], &root, &home, &root, &repos),
+            select(&fs, &["~/projects/repos/a"], &root, &home, &root, &repos),
             a
         );
         assert_eq!(
-            select(&["~/projects/repos/a/"], &root, &home, &root, &repos),
+            select(&fs, &["~/projects/repos/a/"], &root, &home, &root, &repos),
             a
         );
 
         // A directory inside of a repo selects the repo.
         assert_eq!(
-            select(&["a/src/nested"], &repos_dir, &home, &root, &repos),
+            select(&fs, &["a/src/nested"], &repos_dir, &home, &root, &repos),
             a
         );
 
         // Spelled as a path relative to the root (from the root) as before.
-        assert_eq!(select(&["repos/a"], &root, &home, &root, &repos), a);
+        assert_eq!(select(&fs, &["repos/a"], &root, &home, &root, &repos), a);
 
         // A root which is relative to the current directory.
         assert_eq!(
-            select(&["a"], &repos_dir, &home, Path::new(".."), &repos),
+            select(&fs, &["a"], &repos_dir, &home, Path::new(".."), &repos),
             a
         );
 
         // Symlinks resolve to the repo they point to.
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(root.join("repos/a"), home.join("link")).unwrap();
-            assert_eq!(select(&["~/link"], &root, &home, &root, &repos), a);
-            assert_eq!(select(&["link/src"], &home, &home, &root, &repos), a);
+            fs.symlink(root.join("repos/a"), home.join("link")).unwrap();
+            assert_eq!(select(&fs, &["~/link"], &root, &home, &root, &repos), a);
+            assert_eq!(select(&fs, &["link/src"], &home, &home, &root, &repos), a);
         }
     }
 
     #[test]
     fn path_filter_glob_fallback() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().canonicalize().unwrap();
+        let (fs, dir) = memory();
+        let home = fs.canonicalize(&dir).unwrap();
         let root = home.join("projects");
 
-        fs::create_dir_all(root.join("repos/a")).unwrap();
-        fs::create_dir_all(root.join("repos/b")).unwrap();
-        fs::create_dir_all(root.join("sub")).unwrap();
+        fs.create_dir_all(root.join("repos/a")).unwrap();
+        fs.create_dir_all(root.join("repos/b")).unwrap();
+        fs.create_dir_all(root.join("sub")).unwrap();
 
         let repos = test_repos(&["repos/a", "repos/b"]);
         let sub = root.join("sub");
@@ -4573,7 +4652,14 @@ license = \"private\"\n",
         // Not a directory relative to the current directory, so it is matched
         // against the repo paths relative to the root.
         assert_eq!(
-            select(&["repos/*", "repos/b", "*a"], &sub, &home, &root, &repos),
+            select(
+                &fs,
+                &["repos/*", "repos/b", "*a"],
+                &sub,
+                &home,
+                &root,
+                &repos
+            ),
             [
                 vec![String::from("repos/a"), String::from("repos/b")],
                 vec![String::from("repos/b")],
@@ -4584,7 +4670,7 @@ license = \"private\"\n",
         // An existing directory which is not inside of a repo falls back as
         // well, and matches nothing.
         assert_eq!(
-            select(&[".", "nope"], &root, &home, &root, &repos),
+            select(&fs, &[".", "nope"], &root, &home, &root, &repos),
             [Vec::<String>::new(), Vec::new()]
         );
 
@@ -4596,9 +4682,9 @@ license = \"private\"\n",
         ];
         let filters = raw
             .iter()
-            .map(|r| PathFilter::new(r, &root, Some(&home), &root, &repos).unwrap())
+            .map(|r| PathFilter::new(&fs, r, &root, Some(&home), &root, &repos).unwrap())
             .collect::<Vec<_>>();
-        let error = check_path_filters(&root, &raw, &filters, repos.iter().map(|r| r.path()))
+        let error = check_path_filters(&fs, &root, &raw, &filters, repos.iter().map(|r| r.path()))
             .unwrap_err()
             .to_string();
         assert!(
@@ -4609,10 +4695,10 @@ license = \"private\"\n",
 
     #[test]
     fn path_filter_patterns() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().canonicalize().unwrap();
+        let (fs, dir) = memory();
+        let home = fs.canonicalize(&dir).unwrap();
         let repos = test_repos(&["repos/a", "repos/b", "repos/[a]"]);
-        let select = |raw: &str| select(&[raw], &home, &home, &home, &repos).remove(0);
+        let select = |raw: &str| select(&fs, &[raw], &home, &home, &home, &repos).remove(0);
 
         assert_eq!(select("repos/?"), ["repos/a", "repos/b"]);
         assert_eq!(select("repos/[!a]"), ["repos/b"]);
@@ -4620,7 +4706,7 @@ license = \"private\"\n",
         assert_eq!(select("repos/[a]"), ["repos/[a]"]);
         assert_eq!(select("repos/[[]a]"), ["repos/[a]"]);
 
-        let Err(error) = PathFilter::new("repos/[a", &home, Some(&home), &home, &repos) else {
+        let Err(error) = PathFilter::new(&fs, "repos/[a", &home, Some(&home), &home, &repos) else {
             panic!("expected an error");
         };
 
@@ -4630,28 +4716,29 @@ license = \"private\"\n",
 
     #[test]
     fn global_repos_from_inside_project() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
+        let (fs, dir) = memory();
+        let base = fs.canonicalize(&dir).unwrap();
         let home = base.join("home");
         let project = home.join("project");
         let other = home.join("src/other");
 
-        fs::create_dir_all(project.join("repos/inner/src")).unwrap();
-        fs::create_dir_all(other.join("src")).unwrap();
-        fs::create_dir_all(home.join("src/third")).unwrap();
-        fs::create_dir_all(home.join("unregistered")).unwrap();
-        fs::write(project.join("Kick.toml"), "license = \"MIT\"\n").unwrap();
+        fs.create_dir_all(project.join("repos/inner/src")).unwrap();
+        fs.create_dir_all(other.join("src")).unwrap();
+        fs.create_dir_all(home.join("src/third")).unwrap();
+        fs.create_dir_all(home.join("unregistered")).unwrap();
+        fs.write(project.join("Kick.toml"), "license = \"MIT\"\n")
+            .unwrap();
 
         const GLOBAL: &str = "[repo.\"~/src/other\"]\nurl = \"https://example.com/other\"\n\
              [repo.\"~/src/third\"]\nurl = \"https://example.com/third\"\n\
              [repo.\"~/project\"]\nurl = \"https://example.com/project\"\n";
 
-        let global = global_config(&base, GLOBAL, true);
+        let global = global_config(&fs, &base, GLOBAL, true);
 
         let current = project.join("repos/inner/src");
-        let (root, _, global_repos) = super::find_root(&current, Some(&home), Some(&global));
+        let (root, _, global_repos) = super::find_root(&fs, &current, Some(&home), Some(&global));
         assert!(!global_repos);
-        assert_eq!(current.join(&root).canonicalize().unwrap(), project);
+        assert_eq!(fs.canonicalize(current.join(&root)).unwrap(), project);
 
         let opts = |all: bool, paths: &[&str]| RepoOptions {
             all,
@@ -4662,7 +4749,7 @@ license = \"private\"\n",
         let switch = |opts: &RepoOptions, global: &crate::global::Global| {
             selects_global_repos(
                 &fanfare::testing::Recorder::new(),
-                &real(),
+                &fs,
                 &current,
                 &root,
                 Some(opts),
@@ -4697,14 +4784,14 @@ license = \"private\"\n",
         assert!(!switch(&opts(false, &["~/unregistered"]), &global));
 
         // Without global repos nothing changes.
-        let empty = global_config(&base, "license = \"MIT\"\n", true);
+        let empty = global_config(&fs, &base, "license = \"MIT\"\n", true);
         assert!(!switch(&opts(true, &[]), &empty));
         assert!(!switch(&with_set, &empty));
         assert!(!switch(&opts(false, &["~/src/other"]), &empty));
 
         // Once switched, the root is the home directory and the same arguments
         // select among the global repos.
-        let global = global_config(&base, GLOBAL, true);
+        let global = global_config(&fs, &base, GLOBAL, true);
 
         let templating = Templating::new().unwrap();
         let defaults = crate::config::defaults();
@@ -4718,7 +4805,7 @@ license = \"private\"\n",
             home: None,
         };
 
-        let loaded = config::load_all_with(&real(), paths, &templating, &defaults, Some(&global));
+        let loaded = config::load_all_with(&fs, paths, &templating, &defaults, Some(&global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let (repos, from_group) = collect_repos(
@@ -4739,6 +4826,7 @@ license = \"private\"\n",
 
         assert_eq!(
             select(
+                &fs,
                 &["../../../../src/other", "~/src/third/", ".."],
                 &current,
                 &home,
@@ -4834,14 +4922,14 @@ license = \"private\"\n",
 
     #[test]
     fn selection_names() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap().join("project");
-        fs::create_dir_all(root.join("repos/plain")).unwrap();
-        fs::create_dir_all(root.join("repos/named")).unwrap();
-        fs::create_dir_all(root.join("repos/aliased")).unwrap();
-        fs::create_dir_all(root.join("repos/own")).unwrap();
+        let (fs, dir) = memory();
+        let root = fs.canonicalize(&dir).unwrap().join("project");
+        fs.create_dir_all(root.join("repos/plain")).unwrap();
+        fs.create_dir_all(root.join("repos/named")).unwrap();
+        fs.create_dir_all(root.join("repos/aliased")).unwrap();
+        fs.create_dir_all(root.join("repos/own")).unwrap();
 
-        fs::write(
+        fs.write(
             root.join("Kick.toml"),
             "[repo.\"repos/plain\"]\nurl = \"https://example.com/plain\"\n\
              [repo.\"repos/named\"]\nurl = \"https://example.com/named\"\nname = \"crate-name\"\n\
@@ -4851,7 +4939,8 @@ license = \"private\"\n",
         .unwrap();
 
         // A repo's own Kick.toml is more specific than the project's.
-        fs::write(root.join("repos/own/Kick.toml"), "alias = \"inner\"\n").unwrap();
+        fs.write(root.join("repos/own/Kick.toml"), "alias = \"inner\"\n")
+            .unwrap();
 
         let templating = Templating::new().unwrap();
         let defaults = crate::config::defaults();
@@ -4865,14 +4954,14 @@ license = \"private\"\n",
             home: None,
         };
 
-        let loaded = config::load_all(paths, &templating, &defaults);
+        let loaded = config::load_all(&fs, paths, &templating, &defaults);
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
         let name = |path: &str| {
             loaded
                 .config
-                .selection_name(&root, RelativePath::new(path))
+                .selection_name(&fs, &root, RelativePath::new(path))
                 .map(|n| n.into_owned())
         };
 
@@ -4893,17 +4982,17 @@ license = \"private\"\n",
 
     #[test]
     fn global_repos_by_name_from_inside_project() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
+        let (fs, dir) = memory();
+        let base = fs.canonicalize(&dir).unwrap();
         let home = base.join("home");
         let project = home.join("project");
 
-        fs::create_dir_all(project.join("repos/inner/src")).unwrap();
-        fs::create_dir_all(project.join("repos/shared")).unwrap();
-        fs::create_dir_all(home.join("src/other")).unwrap();
-        fs::create_dir_all(home.join("src/aiocp")).unwrap();
-        fs::create_dir_all(home.join("src/shared")).unwrap();
-        fs::write(
+        fs.create_dir_all(project.join("repos/inner/src")).unwrap();
+        fs.create_dir_all(project.join("repos/shared")).unwrap();
+        fs.create_dir_all(home.join("src/other")).unwrap();
+        fs.create_dir_all(home.join("src/aiocp")).unwrap();
+        fs.create_dir_all(home.join("src/shared")).unwrap();
+        fs.write(
             project.join("Kick.toml"),
             "[repo.\"repos/inner\"]\nurl = \"https://example.com/inner\"\n\
              [repo.\"repos/shared\"]\nurl = \"https://example.com/shared\"\n",
@@ -4914,10 +5003,10 @@ license = \"private\"\n",
              [repo.\"~/src/aiocp\"]\nurl = \"https://example.com/aiocp\"\nname = \"iocp\"\n\
              [repo.\"~/src/shared\"]\nurl = \"https://example.com/shared\"\n";
 
-        let global = global_config(&base, GLOBAL, true);
+        let global = global_config(&fs, &base, GLOBAL, true);
 
         let current = project.join("repos/inner/src");
-        let (root, _, global_repos) = super::find_root(&current, Some(&home), Some(&global));
+        let (root, _, global_repos) = super::find_root(&fs, &current, Some(&home), Some(&global));
         assert!(!global_repos);
 
         let opts = |names: &[&str]| RepoOptions {
@@ -4928,7 +5017,7 @@ license = \"private\"\n",
         let switch = |opts: &RepoOptions| {
             selects_global_repos(
                 &fanfare::testing::Recorder::new(),
-                &real(),
+                &fs,
                 &current,
                 &root,
                 Some(opts),
@@ -4950,10 +5039,10 @@ license = \"private\"\n",
         assert!(!switch(&opts(&[])));
 
         // Without global repos nothing changes.
-        let empty = global_config(&base, "license = \"MIT\"\n", true);
+        let empty = global_config(&fs, &base, "license = \"MIT\"\n", true);
         assert!(!selects_global_repos(
             &fanfare::testing::Recorder::new(),
-            &real(),
+            &fs,
             &current,
             &root,
             Some(&opts(&["other"])),
@@ -4963,17 +5052,19 @@ license = \"private\"\n",
 
     #[test]
     fn project_root_repo_by_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
+        let (fs, dir) = memory();
+        let base = fs.canonicalize(&dir).unwrap();
         let home = base.join("home");
         // A standalone project without `[repo]` sections, so the root is the
         // repo, named after its directory.
         let project = home.join("standalone");
-        fs::create_dir_all(&project).unwrap();
-        fs::create_dir_all(home.join("src/standalone")).unwrap();
-        fs::write(project.join("Kick.toml"), "license = \"MIT\"\n").unwrap();
+        fs.create_dir_all(&project).unwrap();
+        fs.create_dir_all(home.join("src/standalone")).unwrap();
+        fs.write(project.join("Kick.toml"), "license = \"MIT\"\n")
+            .unwrap();
 
         let global = global_config(
+            &fs,
             &base,
             "[repo.\"~/src/standalone\"]\nurl = \"https://example.com/standalone\"\n",
             true,
@@ -4986,7 +5077,7 @@ license = \"private\"\n",
 
         assert!(!selects_global_repos(
             &fanfare::testing::Recorder::new(),
-            &real(),
+            &fs,
             &project,
             &project,
             Some(&opts),
@@ -4997,6 +5088,7 @@ license = \"private\"\n",
     /// Write configuration files relative to the global configuration
     /// directory and return a [`Global`] for them.
     fn discover_config(
+        fs: &Filesystem,
         base: &Path,
         files: &[(&str, &str)],
         provides_repos: bool,
@@ -5005,33 +5097,37 @@ license = \"private\"\n",
 
         for (path, contents) in files {
             let path = kick.join(path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, contents).unwrap();
+            fs.create_dir_all(path.parent().unwrap()).unwrap();
+            fs.write(path, contents).unwrap();
         }
 
-        crate::global::Global::new(&kick.join("Kick.toml"), &base.join("home"), provides_repos)
+        crate::global::Global::new(
+            fs,
+            &kick.join("Kick.toml"),
+            &base.join("home"),
+            provides_repos,
+        )
     }
 
     /// Create projects with an empty `Kick.toml`.
-    fn projects(dir: &Path, names: &[&str]) {
+    fn projects(fs: &Filesystem, dir: &Path, names: &[&str]) {
         for name in names {
-            fs::create_dir_all(dir.join(name)).unwrap();
-            fs::write(dir.join(name).join("Kick.toml"), "").unwrap();
+            fs.create_dir_all(dir.join(name)).unwrap();
+            fs.write(dir.join(name).join("Kick.toml"), "").unwrap();
         }
     }
 
     /// The path, license and source of each repo, outside of any project.
-    fn discovered_repos(home: &Path, global: &crate::global::Global) -> Vec<[String; 3]> {
+    fn discovered_repos(
+        fs: &Filesystem,
+        home: &Path,
+        global: &crate::global::Global,
+    ) -> Vec<[String; 3]> {
         let templating = Templating::new().unwrap();
         let defaults = crate::config::defaults();
 
-        let loaded = config::load_all_with(
-            &real(),
-            root_paths(home),
-            &templating,
-            &defaults,
-            Some(global),
-        );
+        let loaded =
+            config::load_all_with(fs, root_paths(home), &templating, &defaults, Some(global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
@@ -5056,17 +5152,12 @@ license = \"private\"\n",
     }
 
     /// The license of the project at `root`, loaded from inside of it.
-    fn license_inside(root: &Path, global: &crate::global::Global) -> String {
+    fn license_inside(fs: &Filesystem, root: &Path, global: &crate::global::Global) -> String {
         let templating = Templating::new().unwrap();
         let defaults = crate::config::defaults();
 
-        let loaded = config::load_all_with(
-            &real(),
-            root_paths(root),
-            &templating,
-            &defaults,
-            Some(global),
-        );
+        let loaded =
+            config::load_all_with(fs, root_paths(root), &templating, &defaults, Some(global));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
@@ -5095,7 +5186,7 @@ license = \"private\"\n",
         let repo = home.join("repo");
 
         // Not a git checkout, which is fine.
-        projects(&repo, &["plain", ".hidden", "group/nested"]);
+        projects(&real(), &repo, &["plain", ".hidden", "group/nested"]);
         fs::create_dir_all(repo.join("no-kick-toml")).unwrap();
         fs::write(repo.join("Kick.toml.bak"), "").unwrap();
 
@@ -5106,6 +5197,7 @@ license = \"private\"\n",
 
         // `~/missing` is not an error.
         let global = discover_config(
+            &real(),
             &base,
             &[(
                 "repos.d/a/Kick.toml",
@@ -5115,7 +5207,7 @@ license = \"private\"\n",
         );
 
         assert_eq!(
-            discovered_repos(&home, &global),
+            discovered_repos(&real(), &home, &global),
             [
                 ["repo/main", "a", DISCOVERED],
                 ["repo/plain", "a", DISCOVERED]
@@ -5125,18 +5217,19 @@ license = \"private\"\n",
 
     #[test]
     fn discovers_from_every_global_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
+        let (fs, dir) = memory();
+        let base = fs.canonicalize(&dir).unwrap();
         let home = base.join("home");
 
         for parent in ["top", "user", "repo", "repo-user"] {
-            projects(&home.join(parent), &["p"]);
+            projects(&fs, &home.join(parent), &["p"]);
         }
 
         // Relative entries resolve against the directory of the file.
-        projects(&base.join("rel"), &["p"]);
+        projects(&fs, &base.join("rel"), &["p"]);
 
         let global = discover_config(
+            &fs,
             &base,
             &[
                 ("Kick.toml", "license = \"top\"\ndiscover = [\"~/top\"]\n"),
@@ -5153,7 +5246,7 @@ license = \"private\"\n",
             true,
         );
 
-        let repos = discovered_repos(&home, &global)
+        let repos = discovered_repos(&fs, &home, &global)
             .into_iter()
             .map(|[path, license, _]| (path, license))
             .collect::<Vec<_>>();
@@ -5177,10 +5270,11 @@ license = \"private\"\n",
 
     #[test]
     fn discover_skips_configuration_directories() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
+        let (fs, dir) = memory();
+        let base = fs.canonicalize(&dir).unwrap();
 
         let global = discover_config(
+            &fs,
             &base,
             &[
                 ("Kick.toml", "discover = [\"..\", \"repos.d\"]\n"),
@@ -5195,30 +5289,25 @@ license = \"private\"\n",
 
     #[test]
     fn discover_is_validated() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
+        let (fs, dir) = memory();
+        let base = fs.canonicalize(&dir).unwrap();
         let home = base.join("home");
-        projects(&home.join("repo"), &["p"]);
+        projects(&fs, &home.join("repo"), &["p"]);
 
         let templating = Templating::new().unwrap();
         let defaults = crate::config::defaults();
 
         let warnings = |root: &Path, global: &crate::global::Global| {
-            config::load_all_with(
-                &real(),
-                root_paths(root),
-                &templating,
-                &defaults,
-                Some(global),
-            )
-            .warnings
-            .iter()
-            .map(|w| w.to_string())
-            .collect::<Vec<_>>()
+            config::load_all_with(&fs, root_paths(root), &templating, &defaults, Some(global))
+                .warnings
+                .iter()
+                .map(|w| w.to_string())
+                .collect::<Vec<_>>()
         };
 
         // One bad entry does not affect the others.
         let global = discover_config(
+            &fs,
             &base,
             &[("Kick.toml", "discover = [1, \"~/repo\"]\n")],
             true,
@@ -5230,9 +5319,10 @@ license = \"private\"\n",
 
         // It is not a setting of a project.
         let project = base.join("project");
-        fs::create_dir_all(&project).unwrap();
-        fs::write(project.join("Kick.toml"), "discover = [\"..\"]\n").unwrap();
-        let global = discover_config(&base, &[("Kick.toml", "")], false);
+        fs.create_dir_all(&project).unwrap();
+        fs.write(project.join("Kick.toml"), "discover = [\"..\"]\n")
+            .unwrap();
+        let global = discover_config(&fs, &base, &[("Kick.toml", "")], false);
         let found = warnings(&project, &global);
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].contains("unsupported key: discover"), "{found:?}");
@@ -5240,10 +5330,14 @@ license = \"private\"\n",
 
     #[test]
     fn section_takes_precedence_over_discover() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
+        let (fs, dir) = memory();
+        let base = fs.canonicalize(&dir).unwrap();
         let home = base.join("home");
-        projects(&home.join("repo"), &["listed", "no-url", "top", "unlisted"]);
+        projects(
+            &fs,
+            &home.join("repo"),
+            &["listed", "no-url", "top", "unlisted"],
+        );
 
         // `b` has the highest priority, but only claims what no section names.
         let files = [
@@ -5263,10 +5357,10 @@ license = \"private\"\n",
             ),
         ];
 
-        let global = discover_config(&base, &files, true);
+        let global = discover_config(&fs, &base, &files, true);
 
         assert_eq!(
-            discovered_repos(&home, &global),
+            discovered_repos(&fs, &home, &global),
             [
                 ["repo/listed", "a", "~/repo/listed (global)"],
                 ["repo/no-url", "a", DISCOVERED],
@@ -5275,8 +5369,8 @@ license = \"private\"\n",
             ]
         );
 
-        let global = discover_config(&base, &files, false);
-        let license = |name: &str| license_inside(&home.join("repo").join(name), &global);
+        let global = discover_config(&fs, &base, &files, false);
+        let license = |name: &str| license_inside(&fs, &home.join("repo").join(name), &global);
         assert_eq!(license("listed"), "a");
         assert_eq!(license("no-url"), "a");
         assert_eq!(license("top"), "top");
@@ -5285,10 +5379,10 @@ license = \"private\"\n",
 
     #[test]
     fn last_discover_claims_project() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
+        let (fs, dir) = memory();
+        let base = fs.canonicalize(&dir).unwrap();
         let home = base.join("home");
-        projects(&home.join("repo"), &["p"]);
+        projects(&fs, &home.join("repo"), &["p"]);
 
         let files = [
             (
@@ -5301,9 +5395,9 @@ license = \"private\"\n",
             ),
         ];
 
-        let global = discover_config(&base, &files, true);
+        let global = discover_config(&fs, &base, &files, true);
         assert_eq!(
-            discovered_repos(&home, &global),
+            discovered_repos(&fs, &home, &global),
             [["repo/p", "a", DISCOVERED]]
         );
 
@@ -5311,7 +5405,7 @@ license = \"private\"\n",
         let templating = Templating::new().unwrap();
         let defaults = crate::config::defaults();
         let loaded = config::load_all_with(
-            &real(),
+            &fs,
             root_paths(&home),
             &templating,
             &defaults,
@@ -5323,18 +5417,18 @@ license = \"private\"\n",
 
     #[test]
     fn discovered_repos_are_selected_like_declared_ones() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
+        let (fs, dir) = memory();
+        let base = fs.canonicalize(&dir).unwrap();
         let home = base.join("home");
         let outside = base.join("outside");
         let project = home.join("project");
-        fs::create_dir_all(&outside).unwrap();
-        projects(&home, &["project"]);
+        fs.create_dir_all(&outside).unwrap();
+        projects(&fs, &home, &["project"]);
 
         let files = [("repos.d/a/Kick.toml", "discover = [\"~/repo\"]\n")];
 
         let find = |global: &crate::global::Global| {
-            let (_, _, global_repos) = super::find_root(&outside, Some(&home), Some(global));
+            let (_, _, global_repos) = super::find_root(&fs, &outside, Some(&home), Some(global));
             global_repos
         };
 
@@ -5354,26 +5448,26 @@ license = \"private\"\n",
         };
 
         // Nothing is discovered, so there are no global repos.
-        let global = discover_config(&base, &files, true);
+        let global = discover_config(&fs, &base, &files, true);
         assert!(!find(&global));
         assert!(!selects_global_repos(
             &fanfare::testing::Recorder::new(),
-            &real(),
+            &fs,
             &project,
             &project,
             Some(&all),
             &global
         ));
 
-        projects(&home.join("repo"), &["p"]);
-        let global = discover_config(&base, &files, true);
+        projects(&fs, &home.join("repo"), &["p"]);
+        let global = discover_config(&fs, &base, &files, true);
         assert!(find(&global));
 
         for opts in [&all, &by_path, &by_name] {
             assert!(
                 selects_global_repos(
                     &fanfare::testing::Recorder::new(),
-                    &real(),
+                    &fs,
                     &project,
                     &project,
                     Some(opts),
@@ -5392,13 +5486,14 @@ license = \"private\"\n",
         let main = repo.join("main");
         let linked = base.join("elsewhere");
 
-        projects(&repo, &["own"]);
+        projects(&real(), &repo, &["own"]);
         fs::write(repo.join("own/Kick.toml"), "license = \"own\"\n").unwrap();
         init(&main);
         fs::write(main.join("Kick.toml"), "").unwrap();
         git(&main, &["worktree", "add", "-q", linked.to_str().unwrap()]);
 
         let global = discover_config(
+            &real(),
             &base,
             &[(
                 "repos.d/a/Kick.toml",
@@ -5407,12 +5502,12 @@ license = \"private\"\n",
             false,
         );
 
-        assert_eq!(license_inside(&main, &global), "a");
-        assert_eq!(license_inside(&linked, &global), "a");
+        assert_eq!(license_inside(&real(), &main, &global), "a");
+        assert_eq!(license_inside(&real(), &linked, &global), "a");
         // The project's own configuration takes precedence.
-        assert_eq!(license_inside(&repo.join("own"), &global), "own");
+        assert_eq!(license_inside(&real(), &repo.join("own"), &global), "own");
         // A project which is not discovered is unaffected.
-        assert_ne!(license_inside(&base, &global), "a");
+        assert_ne!(license_inside(&real(), &base, &global), "a");
     }
 
     #[test]
@@ -5428,7 +5523,7 @@ license = \"private\"\n",
             &base,
             &["remote", "add", "origin", "https://example.com/base"],
         );
-        projects(&repo, &["plain"]);
+        projects(&real(), &repo, &["plain"]);
 
         for name in ["no-origin", "origin", "unselected"] {
             init(&repo.join(name));
@@ -5442,7 +5537,12 @@ license = \"private\"\n",
             );
         }
 
-        let global = discover_config(&base, &[("Kick.toml", "discover = [\"~/repo\"]\n")], true);
+        let global = discover_config(
+            &real(),
+            &base,
+            &[("Kick.toml", "discover = [\"~/repo\"]\n")],
+            true,
+        );
 
         let templating = Templating::new().unwrap();
         let defaults = crate::config::defaults();
@@ -5472,6 +5572,7 @@ license = \"private\"\n",
         let system = crate::system::detect(&fanfare::testing::Recorder::new()).unwrap();
         super::load_discovered_urls(
             &fanfare::testing::Recorder::new(),
+            &real(),
             &mut repos,
             &home,
             system.git.first(),
@@ -5519,7 +5620,7 @@ license = \"private\"\n",
         }));
 
         let continued = |exec: &Execution| {
-            continued_worktree(root, exec, &repos, true).map_err(|error| error.to_string())
+            continued_worktree(&real(), root, exec, &repos, true).map_err(|error| error.to_string())
         };
 
         assert_eq!(continued(&new(None)), Ok(None));
@@ -5576,12 +5677,12 @@ license = \"private\"\n",
         );
 
         assert_eq!(
-            continued_worktree(root, &exec, &repos, false).unwrap(),
+            continued_worktree(&real(), root, &exec, &repos, false).unwrap(),
             Some(("".into(), "wt".into()))
         );
 
         fs::remove_dir_all(root.join("wt")).unwrap();
-        assert!(continued_worktree(root, &exec, &repos, false).is_err());
+        assert!(continued_worktree(&real(), root, &exec, &repos, false).is_err());
     }
 
     #[test]
@@ -5609,7 +5710,7 @@ license = \"private\"\n",
 
         let plain = RepoOptions::default();
         assert!(
-            nested_worktree(paths, Some(&plain), false, &repos, false)
+            nested_worktree(&real(), paths, Some(&plain), false, &repos, false)
                 .unwrap()
                 .is_some()
         );
@@ -5620,8 +5721,45 @@ license = \"private\"\n",
         };
         assert!(with_set.is_all());
         assert_eq!(
-            nested_worktree(paths, Some(&with_set), false, &repos, false).unwrap(),
+            nested_worktree(&real(), paths, Some(&with_set), false, &repos, false).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn finds_root_from_current_directory() {
+        let (fs, dir) = memory();
+        let project = dir.join("project");
+        let checkout = dir.join("checkout");
+
+        fs.create_dir_all(project.join("repos/a/.git")).unwrap();
+        fs.create_dir_all(project.join("repos/a/src")).unwrap();
+        fs.write(project.join("Kick.toml"), "").unwrap();
+        fs.write(project.join("repos/a/Kick.toml"), "").unwrap();
+        fs.create_dir_all(checkout.join("src")).unwrap();
+        fs.write(checkout.join(".git"), "gitdir: /elsewhere\n")
+            .unwrap();
+
+        let find = |current: &Path| {
+            let (root, current, global) = super::find_root(&fs, current, None, None);
+            assert!(!global);
+            (root, current.unwrap().to_string())
+        };
+
+        // The outermost `Kick.toml`, relative to the current directory.
+        assert_eq!(
+            find(&project.join("repos/a/src")),
+            (Path::new("../../..").to_owned(), "repos/a/src".to_owned())
+        );
+        assert_eq!(find(&project), (Path::new(".").to_owned(), String::new()));
+
+        // Without one it's the checkout, whose `.git` can be a file.
+        assert_eq!(
+            find(&checkout.join("src")),
+            (Path::new("..").to_owned(), "src".to_owned())
+        );
+
+        // Outside of both it's the current directory.
+        assert_eq!(find(&dir), (dir.clone(), String::new()));
     }
 }

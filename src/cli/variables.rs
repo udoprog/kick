@@ -52,20 +52,19 @@ pub(crate) fn variables(cx: &Ctxt<'_>, repo: &Repo) -> Result<Table> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use crate::config;
     use crate::ctxt::Paths;
     use crate::model::{Repo, RepoSource};
     use crate::templates::Templating;
+    use crate::testing::memory;
 
     #[test]
     fn effective_variables_merge_layers() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        fs::create_dir_all(root.join("repos/a")).unwrap();
+        let (fs, dir) = memory();
+        let root = fs.canonicalize(&dir).unwrap();
+        fs.create_dir_all(root.join("repos/a")).unwrap();
 
-        fs::write(
+        fs.write(
             root.join("Kick.toml"),
             "[variables]\nbase = 1\nshared = \"base\"\n\
              [repo.\"repos/a\"]\nurl = \"https://example.com/a\"\nbranch = \"develop\"\n\
@@ -73,7 +72,7 @@ mod tests {
         )
         .unwrap();
 
-        fs::write(
+        fs.write(
             root.join("repos/a/Kick.toml"),
             "[variables]\nlocal = true\n",
         )
@@ -91,7 +90,7 @@ mod tests {
             home: None,
         };
 
-        let loaded = config::load_all(paths, &templating, &defaults);
+        let loaded = config::load_all(&fs, paths, &templating, &defaults);
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 

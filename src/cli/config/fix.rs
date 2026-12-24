@@ -62,7 +62,7 @@ pub(super) fn entry(
 /// directory, and how many of them could not be loaded.
 fn outdated(cx: &Cx<'_>, global: &Global) -> Result<(BTreeSet<PathBuf>, usize)> {
     let (root, _, provides_repos) =
-        crate::cli::find_root(cx.current_dir, Some(cx.home), Some(global));
+        crate::cli::find_root(cx.fs, cx.current_dir, Some(cx.home), Some(global));
 
     // NB: The root is relative to the current directory if it is above it. Files
     // are updated by their absolute path, so without a current directory.

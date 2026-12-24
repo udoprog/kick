@@ -35,9 +35,10 @@
 //! root or the repo of the project it resolves to, over the rest of the global
 //! configuration and under the project's own. Other sections are ignored.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -125,6 +126,8 @@ impl ConfigRepo {
 /// The user-global configuration.
 #[derive(Debug, Clone)]
 pub(crate) struct Global {
+    /// The filesystem the configuration is on.
+    pub(crate) fs: Filesystem,
     /// The path of the global `Kick.toml`, or of the single file this layer
     /// is loaded from.
     pub(crate) path: PathBuf,
@@ -154,14 +157,15 @@ impl Global {
     /// The global configuration at `path`, discovering the files under the
     /// `user.d/` directory and the repos under the `repos.d/` directory next
     /// to it.
-    pub(crate) fn new(path: &Path, home: &Path, provides_repos: bool) -> Self {
+    pub(crate) fn new(fs: &Filesystem, path: &Path, home: &Path, provides_repos: bool) -> Self {
         let dir = config_dir(path, home);
-        let user_d = user_d_files(&dir.join(USER_D));
-        let repos = config_repos(&dir.join(REPOS_D));
-        let root = read_sync_root(dir, home);
+        let user_d = user_d_files(fs, &dir.join(USER_D));
+        let repos = config_repos(fs, &dir.join(REPOS_D));
+        let root = read_sync_root(fs, dir, home);
         let config_toml_path = dir.join(CONFIG_TOML);
 
         let mut global = Self {
+            fs: fs.clone(),
             path: path.to_owned(),
             home: home.to_owned(),
             provides_repos,
@@ -187,15 +191,15 @@ impl Global {
         for layer in self.layers() {
             let mut in_layer = BTreeMap::new();
 
-            for entry in discover_entries(&layer.path) {
+            for entry in discover_entries(&self.fs, &layer.path) {
                 // NB: Errors are reported when the configuration is loaded.
                 let Ok(parent) = resolve_config(&self.home, layer.dir(), &entry, interpolate::env)
                 else {
                     continue;
                 };
 
-                for dir in project_dirs(&parent) {
-                    let Ok(canonical) = dir.canonicalize() else {
+                for dir in project_dirs(&self.fs, &parent) {
+                    let Ok(canonical) = self.fs.canonicalize(&dir) else {
                         continue;
                     };
 
@@ -217,18 +221,18 @@ impl Global {
 
         // The configuration directories hold a `Kick.toml` too.
         for dir in self.files().filter_map(Path::parent) {
-            if let Ok(dir) = dir.canonicalize() {
+            if let Ok(dir) = self.fs.canonicalize(dir) {
                 found.remove(&dir);
             }
         }
 
         for layer in self.layers() {
-            for key in repo_sections(&layer.path).keys() {
+            for key in repo_sections(&self.fs, &layer.path).keys() {
                 let Ok(dir) = layer.resolve_repo(key) else {
                     continue;
                 };
 
-                if let Ok(canonical) = dir.canonicalize()
+                if let Ok(canonical) = self.fs.canonicalize(&dir)
                     && let Some(discovered) = found.get_mut(&canonical)
                 {
                     discovered.dir = dir;
@@ -254,6 +258,7 @@ impl Global {
     /// which relative paths in it are resolved against.
     pub(crate) fn layer(&self, path: &Path) -> Self {
         Self {
+            fs: self.fs.clone(),
             path: path.to_owned(),
             home: self.home.clone(),
             provides_repos: self.provides_repos,
@@ -289,7 +294,7 @@ impl Global {
     pub(crate) fn loads(&self, path: &Path) -> bool {
         let path = normalize(path);
 
-        if path == normalize(&self.path) || self.files().any(|f| same_path(f, &path)) {
+        if path == normalize(&self.path) || self.files().any(|f| same_path(&self.fs, f, &path)) {
             return true;
         }
 
@@ -322,7 +327,10 @@ impl Global {
     /// Test if any global configuration file declares or discovers a repo kick
     /// can act on.
     pub(crate) fn declares_repos(&self) -> bool {
-        !self.discovered.is_empty() || self.files().any(|path| !declared_repos(path).is_empty())
+        !self.discovered.is_empty()
+            || self
+                .files()
+                .any(|path| !declared_repos(&self.fs, path).is_empty())
     }
 
     /// The directories of the repos which the global configuration files
@@ -330,7 +338,7 @@ impl Global {
     pub(crate) fn repo_dirs(&self) -> Vec<PathBuf> {
         self.layers()
             .flat_map(|layer| {
-                declared_repos(&layer.path)
+                declared_repos(&self.fs, &layer.path)
                     .into_iter()
                     .filter_map(move |key| layer.resolve_repo(&key).ok())
             })
@@ -341,14 +349,16 @@ impl Global {
     /// The project discovered at `dir`, if any.
     pub(crate) fn discovered_at(&self, dir: &Path) -> Option<&Discovered> {
         let dir = normalize(dir);
-        self.discovered.iter().find(|d| same_path(&d.dir, &dir))
+        self.discovered
+            .iter()
+            .find(|d| same_path(&self.fs, &d.dir, &dir))
     }
 
     /// Test if any `[repo."<key>"]` section resolves to `dir`, with or without
     /// a url.
     pub(crate) fn has_section_for(&self, dir: &Path) -> bool {
         self.layers().any(|layer| {
-            repo_sections(&layer.path).keys().any(|key| {
+            repo_sections(&self.fs, &layer.path).keys().any(|key| {
                 layer
                     .repo_path(dir, key)
                     .is_ok_and(|path| path.normalize().as_str().is_empty())
@@ -398,7 +408,7 @@ impl Global {
         root: &Path,
         key: &str,
     ) -> Result<RelativePathBuf, ResolveRepoError> {
-        Ok(relative_to(root, &self.resolve_repo(key)?))
+        Ok(relative_to(&self.fs, root, &self.resolve_repo(key)?))
     }
 }
 
@@ -577,13 +587,17 @@ impl Global {
     fn local_config_path(&self) -> PathBuf {
         let path = self.config_toml();
 
-        if path.exists() {
+        if self.fs.exists(&path) {
             return path;
         }
 
         let legacy = self.dir().join(REPOS_TOML);
 
-        if legacy.exists() { legacy } else { path }
+        if self.fs.exists(&legacy) {
+            legacy
+        } else {
+            path
+        }
     }
 
     /// Read the machine-local `config.toml` (falling back to `repos.toml`),
@@ -591,7 +605,7 @@ impl Global {
     fn read_local_config(&self) -> Result<Option<(PathBuf, manifest::Table)>> {
         let path = self.local_config_path();
 
-        let string = match fs::read_to_string(&path) {
+        let string = match self.fs.read_to_string(&path) {
             Ok(string) => string,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e).with_context(|| Message::ReadingFile(path)),
@@ -669,7 +683,7 @@ impl Global {
                 });
         }
 
-        if self.path.is_file() || self.repos.is_empty() {
+        if self.fs.is_file(&self.path) || self.repos.is_empty() {
             return self.location(TOP_LEVEL_ID);
         }
 
@@ -704,17 +718,17 @@ impl Global {
     ///
     /// The file is created if missing. The id is not checked against the
     /// locations which exist.
-    pub(crate) fn set_default(&self, fs: &Filesystem, id: Option<&str>) -> Result<()> {
-        self.set_local_key(fs, DEFAULT, id)
+    pub(crate) fn set_default(&self, id: Option<&str>) -> Result<()> {
+        self.set_local_key(DEFAULT, id)
     }
 
     /// Set the sync `root` directory in `config.toml` to `root`, or remove the
     /// setting if `None`, keeping anything else in the file.
-    pub(crate) fn set_root(&self, fs: &Filesystem, root: Option<&str>) -> Result<()> {
-        self.set_local_key(fs, ROOT, root)
+    pub(crate) fn set_root(&self, root: Option<&str>) -> Result<()> {
+        self.set_local_key(ROOT, root)
     }
 
-    fn set_local_key(&self, fs: &Filesystem, key: &str, value: Option<&str>) -> Result<()> {
+    fn set_local_key(&self, key: &str, value: Option<&str>) -> Result<()> {
         let read_path = self.local_config_path();
         let write_path = if value.is_some() {
             self.config_toml()
@@ -722,7 +736,7 @@ impl Global {
             read_path.clone()
         };
 
-        let string = match fs.read_to_string(&read_path) {
+        let string = match self.fs.read_to_string(&read_path) {
             Ok(string) => string,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 if value.is_none() {
@@ -758,11 +772,12 @@ impl Global {
         }
 
         if let Some(parent) = write_path.parent() {
-            fs.create_dir_all(parent)
+            self.fs
+                .create_dir_all(parent)
                 .with_context(|| Message::CreatingDir(parent.to_owned()))?;
         }
 
-        overlay::write_atomic(fs, &write_path, doc.to_string().as_bytes())
+        overlay::write_atomic(&self.fs, &write_path, doc.to_string().as_bytes())
     }
 }
 
@@ -777,13 +792,17 @@ fn set_string(table: &mut nondestructive::toml::TableMut<'_>, key: &str, value: 
 
 /// Read and resolve the `root` setting from `dir/config.toml` (falling back to
 /// `dir/repos.toml`), returning `None` if missing or invalid.
-fn read_sync_root(dir: &Path, home: &Path) -> Option<PathBuf> {
+fn read_sync_root(fs: &Filesystem, dir: &Path, home: &Path) -> Option<PathBuf> {
     let path = {
         let p = dir.join(CONFIG_TOML);
-        if p.exists() { p } else { dir.join(REPOS_TOML) }
+        if fs.exists(&p) {
+            p
+        } else {
+            dir.join(REPOS_TOML)
+        }
     };
 
-    let string = fs::read_to_string(path).ok()?;
+    let string = fs.read_to_string(path).ok()?;
     let table = manifest::parse_table(&string).ok()?;
     let root = table.get(ROOT)?.as_str()?;
     resolve_config(home, home, root, interpolate::env).ok()
@@ -861,8 +880,8 @@ fn in_user_d(dir: &Path, path: &Path) -> bool {
 /// reading one are logged and otherwise ignored. A priority which cannot be
 /// read counts as `0`, the error is reported when the configuration is
 /// loaded.
-pub(crate) fn config_repos(dir: &Path) -> Vec<ConfigRepo> {
-    let entries = match fs::read_dir(dir) {
+pub(crate) fn config_repos(fs: &Filesystem, dir: &Path) -> Vec<ConfigRepo> {
+    let entries = match fs.read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {
             if e.kind() != io::ErrorKind::NotFound {
@@ -894,15 +913,15 @@ pub(crate) fn config_repos(dir: &Path) -> Vec<ConfigRepo> {
         let path = repo.join(KICK_TOML);
 
         // NB: Follows symbolic links.
-        if !fs::metadata(&repo).is_ok_and(|m| m.is_dir())
-            || !fs::metadata(&path).is_ok_and(|m| m.is_file())
+        if !fs.metadata(&repo).is_ok_and(|m| m.is_dir())
+            || !fs.metadata(&path).is_ok_and(|m| m.is_file())
         {
             continue;
         }
 
         repos.push(ConfigRepo {
-            priority: read_priority(&path),
-            user_d: user_d_files(&repo.join(USER_D)),
+            priority: read_priority(fs, &path),
+            user_d: user_d_files(fs, &repo.join(USER_D)),
             name,
             path,
         });
@@ -914,8 +933,8 @@ pub(crate) fn config_repos(dir: &Path) -> Vec<ConfigRepo> {
 
 /// Read the `priority` of the configuration repo whose `Kick.toml` is at
 /// `path`, defaulting to `0`.
-fn read_priority(path: &Path) -> i64 {
-    let Ok(string) = fs::read_to_string(path) else {
+fn read_priority(fs: &Filesystem, path: &Path) -> i64 {
+    let Ok(string) = fs.read_to_string(path) else {
         return 0;
     };
 
@@ -1018,9 +1037,9 @@ pub(crate) fn normalize(path: &Path) -> PathBuf {
 /// If only one of them is absolute, the other is resolved against the current
 /// directory first, since the root of a project is typically relative to it
 /// (such as `.`).
-pub(crate) fn relative_to(root: &Path, path: &Path) -> RelativePathBuf {
+pub(crate) fn relative_to(fs: &Filesystem, root: &Path, path: &Path) -> RelativePathBuf {
     let (root, path) = if root.is_absolute() != path.is_absolute() {
-        (absolute(root), absolute(path))
+        (absolute(fs, root), absolute(fs, path))
     } else {
         (normalize(root), normalize(path))
     };
@@ -1051,8 +1070,8 @@ pub(crate) fn relative_to(root: &Path, path: &Path) -> RelativePathBuf {
 }
 
 /// Make `path` absolute against the current directory and normalize it.
-fn absolute(path: &Path) -> PathBuf {
-    normalize(&std::path::absolute(path).unwrap_or_else(|_| path.to_owned()))
+fn absolute(fs: &Filesystem, path: &Path) -> PathBuf {
+    normalize(&crate::fs::absolute(fs, path).unwrap_or_else(|_| path.to_owned()))
 }
 
 /// Display `path`, abbreviating the home directory to `~`.
@@ -1102,14 +1121,15 @@ fn to_slashes(path: &Path) -> String {
 /// are followed, but a directory is only visited once so link loops end. A
 /// missing directory has no files, and errors reading one are logged and
 /// otherwise ignored.
-pub(crate) fn user_d_files(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn user_d_files(fs: &Filesystem, dir: &Path) -> Vec<PathBuf> {
     fn visit(
+        fs: &Filesystem,
         root: &Path,
         dir: &Path,
         seen: &mut HashSet<PathBuf>,
         out: &mut Vec<(PathBuf, PathBuf)>,
     ) {
-        let Ok(canonical) = dir.canonicalize() else {
+        let Ok(canonical) = fs.canonicalize(dir) else {
             return;
         };
 
@@ -1117,7 +1137,7 @@ pub(crate) fn user_d_files(dir: &Path) -> Vec<PathBuf> {
             return;
         }
 
-        let entries = match fs::read_dir(dir) {
+        let entries = match fs.read_dir(dir) {
             Ok(entries) => entries,
             Err(e) => {
                 if e.kind() != io::ErrorKind::NotFound {
@@ -1144,12 +1164,12 @@ pub(crate) fn user_d_files(dir: &Path) -> Vec<PathBuf> {
             let path = entry.path();
 
             // NB: Follows symbolic links.
-            let Ok(metadata) = fs::metadata(&path) else {
+            let Ok(metadata) = fs.metadata(&path) else {
                 continue;
             };
 
             if metadata.is_dir() {
-                visit(root, &path, seen, out);
+                visit(fs, root, &path, seen, out);
             } else if metadata.is_file() && path.extension().is_some_and(|e| e == "toml") {
                 let relative = path.strip_prefix(root).unwrap_or(&path).to_owned();
                 out.push((relative, path));
@@ -1158,7 +1178,7 @@ pub(crate) fn user_d_files(dir: &Path) -> Vec<PathBuf> {
     }
 
     let mut out = Vec::new();
-    visit(dir, dir, &mut HashSet::new(), &mut out);
+    visit(fs, dir, dir, &mut HashSet::new(), &mut out);
     out.sort();
     out.into_iter().map(|(_, path)| path).collect()
 }
@@ -1168,8 +1188,8 @@ pub(crate) fn user_d_files(dir: &Path) -> Vec<PathBuf> {
 ///
 /// Errors reading or parsing the file are ignored here, they are reported when
 /// the configuration is loaded.
-pub(crate) fn declared_repos(path: &Path) -> Vec<String> {
-    repo_sections(path)
+pub(crate) fn declared_repos(fs: &Filesystem, path: &Path) -> Vec<String> {
+    repo_sections(fs, path)
         .into_iter()
         .filter(|(_, v)| {
             let url = v.as_table().and_then(|v| v.get("url"));
@@ -1181,8 +1201,8 @@ pub(crate) fn declared_repos(path: &Path) -> Vec<String> {
 
 /// The `[repo."<key>"]` sections in the configuration file at `path`, empty if
 /// it can't be read.
-fn repo_sections(path: &Path) -> manifest::Table {
-    match read_table(path).remove("repo") {
+fn repo_sections(fs: &Filesystem, path: &Path) -> manifest::Table {
+    match read_table(fs, path).remove("repo") {
         Some(manifest::Value::Table(repos)) => repos,
         _ => manifest::Table::new(),
     }
@@ -1190,8 +1210,8 @@ fn repo_sections(path: &Path) -> manifest::Table {
 
 /// The [`DISCOVER`] entries in the configuration file at `path`, empty if it
 /// can't be read.
-fn discover_entries(path: &Path) -> Vec<String> {
-    let Some(manifest::Value::Array(entries)) = read_table(path).remove(DISCOVER) else {
+fn discover_entries(fs: &Filesystem, path: &Path) -> Vec<String> {
+    let Some(manifest::Value::Array(entries)) = read_table(fs, path).remove(DISCOVER) else {
         return Vec::new();
     };
 
@@ -1206,8 +1226,8 @@ fn discover_entries(path: &Path) -> Vec<String> {
 
 /// The contents of the configuration file at `path`, empty if it can't be read
 /// or parsed.
-fn read_table(path: &Path) -> manifest::Table {
-    fs::read_to_string(path)
+fn read_table(fs: &Filesystem, path: &Path) -> manifest::Table {
+    fs.read_to_string(path)
         .ok()
         .and_then(|string| manifest::parse_table(&string).ok())
         .unwrap_or_default()
@@ -1218,8 +1238,8 @@ fn read_table(path: &Path) -> manifest::Table {
 ///
 /// Hidden directories and linked git worktrees are skipped. A missing `dir` is
 /// not an error, since the configuration may be shared between machines.
-fn project_dirs(dir: &Path) -> Vec<PathBuf> {
-    let entries = match fs::read_dir(dir) {
+fn project_dirs(fs: &Filesystem, dir: &Path) -> Vec<PathBuf> {
+    let entries = match fs.read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {
             if e.kind() != io::ErrorKind::NotFound {
@@ -1247,7 +1267,7 @@ fn project_dirs(dir: &Path) -> Vec<PathBuf> {
 
         let path = entry.path();
 
-        if path.join(KICK_TOML).is_file() && !worktree::is_linked(&path) {
+        if fs.is_file(path.join(KICK_TOML)) && !worktree::is_linked(fs, &path) {
             let symlink = entry.file_type().is_ok_and(|t| t.is_symlink());
             out.push((symlink, path));
         }
@@ -1271,6 +1291,7 @@ pub(crate) struct Project {
 /// Edits the projects registered in a global configuration file, preserving
 /// its formatting and comments.
 pub(crate) struct Projects {
+    fs: Filesystem,
     path: PathBuf,
     home: PathBuf,
     root: Option<PathBuf>,
@@ -1282,15 +1303,16 @@ impl Projects {
     /// Open the global configuration at `path`. A missing file is treated as
     /// empty.
     #[cfg(test)]
-    pub(crate) fn open(path: &Path, home: &Path) -> Result<Self> {
+    pub(crate) fn open(fs: &Filesystem, path: &Path, home: &Path) -> Result<Self> {
         let config_toml = config_dir(path, home).join(CONFIG_TOML);
-        Self::open_with_root(path, home, None, &config_toml)
+        Self::open_with_root(fs, path, home, None, &config_toml)
     }
 
     /// Open a global configuration file using `global`'s home directory,
     /// configured sync `root`, and `config.toml` path.
     pub(crate) fn open_global(path: &Path, global: &Global) -> Result<Self> {
         Self::open_with_root(
+            &global.fs,
             path,
             &global.home,
             global.root.as_deref(),
@@ -1301,12 +1323,13 @@ impl Projects {
     /// Open the global configuration at `path` with an optional sync `root`
     /// directory used to resolve relative `[repo."<key>"]` keys.
     pub(crate) fn open_with_root(
+        fs: &Filesystem,
         path: &Path,
         home: &Path,
         root: Option<&Path>,
         config_toml: &Path,
     ) -> Result<Self> {
-        let string = match fs::read_to_string(path) {
+        let string = match fs.read_to_string(path) {
             Ok(string) => string,
             Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e).with_context(|| Message::ReadingFile(path.to_owned())),
@@ -1322,6 +1345,7 @@ impl Projects {
             .with_context(|| Message::ParsingFile(path.to_owned()))?;
 
         Ok(Self {
+            fs: fs.clone(),
             path: path.to_owned(),
             home: home.to_owned(),
             root: root.map(Path::to_owned),
@@ -1378,7 +1402,7 @@ impl Projects {
         // is escaped in it.
         let index = list
             .iter()
-            .position(|p| p.path.as_ref().is_ok_and(|p| same_path(p, &path)))
+            .position(|p| p.path.as_ref().is_ok_and(|p| same_path(&self.fs, p, &path)))
             .or_else(|| list.iter().position(|p| key == Some(p.key.as_str())))?;
 
         list.into_iter().nth(index)
@@ -1619,13 +1643,14 @@ impl Projects {
 
     /// Write the configuration back to disk, creating its directory if
     /// needed.
-    pub(crate) fn save(&self, fs: &Filesystem) -> Result<()> {
+    pub(crate) fn save(&self) -> Result<()> {
         if let Some(parent) = self.path.parent() {
-            fs.create_dir_all(parent)
+            self.fs
+                .create_dir_all(parent)
                 .with_context(|| Message::CreatingDir(parent.to_owned()))?;
         }
 
-        overlay::write_atomic(fs, &self.path, self.doc.to_string().as_bytes())
+        overlay::write_atomic(&self.fs, &self.path, self.doc.to_string().as_bytes())
     }
 }
 
@@ -1859,12 +1884,12 @@ fn copy_entries(table: &Table<'_>) -> Result<String> {
 }
 
 /// Test if two normalized paths refer to the same directory.
-fn same_path(a: &Path, b: &Path) -> bool {
+fn same_path(fs: &Filesystem, a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
 
-    match (a.canonicalize(), b.canonicalize()) {
+    match (fs.canonicalize(a), fs.canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
@@ -1872,14 +1897,16 @@ fn same_path(a: &Path, b: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::io::ErrorKind;
     use std::path::Path;
+
+    use terrarium::{Filesystem, Memory};
 
     use super::{
         Global, Projects, config_repos, declared_repos, display, normalize, relative_to, resolve,
         user_d_files,
     };
-    use crate::testing::real;
+    use crate::testing::memory;
 
     #[test]
     fn resolves_paths() {
@@ -1908,23 +1935,27 @@ mod tests {
 
     #[test]
     fn relative_paths() {
+        let (fs, dir) = memory();
+        let current = dir.join("current");
+        fs.create_dir_all(&current).unwrap();
+        fs.set_current_dir(&current).unwrap();
+
         let home = Path::new("/home/user");
         assert_eq!(
-            relative_to(home, Path::new("/home/user/projects/a")),
+            relative_to(&fs, home, Path::new("/home/user/projects/a")),
             "projects/a"
         );
-        assert_eq!(relative_to(home, Path::new("/home/user")), "");
-        assert_eq!(relative_to(home, Path::new("/opt/a")), "../../opt/a");
-        assert_eq!(relative_to(home, Path::new("/home/other")), "../other");
+        assert_eq!(relative_to(&fs, home, Path::new("/home/user")), "");
+        assert_eq!(relative_to(&fs, home, Path::new("/opt/a")), "../../opt/a");
+        assert_eq!(relative_to(&fs, home, Path::new("/home/other")), "../other");
 
         // A relative root is resolved against the current directory.
-        let current = std::env::current_dir().unwrap();
-        assert_eq!(relative_to(Path::new("."), &current), "");
-        assert_eq!(relative_to(Path::new("."), &current.join("a/b")), "a/b");
+        assert_eq!(relative_to(&fs, Path::new("."), &current), "");
         assert_eq!(
-            relative_to(Path::new(".."), &current),
-            current.file_name().unwrap().to_str().unwrap()
+            relative_to(&fs, Path::new("."), &current.join("a/b")),
+            "a/b"
         );
+        assert_eq!(relative_to(&fs, Path::new(".."), &current), "current");
     }
 
     #[test]
@@ -1937,13 +1968,13 @@ mod tests {
 
     #[test]
     fn add_list_remove_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let config = dir.path().join("config/kick/Kick.toml");
+        let (fs, dir) = memory();
+        let home = dir.join("home");
+        let config = dir.join("config/kick/Kick.toml");
         let project = home.join("projects/a");
-        fs::create_dir_all(&project).unwrap();
+        fs.create_dir_all(&project).unwrap();
 
-        let mut projects = Projects::open(&config, &home).unwrap();
+        let mut projects = Projects::open(&fs, &config, &home).unwrap();
         assert!(projects.list().is_empty());
 
         let key = projects
@@ -1963,13 +1994,13 @@ mod tests {
                 .is_err()
         );
 
-        projects.save(&real()).unwrap();
+        projects.save().unwrap();
 
-        let written = fs::read_to_string(&config).unwrap();
+        let written = fs.read_to_string(&config).unwrap();
         assert!(written.contains("[repo.\"~/projects/a\"]"), "{written}");
         assert!(!written.contains("[repo]\n"), "{written}");
 
-        let mut projects = Projects::open(&config, &home).unwrap();
+        let mut projects = Projects::open(&fs, &config, &home).unwrap();
         let list = projects.list();
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].key, "~/projects/a");
@@ -1978,7 +2009,7 @@ mod tests {
         assert_eq!(list[1].path, Ok(Path::new("/opt/b").to_owned()));
 
         assert_eq!(
-            declared_repos(&config),
+            declared_repos(&fs, &config),
             vec![String::from("~/projects/a"), String::from("/opt/b")]
         );
 
@@ -1991,24 +2022,29 @@ mod tests {
         assert_eq!(removed.key, "/opt/b");
 
         assert!(projects.remove("/opt/b", Path::new("/opt/b")).is_err());
-        projects.save(&real()).unwrap();
-        assert!(Projects::open(&config, &home).unwrap().list().is_empty());
+        projects.save().unwrap();
+        assert!(
+            Projects::open(&fs, &config, &home)
+                .unwrap()
+                .list()
+                .is_empty()
+        );
     }
 
     #[test]
     fn dollar_in_paths() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let config = dir.path().join("config/kick/Kick.toml");
+        let (fs, dir) = memory();
+        let home = dir.join("home");
+        let config = dir.join("config/kick/Kick.toml");
         let root = home.join("$root");
-        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs.create_dir_all(config.parent().unwrap()).unwrap();
 
-        let global = Global::new(&config, &home, false);
+        let global = Global::new(&fs, &config, &home, false);
         let stored = super::storage_key(&home, &root);
         assert_eq!(stored, "~/$$root");
-        global.set_root(&real(), Some(&stored)).unwrap();
+        global.set_root(Some(&stored)).unwrap();
 
-        let global = Global::new(&config, &home, false);
+        let global = Global::new(&fs, &config, &home, false);
         assert_eq!(global.root.as_deref(), Some(root.as_path()));
 
         let paths = [
@@ -2025,7 +2061,7 @@ mod tests {
             assert!(projects.add(path, "https://example.com").is_err());
         }
 
-        projects.save(&real()).unwrap();
+        projects.save().unwrap();
 
         let mut projects = Projects::open_global(&config, &global).unwrap();
         let list = projects.list();
@@ -2047,19 +2083,19 @@ mod tests {
 
     #[test]
     fn relative_keys_require_root() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let config = dir.path().join("config/kick/Kick.toml");
-        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let (fs, dir) = memory();
+        let home = dir.join("home");
+        let config = dir.join("config/kick/Kick.toml");
+        fs.create_dir_all(config.parent().unwrap()).unwrap();
 
-        fs::write(
+        fs.write(
             &config,
             "[repo.\"projects/a\"]\nurl = \"https://example.com/a\"\n\n[repo.\"~/b\"]\nurl = \"https://example.com/b\"\n",
         )
         .unwrap();
 
         // Without `root` configured, relative keys error while `~/` keys work.
-        let list = Projects::open(&config, &home).unwrap().list();
+        let list = Projects::open(&fs, &config, &home).unwrap().list();
         assert_eq!(list.len(), 2);
         assert!(matches!(
             list[0].path,
@@ -2068,9 +2104,10 @@ mod tests {
         assert_eq!(list[1].path, Ok(home.join("b")));
 
         // With `root` configured in `config.toml`, relative keys resolve against `root`.
-        let config_toml = dir.path().join("config/kick/config.toml");
-        fs::write(&config_toml, "version = \"1.0\"\nroot = \"~/repo\"\n").unwrap();
-        let global = Global::new(&config, &home, false);
+        let config_toml = dir.join("config/kick/config.toml");
+        fs.write(&config_toml, "version = \"1.0\"\nroot = \"~/repo\"\n")
+            .unwrap();
+        let global = Global::new(&fs, &config, &home, false);
         let list = Projects::open_global(&config, &global).unwrap().list();
         assert_eq!(list[0].path, Ok(home.join("repo/projects/a")));
         assert_eq!(list[1].path, Ok(home.join("b")));
@@ -2078,40 +2115,41 @@ mod tests {
 
     #[test]
     fn config_toml_version_validation() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let config = dir.path().join("config/kick/Kick.toml");
-        let config_toml = dir.path().join("config/kick/config.toml");
-        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let (fs, dir) = memory();
+        let home = dir.join("home");
+        let config = dir.join("config/kick/Kick.toml");
+        let config_toml = dir.join("config/kick/config.toml");
+        fs.create_dir_all(config.parent().unwrap()).unwrap();
 
-        let global = Global::new(&config, &home, false);
-        global.set_root(&real(), Some("~/repo")).unwrap();
-        let content = fs::read_to_string(&config_toml).unwrap();
+        let global = Global::new(&fs, &config, &home, false);
+        global.set_root(Some("~/repo")).unwrap();
+        let content = fs.read_to_string(&config_toml).unwrap();
         assert!(content.contains("version = \"1.0\""), "{content}");
         assert!(content.contains("root = \"~/repo\""), "{content}");
 
         // Valid 1.x version.
-        fs::write(&config_toml, "version = \"1.2\"\nroot = \"~/repo\"\n").unwrap();
+        fs.write(&config_toml, "version = \"1.2\"\nroot = \"~/repo\"\n")
+            .unwrap();
         assert_eq!(global.configured_root().unwrap().as_deref(), Some("~/repo"));
 
         // Unsupported major version.
-        fs::write(&config_toml, "version = \"2.0\"\n").unwrap();
+        fs.write(&config_toml, "version = \"2.0\"\n").unwrap();
         let err = global.configured_root().unwrap_err().to_string();
         assert!(err.contains("unsupported `version`"), "{err}");
 
         // Invalid format.
-        fs::write(&config_toml, "version = \"1\"\n").unwrap();
+        fs.write(&config_toml, "version = \"1\"\n").unwrap();
         let err = format!("{:#}", global.configured_root().unwrap_err());
         assert!(err.contains("<major>.<minor>"), "{err}");
     }
 
     #[test]
     fn config_toml_edits_preserve_comments() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let config = dir.path().join("config/kick/Kick.toml");
-        let config_toml = dir.path().join("config/kick/config.toml");
-        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let (fs, dir) = memory();
+        let home = dir.join("home");
+        let config = dir.join("config/kick/Kick.toml");
+        let config_toml = dir.join("config/kick/config.toml");
+        fs.create_dir_all(config.parent().unwrap()).unwrap();
 
         let before = concat!(
             "# Local settings\n",
@@ -2120,19 +2158,19 @@ mod tests {
             "\n",
             "# trailing comment\n",
         );
-        fs::write(&config_toml, before).unwrap();
+        fs.write(&config_toml, before).unwrap();
 
-        let global = Global::new(&config, &home, false);
+        let global = Global::new(&fs, &config, &home, false);
 
-        global.set_root(&real(), Some("~/repo")).unwrap();
+        global.set_root(Some("~/repo")).unwrap();
         assert_eq!(
-            fs::read_to_string(&config_toml).unwrap(),
+            fs.read_to_string(&config_toml).unwrap(),
             before.replace("~/old", "~/repo")
         );
 
-        global.set_default(&real(), Some("work")).unwrap();
+        global.set_default(Some("work")).unwrap();
         assert_eq!(
-            fs::read_to_string(&config_toml).unwrap(),
+            fs.read_to_string(&config_toml).unwrap(),
             concat!(
                 "# Local settings\n",
                 "version = \"1.0\"\n",
@@ -2143,39 +2181,39 @@ mod tests {
             )
         );
 
-        global.set_default(&real(), None).unwrap();
+        global.set_default(None).unwrap();
         assert_eq!(
-            fs::read_to_string(&config_toml).unwrap(),
+            fs.read_to_string(&config_toml).unwrap(),
             before.replace("~/old", "~/repo")
         );
 
         // Unsetting a key which is not set leaves the file alone.
-        global.set_default(&real(), None).unwrap();
+        global.set_default(None).unwrap();
         assert_eq!(
-            fs::read_to_string(&config_toml).unwrap(),
+            fs.read_to_string(&config_toml).unwrap(),
             before.replace("~/old", "~/repo")
         );
     }
 
     #[test]
     fn edits_preserve_comments() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let config = dir.path().join("Kick.toml");
+        let (fs, dir) = memory();
+        let home = dir.join("home");
+        let config = dir.join("Kick.toml");
 
-        fs::write(
+        fs.write(
             &config,
             "# My settings\nlicense = \"MIT\" # keep this\n\n[repo.\"~/a\"]\n# the a project\nurl = \"https://example.com/a\"\n",
         )
         .unwrap();
 
-        let mut projects = Projects::open(&config, &home).unwrap();
+        let mut projects = Projects::open(&fs, &config, &home).unwrap();
         projects
             .add(&home.join("b"), "https://example.com/b")
             .unwrap();
-        projects.save(&real()).unwrap();
+        projects.save().unwrap();
 
-        let written = fs::read_to_string(&config).unwrap();
+        let written = fs.read_to_string(&config).unwrap();
         assert!(written.starts_with("# My settings\nlicense = \"MIT\" # keep this\n"));
         assert!(written.contains("# the a project\n"));
         assert!(written.contains("[repo.\"~/b\"]\nurl = \"https://example.com/b\"\n"));
@@ -2183,9 +2221,9 @@ mod tests {
 
     #[test]
     fn edits_project_settings() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let config = dir.path().join("Kick.toml");
+        let (fs, dir) = memory();
+        let home = dir.join("home");
+        let config = dir.join("Kick.toml");
 
         let before = concat!(
             "# My settings\n",
@@ -2205,9 +2243,9 @@ mod tests {
             "url = \"https://example.com/b\" # b url\n",
         );
 
-        fs::write(&config, before).unwrap();
+        fs.write(&config, before).unwrap();
 
-        let mut projects = Projects::open(&config, &home).unwrap();
+        let mut projects = Projects::open(&fs, &config, &home).unwrap();
         let project = projects.get(None, &home.join("a")).unwrap();
         assert_eq!(project.key, "~/a");
 
@@ -2226,8 +2264,8 @@ mod tests {
 
         // Writing back the settings unchanged leaves the file untouched.
         projects.set_settings("~/a", &settings).unwrap();
-        projects.save(&real()).unwrap();
-        assert_eq!(fs::read_to_string(&config).unwrap(), before);
+        projects.save().unwrap();
+        assert_eq!(fs.read_to_string(&config).unwrap(), before);
 
         let edited = concat!(
             "# its new url\n",
@@ -2241,10 +2279,10 @@ mod tests {
         );
 
         projects.set_settings("~/a", edited).unwrap();
-        projects.save(&real()).unwrap();
+        projects.save().unwrap();
 
         assert_eq!(
-            fs::read_to_string(&config).unwrap(),
+            fs.read_to_string(&config).unwrap(),
             concat!(
                 "# My settings\n",
                 "license = \"MIT\" # keep this\n",
@@ -2266,24 +2304,24 @@ mod tests {
             )
         );
 
-        let list = Projects::open(&config, &home).unwrap().list();
+        let list = Projects::open(&fs, &config, &home).unwrap().list();
         assert_eq!(list[0].url.as_deref(), Some("https://example.com/a2"));
         assert_eq!(list[1].url.as_deref(), Some("https://example.com/b"));
     }
 
     #[test]
     fn edits_inline_project_settings() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let config = dir.path().join("Kick.toml");
+        let (fs, dir) = memory();
+        let home = dir.join("home");
+        let config = dir.join("Kick.toml");
 
-        fs::write(
+        fs.write(
             &config,
             "repo = { \"~/a\" = { url = \"https://example.com/a\" } }\n",
         )
         .unwrap();
 
-        let mut projects = Projects::open(&config, &home).unwrap();
+        let mut projects = Projects::open(&fs, &config, &home).unwrap();
         let settings = projects.settings("~/a").unwrap();
         assert_eq!(settings, "url = \"https://example.com/a\"\n");
 
@@ -2296,13 +2334,14 @@ mod tests {
 
     #[test]
     fn edits_dotted_project_settings() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let config = dir.path().join("Kick.toml");
+        let (fs, dir) = memory();
+        let home = dir.join("home");
+        let config = dir.join("Kick.toml");
 
-        fs::write(&config, "[repo]\n\"~/a\".url = \"https://example.com/a\"\n").unwrap();
+        fs.write(&config, "[repo]\n\"~/a\".url = \"https://example.com/a\"\n")
+            .unwrap();
 
-        let mut projects = Projects::open(&config, &home).unwrap();
+        let mut projects = Projects::open(&fs, &config, &home).unwrap();
         let settings = projects.settings("~/a").unwrap();
         assert_eq!(settings, "url = \"https://example.com/a\"\n");
 
@@ -2312,25 +2351,25 @@ mod tests {
                 "url = \"https://example.com/a2\"\nbranch = \"main\"\n",
             )
             .unwrap();
-        projects.save(&real()).unwrap();
+        projects.save().unwrap();
 
-        let list = Projects::open(&config, &home).unwrap().list();
+        let list = Projects::open(&fs, &config, &home).unwrap().list();
         assert_eq!(list[0].url.as_deref(), Some("https://example.com/a2"));
     }
 
     #[test]
     fn edits_project_settings_with_repo_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let config = dir.path().join("Kick.toml");
+        let (fs, dir) = memory();
+        let home = dir.join("home");
+        let config = dir.join("Kick.toml");
 
-        fs::write(
+        fs.write(
             &config,
             "[repo.\"~/a\"]\nurl = \"https://example.com/a\"\nrepo = 1\n\n[repo.\"~/a\".env]\nx = 1\n",
         )
         .unwrap();
 
-        let mut projects = Projects::open(&config, &home).unwrap();
+        let mut projects = Projects::open(&fs, &config, &home).unwrap();
         let settings = projects.settings("~/a").unwrap();
         assert_eq!(
             settings,
@@ -2338,9 +2377,9 @@ mod tests {
         );
 
         projects.set_settings("~/a", &settings).unwrap();
-        projects.save(&real()).unwrap();
+        projects.save().unwrap();
 
-        let written = fs::read_to_string(&config).unwrap();
+        let written = fs.read_to_string(&config).unwrap();
         let table = crate::manifest::parse_table(&written).unwrap();
         let a = &table["repo"]["~/a"];
         assert_eq!(a["url"].as_str(), Some("https://example.com/a"));
@@ -2350,9 +2389,9 @@ mod tests {
 
     #[test]
     fn renames_project_in_place() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let config = dir.path().join("Kick.toml");
+        let (fs, dir) = memory();
+        let home = dir.join("home");
+        let config = dir.join("Kick.toml");
 
         let before = concat!(
             "# The a project\n",
@@ -2366,28 +2405,28 @@ mod tests {
             "url = \"https://example.com/c\"\n",
         );
 
-        fs::write(&config, before).unwrap();
+        fs.write(&config, before).unwrap();
 
-        let mut projects = Projects::open(&config, &home).unwrap();
+        let mut projects = Projects::open(&fs, &config, &home).unwrap();
         assert_eq!(projects.rename("~/a", &home.join("b")).unwrap(), "~/b");
         assert!(projects.rename("~/missing", &home.join("d")).is_err());
         assert!(projects.rename("~/b", &home.join("c")).is_err());
-        projects.save(&real()).unwrap();
+        projects.save().unwrap();
 
         assert_eq!(
-            fs::read_to_string(&config).unwrap(),
+            fs.read_to_string(&config).unwrap(),
             before.replace("~/a", "~/b")
         );
     }
 
     #[test]
     fn moves_entries_between_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let from = dir.path().join("From.toml");
-        let to = dir.path().join("To.toml");
+        let (fs, dir) = memory();
+        let home = dir.join("home");
+        let from = dir.join("From.toml");
+        let to = dir.join("To.toml");
 
-        fs::write(
+        fs.write(
             &from,
             concat!(
                 "[repo.\"~/a\"]\n",
@@ -2403,23 +2442,23 @@ mod tests {
         )
         .unwrap();
 
-        fs::write(&to, "# Config.\n").unwrap();
+        fs.write(&to, "# Config.\n").unwrap();
 
-        let mut src = Projects::open(&from, &home).unwrap();
-        let mut dst = Projects::open(&to, &home).unwrap();
+        let mut src = Projects::open(&fs, &from, &home).unwrap();
+        let mut dst = Projects::open(&fs, &to, &home).unwrap();
         let entry = src.take_entry("~/b").unwrap();
         assert!(src.take_entry("~/b").is_err());
         dst.insert_entry("~/b", &entry).unwrap();
-        src.save(&real()).unwrap();
-        dst.save(&real()).unwrap();
+        src.save().unwrap();
+        dst.save().unwrap();
 
         assert_eq!(
-            fs::read_to_string(&from).unwrap(),
+            fs.read_to_string(&from).unwrap(),
             "[repo.\"~/a\"]\nurl = \"https://example.com/a\"\n"
         );
 
         assert_eq!(
-            fs::read_to_string(&to).unwrap(),
+            fs.read_to_string(&to).unwrap(),
             concat!(
                 "# Config.\n",
                 "\n",
@@ -2435,17 +2474,17 @@ mod tests {
 
     #[test]
     fn rejects_invalid_project_settings() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let config = dir.path().join("Kick.toml");
+        let (fs, dir) = memory();
+        let home = dir.join("home");
+        let config = dir.join("Kick.toml");
         let before = "[repo.\"~/a\"]\nurl = \"https://example.com/a\"\n";
-        fs::write(&config, before).unwrap();
+        fs.write(&config, before).unwrap();
 
-        let mut projects = Projects::open(&config, &home).unwrap();
+        let mut projects = Projects::open(&fs, &config, &home).unwrap();
         assert!(projects.set_settings("~/a", "url = ").is_err());
         assert!(projects.set_settings("~/missing", "").is_err());
-        projects.save(&real()).unwrap();
-        assert_eq!(fs::read_to_string(&config).unwrap(), before);
+        projects.save().unwrap();
+        assert_eq!(fs.read_to_string(&config).unwrap(), before);
 
         // Unregistered projects point at `kick config add`.
         let error = projects.get(None, &home.join("b")).unwrap_err();
@@ -2459,25 +2498,25 @@ mod tests {
 
     #[test]
     fn finds_user_d_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let user_d = dir.path().join("user.d");
+        let (fs, dir) = memory();
+        let user_d = dir.join("user.d");
 
-        assert!(user_d_files(&user_d).is_empty());
+        assert!(user_d_files(&fs, &user_d).is_empty());
 
-        fs::create_dir_all(user_d.join("b/nested")).unwrap();
-        fs::create_dir_all(user_d.join(".git")).unwrap();
-        fs::write(user_d.join("z.toml"), "").unwrap();
-        fs::write(user_d.join("b/nested/x.toml"), "").unwrap();
-        fs::write(user_d.join("b/a.toml"), "").unwrap();
-        fs::write(user_d.join("b/notes.md"), "").unwrap();
-        fs::write(user_d.join(".hidden.toml"), "").unwrap();
-        fs::write(user_d.join(".git/config.toml"), "").unwrap();
+        fs.create_dir_all(user_d.join("b/nested")).unwrap();
+        fs.create_dir_all(user_d.join(".git")).unwrap();
+        fs.write(user_d.join("z.toml"), "").unwrap();
+        fs.write(user_d.join("b/nested/x.toml"), "").unwrap();
+        fs.write(user_d.join("b/a.toml"), "").unwrap();
+        fs.write(user_d.join("b/notes.md"), "").unwrap();
+        fs.write(user_d.join(".hidden.toml"), "").unwrap();
+        fs.write(user_d.join(".git/config.toml"), "").unwrap();
 
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&user_d, user_d.join("b/loop")).unwrap();
+        fs.symlink(&user_d, user_d.join("b/loop")).unwrap();
 
         assert_eq!(
-            user_d_files(&user_d),
+            user_d_files(&fs, &user_d),
             [
                 user_d.join("b/a.toml"),
                 user_d.join("b/nested/x.toml"),
@@ -2488,14 +2527,14 @@ mod tests {
 
     #[test]
     fn loads_global_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let kick = dir.path().join("kick");
+        let (fs, dir) = memory();
+        let home = dir.join("home");
+        let kick = dir.join("kick");
         let config = kick.join("Kick.toml");
-        fs::create_dir_all(kick.join("user.d/private")).unwrap();
-        fs::write(kick.join("user.d/private/a.toml"), "").unwrap();
+        fs.create_dir_all(kick.join("user.d/private")).unwrap();
+        fs.write(kick.join("user.d/private/a.toml"), "").unwrap();
 
-        let global = Global::new(&config, &home, false);
+        let global = Global::new(&fs, &config, &home, false);
         assert_eq!(
             global.files().map(Path::to_owned).collect::<Vec<_>>(),
             [config.clone(), kick.join("user.d/private/a.toml")]
@@ -2512,15 +2551,15 @@ mod tests {
 
     #[test]
     fn finds_config_repos() {
-        let dir = tempfile::tempdir().unwrap();
-        let repos_d = dir.path().join("repos.d");
+        let (fs, dir) = memory();
+        let repos_d = dir.join("repos.d");
 
-        assert!(config_repos(&repos_d).is_empty());
+        assert!(config_repos(&fs, &repos_d).is_empty());
 
         let write = |path: &str, contents: &str| {
             let path = repos_d.join(path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, contents).unwrap();
+            fs.create_dir_all(path.parent().unwrap()).unwrap();
+            fs.write(path, contents).unwrap();
         };
 
         write("b/Kick.toml", "");
@@ -2534,7 +2573,7 @@ mod tests {
         write(".hidden/Kick.toml", "");
         write("file.toml", "");
 
-        let repos = config_repos(&repos_d);
+        let repos = config_repos(&fs, &repos_d);
 
         assert_eq!(
             repos
@@ -2551,19 +2590,19 @@ mod tests {
 
     #[test]
     fn picks_default_location() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let kick = dir.path().join("kick");
+        let (fs, dir) = memory();
+        let home = dir.join("home");
+        let kick = dir.join("kick");
         let config = kick.join("Kick.toml");
 
         let write = |path: &str, contents: &str| {
             let path = kick.join(path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, contents).unwrap();
+            fs.create_dir_all(path.parent().unwrap()).unwrap();
+            fs.write(path, contents).unwrap();
         };
 
         let default = || {
-            Global::new(&config, &home, false)
+            Global::new(&fs, &config, &home, false)
                 .default_location()
                 .map(|l| l.id().to_owned())
         };
@@ -2616,13 +2655,13 @@ mod tests {
 
     #[test]
     fn finds_location_of_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let kick = dir.path().join("kick");
+        let (fs, dir) = memory();
+        let kick = dir.join("kick");
         let repo = kick.join("repos.d/work/Kick.toml");
-        fs::create_dir_all(repo.parent().unwrap()).unwrap();
-        fs::write(&repo, "").unwrap();
+        fs.create_dir_all(repo.parent().unwrap()).unwrap();
+        fs.write(&repo, "").unwrap();
 
-        let global = Global::new(&kick.join("Kick.toml"), dir.path(), false);
+        let global = Global::new(&fs, &kick.join("Kick.toml"), &dir, false);
         let id = |path: &str| global.location_of(&kick.join(path)).map(|l| l.id());
 
         assert_eq!(id("Kick.toml"), Some("."));
@@ -2635,21 +2674,22 @@ mod tests {
 
     #[test]
     fn loads_config_repo_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let kick = dir.path().join("kick");
+        let (fs, dir) = memory();
+        let home = dir.join("home");
+        let kick = dir.join("kick");
         let config = kick.join("Kick.toml");
         let repos_d = kick.join("repos.d");
 
-        fs::create_dir_all(kick.join("user.d")).unwrap();
-        fs::write(kick.join("user.d/a.toml"), "").unwrap();
-        fs::create_dir_all(repos_d.join("one/user.d")).unwrap();
-        fs::write(repos_d.join("one/Kick.toml"), "priority = 1\n").unwrap();
-        fs::write(repos_d.join("one/user.d/x.toml"), "").unwrap();
-        fs::create_dir_all(repos_d.join("two")).unwrap();
-        fs::write(repos_d.join("two/Kick.toml"), "").unwrap();
+        fs.create_dir_all(kick.join("user.d")).unwrap();
+        fs.write(kick.join("user.d/a.toml"), "").unwrap();
+        fs.create_dir_all(repos_d.join("one/user.d")).unwrap();
+        fs.write(repos_d.join("one/Kick.toml"), "priority = 1\n")
+            .unwrap();
+        fs.write(repos_d.join("one/user.d/x.toml"), "").unwrap();
+        fs.create_dir_all(repos_d.join("two")).unwrap();
+        fs.write(repos_d.join("two/Kick.toml"), "").unwrap();
 
-        let global = Global::new(&config, &home, false);
+        let global = Global::new(&fs, &config, &home, false);
 
         assert_eq!(
             global.files().map(Path::to_owned).collect::<Vec<_>>(),
@@ -2679,5 +2719,85 @@ mod tests {
         assert!(!global.loads(&repos_d.join("one/other.toml")));
         assert!(!global.loads(&repos_d.join("one/user.d/.git/y.toml")));
         assert!(!global.loads(&repos_d.join("Kick.toml")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finds_linked_config_repos() {
+        let (fs, dir) = memory();
+        let repos_d = dir.join("repos.d");
+        let elsewhere = dir.join("elsewhere");
+
+        fs.create_dir_all(&repos_d).unwrap();
+        fs.create_dir_all(elsewhere.join("user.d")).unwrap();
+        fs.write(elsewhere.join("Kick.toml"), "priority = 3\n")
+            .unwrap();
+        fs.write(elsewhere.join("user.d/a.toml"), "").unwrap();
+        fs.symlink(&elsewhere, repos_d.join("linked")).unwrap();
+        fs.symlink(dir.join("missing"), repos_d.join("broken"))
+            .unwrap();
+
+        let repos = config_repos(&fs, &repos_d);
+        assert_eq!(repos.len(), 1, "{repos:?}");
+
+        // Its paths are those of the link.
+        assert_eq!(repos[0].name, "linked");
+        assert_eq!(repos[0].priority, 3);
+        assert_eq!(repos[0].path, repos_d.join("linked/Kick.toml"));
+        assert_eq!(repos[0].user_d, [repos_d.join("linked/user.d/a.toml")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovers_linked_project_once() {
+        let (fs, dir) = memory();
+        let config = dir.join("kick/Kick.toml");
+        let home = dir.join("home");
+        let project = home.join("repo/project");
+        let link = home.join("repo/a-link");
+
+        fs.create_dir_all(config.parent().unwrap()).unwrap();
+        fs.write(&config, "discover = [\"~/repo\"]\n").unwrap();
+        fs.create_dir_all(&project).unwrap();
+        fs.write(project.join("Kick.toml"), "").unwrap();
+        fs.symlink(&project, &link).unwrap();
+
+        // The directory is preferred over the link which is sorted before it.
+        let global = Global::new(&fs, &config, &home, true);
+        assert_eq!(global.repo_dirs(), std::slice::from_ref(&project));
+        assert!(global.discovered_at(&project).is_some());
+        assert!(global.discovered_at(&link).is_some());
+        assert!(global.discovered_at(&home).is_none());
+    }
+
+    #[test]
+    fn unreadable_files_are_not_missing() {
+        let memory = Memory::new();
+        let fs = Filesystem::from(memory.clone());
+        let home = Path::new("/home");
+        let config = Path::new("/kick/Kick.toml");
+
+        let global = Global::new(&fs, config, home, true);
+        assert_eq!(global.configured_default().unwrap(), None);
+        assert!(Projects::open(&fs, config, home).unwrap().list().is_empty());
+
+        fs.create_dir_all("/kick").unwrap();
+        fs.write(config, "[repo.\"~/a\"]\n").unwrap();
+        fs.write("/kick/config.toml", "default = \"a\"\n").unwrap();
+
+        let _ = memory.fail_reads(0, 1, ErrorKind::PermissionDenied);
+        let error = global.configured_default().unwrap_err();
+        assert!(error.to_string().contains("config.toml"), "{error}");
+        assert_eq!(global.configured_default().unwrap().as_deref(), Some("a"));
+
+        let _ = memory.fail_reads(0, 1, ErrorKind::PermissionDenied);
+        let error = Projects::open(&fs, config, home).err().unwrap();
+        assert!(error.to_string().contains("Kick.toml"), "{error}");
+        assert_eq!(Projects::open(&fs, config, home).unwrap().list().len(), 1);
+
+        // Nothing is written over a file which can't be read.
+        let _ = memory.fail_reads(0, 1, ErrorKind::PermissionDenied);
+        assert!(global.set_default(Some("b")).is_err());
+        assert_eq!(global.configured_default().unwrap().as_deref(), Some("a"));
     }
 }

@@ -178,6 +178,7 @@ pub(crate) fn entry(
             let mut git_cache =
                 GitCache::new(scope, cx.repos, cx.paths, cx.system, *fetch, parallelism);
             let selected = evaluate_sets(
+                cx.fs,
                 &[ops],
                 cx.config,
                 cx.paths,

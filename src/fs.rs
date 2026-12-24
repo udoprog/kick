@@ -207,6 +207,17 @@ impl Drop for TempFile<'_> {
     }
 }
 
+/// Make `path` absolute like [`std::path::absolute`], using the current directory
+/// of `fs`. Symbolic links are not followed.
+pub(crate) fn absolute(fs: &Filesystem, path: &Path) -> io::Result<PathBuf> {
+    // NB: An empty path is not the current directory.
+    if path.is_absolute() || path.as_os_str().is_empty() {
+        return std::path::absolute(path);
+    }
+
+    std::path::absolute(fs.current_dir()?.join(path))
+}
+
 fn at_path(error: io::Error, path: &Path) -> io::Error {
     io::Error::new(error.kind(), format!("{error} at path {path:?}"))
 }

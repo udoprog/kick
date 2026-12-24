@@ -55,7 +55,7 @@ pub(super) fn entry(ui: &Scope, cx: &Cx<'_>, opts: &Options<'_>) -> Result<()> {
     let name = opts.name;
     global::check_repo_name(name)?;
 
-    let global = Global::new(cx.config, cx.home, false);
+    let global = Global::new(cx.fs, cx.config, cx.home, false);
     let top = global.dir().to_owned();
     let repos_d = top.join(REPOS_D);
     let target = repos_d.join(name);
@@ -166,7 +166,7 @@ pub(super) fn entry(ui: &Scope, cx: &Cx<'_>, opts: &Options<'_>) -> Result<()> {
     println!("Moved the configuration checkout to {}", target.tilde());
 
     if set_default {
-        global.set_default(cx.fs, Some(name))?;
+        global.set_default(Some(name))?;
         println!("Set `default = \"{name}\"` in {config_toml}");
     }
 

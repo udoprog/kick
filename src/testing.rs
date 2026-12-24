@@ -1,10 +1,11 @@
 //! Support for tests which need a repo on disk.
 
 use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use terrarium::{Filesystem, Real};
+use terrarium::{Filesystem, Memory, Real};
 
 use crate::config::{self, Distribution, Os};
 use crate::ctxt::{Ctxt, Paths};
@@ -18,6 +19,14 @@ use crate::templates::Templating;
 /// given another one.
 pub(crate) fn real() -> Filesystem {
     Filesystem::from(Real)
+}
+
+/// A filesystem in memory, with the absolute path of an empty directory in it.
+pub(crate) fn memory() -> (Filesystem, PathBuf) {
+    let fs = Filesystem::from(Memory::new());
+    let dir = PathBuf::from(if cfg!(windows) { r"C:\dir" } else { "/dir" });
+    fs.create_dir_all(&dir).unwrap();
+    (fs, dir)
 }
 
 /// Call `f` with a repo in the directory `app` of a temporary root, which is
