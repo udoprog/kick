@@ -2760,6 +2760,7 @@ mod tests {
 
         fs::create_dir_all(dir).unwrap();
         git(dir, &["init", "-q", "."]);
+        configure(dir);
         fs::write(&f.config, OUTDATED).unwrap();
         fs::write(&lib, "{{literal body}}\n").unwrap();
         fs::write(dir.join("other.md"), "other\n").unwrap();

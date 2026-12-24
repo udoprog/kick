@@ -1179,7 +1179,10 @@ jobs:
                         .filter(|issue| issue.starts_with("package.license"))
                         .collect::<Vec<_>>();
 
-                    found.insert(path.to_string(), (license, cargo.to_toml_string()));
+                    found.insert(
+                        path.normalize().to_string(),
+                        (license, cargo.to_toml_string()),
+                    );
                 }
             }
         });
