@@ -14,7 +14,7 @@ unwrap_used = "deny"
 
 [package]
 name = "kick"
-version = "0.6.0"
+version = "0.6.1"
 authors = ["John-John Tedro <udoprog@tedro.se>"]
 edition = "2024"
 rust-version = "1.100"
