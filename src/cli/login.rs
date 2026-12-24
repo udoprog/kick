@@ -1,9 +1,11 @@
-use std::fs;
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{Context, Error, Message, Result};
 use clap::Parser;
+use terrarium::Filesystem;
 
 use crate::GITHUB_TOKEN;
 use crate::ctxt::Ctxt;
@@ -15,7 +17,7 @@ const URL: &str = "https://github.com/settings/personal-access-tokens";
 #[derive(Default, Debug, Parser)]
 pub(crate) struct Opts {}
 
-pub(crate) fn entry(cx: &mut Ctxt<'_>, _: &Opts) -> Result<()> {
+pub(crate) fn entry(fs: &Filesystem, cx: &mut Ctxt<'_>, _: &Opts) -> Result<()> {
     let out = std::io::stdout();
     let input = std::io::stdin();
 
@@ -62,70 +64,75 @@ pub(crate) fn entry(cx: &mut Ctxt<'_>, _: &Opts) -> Result<()> {
     let mut line = String::new();
     input.read_line(&mut line).context(Message::ReadingInput)?;
 
-    let github_token = save(config, &line)?;
+    let github_token = save(fs, config, &line)?;
     writeln!(out, "Wrote {}", github_token.tilde()).context(Message::WritingOutput)?;
     Ok(())
 }
 
 /// Save the token which was entered, returning the path of its file.
-fn save(config: &Path, line: &str) -> Result<PathBuf> {
+fn save(fs: &Filesystem, config: &Path, line: &str) -> Result<PathBuf> {
     let token = line.trim();
 
     if token.is_empty() {
         return Err(Error::new(Message::EmptyGithubToken));
     }
 
-    fs::create_dir_all(config).with_context(|| Message::CreatingDir(config.to_owned()))?;
+    fs.create_dir_all(config)
+        .with_context(|| Message::CreatingDir(config.to_owned()))?;
 
     let path = config.join(GITHUB_TOKEN);
-    crate::fs::write_secure(&path, token.as_bytes())?;
+    crate::fs::write_secure(fs, &path, token.as_bytes())?;
     Ok(path)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::path::Path;
+
+    use terrarium::{Filesystem, Memory};
 
     use super::save;
 
     #[test]
     fn refuses_empty_token() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("kick");
+        let fs = Filesystem::from(Memory::new());
+        let config = Path::new("/kick");
 
         for line in ["", "\n", " \r\n"] {
-            assert!(save(&config, line).is_err());
+            assert!(save(&fs, config, line).is_err());
         }
 
-        assert!(!config.exists());
+        assert!(!fs.exists(config));
 
-        let path = save(&config, "a\n").unwrap();
-        assert!(save(&config, "\n").is_err());
-        assert_eq!(fs::read_to_string(path).unwrap(), "a");
+        let path = save(&fs, config, "a\n").unwrap();
+        assert!(save(&fs, config, "\n").is_err());
+        assert_eq!(fs.read_to_string(path).unwrap(), "a");
     }
 
-    /// An existing file might not be writable by its owner.
     #[test]
     fn replaces_existing_token() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(crate::GITHUB_TOKEN);
-        fs::write(&path, "").unwrap();
+        let fs = Filesystem::from(Memory::new());
+        let config = Path::new("/kick");
+        let path = config.join(crate::GITHUB_TOKEN);
+        fs.create_dir_all(config).unwrap();
+        fs.write(&path, "").unwrap();
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o500)).unwrap();
+            use terrarium::Permissions;
+            use terrarium::unix::PermissionsExt;
+            fs.set_permissions(&path, Permissions::from_mode(0o500))
+                .unwrap();
         }
 
-        assert_eq!(save(dir.path(), " b \n").unwrap(), path);
-        assert_eq!(fs::read_to_string(&path).unwrap(), "b");
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(save(&fs, config, " b \n").unwrap(), path);
+        assert_eq!(fs.read_to_string(&path).unwrap(), "b");
+        assert_eq!(fs.read_dir(config).unwrap().count(), 1);
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
+            use terrarium::unix::MetadataExt;
+            assert_eq!(fs.metadata(&path).unwrap().mode() & 0o777, 0o600);
         }
     }
 }

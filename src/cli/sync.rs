@@ -534,6 +534,7 @@ mod tests {
     use fanfare::testing::{Outcome, Recorder};
     use relative_path::RelativePathBuf;
     use tempfile::TempDir;
+    use terrarium::{Filesystem, Memory};
 
     use super::{Kind, Opts, sync_blocking};
     use crate::cli::WithRepos;
@@ -890,6 +891,7 @@ mod tests {
         origin: PathBuf,
         broken: PathBuf,
         root: PathBuf,
+        state: Filesystem,
         store: ExecutionStore,
     }
 
@@ -900,13 +902,15 @@ mod tests {
             let root = dir.path().join("root");
             fs::create_dir_all(&root).unwrap();
             fs::write(root.join("Kick.toml"), "branch = \"main\"\n").unwrap();
-            let store = ExecutionStore::new(Some(dir.path()), dir.path());
+            let state = Filesystem::from(Memory::new());
+            let store = ExecutionStore::new(&state, Some(Path::new("/state")), &root);
 
             Self {
                 _dir: dir,
                 origin,
                 broken,
                 root,
+                state,
                 store,
             }
         }
@@ -962,9 +966,7 @@ mod tests {
             let loaded = config::load_all_with(paths, &templating, &defaults, None);
             assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
 
-            let dir = tempfile::tempdir().unwrap();
-            let mut sets =
-                RepoSets::new(dir.path().join("sets"), dir.path().join("tmp-sets")).unwrap();
+            let mut sets = RepoSets::new(&self.state, "/sets", "/tmp-sets").unwrap();
 
             let mut system = System::default();
             system.git.push(Git::new("git".into()));
@@ -1022,7 +1024,7 @@ mod tests {
         }
 
         fn stored(&self) -> Vec<u8> {
-            fs::read(self.store.path(&self.latest().id)).unwrap()
+            self.state.read(self.store.path(&self.latest().id)).unwrap()
         }
 
         /// Continue the latest execution over `repos`.

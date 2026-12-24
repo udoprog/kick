@@ -471,7 +471,7 @@ async fn run_repos(
     };
 
     let loaded = config::load_all_with(paths, &templating, &defaults, None);
-    let mut sets = RepoSets::new(root.join("sets"), root.join("tmp-sets")).unwrap();
+    let mut sets = RepoSets::new(&terrarium::Memory::new().into(), "/sets", "/tmp-sets").unwrap();
 
     let repos = repos
         .iter()

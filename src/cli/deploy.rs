@@ -3777,7 +3777,7 @@ systemd = { scope = "user", sysusers = {} }
             assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 
             let mut sets =
-                RepoSets::new(dir.path().join("sets"), dir.path().join("tmp-sets")).unwrap();
+                RepoSets::new(&terrarium::Memory::new().into(), "/sets", "/tmp-sets").unwrap();
 
             let cx = Ctxt {
                 term: Arc::new(AtomicBool::new(!live)),

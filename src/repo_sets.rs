@@ -1,12 +1,14 @@
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{Context, Error, Message, Result};
 use chrono::{DateTime, Local, NaiveDateTime};
 use relative_path::{RelativePath, RelativePathBuf};
+use terrarium::{File, Filesystem, OpenOptions};
 
 use crate::model::Repo;
 use crate::tilde::Tilde;
@@ -162,8 +164,9 @@ pub(crate) fn validate_persistent_name(name: &str) -> Result<()> {
 }
 
 /// Collection of persistent and temporary repo sets.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct RepoSets {
+    fs: Filesystem,
     persistent_dir: PathBuf,
     temporary_dir: PathBuf,
     persistent: BTreeMap<String, PathBuf>,
@@ -175,6 +178,7 @@ impl RepoSets {
     /// Locate the temporary sets directory for a project or global repos,
     /// mirroring [`crate::changes::ChangesFile::new`].
     pub(crate) fn temporary_dir(
+        fs: &Filesystem,
         state: Option<&Path>,
         root: &Path,
         global: bool,
@@ -187,7 +191,7 @@ impl RepoSets {
         if global {
             state.join("sets").join("global")
         } else {
-            let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+            let root = fs.canonicalize(root).unwrap_or_else(|_| root.to_owned());
             state
                 .join("sets")
                 .join("projects")
@@ -197,7 +201,7 @@ impl RepoSets {
 
     /// Load persistent and temporary sets from the given directories.
     #[tracing::instrument(level = "trace", ret, skip_all)]
-    pub(crate) fn new<P, T>(persistent_dir: P, temporary_dir: T) -> Result<Self>
+    pub(crate) fn new<P, T>(fs: &Filesystem, persistent_dir: P, temporary_dir: T) -> Result<Self>
     where
         P: AsRef<Path>,
         T: AsRef<Path>,
@@ -206,6 +210,7 @@ impl RepoSets {
         let temporary_dir = temporary_dir.as_ref();
 
         let mut sets = Self {
+            fs: fs.clone(),
             persistent_dir: persistent_dir.into(),
             temporary_dir: temporary_dir.into(),
             persistent: BTreeMap::default(),
@@ -219,7 +224,7 @@ impl RepoSets {
     }
 
     fn scan_persistent(&mut self) -> Result<()> {
-        let dir = match fs::read_dir(&self.persistent_dir) {
+        let dir = match self.fs.read_dir(&self.persistent_dir) {
             Ok(dir) => dir,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e).with_context(|| Message::Path(self.persistent_dir.clone())),
@@ -248,7 +253,7 @@ impl RepoSets {
     }
 
     fn scan_temporary(&mut self) -> Result<()> {
-        let dir = match fs::read_dir(&self.temporary_dir) {
+        let dir = match self.fs.read_dir(&self.temporary_dir) {
             Ok(dir) => dir,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e).with_context(|| Message::Path(self.temporary_dir.clone())),
@@ -311,7 +316,7 @@ impl RepoSets {
         }
 
         let path = self.persistent_dir.join(name);
-        path.is_file().then_some(path)
+        self.fs.is_file(&path).then_some(path)
     }
 
     /// List all available persistent and temporary sets.
@@ -319,7 +324,7 @@ impl RepoSets {
         let mut summaries = Vec::new();
 
         for (name, path) in &self.persistent {
-            let count = load_file(path)?.map_or(0, |s| s.len());
+            let count = load_file(&self.fs, path)?.map_or(0, |s| s.len());
             summaries.push(SetSummary {
                 name: name.clone(),
                 kind: SetKind::Persistent,
@@ -332,7 +337,7 @@ impl RepoSets {
 
         for (name, known) in &self.temporary {
             let path = temporary_read_path(name, known)?;
-            let count = load_file(&path)?.map_or(0, |s| s.len());
+            let count = load_file(&self.fs, &path)?.map_or(0, |s| s.len());
             summaries.push(SetSummary {
                 name: name.clone(),
                 kind: SetKind::Temporary,
@@ -356,14 +361,14 @@ impl RepoSets {
     /// temporary sets.
     pub(crate) fn load_with_kind(&self, id: &str) -> Result<Option<(SetKind, RepoSet)>> {
         if let Some(path) = self.persistent.get(id)
-            && let Some(set) = load_file(path)?
+            && let Some(set) = load_file(&self.fs, path)?
         {
             return Ok(Some((SetKind::Persistent, set)));
         }
 
         if let Some(known) = self.temporary.get(id) {
             let path = temporary_read_path(id, known)?;
-            if let Some(set) = load_file(&path)? {
+            if let Some(set) = load_file(&self.fs, &path)? {
                 return Ok(Some((SetKind::Temporary, set)));
             }
         }
@@ -383,7 +388,7 @@ impl RepoSets {
 
         let path = self.persistent_dir.join(name);
 
-        if !force && (self.persistent.contains_key(name) || path.exists()) {
+        if !force && (self.persistent.contains_key(name) || self.fs.exists(&path)) {
             return Err(Error::from(Message::PersistentSetAlreadyExists {
                 name: name.to_owned(),
                 can_force: true,
@@ -399,7 +404,7 @@ impl RepoSets {
             }
         }
 
-        write_lines(&self.persistent_dir, &path, &lines)?;
+        write_lines(&self.fs, &self.persistent_dir, &path, &lines)?;
         self.persistent.insert(name.to_owned(), path.clone());
         Ok(path)
     }
@@ -433,7 +438,7 @@ impl RepoSets {
             }));
         };
 
-        let existing = load_file(&path)?.unwrap_or_default();
+        let existing = load_file(&self.fs, &path)?.unwrap_or_default();
         let mut lines = existing.raw;
         let mut present: HashSet<RelativePathBuf> = existing.order.into_iter().collect();
         let mut added = 0usize;
@@ -445,7 +450,7 @@ impl RepoSets {
             }
         }
 
-        write_lines(&self.persistent_dir, &path, &lines)?;
+        write_lines(&self.fs, &self.persistent_dir, &path, &lines)?;
         Ok((added, path))
     }
 
@@ -465,7 +470,7 @@ impl RepoSets {
             }));
         };
 
-        let existing = load_file(&path)?.unwrap_or_default();
+        let existing = load_file(&self.fs, &path)?.unwrap_or_default();
         let to_remove: HashSet<&RelativePath> =
             repos.iter().map(|r| r.as_relative_path()).collect();
         let mut lines = Vec::with_capacity(existing.raw.len());
@@ -485,7 +490,7 @@ impl RepoSets {
             }
         }
 
-        write_lines(&self.persistent_dir, &path, &lines)?;
+        write_lines(&self.fs, &self.persistent_dir, &path, &lines)?;
         Ok((removed, path))
     }
 
@@ -493,19 +498,19 @@ impl RepoSets {
     /// the persistent set is deleted (matching lookup precedence).
     pub(crate) fn delete(&mut self, name: &str) -> Result<SetKind> {
         if let Some(path) = self.find_persistent(name) {
-            remove_if_exists(&path)?;
+            remove_if_exists(&self.fs, &path)?;
             self.persistent.remove(name);
             return Ok(SetKind::Persistent);
         }
 
         if let Some(known) = self.temporary.remove(name) {
-            remove_if_exists(&known.path)?;
+            remove_if_exists(&self.fs, &known.path)?;
 
             for date in &known.dates {
                 let snapshot = self
                     .temporary_dir
                     .join(format!("{name}-{}", date.format(DATE_FORMAT)));
-                remove_if_exists(&snapshot)?;
+                remove_if_exists(&self.fs, &snapshot)?;
             }
 
             return Ok(SetKind::Temporary);
@@ -542,17 +547,19 @@ impl RepoSets {
 
         let new_path = self.persistent_dir.join(new);
 
-        if self.persistent.contains_key(new) || new_path.exists() {
+        if self.persistent.contains_key(new) || self.fs.exists(&new_path) {
             return Err(Error::from(Message::PersistentSetAlreadyExists {
                 name: new.to_owned(),
                 can_force: false,
             }));
         }
 
-        fs::rename(&old_path, &new_path).with_context(|| Message::MovingPath {
-            from: old_path.clone(),
-            to: new_path.clone(),
-        })?;
+        self.fs
+            .rename(&old_path, &new_path)
+            .with_context(|| Message::MovingPath {
+                from: old_path.clone(),
+                to: new_path.clone(),
+            })?;
         self.persistent.remove(old);
         self.persistent.insert(new.to_owned(), new_path.clone());
         Ok(new_path)
@@ -567,8 +574,9 @@ impl RepoSets {
             validate_new_name(name)?;
         }
 
-        if !self.persistent_dir.is_dir() {
-            fs::create_dir_all(&self.persistent_dir)
+        if !self.fs.is_dir(&self.persistent_dir) {
+            self.fs
+                .create_dir_all(&self.persistent_dir)
                 .with_context(|| Message::Path(self.persistent_dir.clone()))?;
         }
 
@@ -627,12 +635,13 @@ impl RepoSets {
             known.dates.insert(now.naive_local());
 
             for path in paths {
-                if !self.temporary_dir.is_dir() {
-                    fs::create_dir_all(&self.temporary_dir)
+                if !self.fs.is_dir(&self.temporary_dir) {
+                    self.fs
+                        .create_dir_all(&self.temporary_dir)
                         .with_context(|| Message::Path(self.temporary_dir.clone()))?;
                 }
 
-                let f = match File::create(&path) {
+                let f = match create_file(&self.fs, &path) {
                     Ok(file) => file,
                     Err(e) => return Err(e).with_context(|| Message::Path(path.clone())),
                 };
@@ -655,7 +664,7 @@ impl RepoSets {
                     path = path.tilde().to_string(),
                     "Removing old temporary set"
                 );
-                let _ = fs::remove_file(&path);
+                let _ = self.fs.remove_file(&path);
             }
         }
 
@@ -678,8 +687,8 @@ fn temporary_read_path(id: &str, known: &Known) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn load_file(path: &Path) -> Result<Option<RepoSet>> {
-    let file = match File::open(path) {
+fn load_file(fs: &Filesystem, path: &Path) -> Result<Option<RepoSet>> {
+    let file = match fs.open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| Message::Path(path.to_owned())),
@@ -706,12 +715,21 @@ fn load_file(path: &Path) -> Result<Option<RepoSet>> {
     Ok(Some(set))
 }
 
-fn write_lines(dir: &Path, path: &Path, lines: &[String]) -> Result<()> {
-    if !dir.is_dir() {
-        fs::create_dir_all(dir).with_context(|| Message::Path(dir.to_owned()))?;
+/// Create a file, or empty the one which is there.
+fn create_file(fs: &Filesystem, path: &Path) -> io::Result<File> {
+    fs.open_with(
+        path,
+        OpenOptions::new().write(true).create(true).truncate(true),
+    )
+}
+
+fn write_lines(fs: &Filesystem, dir: &Path, path: &Path, lines: &[String]) -> Result<()> {
+    if !fs.is_dir(dir) {
+        fs.create_dir_all(dir)
+            .with_context(|| Message::Path(dir.to_owned()))?;
     }
 
-    let mut f = File::create(path).with_context(|| Message::Path(path.to_owned()))?;
+    let mut f = create_file(fs, path).with_context(|| Message::Path(path.to_owned()))?;
 
     for line in lines {
         writeln!(f, "{line}").with_context(|| Message::Path(path.to_owned()))?;
@@ -721,8 +739,8 @@ fn write_lines(dir: &Path, path: &Path, lines: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn remove_if_exists(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
+fn remove_if_exists(fs: &Filesystem, path: &Path) -> Result<()> {
+    match fs.remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e).with_context(|| Message::Path(path.to_owned())),
@@ -792,9 +810,10 @@ impl RepoSet {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::path::Path;
 
     use relative_path::RelativePathBuf;
+    use terrarium::{Filesystem, Memory};
 
     use super::{
         RepoSet, RepoSets, SetKind, is_reserved_name, validate_name, validate_new_name,
@@ -827,11 +846,11 @@ mod tests {
 
     #[test]
     fn persistent_and_temporary_storage_separation_and_precedence() {
-        let dir = tempfile::tempdir().unwrap();
-        let persistent_dir = dir.path().join("persistent");
-        let temporary_dir = dir.path().join("temporary");
+        let fs = Filesystem::from(Memory::new());
+        let persistent_dir = Path::new("/persistent");
+        let temporary_dir = Path::new("/temporary");
 
-        let mut sets = RepoSets::new(&persistent_dir, &temporary_dir).unwrap();
+        let mut sets = RepoSets::new(&fs, persistent_dir, temporary_dir).unwrap();
 
         let mut tmp_set = RepoSet::default();
         tmp_set.insert_path(RelativePathBuf::from("repos/tmp_only"));
@@ -840,10 +859,11 @@ mod tests {
         sets.commit().unwrap();
 
         // Temporary sets land in temporary_dir with snapshots; persistent_dir stays clean.
-        assert!(!persistent_dir.exists());
-        assert!(temporary_dir.join("bad").is_file());
-        assert!(temporary_dir.join("shared").is_file());
-        let bad_snapshots: Vec<_> = fs::read_dir(&temporary_dir)
+        assert!(!fs.exists(persistent_dir));
+        assert!(fs.is_file(temporary_dir.join("bad")));
+        assert!(fs.is_file(temporary_dir.join("shared")));
+        let bad_snapshots: Vec<_> = fs
+            .read_dir(temporary_dir)
             .unwrap()
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().starts_with("bad-"))
@@ -857,16 +877,16 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(persistent_dir.join("shared").is_file());
-        let p_entries: Vec<_> = fs::read_dir(&persistent_dir).unwrap().collect();
+        assert!(fs.is_file(persistent_dir.join("shared")));
+        let p_entries: Vec<_> = fs.read_dir(persistent_dir).unwrap().collect();
         assert_eq!(p_entries.len(), 1);
         assert_eq!(
-            fs::read_to_string(persistent_dir.join("shared")).unwrap(),
+            fs.read_to_string(persistent_dir.join("shared")).unwrap(),
             "repos/persistent_only\n"
         );
 
         // Reload and verify lookup precedence: persistent wins over temporary.
-        let sets = RepoSets::new(&persistent_dir, &temporary_dir).unwrap();
+        let sets = RepoSets::new(&fs, persistent_dir, temporary_dir).unwrap();
         let (kind, loaded) = sets.load_with_kind("shared").unwrap().unwrap();
         assert_eq!(kind, SetKind::Persistent);
         let repos: Vec<_> = loaded.into_iter().collect();
@@ -895,18 +915,18 @@ mod tests {
 
     #[test]
     fn comment_and_blank_line_preserving_add_and_remove() {
-        let dir = tempfile::tempdir().unwrap();
-        let persistent_dir = dir.path().join("persistent");
-        let temporary_dir = dir.path().join("temporary");
+        let fs = Filesystem::from(Memory::new());
+        let persistent_dir = Path::new("/persistent");
+        let temporary_dir = Path::new("/temporary");
 
-        fs::create_dir_all(&persistent_dir).unwrap();
-        fs::write(
+        fs.create_dir_all(persistent_dir).unwrap();
+        fs.write(
             persistent_dir.join("core"),
             "# Core repositories\n\nrepos/alpha\n# keep this note\nrepos/beta\n",
         )
         .unwrap();
 
-        let mut sets = RepoSets::new(&persistent_dir, &temporary_dir).unwrap();
+        let mut sets = RepoSets::new(&fs, persistent_dir, temporary_dir).unwrap();
 
         // Load skips comments and blank lines.
         let loaded = sets.load("core").unwrap().unwrap();
@@ -932,7 +952,7 @@ mod tests {
             .unwrap();
         assert_eq!(added, 1);
         assert_eq!(
-            fs::read_to_string(persistent_dir.join("core")).unwrap(),
+            fs.read_to_string(persistent_dir.join("core")).unwrap(),
             "# Core repositories\n\nrepos/alpha\n# keep this note\nrepos/beta\nrepos/gamma\n"
         );
 
@@ -942,7 +962,7 @@ mod tests {
             .unwrap();
         assert_eq!(removed, 1);
         assert_eq!(
-            fs::read_to_string(persistent_dir.join("core")).unwrap(),
+            fs.read_to_string(persistent_dir.join("core")).unwrap(),
             "# Core repositories\n\n# keep this note\nrepos/beta\nrepos/gamma\n"
         );
     }
@@ -953,9 +973,9 @@ mod tests {
             validate_new_name(name).unwrap();
         }
 
-        let dir = tempfile::tempdir().unwrap();
-        let persistent_dir = dir.path().join("persistent");
-        let mut sets = RepoSets::new(&persistent_dir, dir.path().join("temporary")).unwrap();
+        let fs = Filesystem::from(Memory::new());
+        let persistent_dir = Path::new("/persistent");
+        let mut sets = RepoSets::new(&fs, persistent_dir, Path::new("/temporary")).unwrap();
         sets.create_persistent("core", &[], false).unwrap();
 
         for name in ["", "my-set", "a b", "x+y", ".foo", "@a", "å"] {
@@ -967,21 +987,21 @@ mod tests {
             assert!(sets.persistent_path_for_edit(name).is_err(), "{name}");
         }
 
-        assert_eq!(fs::read_dir(&persistent_dir).unwrap().count(), 1);
+        assert_eq!(fs.read_dir(persistent_dir).unwrap().count(), 1);
     }
 
     /// Sets which were created before their names were checked.
     #[test]
     fn existing_names_can_be_renamed_and_deleted() {
-        let dir = tempfile::tempdir().unwrap();
-        let persistent_dir = dir.path().join("persistent");
-        fs::create_dir(&persistent_dir).unwrap();
+        let fs = Filesystem::from(Memory::new());
+        let persistent_dir = Path::new("/persistent");
+        fs.create_dir_all(persistent_dir).unwrap();
 
         for name in ["my-set", "x+y", ".foo", ".bar", "bad"] {
-            fs::write(persistent_dir.join(name), "repos/a\n").unwrap();
+            fs.write(persistent_dir.join(name), "repos/a\n").unwrap();
         }
 
-        let mut sets = RepoSets::new(&persistent_dir, dir.path().join("temporary")).unwrap();
+        let mut sets = RepoSets::new(&fs, persistent_dir, Path::new("/temporary")).unwrap();
 
         let repo = RelativePathBuf::from("repos/b");
         assert_eq!(sets.add_persistent("my-set", &[repo], false).unwrap().0, 1);
@@ -999,16 +1019,16 @@ mod tests {
         }
 
         assert!(sets.delete("../persistent/foo").is_err());
-        assert_eq!(fs::read_dir(&persistent_dir).unwrap().count(), 3);
+        assert_eq!(fs.read_dir(persistent_dir).unwrap().count(), 3);
     }
 
     #[test]
     fn delete_and_rename() {
-        let dir = tempfile::tempdir().unwrap();
-        let persistent_dir = dir.path().join("persistent");
-        let temporary_dir = dir.path().join("temporary");
+        let fs = Filesystem::from(Memory::new());
+        let persistent_dir = Path::new("/persistent");
+        let temporary_dir = Path::new("/temporary");
 
-        let mut sets = RepoSets::new(&persistent_dir, &temporary_dir).unwrap();
+        let mut sets = RepoSets::new(&fs, persistent_dir, temporary_dir).unwrap();
         sets.create_persistent("alpha", &[RelativePathBuf::from("repos/a")], false)
             .unwrap();
 
@@ -1022,12 +1042,12 @@ mod tests {
 
         // Rename to valid name succeeds.
         sets.rename_persistent("alpha", "beta").unwrap();
-        assert!(!persistent_dir.join("alpha").exists());
-        assert!(persistent_dir.join("beta").is_file());
+        assert!(!fs.exists(persistent_dir.join("alpha")));
+        assert!(fs.is_file(persistent_dir.join("beta")));
 
         // Delete persistent set.
         assert_eq!(sets.delete("beta").unwrap(), SetKind::Persistent);
-        assert!(!persistent_dir.join("beta").exists());
+        assert!(!fs.exists(persistent_dir.join("beta")));
 
         // Save and delete temporary set (removes base + snapshots).
         let mut tmp = RepoSet::default();
@@ -1035,7 +1055,7 @@ mod tests {
         sets.save_temporary("bad", tmp, "failed");
         sets.commit().unwrap();
         assert_eq!(sets.delete("bad").unwrap(), SetKind::Temporary);
-        let remaining: Vec<_> = fs::read_dir(&temporary_dir).unwrap().collect();
+        let remaining: Vec<_> = fs.read_dir(temporary_dir).unwrap().collect();
         assert!(remaining.is_empty());
     }
 }

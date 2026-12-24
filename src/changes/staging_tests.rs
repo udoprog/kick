@@ -212,11 +212,7 @@ impl Project {
         );
 
         let sets = Box::leak(Box::new(
-            RepoSets::new(
-                self.dir.path().join("sets"),
-                self.dir.path().join("tmp-sets"),
-            )
-            .unwrap(),
+            RepoSets::new(&terrarium::Memory::new().into(), "/sets", "/tmp-sets").unwrap(),
         ));
 
         let mut system = System::default();

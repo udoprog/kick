@@ -51,6 +51,7 @@ use directories::{BaseDirs, ProjectDirs};
 use fanfare::Scope;
 use relative_path::{RelativePath, RelativePathBuf};
 use termcolor::StandardStream;
+use terrarium::Filesystem;
 
 use crate::config::{Config, Distribution, Os};
 use crate::ctxt::Paths;
@@ -65,7 +66,7 @@ use crate::rstr::Secrets;
 use crate::tilde::Tilde;
 use crate::{GITHUB_TOKEN, KICK_TOML, PARALLELISM, VERSION};
 use crate::{
-    ctxt, fs, global, model, overlay, repo_sets, system, templates, terminal, tilde, worktree,
+    ctxt, global, model, overlay, repo_sets, system, templates, terminal, tilde, worktree,
 };
 
 #[derive(Subcommand)]
@@ -768,11 +769,16 @@ fn given_env(shared: &SharedOptions) -> Env {
 }
 
 /// Every secret which is known without a project.
-fn known_secrets(scope: &Scope, shared: &SharedOptions, config: Option<&Path>) -> Result<Secrets> {
+fn known_secrets(
+    scope: &Scope,
+    fs: &Filesystem,
+    shared: &SharedOptions,
+    config: Option<&Path>,
+) -> Result<Secrets> {
     let mut env = given_env(shared);
 
     if let Some(path) = config.map(|p| p.join(GITHUB_TOKEN))
-        && let Some(secret) = crate::env::read_secret_string(&path)?
+        && let Some(secret) = crate::env::read_secret_string(fs, &path)?
     {
         env.github_tokens.push(GithubToken::path(&path, secret));
     }
@@ -784,6 +790,7 @@ fn known_secrets(scope: &Scope, shared: &SharedOptions, config: Option<&Path>) -
 
 pub(crate) async fn entry(
     scope: &Scope,
+    fs: &Filesystem,
     opts: Opts,
     interrupt: fanfare::Interrupt,
 ) -> Result<ExitCode> {
@@ -871,7 +878,8 @@ pub(crate) async fn entry(
         (None, Some(root)) => root.clone(),
         (None, None) => find_root(&current_dir, None, None).0,
     };
-    let execution_store = crate::execution::ExecutionStore::new(state_base, &execution_fallback);
+    let execution_store =
+        crate::execution::ExecutionStore::new(fs, state_base, &execution_fallback);
 
     if let Err(error) = execution_store.secure() {
         tracing::warn!(
@@ -885,12 +893,13 @@ pub(crate) async fn entry(
             None => {
                 self::execution::entry_store(
                     &exec_opts.action,
+                    fs,
                     &execution_store,
                     state_base,
                     exec_opts.shared.verbose,
                     || {
                         let config = project_dirs.as_ref().map(|p| p.config_dir());
-                        known_secrets(scope, shared, config)
+                        known_secrets(scope, fs, shared, config)
                     },
                 )?;
                 return Ok(ExitCode::SUCCESS);
@@ -1010,14 +1019,14 @@ pub(crate) async fn entry(
         .map(|p| p.join(GITHUB_TOKEN))
         .chain((!global_repos).then(|| root.join(GITHUB_TOKEN)))
     {
-        if let Some(secret) = crate::env::read_secret_string(&p)? {
+        if let Some(secret) = crate::env::read_secret_string(fs, &p)? {
             env.github_tokens.push(GithubToken::path(&p, secret));
         }
 
-        let issues = fs::test_secure(&p);
+        let issues = crate::fs::test_secure(fs, &p);
 
         for issue in issues {
-            if let Err(e) = issue.fix(&p).with_context(|| Message::Path(p.clone())) {
+            if let Err(e) = issue.fix(fs, &p).with_context(|| Message::Path(p.clone())) {
                 tracing::error!("{}: {issue}: {}", p.tilde(), e.display_chain());
             }
         }
@@ -1098,9 +1107,14 @@ pub(crate) async fn entry(
     };
 
     let persistent_sets_dir = state_dir.join("sets");
-    let temporary_sets_dir =
-        repo_sets::RepoSets::temporary_dir(state_base, &root, global_repos, &persistent_sets_dir);
-    let mut sets = repo_sets::RepoSets::new(persistent_sets_dir, temporary_sets_dir)?;
+    let temporary_sets_dir = repo_sets::RepoSets::temporary_dir(
+        fs,
+        state_base,
+        &root,
+        global_repos,
+        &persistent_sets_dir,
+    );
+    let mut sets = repo_sets::RepoSets::new(fs, persistent_sets_dir, temporary_sets_dir)?;
 
     if let Some(exec) = &continuing_execution {
         let remaining: HashSet<RelativePathBuf> = exec.remaining_repos().into_iter().collect();
@@ -1365,7 +1379,7 @@ pub(crate) async fn entry(
             return Err(update_removed());
         }
         Command::Login(opts) => {
-            self::login::entry(&mut with_repos.cx, &opts.action)?;
+            self::login::entry(fs, &mut with_repos.cx, &opts.action)?;
             return Ok(ExitCode::SUCCESS);
         }
         Command::Define(opts) => {
@@ -2682,9 +2696,14 @@ mod tests {
         ] {
             let opts = super::Opts::try_parse_from(args).unwrap();
             let recorder = fanfare::testing::Recorder::new();
-            let err = super::entry(&recorder, opts, fanfare::Interrupt::new())
-                .await
-                .unwrap_err();
+            let err = super::entry(
+                &recorder,
+                &terrarium::Memory::new().into(),
+                opts,
+                fanfare::Interrupt::new(),
+            )
+            .await
+            .unwrap_err();
             assert!(err.to_string().contains("`kick update` has been removed"));
             let hints = err.hints().join("\n");
             assert!(hints.contains("`kick self-update`"), "{args:?}: {hints}");
@@ -2732,9 +2751,12 @@ mod tests {
         use super::{SetOperations, missing_sets};
         use crate::repo_sets::{RepoSet, RepoSets};
 
-        let dir = tempfile::tempdir().unwrap();
-        let mut sets =
-            RepoSets::new(dir.path().join("persistent"), dir.path().join("temporary")).unwrap();
+        let mut sets = RepoSets::new(
+            &terrarium::Memory::new().into(),
+            "/persistent",
+            "/temporary",
+        )
+        .unwrap();
         sets.create_persistent("core", &[], false).unwrap();
         sets.save_temporary("good", RepoSet::default(), "test");
         sets.commit().unwrap();
@@ -2777,9 +2799,12 @@ mod tests {
         use crate::{git_cache, repo_sets, system};
 
         let dir = tempfile::tempdir().unwrap();
-        let mut sets =
-            repo_sets::RepoSets::new(dir.path().join("persistent"), dir.path().join("temporary"))
-                .unwrap();
+        let mut sets = repo_sets::RepoSets::new(
+            &terrarium::Memory::new().into(),
+            "/persistent",
+            "/temporary",
+        )
+        .unwrap();
 
         let url = url::Url::parse("https://example.com/repo").unwrap();
         let repos = ["repos/a", "repos/b", "repos/c"]

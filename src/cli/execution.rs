@@ -3,6 +3,7 @@ use std::path::Path;
 
 use clap::{Parser, Subcommand};
 use termcolor::{Color, ColorSpec, StandardStream, WriteColor};
+use terrarium::Filesystem;
 
 use crate::GITHUB_TOKEN;
 use crate::cli::WithRepos;
@@ -98,6 +99,7 @@ pub(crate) enum Action {
 /// Redacts what `secrets` returns, which is only called if anything is shown.
 pub(crate) fn entry_store(
     opts: &Opts,
+    fs: &Filesystem,
     store: &ExecutionStore,
     state_base: Option<&Path>,
     verbose: u8,
@@ -111,7 +113,7 @@ pub(crate) fn entry_store(
             if !is_exposed(&exec.spec) {
                 let mut secrets = secrets()?;
 
-                if let Some(token) = read_secret_string(exec.root.join(GITHUB_TOKEN))? {
+                if let Some(token) = read_secret_string(fs, exec.root.join(GITHUB_TOKEN))? {
                     secrets.insert(token.as_secret());
                 }
 

@@ -1,10 +1,13 @@
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 use std::convert::Infallible;
 use std::env;
 use std::fmt;
-use std::fs;
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 use std::str::FromStr;
+
+use terrarium::Filesystem;
 
 use crate::error::{Context, Message, Result};
 
@@ -124,13 +127,16 @@ impl FromStr for SecretString {
 }
 
 /// Helper to optionally read a secret string without leaking it.
-pub(crate) fn read_secret_string(path: impl AsRef<Path>) -> Result<Option<SecretString>> {
+pub(crate) fn read_secret_string(
+    fs: &Filesystem,
+    path: impl AsRef<Path>,
+) -> Result<Option<SecretString>> {
     let path = path.as_ref();
-    read_secret_string_inner(path).with_context(|| Message::Path(path.to_owned()))
+    read_secret_string_inner(fs, path).with_context(|| Message::Path(path.to_owned()))
 }
 
-fn read_secret_string_inner(path: &Path) -> io::Result<Option<SecretString>> {
-    let f = match fs::File::open(path) {
+fn read_secret_string_inner(fs: &Filesystem, path: &Path) -> io::Result<Option<SecretString>> {
+    let f = match fs.open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),

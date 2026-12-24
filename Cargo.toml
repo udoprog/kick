@@ -3,6 +3,8 @@ members = [".", "crates/dylib", "site"]
 
 [workspace.lints.clippy]
 arithmetic_side_effects = "deny"
+disallowed_methods = "allow"
+disallowed_types = "allow"
 expect_used = "deny"
 indexing_slicing = "deny"
 panic = "deny"
@@ -17,7 +19,7 @@ name = "kick"
 version = "0.6.1"
 authors = ["John-John Tedro <udoprog@tedro.se>"]
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.100.1"
 description = "Give your projects a good 🦶!"
 documentation = "https://udoprog.github.io/kick/#/manual/"
 readme = "README.md"
@@ -65,6 +67,7 @@ syntree = "0.20.1"
 tar = "0.4.40"
 tempfile = "3.5.0"
 termcolor = "1.4.1"
+terrarium = "0.10.1"
 time = "0.3.30"
 tokio = { version = "1.27.0", features = ["full"] }
 tracing = "0.1.37"

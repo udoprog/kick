@@ -167,6 +167,8 @@ mod worktree;
 
 use std::process::ExitCode;
 
+use terrarium::{Filesystem, Real};
+
 /// The version of kick in use.
 ///
 /// This can be overridden at build time through `KICK_BUILD_VERSION`. Note that
@@ -199,6 +201,7 @@ static USER_AGENT: reqwest::header::HeaderValue =
 #[tokio::main]
 pub async fn main() -> ExitCode {
     let opts = cli::parse();
+    let fs = Filesystem::from(Real);
 
     let app = fanfare::App::builder("kick")
         .flags(opts.flags())
@@ -207,7 +210,7 @@ pub async fn main() -> ExitCode {
 
     app.run_async(async |scope| {
         let interrupt = scope.interrupt();
-        cli::entry(&scope, opts, interrupt).await
+        cli::entry(&scope, &fs, opts, interrupt).await
     })
     .await
 }

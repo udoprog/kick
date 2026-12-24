@@ -770,7 +770,6 @@ mod tests {
     /// Like [`run`], but with the name and the contents of each workflow, where
     /// those of the same repo come after each other.
     fn run_files(files: &[(&str, String, String)], args: &[&str]) -> (String, Option<String>) {
-        let dir = tempfile::tempdir().unwrap();
         let root = Path::new("/nonexistent");
         let templating = Templating::new().unwrap();
         let defaults = config::defaults();
@@ -785,8 +784,9 @@ mod tests {
         };
 
         let loaded = config::load_all_with(paths, &templating, &defaults, None);
-        let mut sets = RepoSets::new(root.join("sets"), root.join("tmp-sets")).unwrap();
-        let store = ExecutionStore::new(None, dir.path());
+        let mut sets =
+            RepoSets::new(&terrarium::Memory::new().into(), "/sets", "/tmp-sets").unwrap();
+        let store = ExecutionStore::new(&terrarium::Memory::new().into(), None, root);
         let overlay = Overlay::new();
 
         for (repo, name, source) in files {

@@ -297,6 +297,7 @@ pub(crate) enum Source {
     NondestructiveYaml(nondestructive::yaml::Error),
     SerdeJson(serde_json::Error),
     Persist(tempfile::PersistError),
+    PersistTemp(crate::fs::PersistError),
     PathPersist(tempfile::PathPersistError),
     BstrUtf8(bstr::Utf8Error),
     WorkflowExpr(crate::workflows::ExprError),

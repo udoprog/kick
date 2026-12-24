@@ -91,7 +91,7 @@ fn run_in(
     let loaded = config::load_all_with(paths, &templating, &defaults, None);
     assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
 
-    let mut sets = RepoSets::new(dir.path().join("sets"), dir.path().join("tmp-sets")).unwrap();
+    let mut sets = RepoSets::new(&terrarium::Memory::new().into(), "/sets", "/tmp-sets").unwrap();
 
     let cx = Ctxt {
         term: Arc::new(AtomicBool::new(server.is_none())),

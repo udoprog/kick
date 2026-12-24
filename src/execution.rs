@@ -13,13 +13,15 @@
 //! Records hold what is needed to run the command again, such as the values
 //! given with `-E`, so only the user can read them.
 
-use std::fs;
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::ctxt::Redirect;
 use crate::error::{Context, Error, Message, Result};
+use crate::fs::{TEMP_RANDOM, TempFile};
 use chrono::{DateTime, Local, NaiveDateTime, Utc};
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -28,6 +30,7 @@ use musli::storage::Encoding;
 use musli::{Decode, Encode};
 use rand::RngExt;
 use relative_path::{RelativePath, RelativePathBuf};
+use terrarium::{DirBuilder, Filesystem};
 
 use crate::tilde::Tilde;
 
@@ -38,9 +41,6 @@ const MAGIC: &[u8] = b"\0kick-exec\x01";
 
 /// What the names of files which are still being written start with.
 const TEMP_PREFIX: &str = ".tmp-";
-
-/// How many random characters follow [`TEMP_PREFIX`].
-const TEMP_RANDOM: usize = 6;
 
 /// How the time in an identifier is written, see [`generate_id`].
 const ID_FORMAT: &str = "%Y%m%d-%H%M%S";
@@ -349,18 +349,22 @@ pub(crate) struct GcReport {
 /// Directory-backed store for serialized execution plans.
 #[derive(Debug, Clone)]
 pub(crate) struct ExecutionStore {
+    fs: Filesystem,
     dir: PathBuf,
 }
 
 impl ExecutionStore {
     /// Locate the executions directory under `state_base` (or `fallback_dir`).
-    pub(crate) fn new(state_base: Option<&Path>, fallback_dir: &Path) -> Self {
+    pub(crate) fn new(fs: &Filesystem, state_base: Option<&Path>, fallback_dir: &Path) -> Self {
         let dir = match state_base {
             Some(base) => base.join("executions"),
             None => fallback_dir.join("executions"),
         };
 
-        Self { dir }
+        Self {
+            fs: fs.clone(),
+            dir,
+        }
     }
 
     /// Path to the serialized file for execution `id`.
@@ -373,7 +377,8 @@ impl ExecutionStore {
     /// This replaces the file as a whole, so that there is always a complete
     /// one to load.
     pub(crate) fn save(&self, execution: &Execution) -> Result<PathBuf> {
-        create_private_dir(&self.dir).with_context(|| Message::CreatingDir(self.dir.clone()))?;
+        create_private_dir(&self.fs, &self.dir)
+            .with_context(|| Message::CreatingDir(self.dir.clone()))?;
         let path = self.path(&execution.id);
 
         let mut buf = Vec::from(MAGIC);
@@ -383,11 +388,8 @@ impl ExecutionStore {
                 id: execution.id.clone(),
             })?;
 
-        // NB: Temporary files are only accessible by the user.
-        let mut file = tempfile::Builder::new()
-            .prefix(TEMP_PREFIX)
-            .rand_bytes(TEMP_RANDOM)
-            .tempfile_in(&self.dir)
+        // NB: Only accessible by the user from the start.
+        let mut file = TempFile::new(&self.fs, &self.dir, TEMP_PREFIX, 0o600)
             .with_context(|| Message::CreatingTempFile(self.dir.clone()))?;
 
         let mut encoder = GzEncoder::new(&mut file, Compression::default());
@@ -398,8 +400,7 @@ impl ExecutionStore {
             .finish()
             .with_context(|| Message::Path(path.clone()))?;
 
-        file.as_file()
-            .sync_all()
+        file.sync_all()
             .with_context(|| Message::SyncingFile(path.clone()))?;
         file.persist(&path)
             .with_context(|| Message::PersistingFile(path.clone()))?;
@@ -439,9 +440,10 @@ impl ExecutionStore {
     /// if it has any.
     #[cfg(unix)]
     pub(crate) fn secure(&self) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
+        use terrarium::Permissions;
+        use terrarium::unix::PermissionsExt;
 
-        let mode = match fs::metadata(&self.dir) {
+        let mode = match self.fs.metadata(&self.dir) {
             Ok(m) => m.permissions().mode(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => {
@@ -454,7 +456,7 @@ impl ExecutionStore {
         }
 
         let set_mode =
-            |path: &Path, mode| match fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
+            |path: &Path, mode| match self.fs.set_permissions(path, Permissions::from_mode(mode)) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => {
                     Err(e).with_context(|| Message::SettingPermissions(path.to_owned()))
                 }
@@ -464,7 +466,11 @@ impl ExecutionStore {
         let mut any = false;
         let mut all = true;
 
-        for entry in fs::read_dir(&self.dir).with_context(|| Message::Path(self.dir.clone()))? {
+        for entry in self
+            .fs
+            .read_dir(&self.dir)
+            .with_context(|| Message::Path(self.dir.clone()))?
+        {
             let entry = entry.with_context(|| Message::Path(self.dir.clone()))?;
 
             let is_stored = entry.file_type().is_ok_and(|ty| ty.is_file())
@@ -500,8 +506,8 @@ impl ExecutionStore {
         validate_id(id)?;
 
         let exact = self.path(id);
-        if exact.is_file() {
-            return load_file(&exact);
+        if self.fs.is_file(&exact) {
+            return load_file(&self.fs, &exact);
         }
 
         // Allow unambiguous prefix matching for ergonomic CLI usage.
@@ -512,7 +518,7 @@ impl ExecutionStore {
             .collect();
 
         match matches.as_slice() {
-            [only] => load_file(&self.path(only)),
+            [only] => load_file(&self.fs, &self.path(only)),
             [] => Err(Error::from(Message::ExecutionNotFound {
                 id: id.to_owned(),
             })),
@@ -538,7 +544,7 @@ impl ExecutionStore {
             return Ok(None);
         };
 
-        Ok(Some(load_file(&self.path(latest))?))
+        Ok(Some(load_file(&self.fs, &self.path(latest))?))
     }
 
     /// Load either the given `id` or the latest execution when `id` is `None`.
@@ -551,7 +557,7 @@ impl ExecutionStore {
 
     /// List all stored execution IDs, newest first.
     pub(crate) fn list_ids(&self) -> Result<Vec<String>> {
-        let entries = match fs::read_dir(&self.dir) {
+        let entries = match self.fs.read_dir(&self.dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e).with_context(|| Message::Path(self.dir.clone())),
@@ -588,7 +594,7 @@ impl ExecutionStore {
 
         for id in ids {
             let path = self.path(&id);
-            match load_file(&path) {
+            match load_file(&self.fs, &path) {
                 Ok(exec) => {
                     let (succeeded, failed, pending) = exec.counts();
                     out.push(ExecutionSummary {
@@ -624,7 +630,7 @@ impl ExecutionStore {
             let path = self.path(id);
 
             let too_many = index >= max_keep;
-            let too_old = is_older_than(&path, now, max_age);
+            let too_old = is_older_than(&self.fs, &path, now, max_age);
 
             if !too_many && !too_old {
                 continue;
@@ -632,13 +638,13 @@ impl ExecutionStore {
 
             // Never drop the most recent execution if it still has work remaining.
             if index == 0
-                && let Ok(exec) = load_file(&path)
+                && let Ok(exec) = load_file(&self.fs, &path)
                 && exec.has_remaining()
             {
                 continue;
             }
 
-            if fs::remove_file(&path).is_ok() {
+            if self.fs.remove_file(&path).is_ok() {
                 tracing::trace!(path = %path.tilde(), "Removed old execution");
                 removed = removed.saturating_add(1);
             }
@@ -649,7 +655,7 @@ impl ExecutionStore {
 
     /// Remove what is left of saves which were cut off.
     fn remove_temporary(&self, now: SystemTime, max_age: Duration) {
-        let Ok(entries) = fs::read_dir(&self.dir) else {
+        let Ok(entries) = self.fs.read_dir(&self.dir) else {
             return;
         };
 
@@ -658,7 +664,9 @@ impl ExecutionStore {
 
             let path = entry.path();
 
-            if is_temporary && is_older_than(&path, now, max_age) && fs::remove_file(&path).is_ok()
+            if is_temporary
+                && is_older_than(&self.fs, &path, now, max_age)
+                && self.fs.remove_file(&path).is_ok()
             {
                 tracing::trace!(path = %path.tilde(), "Removed old temporary file");
             }
@@ -668,21 +676,21 @@ impl ExecutionStore {
 
 /// Create a directory which only the user has access to, in parents which are
 /// like any other.
-fn create_private_dir(dir: &Path) -> io::Result<()> {
+fn create_private_dir(fs: &Filesystem, dir: &Path) -> io::Result<()> {
     if let Some(parent) = dir.parent() {
-        fs::create_dir_all(parent)?;
+        fs.create_dir_all(parent)?;
     }
 
     #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut builder = fs::DirBuilder::new();
+    let mut builder = DirBuilder::new();
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::DirBuilderExt;
+        use terrarium::unix::DirBuilderExt;
         builder.mode(0o700);
     }
 
-    match builder.create(dir) {
+    match fs.create_dir_with(dir, &builder) {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
         _ => Ok(()),
     }
@@ -690,7 +698,11 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
 
 /// Garbage collect stale staged change files (`.gz`) under `state_base` older
 /// than `max_age`.
-pub(crate) fn gc_old_changes(state_base: Option<&Path>, max_age: Duration) -> Result<usize> {
+pub(crate) fn gc_old_changes(
+    fs: &Filesystem,
+    state_base: Option<&Path>,
+    max_age: Duration,
+) -> Result<usize> {
     let Some(base) = state_base else {
         return Ok(0);
     };
@@ -699,16 +711,16 @@ pub(crate) fn gc_old_changes(state_base: Option<&Path>, max_age: Duration) -> Re
     let mut removed = 0usize;
 
     let global_changes = base.join("global-changes.gz");
-    if global_changes.is_file()
-        && is_older_than(&global_changes, now, max_age)
-        && fs::remove_file(&global_changes).is_ok()
+    if fs.is_file(&global_changes)
+        && is_older_than(fs, &global_changes, now, max_age)
+        && fs.remove_file(&global_changes).is_ok()
     {
         tracing::trace!(path = %global_changes.tilde(), "Removed old global changes");
         removed = removed.saturating_add(1);
     }
 
     let projects_dir = base.join("projects");
-    let entries = match fs::read_dir(&projects_dir) {
+    let entries = match fs.read_dir(&projects_dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(removed),
         Err(e) => return Err(e).with_context(|| Message::Path(projects_dir.clone())),
@@ -728,7 +740,7 @@ pub(crate) fn gc_old_changes(state_base: Option<&Path>, max_age: Duration) -> Re
             continue;
         }
 
-        if is_older_than(&path, now, max_age) && fs::remove_file(&path).is_ok() {
+        if is_older_than(fs, &path, now, max_age) && fs.remove_file(&path).is_ok() {
             tracing::trace!(path = %path.tilde(), "Removed old staged changes");
             removed = removed.saturating_add(1);
         }
@@ -740,7 +752,7 @@ pub(crate) fn gc_old_changes(state_base: Option<&Path>, max_age: Duration) -> Re
 /// Run garbage collection for both old executions and old staged changes.
 pub(crate) fn gc_all(store: &ExecutionStore, state_base: Option<&Path>) -> Result<GcReport> {
     let removed_executions = store.gc(MAX_EXECUTIONS, MAX_AGE)?;
-    let removed_changes = gc_old_changes(state_base, MAX_AGE)?;
+    let removed_changes = gc_old_changes(&store.fs, state_base, MAX_AGE)?;
 
     Ok(GcReport {
         removed_executions,
@@ -748,8 +760,8 @@ pub(crate) fn gc_all(store: &ExecutionStore, state_base: Option<&Path>) -> Resul
     })
 }
 
-fn is_older_than(path: &Path, now: SystemTime, max_age: Duration) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
+fn is_older_than(fs: &Filesystem, path: &Path, now: SystemTime, max_age: Duration) -> bool {
+    let Ok(meta) = fs.metadata(path) else {
         return false;
     };
 
@@ -757,7 +769,8 @@ fn is_older_than(path: &Path, now: SystemTime, max_age: Duration) -> bool {
         return false;
     };
 
-    now.duration_since(modified).is_ok_and(|age| age > max_age)
+    now.duration_since(modified.into())
+        .is_ok_and(|age| age > max_age)
 }
 
 fn validate_id(id: &str) -> Result<()> {
@@ -775,8 +788,10 @@ fn validate_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn load_file(path: &Path) -> Result<Execution> {
-    let file = fs::File::open(path).with_context(|| Message::Path(path.to_owned()))?;
+fn load_file(fs: &Filesystem, path: &Path) -> Result<Execution> {
+    let file = fs
+        .open(path)
+        .with_context(|| Message::Path(path.to_owned()))?;
     let mut decoder = GzDecoder::new(file);
     let mut buf = Vec::new();
     decoder
@@ -797,12 +812,12 @@ fn load_file(path: &Path) -> Result<Execution> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};
 
     use musli::Encode;
     use relative_path::{RelativePath, RelativePathBuf};
+    use terrarium::{FileTimes, Filesystem, Memory};
 
     use super::{
         BatchSpec, ENCODING, Execution, ExecutionItem, ExecutionSpec, ExecutionStore,
@@ -811,6 +826,32 @@ mod tests {
     };
     use crate::ctxt::Redirect;
     use crate::error::{Error, Message};
+
+    fn store() -> ExecutionStore {
+        ExecutionStore::new(
+            &Memory::new().into(),
+            Some(Path::new("/state")),
+            Path::new("/config"),
+        )
+    }
+
+    fn set_modified(fs: &Filesystem, path: &Path, time: SystemTime) {
+        fs.set_times(path, FileTimes::new().set_modified(time))
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn mode(fs: &Filesystem, path: &Path) -> u32 {
+        use terrarium::unix::PermissionsExt;
+        fs.metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    fn set_mode(fs: &Filesystem, path: &Path, mode: u32) {
+        use terrarium::unix::PermissionsExt;
+        fs.set_permissions(path, terrarium::Permissions::from_mode(mode))
+            .unwrap();
+    }
 
     fn sample(repos: &[&str], redirect: Option<Redirect<'_>>) -> Execution {
         let items = repos
@@ -847,8 +888,7 @@ mod tests {
 
     #[test]
     fn save_load_record_and_continue_remaining() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = ExecutionStore::new(Some(dir.path()), dir.path());
+        let store = store();
 
         let mut exec = Execution::new(
             "Running `true`",
@@ -901,8 +941,7 @@ mod tests {
 
     #[test]
     fn each_outcome_is_saved_at_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = ExecutionStore::new(Some(dir.path()), dir.path());
+        let store = store();
         let mut exec = sample(&["a", "b", "c"], None);
         store.save(&exec).unwrap();
 
@@ -930,13 +969,12 @@ mod tests {
         );
 
         // Nothing is left behind next to it.
-        assert_eq!(fs::read_dir(&store.dir).unwrap().count(), 1);
+        assert_eq!(store.fs.read_dir(&store.dir).unwrap().count(), 1);
     }
 
     #[test]
     fn worktree_is_stored() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = ExecutionStore::new(Some(dir.path()), dir.path());
+        let store = store();
 
         let redirect = Redirect {
             repo: RelativePath::new("a"),
@@ -988,11 +1026,10 @@ mod tests {
         // One without a worktree can be read by older versions too.
         assert_eq!(encoded, ENCODING.to_vec(&exec).unwrap());
 
-        let dir = tempfile::tempdir().unwrap();
-        let store = ExecutionStore::new(Some(dir.path()), dir.path());
-        fs::create_dir_all(&store.dir).unwrap();
+        let store = store();
+        store.fs.create_dir_all(&store.dir).unwrap();
 
-        let file = fs::File::create(store.path(&exec.id)).unwrap();
+        let file = store.fs.create_new(store.path(&exec.id)).unwrap();
         let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
         std::io::Write::write_all(&mut encoder, &[MAGIC, &encoded].concat()).unwrap();
         encoder.finish().unwrap();
@@ -1005,30 +1042,23 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn only_the_user_has_access() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let store = ExecutionStore::new(Some(dir.path()), dir.path());
+        let store = store();
 
         // There is nothing to do before the first execution.
         store.secure().unwrap();
-        assert!(!store.dir.exists());
+        assert!(!store.fs.exists(&store.dir));
 
-        let mode =
-            |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        let set_mode = |path: &std::path::Path, mode| {
-            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-        };
+        let fs = &store.fs;
 
         let path = store.save(&sample(&["a"], None)).unwrap();
-        assert_eq!((mode(&store.dir), mode(&path)), (0o700, 0o600));
+        assert_eq!((mode(fs, &store.dir), mode(fs, &path)), (0o700, 0o600));
 
         // As older versions left them.
-        set_mode(&store.dir, 0o755);
-        set_mode(&path, 0o644);
+        set_mode(fs, &store.dir, 0o755);
+        set_mode(fs, &path, 0o644);
 
         store.secure().unwrap();
-        assert_eq!((mode(&store.dir), mode(&path)), (0o700, 0o600));
+        assert_eq!((mode(fs, &store.dir), mode(fs, &path)), (0o700, 0o600));
     }
 
     /// What isn't stored by kick, which can be in a directory of the same name in
@@ -1062,40 +1092,32 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn files_which_are_not_stored_by_kick_are_left_alone() {
-        use std::os::unix::fs::PermissionsExt;
+        let store = ExecutionStore::new(&Memory::new().into(), None, Path::new("/project"));
 
-        let dir = tempfile::tempdir().unwrap();
-        let store = ExecutionStore::new(None, dir.path());
-
-        let mode =
-            |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        let set_mode = |path: &std::path::Path, mode| {
-            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-        };
+        let fs = &store.fs;
 
         // Nothing tells what an empty directory is for.
-        fs::create_dir(&store.dir).unwrap();
-        set_mode(&store.dir, 0o755);
+        fs.create_dir_all(&store.dir).unwrap();
+        set_mode(fs, &store.dir, 0o755);
         store.secure().unwrap();
-        assert_eq!(mode(&store.dir), 0o755);
+        assert_eq!(mode(fs, &store.dir), 0o755);
 
         for name in UNRELATED {
             let path = store.dir.join(name);
-            fs::write(&path, b"").unwrap();
-            set_mode(&path, 0o755);
-            let file = fs::File::open(&path).unwrap();
-            file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+            fs.write(&path, b"").unwrap();
+            set_mode(fs, &path, 0o755);
+            set_modified(fs, &path, SystemTime::UNIX_EPOCH);
         }
 
         let stored = store.save(&sample(&["a"], None)).unwrap();
         let temporary = store.dir.join(format!("{TEMP_PREFIX}aB3dE6"));
-        fs::write(&temporary, b"").unwrap();
-        set_mode(&stored, 0o644);
-        set_mode(&temporary, 0o644);
+        fs.write(&temporary, b"").unwrap();
+        set_mode(fs, &stored, 0o644);
+        set_mode(fs, &temporary, 0o644);
 
         store.secure().unwrap();
-        assert_eq!((mode(&stored), mode(&temporary)), (0o600, 0o600));
-        assert_eq!(mode(&store.dir), 0o755);
+        assert_eq!((mode(fs, &stored), mode(fs, &temporary)), (0o600, 0o600));
+        assert_eq!(mode(fs, &store.dir), 0o755);
 
         // Neither are they listed or removed as if they were old executions.
         assert_eq!(store.list_ids().unwrap().len(), 1);
@@ -1103,40 +1125,40 @@ mod tests {
 
         for name in UNRELATED {
             let path = store.dir.join(name);
-            assert_eq!(mode(&path), 0o755, "{name}");
-            fs::remove_file(&path).unwrap();
+            assert_eq!(mode(fs, &path), 0o755, "{name}");
+            fs.remove_file(&path).unwrap();
         }
 
         // Once there is nothing else the directory is only for kick.
         store.secure().unwrap();
-        assert_eq!(mode(&store.dir), 0o700);
+        assert_eq!(mode(fs, &store.dir), 0o700);
     }
 
     #[test]
     fn gc_removes_stale_temporary_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = ExecutionStore::new(Some(dir.path()), dir.path());
+        let store = store();
         store.save(&sample(&["a"], None)).unwrap();
 
         let old = store.dir.join(format!("{TEMP_PREFIX}0ldOld"));
         let fresh = store.dir.join(format!("{TEMP_PREFIX}Fresh0"));
 
-        fs::write(&fresh, b"").unwrap();
-        fs::File::create(&old)
-            .unwrap()
-            .set_modified(SystemTime::now() - Duration::from_secs(7200))
-            .unwrap();
+        store.fs.write(&fresh, b"").unwrap();
+        store.fs.write(&old, b"").unwrap();
+        set_modified(
+            &store.fs,
+            &old,
+            SystemTime::now() - Duration::from_secs(7200),
+        );
 
         assert_eq!(store.gc(20, Duration::from_secs(3600)).unwrap(), 0);
-        assert!(!old.exists());
-        assert!(fresh.exists());
+        assert!(!store.fs.exists(&old));
+        assert!(store.fs.exists(&fresh));
         assert_eq!(store.list_ids().unwrap().len(), 1);
     }
 
     #[test]
     fn gc_prunes_excess_and_preserves_latest_incomplete() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = ExecutionStore::new(Some(dir.path()), dir.path());
+        let store = store();
 
         for i in 0..5 {
             let mut exec = Execution::new(
@@ -1177,37 +1199,28 @@ mod tests {
 
     #[test]
     fn gc_old_changes_removes_stale_gz_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let projects = dir.path().join("projects");
-        fs::create_dir_all(&projects).unwrap();
+        let fs = Filesystem::from(Memory::new());
+        let state = Path::new("/state");
+        let projects = state.join("projects");
+        fs.create_dir_all(&projects).unwrap();
 
         let old_file = projects.join("old.gz");
         let fresh_file = projects.join("fresh.gz");
         let other_file = projects.join("keep.txt");
 
-        fs::write(&old_file, b"old").unwrap();
-        fs::write(&fresh_file, b"fresh").unwrap();
-        fs::write(&other_file, b"txt").unwrap();
+        fs.write(&old_file, b"old").unwrap();
+        fs.write(&fresh_file, b"fresh").unwrap();
+        fs.write(&other_file, b"txt").unwrap();
 
         // Backdate old_file and other_file by 2 hours.
         let old_time = SystemTime::now() - Duration::from_secs(7200);
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&old_file)
-            .unwrap()
-            .set_modified(old_time)
-            .unwrap();
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&other_file)
-            .unwrap()
-            .set_modified(old_time)
-            .unwrap();
+        set_modified(&fs, &old_file, old_time);
+        set_modified(&fs, &other_file, old_time);
 
-        let removed = gc_old_changes(Some(dir.path()), Duration::from_secs(3600)).unwrap();
+        let removed = gc_old_changes(&fs, Some(state), Duration::from_secs(3600)).unwrap();
         assert_eq!(removed, 1);
-        assert!(!old_file.exists());
-        assert!(fresh_file.exists());
-        assert!(other_file.exists());
+        assert!(!fs.exists(&old_file));
+        assert!(fs.exists(&fresh_file));
+        assert!(fs.exists(&other_file));
     }
 }
