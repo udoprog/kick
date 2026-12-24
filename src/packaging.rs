@@ -272,6 +272,38 @@ fn file_dest(dest: &RelativePath, file_name: &str, wildcard: bool) -> RelativePa
     }
 }
 
+/// If a file installed at `dest` is configuration, which an upgrade should keep
+/// if it was edited.
+pub(crate) fn is_config(dest: &RelativePath) -> bool {
+    dest.normalize().starts_with("etc")
+}
+
+/// Fold a description into a single line.
+pub(crate) fn single_line(description: &str) -> String {
+    let mut out = String::with_capacity(description.len());
+
+    for word in description
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty())
+    {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+
+        out.push_str(word);
+    }
+
+    out
+}
+
+/// Replace what a description of several lines can't have in a `.deb` or
+/// `.rpm`, which is any control character besides line feeds and tabs.
+pub(crate) fn multi_line(description: &str) -> String {
+    description
+        .replace("\r\n", "\n")
+        .replace(|c: char| c.is_control() && !matches!(c, '\n' | '\t'), " ")
+}
+
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Mode {
     raw: u16,

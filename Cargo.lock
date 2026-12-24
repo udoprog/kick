@@ -196,31 +196,11 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "because"
-version = "0.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b3641d58ba1513f4ffdbba1b3e5f11d810b566f64cdaaa9d8e6e95aaea79c1cb"
-dependencies = [
- "because-macros 0.1.3",
-]
-
-[[package]]
-name = "because"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "104aa4b903ce082df137539106aa314cf060750bbd43ba5d862d3b43d13b58e2"
 dependencies = [
- "because-macros 0.2.3",
-]
-
-[[package]]
-name = "because-macros"
-version = "0.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a292d8111a3565cb120bc9ce3ddd97a0caddc77808481c1a7ffb945051a08e31"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
+ "because-macros",
 ]
 
 [[package]]
@@ -705,7 +685,7 @@ version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "71958f69fb2de856c5dd51ac9377e986ca1aa5919f931bf5395a807277f889a0"
 dependencies = [
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -801,7 +781,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 name = "dylib"
 version = "0.0.0"
 dependencies = [
- "because 0.2.3",
+ "because",
  "bstr",
  "elf",
  "tracing",
@@ -855,7 +835,7 @@ version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00058c8c45f9ae69a2e300df11f3b86dc484736aa183b1af451e9e20dda1af85"
 dependencies = [
- "because 0.2.3",
+ "because",
  "ctrlc",
  "futures-channel",
  "futures-util",
@@ -2327,7 +2307,7 @@ dependencies = [
  "ipnet",
  "jni",
  "rand",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tinyvec",
  "tokio",
  "tracing",
@@ -2348,7 +2328,7 @@ dependencies = [
  "prefix-trie",
  "rand",
  "ring",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tinyvec",
  "tracing",
  "url",
@@ -2375,7 +2355,7 @@ dependencies = [
  "resolv-conf",
  "smallvec",
  "system-configuration",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
 ]
@@ -2844,7 +2824,7 @@ dependencies = [
  "jni-sys",
  "log",
  "simd_cesu8",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "windows-link 0.100.0",
 ]
 
@@ -2907,7 +2887,7 @@ version = "0.6.0"
 dependencies = [
  "async-stream",
  "base64",
- "because 0.2.3",
+ "because",
  "bstr",
  "bytes",
  "chrono",
@@ -2963,13 +2943,13 @@ dependencies = [
 
 [[package]]
 name = "kolli"
-version = "0.2.4"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e954da0f973c059a5bda53493739aa1bc6cd3e6458bd504a1cb16ca1bbb10904"
+checksum = "76c8856442c30ca5c26807b07dcc0acaef6de7371172844736c31c0eac7309f4"
 dependencies = [
  "ar",
  "base64",
- "because 0.1.3",
+ "because",
  "bitflags 2.13.2",
  "flate2",
  "liblzma",
@@ -3280,9 +3260,9 @@ dependencies = [
 
 [[package]]
 name = "nondestructive"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f913b767c5dea1062384e3207c6a1e479cb489557b70b7c46369e9a54de13c4d"
+checksum = "278796861f241f6affd62536297c84110108b8d6dd31ade21b933e54df6ef87b"
 dependencies = [
  "bstr",
  "itoa",
@@ -3618,9 +3598,9 @@ checksum = "007d8adb5ddab6f8e3f491ac63566a7d5002cc7ed73901f72057943fa71ae1ae"
 
 [[package]]
 name = "quick-xml"
-version = "0.42.0"
+version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
+checksum = "d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7"
 dependencies = [
  "memchr",
 ]
@@ -3639,7 +3619,7 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "socket2",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
  "web-time",
@@ -3662,7 +3642,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tinyvec",
  "tracing",
  "web-time",
@@ -3748,7 +3728,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
 dependencies = [
  "libredox",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -4234,22 +4214,23 @@ checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "sockel"
-version = "0.26.1"
+version = "0.26.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a12b90942dbcee762903f26ce1a431798a39e0a1edfddd2b9cf124350c7c5a25"
+checksum = "9d5847daa467d94ef03648ea7a2e4c9e9d9cd882997b119eaf266cb3897306a6"
 dependencies = [
  "js-sys",
  "sockel-core",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
  "web-sys",
  "yew",
 ]
 
 [[package]]
 name = "sockel-core"
-version = "0.26.1"
+version = "0.26.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "916852f624398bcff17a9312fc648d8258c1c01d1494768f675e48019fdecb91"
+checksum = "517cc97821c47e051f73d2dffb5f7ee6cf9686aa99096a9440e92b2f2ab2ab4e"
 dependencies = [
  "yew",
 ]
@@ -4421,11 +4402,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
 dependencies = [
- "thiserror-impl 2.0.21",
+ "thiserror-impl 2.0.24",
 ]
 
 [[package]]
@@ -4441,9 +4422,9 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4698,15 +4679,15 @@ dependencies = [
 
 [[package]]
 name = "trug-include"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "497bc96938170a0644b33e79713e30ab5c33efaacf05a94a535ae8bb3b7329d2"
+checksum = "f966bf42a6160860060899d40ada6bd631e14d933b93b019543bd72444cffd51"
 
 [[package]]
 name = "trug-manual"
-version = "0.4.2"
+version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca5a57494f2950b1511407cf0718debdc3fb34e842911595cf6cc45120eb6a55"
+checksum = "f1659ac2b4ce179f77312ec488b16362b63c25e74ddb34a15501dcd97cea337f"
 dependencies = [
  "sockel-core",
  "yew",
@@ -4838,9 +4819,9 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "uuid"
-version = "1.29.3"
+version = "1.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
+checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
@@ -5259,7 +5240,7 @@ dependencies = [
  "rustversion",
  "serde",
  "slab",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tokise",
  "tracing",
@@ -5382,9 +5363,9 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.10.0"
+version = "9.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9fffaf455379727f22cc7e9c3cbb53957829e61d7d92d8462d626e7f9114d304"
+checksum = "2818a6b0a5ec71ca380f55ac6af397b26bfdb8e3764115e2e628245e096a6611"
 dependencies = [
  "aes",
  "bzip2",
@@ -5436,27 +5417,27 @@ dependencies = [
 
 [[package]]
 name = "zstd"
-version = "0.14.5"
+version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "465cb081cac3a28a84ef547702dba1fe0f4a9f22e4e57a0b675ceee028c2af80"
+checksum = "d25f36787002b70aac879a442581115c6e081666bcb8c3ed9e84ce39d7808e7f"
 dependencies = [
  "zstd-safe",
 ]
 
 [[package]]
 name = "zstd-safe"
-version = "8.4.0"
+version = "8.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793"
+checksum = "0f95732a2aa71ff534f91aeeab9563307c63f6cf74e84c6dac899e6bcdec8fcc"
 dependencies = [
  "zstd-sys",
 ]
 
 [[package]]
 name = "zstd-sys"
-version = "2.2.0+zstd.1.6.0"
+version = "2.2.1+zstd.1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
+checksum = "f2942abde77c8e89708627091e1001f664c8f50e4979ca99d0d30a4ee5f40127"
 dependencies = [
  "cc",
  "pkg-config",

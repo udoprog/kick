@@ -11,6 +11,7 @@ DEB="$(realpath "$1")"
 dpkg-deb -I "$DEB"
 dpkg-deb -c "$DEB"
 dpkg-deb -f "$DEB" Depends | grep -q 'bash (>= 4.0.0)'
+dpkg-deb -I "$DEB" conffiles | grep -qx '/etc/sample-app/sample.conf'
 
 sudo apt-get install -y "$DEB"
 
@@ -28,7 +29,8 @@ test "$(/usr/share/sample-app/helper.sh)" = "helper ok"
 test "$(stat -c '%a' /etc/sample-app/sample.conf)" = "640"
 sudo grep -qx 'enabled = true' /etc/sample-app/sample.conf
 
-sudo dpkg -r sample-app
+# Unlike `-r`, this also removes configuration files.
+sudo dpkg -P sample-app
 test ! -e /usr/bin/sample-app
 test ! -e /usr/share/sample-app/helper.sh
 test ! -e /etc/sample-app/sample.conf

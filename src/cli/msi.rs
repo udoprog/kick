@@ -64,7 +64,7 @@ fn msi(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) ->
     builder.version(&msi_version);
 
     if let Some(description) = package.description(workspace) {
-        builder.description(description);
+        builder.description(msi_description(description));
     }
 
     let mut packager = MsiPackager {
@@ -79,6 +79,17 @@ fn msi(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) ->
         format_args!("{name}-{release}-{os}-{arch}.msi", os = consts::OS,),
         |_, out| builder.write_to(out).context(Message::MsiBuild),
     )
+}
+
+/// Replace characters which are not in Windows-1252, the code page of the
+/// package.
+fn msi_description(description: &str) -> String {
+    let is_known = |c| {
+        matches!(c, '\0'..='\x7f' | '\u{a0}'..='\u{ff}')
+            || "€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ".contains(c)
+    };
+
+    description.replace(|c| !is_known(c), "?")
 }
 
 struct MsiPackager<'a> {
@@ -108,5 +119,36 @@ impl Packager for MsiPackager<'_> {
             .from_path(path)
             .context(Message::MsiAddFile)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kolli::msi;
+
+    use super::msi_description;
+
+    #[test]
+    fn descriptions_are_in_the_code_page() {
+        for (description, expected) in [
+            ("A tool\nfor things", "A tool\nfor things"),
+            ("Grüße – “€”", "Grüße – “€”"),
+            ("A good 🦶!", "A good ?!"),
+            ("道具", "??"),
+            ("a\u{80}b", "a?b"),
+        ] {
+            assert_eq!(msi_description(description), expected);
+        }
+    }
+
+    #[test]
+    fn replaced_descriptions_are_accepted() {
+        let description = (0..=0x2fff).filter_map(char::from_u32).collect::<String>();
+
+        let mut builder = msi::Builder::new("tool", msi::Architecture::X64);
+        builder
+            .version("1.0.999")
+            .description(msi_description(&description));
+        builder.write_to(Vec::new()).unwrap();
     }
 }

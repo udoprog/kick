@@ -77,7 +77,7 @@ fn rpm(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) ->
     builder
         .version(&version)
         .license(license)
-        .description(description)
+        .description(packaging::multi_line(description))
         .compression(rpm::Compression::Gzip);
 
     let mut requires = BTreeSet::new();
@@ -166,11 +166,16 @@ impl Packager for RpmPackager<'_> {
             );
         }
 
-        self.builder
+        let file = self
+            .builder
             .insert_file(dest)
             .from_path(path)
             .context(Message::RpmAddFile)?
             .mode(u32::from(mode.regular_file()));
+
+        if packaging::is_config(dest) {
+            file.config();
+        }
 
         Ok(())
     }

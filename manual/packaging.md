@@ -80,8 +80,13 @@ kick deb --output dist --version 1.0.0
 These write `dist/tool-1.0.0-x86_64.rpm` and `dist/tool-1.0.0-amd64.deb`, with
 the same binaries and files as the archives. The package
 metadata, such as its license and description, comes from `Cargo.toml`.
-`kick deb` only builds packages for `amd64`, and fails on any other
-architecture.
+
+Files installed under `/etc` are configuration files, so an upgrade keeps those
+which were edited.
+
+Debian doesn't allow uppercase letters or `_` in the name of a package, so the
+crate `My_Tool` is installed as `my-tool`. The maintainer is the first of the
+`authors` in `Cargo.toml` of the form `Name <email>`.
 
 Packages often depend on system packages. Declare them per format, with a
 [version requirement](reference/config/package.md#version-requirement) such as
@@ -110,6 +115,14 @@ configuration and `Cargo.toml` metadata, writing files such as
 Binaries are placed under `bin/`, and any `[[package.files]]` entries are added
 at their configured destinations.
 
+Build an `.msix` on Windows: its binaries have to end in `.exe`, and anything else
+is an error.
+
+An `.msi` is installed for all users, which needs an administrator. It replaces a
+lower version of the package, and refuses to replace a higher one. Packages are
+the same if the crates have the same name. One built by kick 0.6.0 or earlier is
+not replaced, so uninstall it first.
+
 Windows only takes numeric versions, so a pre-release is told apart by its number,
 which has to be below 999. `1.0.0-rc.1` and `1.0.0-rc.2` are different versions,
 while `1.0.0-alpha` and `1.0.0-beta` are the same one, and
@@ -117,7 +130,8 @@ while `1.0.0-alpha` and `1.0.0-beta` are the same one, and
 255, and the patch version at most 64.
 
 For `.msix`, pass `--publisher "CN=Your Name"` to set the package publisher
-identity. When omitted, kick defaults to `CN=<name>` with Microsoft's
+identity. This is a distinguished name, with attributes separated by a comma and
+a space, such as `CN=Your Name, C=SE`. When omitted, kick defaults to `CN=<name>` with Microsoft's
 unsigned-package OID so the package can be installed locally with
 `Add-AppxPackage -AllowUnsigned`. Pass `--unsigned` to include that OID even
 when `--publisher` is set.

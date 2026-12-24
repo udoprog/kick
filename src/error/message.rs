@@ -1160,6 +1160,8 @@ pub(crate) enum Message {
     MsiBuild,
     #[message("Adding file to msix package")]
     MsixAddFile,
+    #[message("An msix package can only have binaries built for Windows, which end in `.exe`")]
+    MsixNotExe,
     #[message("Building msix package")]
     MsixBuild,
     #[message("Inputs must be in the form of `<key>=<value>`")]

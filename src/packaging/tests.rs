@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use fanfare::testing::Recorder;
 use relative_path::RelativePath;
 
-use super::{Packager, collect_files};
+use super::{Packager, collect_files, is_config, multi_line, single_line};
 use crate::config::PackageFile;
 use crate::ctxt::Ctxt;
 use crate::error::Result;
@@ -371,4 +371,44 @@ fn file_at_the_path_of_a_directory_is_refused() {
         duplicate(&[("a.txt", "usr/bin")], false).unwrap(),
         error("usr/bin", "a.txt", "the binary `tool` of `tool`", &binary)
     );
+}
+
+#[test]
+fn files_under_etc_are_configuration() {
+    for dest in ["etc/tool.conf", "/etc/tool/a.conf", "./etc//tool.conf"] {
+        assert!(is_config(RelativePath::new(dest)), "{dest}");
+    }
+
+    for dest in [
+        "usr/etc/tool.conf",
+        "etcetera/a",
+        "usr/bin/tool",
+        "etc/../a",
+    ] {
+        assert!(!is_config(RelativePath::new(dest)), "{dest}");
+    }
+}
+
+#[test]
+fn descriptions_are_folded_into_a_line() {
+    for (description, expected) in [
+        ("A tool", "A tool"),
+        ("\n  A tool\r\n\n\tfor\u{0}things.\n", "A tool for things."),
+        ("Grüße\u{85}🦶", "Grüße 🦶"),
+        (" \n\t", ""),
+        ("", ""),
+    ] {
+        assert_eq!(single_line(description), expected, "{description:?}");
+    }
+}
+
+#[test]
+fn descriptions_keep_their_lines() {
+    for (description, expected) in [
+        ("A tool\n\n\tfor things.\n", "A tool\n\n\tfor things.\n"),
+        ("A tool\r\nfor things", "A tool\nfor things"),
+        ("a\rb\u{7}c\u{85}d", "a b c d"),
+    ] {
+        assert_eq!(multi_line(description), expected, "{description:?}");
+    }
 }
