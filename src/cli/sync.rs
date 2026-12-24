@@ -102,8 +102,9 @@ async fn run_plan<'repo>(
         .collect();
 
     let mut owned_execution = if existing.is_none() && !repos_meta.is_empty() {
-        let root = with_repos.cx().paths.root();
-        let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+        let cx = with_repos.cx();
+        let root = cx.paths.root();
+        let root = cx.fs.canonicalize(root).unwrap_or_else(|_| root.to_owned());
         let redirect = with_repos.cx().paths.redirect;
         let spec = ExecutionSpec::Sync(SyncSpec {
             init_git: opts.init.is_some(),
@@ -204,6 +205,10 @@ fn confirm(cx: &Ctxt<'_>, opts: &Opts) -> Result<()> {
 
 /// The sorted names of what is in the directory `path`, if initializing a
 /// repository there could overwrite it.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "git would check out into the directory"
+)]
 fn overwritable(path: &Path) -> Result<Vec<String>> {
     match fs::metadata(path) {
         Ok(m) if m.is_dir() => {}
@@ -254,6 +259,10 @@ fn summarize(names: &[String]) -> Vec<String> {
 }
 
 /// The kind of repository which is in `path`, if any.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "git makes and uses the repository"
+)]
 fn find_kind(path: &Path) -> Result<Option<Kind>> {
     for &(dir, kind) in DIRS {
         let path = path.join(dir);
@@ -290,6 +299,10 @@ async fn sync_async(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> R
 
 /// Returns what came out of it, in a few words.
 #[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "git makes and uses the repository"
+)]
 fn sync_blocking(
     scope: &Scope,
     path: PathBuf,
@@ -480,6 +493,10 @@ fn set_push_url(scope: &Scope, git: &Git, path: &Path, push_url: &str) -> Result
 
 /// Remove a repository which was just initialized in `path`, along with the
 /// directory itself if it was created for it and nothing else is in it.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "git makes and uses the repository"
+)]
 fn remove_init(path: &Path, created: bool) {
     let git_dir = path.join(".git");
 

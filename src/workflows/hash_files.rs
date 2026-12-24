@@ -47,6 +47,10 @@ pub(super) fn hash_files(workspace: &Path, seen: Option<&str>, args: &[String]) 
     Ok(hex)
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the steps of a workflow write the files"
+)]
 fn hash_file(path: &Path) -> Result<[u8; 32]> {
     struct Hasher(Sha256);
 
@@ -150,6 +154,10 @@ impl Patterns {
         Ok(())
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the steps of a workflow write the files"
+    )]
     fn visit(
         &self,
         path: &Path,

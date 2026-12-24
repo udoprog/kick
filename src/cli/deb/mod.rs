@@ -6,6 +6,7 @@ use clap::Parser;
 use fanfare::Scope;
 use kolli::deb;
 use relative_path::RelativePath;
+use terrarium::Filesystem;
 
 use crate::cli::WithRepos;
 use crate::config::PackageFile;
@@ -75,6 +76,7 @@ fn deb(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) ->
     builder.version(&debian_version);
 
     let mut packager = DebianPackager {
+        fs: cx.fs,
         builder: &mut builder,
     };
 
@@ -154,6 +156,7 @@ fn relation(constraint: VersionConstraint) -> &'static str {
 }
 
 struct DebianPackager<'a> {
+    fs: &'a Filesystem,
     builder: &'a mut deb::Builder,
 }
 
@@ -163,7 +166,7 @@ impl Packager for DebianPackager<'_> {
     }
 
     fn add_binary(&mut self, path: &Path, dest: &RelativePath) -> Result<()> {
-        let infer = packaging::infer(path)?;
+        let infer = packaging::infer(self.fs, path)?;
 
         let file = self
             .builder
@@ -180,7 +183,7 @@ impl Packager for DebianPackager<'_> {
     }
 
     fn add_file(&mut self, file: &PackageFile, path: &Path, dest: &RelativePath) -> Result<()> {
-        let infer = crate::packaging::infer(path)?;
+        let infer = packaging::infer(self.fs, path)?;
         let mode = file.mode.unwrap_or(infer.mode);
 
         let file = self

@@ -1,3 +1,5 @@
+use std::fs;
+
 use syntree::Span;
 
 use super::*;

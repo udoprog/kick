@@ -1,6 +1,5 @@
 use std::ffi::OsString;
 use std::fmt;
-use std::fs;
 use std::path::PathBuf;
 
 use crate::error::{Context, Error, Message, Result};
@@ -8,6 +7,7 @@ use clap::Parser;
 use clap::builder::{OsStringValueParser, TypedValueParser};
 use fanfare::Scope;
 use relative_path::{RelativePath, RelativePathBuf};
+use terrarium::Filesystem;
 
 use crate::ctxt::{Ctxt, Paths};
 use crate::model::RepoRef;
@@ -29,11 +29,12 @@ impl OutputOpts {
         repo: &'a RepoRef,
         name: &str,
     ) -> OutputDirectory<'a> {
-        self.directory(cx.paths, repo.path(), name)
+        self.directory(cx.fs, cx.paths, repo.path(), name)
     }
 
     fn directory<'a>(
         &self,
+        fs: &'a Filesystem,
         paths: Paths<'a>,
         repo: &RelativePath,
         name: &str,
@@ -49,7 +50,7 @@ impl OutputOpts {
             }
         };
 
-        OutputDirectory { paths, path }
+        OutputDirectory { fs, paths, path }
     }
 }
 
@@ -76,6 +77,7 @@ impl Output {
 }
 
 pub(super) struct OutputDirectory<'a> {
+    fs: &'a Filesystem,
     paths: Paths<'a>,
     path: Output,
 }
@@ -91,8 +93,10 @@ impl OutputDirectory<'_> {
             Output::Relative(path) => self.paths.to_path(path),
         };
 
-        if !path.is_dir() {
-            fs::create_dir_all(&path).with_context(|| Message::CreatingDir(path.clone()))?;
+        if !self.fs.is_dir(&path) {
+            self.fs
+                .create_dir_all(&path)
+                .with_context(|| Message::CreatingDir(path.clone()))?;
         }
 
         path.push(name.to_string());
@@ -119,7 +123,9 @@ impl OutputDirectory<'_> {
         let path = scope.step("writing").run(|scope| {
             let path = self.make_path(&name)?;
             scope.activity(path.tilde());
-            fs::write(&path, &contents).with_context(|| Message::WritingFile(path.clone()))?;
+            self.fs
+                .write(&path, &contents)
+                .with_context(|| Message::WritingFile(path.clone()))?;
             Ok::<_, Error>(path)
         })?;
 
@@ -140,13 +146,15 @@ mod tests {
     use clap::Parser;
     use fanfare::testing::{Outcome, Recorder};
     use relative_path::RelativePath;
+    use terrarium::Filesystem;
 
     use crate::ctxt::Paths;
+    use crate::testing::memory;
     use crate::tilde::Tilde;
 
     use super::OutputOpts;
 
-    fn make_path(root: &Path, output: &Path) -> std::path::PathBuf {
+    fn make_path(fs: &Filesystem, root: &Path, output: &Path) -> std::path::PathBuf {
         let opts =
             OutputOpts::try_parse_from(["test".as_ref(), "--output".as_ref(), output.as_os_str()])
                 .unwrap();
@@ -160,40 +168,40 @@ mod tests {
             home: None,
         };
 
-        opts.directory(paths, RelativePath::new("repo"), "gzip")
+        opts.directory(fs, paths, RelativePath::new("repo"), "gzip")
             .make_path("archive")
             .unwrap()
     }
 
     #[test]
     fn absolute_output_is_used_as_is() {
-        let root = tempfile::tempdir().unwrap();
-        let out = tempfile::tempdir().unwrap();
-        let output = out.path().join("nested");
+        let (fs, dir) = memory();
+        let root = dir.join("root");
+        let output = dir.join("out/nested");
 
-        assert_eq!(make_path(root.path(), &output), output.join("archive"));
-        assert!(output.is_dir());
-        assert!(!root.path().join("repo").exists());
+        assert_eq!(make_path(&fs, &root, &output), output.join("archive"));
+        assert!(fs.is_dir(&output));
+        assert!(!fs.exists(root.join("repo")));
     }
 
     #[test]
     fn relative_output_is_relative_to_the_repo() {
-        let root = tempfile::tempdir().unwrap();
-        let output = root.path().join("repo").join("dist");
+        let (fs, root) = memory();
+        let output = root.join("repo").join("dist");
 
         assert_eq!(
-            make_path(root.path(), Path::new("dist")),
+            make_path(&fs, &root, Path::new("dist")),
             output.join("archive")
         );
-        assert!(output.is_dir());
+        assert!(fs.is_dir(&output));
     }
 
     #[test]
     fn package_is_written_and_told() {
-        let root = tempfile::tempdir().unwrap();
+        let (fs, root) = memory();
 
         let paths = Paths {
-            root: root.path(),
+            root: &root,
             current: None,
             config: None,
             cache: None,
@@ -201,7 +209,7 @@ mod tests {
             home: None,
         };
 
-        let output = OutputOpts::default().directory(paths, RelativePath::new("repo"), "zip");
+        let output = OutputOpts::default().directory(&fs, paths, RelativePath::new("repo"), "zip");
 
         let (result, shown) = Recorder::new().record(|scope| {
             scope.step("compress zip").run(|scope| {
@@ -213,8 +221,8 @@ mod tests {
         });
 
         result.unwrap();
-        let path = root.path().join("repo/target/zip/a.zip");
-        assert_eq!(std::fs::read(&path).unwrap().len(), 1500);
+        let path = root.join("repo/target/zip/a.zip");
+        assert_eq!(fs.read(&path).unwrap().len(), 1500);
         let task = shown.task("compress zip");
         assert_eq!(task.outcome(), Outcome::Ok);
         let told = format!("{}, 1.5 kB", path.tilde());
@@ -229,7 +237,7 @@ mod tests {
         });
 
         assert!(result.is_err());
-        assert!(!path.with_file_name("b.zip").exists());
+        assert!(!fs.exists(path.with_file_name("b.zip")));
         let task = shown.task("compress zip");
         assert_eq!(task.outcome(), Outcome::Failed);
         assert_eq!(task.step("compressing").outcome(), Outcome::Failed);

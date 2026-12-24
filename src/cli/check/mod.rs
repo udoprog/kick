@@ -180,8 +180,11 @@ fn check_manifest(cx: &Ctxt<'_>, path: &RelativePath) -> Result<()> {
     }
 
     // NB: Absolute, since staged changes can be saved from another directory.
-    let files = match manifest::fix::update(&overlay::key(cx.fs, &cx.to_path(&path)), cx.paths.home)
-    {
+    let files = match manifest::fix::update(
+        cx.fs,
+        &overlay::key(cx.fs, &cx.to_path(&path)),
+        cx.paths.home,
+    ) {
         Ok(files) => files,
         // NB: The file still works as far as it can be loaded, so this
         // shouldn't prevent the rest from being checked.
@@ -1249,6 +1252,7 @@ jobs:
         let git_command = Git::new("git".into());
         let (repos, _) = crate::cli::collect_repos(
             &fanfare::testing::Recorder::new(),
+            &crate::testing::real(),
             &loaded.config,
             root,
             Some(&git_command),

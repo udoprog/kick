@@ -17,7 +17,6 @@ pub(crate) use self::unset::Unset;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
-use std::fs;
 use std::mem::take;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -1691,7 +1690,7 @@ fn list_workflow_paths(cx: &Ctxt<'_>, path: &RelativePath) -> Result<Vec<PathBuf
 
     let path = cx.to_path(path);
 
-    let read_dir = match fs::read_dir(&path) {
+    let read_dir = match cx.fs.read_dir(&path) {
         Ok(read_dir) => Some(read_dir),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e).with_context(|| Message::ListingDir(path)),

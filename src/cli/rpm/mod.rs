@@ -7,6 +7,7 @@ use clap::Parser;
 use fanfare::Scope;
 use kolli::rpm;
 use relative_path::RelativePath;
+use terrarium::Filesystem;
 
 use crate::cli::WithRepos;
 use crate::config::{PackageFile, VersionConstraint, VersionRequirement, rpm_requires};
@@ -83,6 +84,7 @@ fn rpm(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) ->
     let mut requires = BTreeSet::new();
 
     let mut packager = RpmPackager {
+        fs: cx.fs,
         builder: &mut builder,
         requires: &mut requires,
     };
@@ -127,6 +129,7 @@ fn rpm(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) ->
 }
 
 struct RpmPackager<'a> {
+    fs: &'a Filesystem,
     builder: &'a mut rpm::Builder,
     requires: &'a mut BTreeSet<String>,
 }
@@ -151,7 +154,7 @@ impl Packager for RpmPackager<'_> {
     }
 
     fn add_file(&mut self, file: &PackageFile, path: &Path, dest: &RelativePath) -> Result<()> {
-        let infer = packaging::infer(path)?;
+        let infer = packaging::infer(self.fs, path)?;
 
         let (mode, is_exe) = if let Some(mode) = file.mode {
             (mode, mode.is_executable())

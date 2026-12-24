@@ -6,11 +6,12 @@ type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 use std::path::{Path, PathBuf};
 
 use relative_path::{RelativePath, RelativePathBuf};
+use terrarium::Filesystem;
 
 use crate::cargo::Manifest;
 use crate::ctxt::Paths;
 use crate::system::Git;
-use crate::testing::real;
+use crate::testing::{memory, real};
 use crate::version_groups::{ResolvedGroups, VersionGroup};
 use crate::workspace::Crates;
 
@@ -224,8 +225,12 @@ fn crates_outside_group_unaffected() -> Result<()> {
 
 /// The crates planned for publishing which are not on `index`, with the crates
 /// each depends on.
-async fn unpublished_names(crates: &Crates, index: &Path) -> Result<Vec<(String, Vec<String>)>> {
-    let index = PublishIndex::open(Some(&format!("file://{}", index.display())))?;
+async fn unpublished_names(
+    fs: &Filesystem,
+    crates: &Crates,
+    index: &Path,
+) -> Result<Vec<(String, Vec<String>)>> {
+    let index = PublishIndex::open(fs, Some(&format!("file://{}", index.display())))?;
     names(crates, &index).await
 }
 
@@ -245,11 +250,11 @@ async fn already_published_is_skipped() -> Result<()> {
         ("b/Cargo.toml", B),
     ])?;
 
-    let dir = tempfile::tempdir()?;
+    let (fs, dir) = memory();
 
     // Nothing is published yet.
     assert_eq!(
-        unpublished_names(&crates, dir.path()).await?,
+        unpublished_names(&fs, &crates, &dir).await?,
         [
             (String::from("b"), vec![]),
             (String::from("a"), vec![String::from("b")]),
@@ -258,17 +263,17 @@ async fn already_published_is_skipped() -> Result<()> {
 
     // `b` is published, `a` only in another version. `a` still depends on
     // `b`, which is not staged and so can't fail.
-    write_for_test(dir.path(), "b", &[("0.0.1", false), ("0.1.0", false)]);
-    write_for_test(dir.path(), "a", &[("0.0.1", false)]);
+    write_for_test(&fs, &dir, "b", &[("0.0.1", false), ("0.1.0", false)]);
+    write_for_test(&fs, &dir, "a", &[("0.0.1", false)]);
 
     assert_eq!(
-        unpublished_names(&crates, dir.path()).await?,
+        unpublished_names(&fs, &crates, &dir).await?,
         [(String::from("a"), vec![String::from("b")])]
     );
 
     // A yanked version can't be published again either.
-    write_for_test(dir.path(), "a", &[("0.1.0", true)]);
-    assert!(unpublished_names(&crates, dir.path()).await?.is_empty());
+    write_for_test(&fs, &dir, "a", &[("0.1.0", true)]);
+    assert!(unpublished_names(&fs, &crates, &dir).await?.is_empty());
     Ok(())
 }
 
@@ -285,15 +290,15 @@ async fn already_published_inherited_version() -> Result<()> {
         ),
     ])?;
 
-    let dir = tempfile::tempdir()?;
-    write_for_test(dir.path(), "a", &[("0.1.0", false)]);
+    let (fs, dir) = memory();
+    write_for_test(&fs, &dir, "a", &[("0.1.0", false)]);
     assert_eq!(
-        unpublished_names(&crates, dir.path()).await?,
+        unpublished_names(&fs, &crates, &dir).await?,
         [(String::from("a"), vec![])]
     );
 
-    write_for_test(dir.path(), "a", &[("0.1.0", false), ("0.2.0", false)]);
-    assert!(unpublished_names(&crates, dir.path()).await?.is_empty());
+    write_for_test(&fs, &dir, "a", &[("0.1.0", false), ("0.2.0", false)]);
+    assert!(unpublished_names(&fs, &crates, &dir).await?.is_empty());
     Ok(())
 }
 
@@ -305,13 +310,13 @@ async fn failed_lookup_is_planned() -> Result<()> {
         ("b/Cargo.toml", B),
     ])?;
 
-    let dir = tempfile::tempdir()?;
-    write_for_test(dir.path(), "a", &[("0.1.0", false)]);
+    let (fs, dir) = memory();
+    write_for_test(&fs, &dir, "a", &[("0.1.0", false)]);
     // An unreadable index entry for `b`.
-    fs::write(dir.path().join("1/b"), "{")?;
+    fs.write(dir.join("1/b"), "{")?;
 
     assert_eq!(
-        unpublished_names(&crates, dir.path()).await?,
+        unpublished_names(&fs, &crates, &dir).await?,
         [(String::from("b"), vec![])]
     );
     Ok(())
@@ -385,7 +390,7 @@ async fn other_registries_are_not_looked_up_on_crates_io() -> Result<()> {
 
     let root = REGISTRIES_ROOT.replace("false", "[\"internal\"]");
     let mut manifests = vec![Manifest::parse_for_test("Cargo.toml", &root)?];
-    let dir = tempfile::tempdir()?;
+    let (fs, dir) = memory();
 
     for (name, publish) in forms {
         let toml = with_publish(name, publish);
@@ -393,12 +398,12 @@ async fn other_registries_are_not_looked_up_on_crates_io() -> Result<()> {
             &format!("{name}/Cargo.toml"),
             &toml,
         )?);
-        write_for_test(dir.path(), name, &[("0.1.0", false)]);
+        write_for_test(&fs, &dir, name, &[("0.1.0", false)]);
     }
 
     let crates = Crates::from_manifests_for_test(manifests);
 
-    let mut index = PublishIndex::open(Some(&dir.path().display().to_string()))?;
+    let mut index = PublishIndex::open(&fs, Some(&dir.display().to_string()))?;
     // An index which is asked for is the one of the registry.
     assert!(names(&crates, &index).await?.is_empty());
 

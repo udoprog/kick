@@ -1,8 +1,6 @@
 //! Detection of git checkouts nested inside of a registered repo, such as a
 //! git worktree of the repo placed in a subdirectory of its main checkout.
 
-#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
-
 use std::path::{Path, PathBuf};
 
 use relative_path::{RelativePath, RelativePathBuf};

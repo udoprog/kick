@@ -117,7 +117,7 @@ pub(crate) async fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts)
         opts.no_group,
     )?;
 
-    let index = PublishIndex::open(opts.index.as_deref())?;
+    let index = PublishIndex::open(with_repos.cx().fs, opts.index.as_deref())?;
 
     with_repos
         .run_async(
@@ -426,9 +426,9 @@ struct PublishIndex {
 impl PublishIndex {
     /// Open the index which was asked for, which is taken to be the one every
     /// crate is published to, else the one of crates.io.
-    fn open(index: Option<&str>) -> Result<Self> {
+    fn open(fs: &Filesystem, index: Option<&str>) -> Result<Self> {
         Ok(Self {
-            index: Index::open(index.unwrap_or(CRATES_IO))?.without_missing_warning(),
+            index: Index::open(fs, index.unwrap_or(CRATES_IO))?.without_missing_warning(),
             is_crates_io: index.is_none(),
         })
     }
@@ -869,6 +869,10 @@ pub(crate) fn strip_dev_dependencies(
 }
 
 /// Fail if an interrupted publish left a modified manifest behind.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "cargo publishes from the directory"
+)]
 pub(crate) fn check_leftover_backup(dir: &Path) -> Result<()> {
     for path in [
         backup_dir(dir).join(BACKUP_NAME),
@@ -907,6 +911,10 @@ pub(crate) struct ManifestBackup {
     armed: bool,
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "cargo reads the manifest while it is replaced"
+)]
 impl ManifestBackup {
     /// Back up the manifest in `dir` and replace it with `manifest`.
     pub(crate) fn replace(fs: &Filesystem, dir: &Path, manifest: &Manifest) -> Result<Self> {
@@ -1065,6 +1073,7 @@ fn wasm_artifact(messages: &str, manifest: &Path) -> Option<PathBuf> {
 }
 
 /// Fail unless the toolchain cargo uses in `dir` has the wasm target.
+#[allow(clippy::disallowed_methods, reason = "rustup installs the target")]
 fn check_wasm_target(scope: &Scope, dir: &Path) -> Result<()> {
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
 
@@ -1137,6 +1146,10 @@ pub(crate) fn build_trug_module(
 
 /// Copy a built wasm to `wasm` in the crate root `dir`, returning where it
 /// was copied to.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "cargo builds the file, and packages the copy"
+)]
 fn copy_wasm(artifact: &Path, dir: &Path, wasm: &RelativePath) -> Result<PathBuf> {
     let to = wasm.to_path(dir);
 
@@ -1195,6 +1208,7 @@ pub(crate) fn check_trug_packaged(
 /// Fail like cargo would if the crate `name` in `dir` has uncommitted changes,
 /// apart from the files `except` relative to `dir` and those of other packages
 /// inside of it, which are not part of the crate.
+#[allow(clippy::disallowed_methods, reason = "git says which files there are")]
 pub(crate) fn check_clean_except(
     scope: &Scope,
     git: &Git,

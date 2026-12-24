@@ -1,12 +1,12 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Context, Message, Result};
 use clap::{Parser, ValueEnum};
+use terrarium::OpenOptions;
 
 use crate::cli::WithRepos;
 use crate::ctxt::Ctxt;
@@ -149,10 +149,9 @@ fn define(cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
 
     let o: &mut dyn io::Write = match output {
         Some((ref name, path)) => {
-            output_file = OpenOptions::new()
-                .append(true)
-                .create(true)
-                .open(path)
+            output_file = cx
+                .fs
+                .open_with(path, OpenOptions::new().append(true).create(true))
                 .with_context(|| Message::OpeningFile(path.to_owned()))?;
 
             tracing::info!("Writing information on version `{version}` to {name}",);

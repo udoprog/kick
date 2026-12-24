@@ -136,7 +136,7 @@ fn msrv(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
         BTreeSet::new()
     } else {
         let manifests = packages.iter().map(|&(manifest, _)| manifest);
-        cargo_locks(cx.paths, repo.path(), crates, manifests)
+        cargo_locks(cx.fs, cx.paths, repo.path(), crates, manifests)
     };
 
     while let Some(version) = candidates.current() {
@@ -218,7 +218,7 @@ fn msrv(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts) -> Result<()> {
             }
         }
 
-        for path in cargo_locks.iter().filter(|path| path.is_file()) {
+        for path in cargo_locks.iter().filter(|path| cx.fs.is_file(path)) {
             move_aside(
                 cx.fs,
                 &mut restore,
@@ -334,6 +334,7 @@ fn try_version(
 /// The paths of the `Cargo.lock` files Cargo uses for the given packages of
 /// the repo in `repo`, one for each workspace they are in.
 fn cargo_locks<'a>(
+    fs: &Filesystem,
     paths: Paths<'_>,
     repo: &RelativePath,
     crates: &Crates,
@@ -349,7 +350,7 @@ fn cargo_locks<'a>(
         let path = match root {
             Some(root) => paths.to_path(root.dir().join(CARGO_LOCK)),
             // The package might be in a workspace which isn't loaded.
-            None => closest_lock(paths, repo, manifest.dir())
+            None => closest_lock(fs, paths, repo, manifest.dir())
                 .unwrap_or_else(|| paths.to_path(manifest.dir().join(CARGO_LOCK))),
         };
 
@@ -360,7 +361,12 @@ fn cargo_locks<'a>(
 }
 
 /// The lock file in `dir`, or the closest parent with one in the repo.
-fn closest_lock(paths: Paths<'_>, repo: &RelativePath, dir: &RelativePath) -> Option<PathBuf> {
+fn closest_lock(
+    fs: &Filesystem,
+    paths: Paths<'_>,
+    repo: &RelativePath,
+    dir: &RelativePath,
+) -> Option<PathBuf> {
     let repo = repo.normalize();
     let dir = dir.normalize();
     let mut current = Some(dir.as_relative_path());
@@ -368,7 +374,7 @@ fn closest_lock(paths: Paths<'_>, repo: &RelativePath, dir: &RelativePath) -> Op
     while let Some(dir) = current.filter(|dir| dir.starts_with(&repo)) {
         let path = paths.to_path(dir.join(CARGO_LOCK));
 
-        if path.is_file() {
+        if fs.is_file(&path) {
             return Some(path);
         }
 

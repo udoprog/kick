@@ -288,7 +288,7 @@ pub(crate) fn entry(ui: &Scope, cx: &Cx<'_>, opts: &Opts) -> Result<()> {
         Action::Add { path, url, config } => {
             let dir = match path {
                 Some(path) => resolve_arg(cx, &path.to_string_lossy()),
-                None => checkout_root(cx.current_dir),
+                None => checkout_root(cx.fs, cx.current_dir),
             };
 
             let url = match url {
@@ -389,7 +389,7 @@ pub(crate) fn entry(ui: &Scope, cx: &Cx<'_>, opts: &Opts) -> Result<()> {
         Action::Edit { path, config } => {
             let (raw, dir) = match path {
                 Some(path) => (Some(path.as_str()), resolve_arg(cx, path)),
-                None => (None, checkout_root(cx.current_dir)),
+                None => (None, checkout_root(cx.fs, cx.current_dir)),
             };
 
             let (projects, project) =
@@ -478,7 +478,7 @@ fn ls(
 
             match &project.path {
                 Ok(path) => {
-                    let exists = if path.is_dir() { "" } else { " (missing)" };
+                    let exists = if cx.fs.is_dir(path) { "" } else { " (missing)" };
 
                     writeln!(o, "{}{exists}", project.key)?;
 
@@ -648,6 +648,7 @@ fn refuse_discovered(cx: &Cx<'_>, global: &Global, dir: &Path) -> Result<()> {
 
 /// Edit the settings of `project` in an editor, saving them to the global
 /// configuration file `projects` which declares it.
+#[allow(clippy::disallowed_methods, reason = "the editor opens the file")]
 fn edit(
     ui: &Scope,
     cx: &Cx<'_>,
@@ -739,7 +740,7 @@ fn transfer(
 
     let (raw, dir) = match path {
         Some(path) => (Some(path), resolve_arg(cx, path)),
-        None => (None, checkout_root(cx.current_dir)),
+        None => (None, checkout_root(cx.fs, cx.current_dir)),
     };
 
     let old_files = old_loc.files();
@@ -944,8 +945,8 @@ fn sync_locations(
             let dir = location.dir();
 
             let checkout = match location.repo() {
-                Some(..) => dir.join(".git").exists(),
-                None => dir.is_dir() && git.is_work_tree(ui, dir)?,
+                Some(..) => cx.fs.exists(dir.join(".git")),
+                None => cx.fs.is_dir(dir) && git.is_work_tree(ui, dir)?,
             };
 
             if checkout {
@@ -971,7 +972,7 @@ fn sync_locations(
             .map(|(id, dir)| {
                 let task = group.task(&id);
                 s.spawn(terminal::thread(ui, move || {
-                    let result = sync_checkout(&task, git, &dir);
+                    let result = sync_checkout(&task, cx.fs, git, &dir);
 
                     match result {
                         Ok(outcome) => {
@@ -1048,8 +1049,8 @@ impl fmt::Display for SyncOutcome {
 
 /// Synchronize the git checkout `dir` holding global configuration with its
 /// upstream branch.
-fn sync_checkout(scope: &Scope, git: &Git, dir: &Path) -> Result<SyncOutcome> {
-    if !dir.is_dir() || !git.is_work_tree(scope, dir)? {
+fn sync_checkout(scope: &Scope, fs: &Filesystem, git: &Git, dir: &Path) -> Result<SyncOutcome> {
+    if !fs.is_dir(dir) || !git.is_work_tree(scope, dir)? {
         return Err(Error::new(Message::ConfigNotGitCheckout(dir.to_owned())));
     }
 
@@ -1332,11 +1333,11 @@ fn resolve_arg(cx: &Cx<'_>, value: &str) -> PathBuf {
 }
 
 /// Find the git checkout containing `dir`, or `dir` itself if there is none.
-fn checkout_root(dir: &Path) -> PathBuf {
+fn checkout_root(fs: &Filesystem, dir: &Path) -> PathBuf {
     let dir = global::normalize(dir);
 
     dir.ancestors()
-        .find(|p| p.join(".git").exists())
+        .find(|p| fs.exists(p.join(".git")))
         .map(Path::to_path_buf)
         .unwrap_or(dir)
 }
@@ -2274,7 +2275,7 @@ mod tests {
     #[test]
     fn projects_in_new_repo_are_not_outdated() {
         let is_outdated = |path: &Path| {
-            let updated = crate::manifest::fix::update(path, None).unwrap();
+            let updated = crate::manifest::fix::update(&real(), path, None).unwrap();
             !updated.is_empty()
         };
 
@@ -2680,7 +2681,7 @@ mod tests {
 
         // Both repos have unborn HEAD and empty remote; sync_checkout reports Empty.
         let outcome =
-            super::sync_checkout(&fanfare::testing::Recorder::new(), &g, &repo_a).unwrap();
+            super::sync_checkout(&fanfare::testing::Recorder::new(), &real(), &g, &repo_a).unwrap();
         assert!(matches!(outcome, super::SyncOutcome::Empty { .. }));
 
         // Commit Kick.toml in repo_a and sync: pushes initial commit to empty remote.
@@ -2690,12 +2691,12 @@ mod tests {
 
         // Subsequent sync is up to date.
         let outcome =
-            super::sync_checkout(&fanfare::testing::Recorder::new(), &g, &repo_a).unwrap();
+            super::sync_checkout(&fanfare::testing::Recorder::new(), &real(), &g, &repo_a).unwrap();
         assert!(matches!(outcome, super::SyncOutcome::UpToDate { .. }));
 
         // repo_b still has unborn HEAD while remote now has commits: fast-forwards.
         let outcome =
-            super::sync_checkout(&fanfare::testing::Recorder::new(), &g, &repo_b).unwrap();
+            super::sync_checkout(&fanfare::testing::Recorder::new(), &real(), &g, &repo_b).unwrap();
         assert!(matches!(
             outcome,
             super::SyncOutcome::FastForwarded { behind: 1, .. }
@@ -2726,7 +2727,8 @@ mod tests {
         );
 
         // Subsequent sync works normally.
-        let outcome = super::sync_checkout(&fanfare::testing::Recorder::new(), &g, repo_c).unwrap();
+        let outcome =
+            super::sync_checkout(&fanfare::testing::Recorder::new(), &real(), &g, repo_c).unwrap();
         assert!(matches!(outcome, super::SyncOutcome::UpToDate { .. }));
     }
 

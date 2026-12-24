@@ -8,6 +8,8 @@
 //! the loader skips, and the staging directory is then renamed into place,
 //! so the repo appears whole or not at all. A failed move is rolled back.
 
+#![allow(clippy::disallowed_methods, reason = "what is moved is a git checkout")]
+
 use std::ffi::OsString;
 use std::fs;
 use std::io;

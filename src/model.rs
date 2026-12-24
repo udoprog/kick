@@ -10,6 +10,7 @@ use fanfare::Scope;
 use musli::{Decode, Encode};
 use relative_path::{RelativePath, RelativePathBuf};
 use serde::{Deserialize, Serialize, Serializer};
+use terrarium::Filesystem;
 use url::Url;
 
 use crate::cargo::RustVersion;
@@ -538,6 +539,7 @@ impl Deref for Repo {
 #[tracing::instrument(skip_all, fields(root = ?root.tilde()))]
 pub(crate) fn load_from_git(
     scope: &Scope,
+    fs: &Filesystem,
     root: &Path,
     git: Option<&Git>,
 ) -> Result<Option<(RelativePathBuf, Option<Url>)>> {
@@ -545,11 +547,11 @@ pub(crate) fn load_from_git(
 
     let git_path = root.join(".git");
 
-    if git_path.exists() {
+    if fs.exists(&git_path) {
         let git = git.context(Message::NoWorkingGit)?;
         tracing::trace!("Using repository: {}", root.tilde());
         return Ok(Some(from_git(scope, git, root).with_context(|| {
-            let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
+            let root = crate::fs::absolute(fs, root).unwrap_or_else(|_| root.to_owned());
             Message::LoadingRepoFromGit(root)
         })?));
     }

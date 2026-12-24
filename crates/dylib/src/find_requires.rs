@@ -11,6 +11,7 @@ use crate::error::{Context, Error, Message, Result};
 const FIND_REQUIRES: &str = "/usr/lib/rpm/find-requires";
 
 /// Return whether `/usr/lib/rpm/find-requires` is installed and executable.
+#[allow(clippy::disallowed_methods, reason = "the program is started")]
 pub fn detect() -> bool {
     let Ok(m) = fs::metadata(FIND_REQUIRES) else {
         return false;

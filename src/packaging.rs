@@ -5,7 +5,6 @@ use std::collections::HashMap;
 #[cfg(not(unix))]
 use std::env::consts::EXE_EXTENSION;
 use std::env::consts::EXE_SUFFIX;
-use std::fs::{self, Metadata};
 use std::iter;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -13,6 +12,7 @@ use std::time::SystemTime;
 use crate::error::{Context, Error, Message, Result};
 use fanfare::Scope;
 use relative_path::{RelativePath, RelativePathBuf};
+use terrarium::{Filesystem, Metadata};
 
 use crate::cargo;
 use crate::config::PackageFile;
@@ -114,7 +114,7 @@ fn collect_files(
 
                 let path = release.join(format!("{name}{EXE_SUFFIX}"));
 
-                if !path.is_file() {
+                if !cx.fs.is_file(&path) {
                     tracing::error!("Binary not found: {}", path.tilde());
                     missing = missing.saturating_add(1);
                     continue;
@@ -141,7 +141,7 @@ fn collect_files(
         let from = cx.to_path(repo.path());
 
         let source = RelativePath::new(&file.source);
-        let glob = Glob::new(&from, source)?;
+        let glob = Glob::new(cx.fs, &from, source)?;
         let mut matched = false;
 
         for source in glob.matcher() {
@@ -361,7 +361,8 @@ impl fmt::Debug for Mode {
 
 #[cfg(unix)]
 fn infer_mode_from_meta(m: &Metadata, _: &Path) -> Result<(Mode, bool)> {
-    use std::os::unix::fs::PermissionsExt;
+    use terrarium::unix::PermissionsExt;
+
     if !m.is_file() {
         return Err(Message::NotAFile.into());
     }
@@ -379,19 +380,21 @@ fn infer_mode_from_meta(_: &Metadata, path: &Path) -> Result<(Mode, bool)> {
 }
 
 /// Infer mode from path.
-pub(crate) fn infer(path: &Path) -> Result<Infer> {
-    infer_mode_inner(path).with_context(|| Message::Path(path.to_owned()))
+pub(crate) fn infer(fs: &Filesystem, path: &Path) -> Result<Infer> {
+    infer_mode_inner(fs, path).with_context(|| Message::Path(path.to_owned()))
 }
 
-fn infer_mode_inner(path: &Path) -> Result<Infer> {
-    let m = fs::metadata(path).with_context(|| Message::ReadingMetadata(path.to_owned()))?;
+fn infer_mode_inner(fs: &Filesystem, path: &Path) -> Result<Infer> {
+    let m = fs
+        .metadata(path)
+        .with_context(|| Message::ReadingMetadata(path.to_owned()))?;
     let (mode, is_exe) = infer_mode_from_meta(&m, path)?;
 
     Ok(Infer {
         mode,
         is_exe,
         size: m.len(),
-        mtime: m.modified().ok(),
+        mtime: m.modified().ok().map(SystemTime::from),
     })
 }
 

@@ -736,6 +736,10 @@ pub(crate) fn strip_ansi(input: &str) -> String {
     out
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "cargo says where the manifests are"
+)]
 pub(crate) fn find_wasm_artifact(messages: &[Message], manifest: &Path) -> Option<PathBuf> {
     let manifest = std::fs::canonicalize(manifest).unwrap_or_else(|_| manifest.to_owned());
     let mut found = None;

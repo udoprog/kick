@@ -1,5 +1,3 @@
-#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
-
 use std::convert::Infallible;
 use std::env;
 use std::fmt;

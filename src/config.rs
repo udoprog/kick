@@ -1,5 +1,3 @@
-#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
-
 use core::cell::{Cell, RefCell};
 use core::mem;
 use std::borrow::Cow;
@@ -839,6 +837,7 @@ impl Replacement {
     /// earlier replacements in it.
     pub(crate) fn replace_in(
         &self,
+        fs: &Filesystem,
         overlay: &Overlay,
         root: &Path,
         group: &str,
@@ -847,7 +846,7 @@ impl Replacement {
         mut stage: impl FnMut(Replaced) -> Result<()>,
     ) -> Result<()> {
         for path in &self.paths {
-            let glob = Glob::new(root, path)?;
+            let glob = Glob::new(fs, root, path)?;
 
             for path in glob.matcher() {
                 let path = path.with_context(|| Message::ListingDir(root.to_owned()))?;
@@ -4588,7 +4587,7 @@ mod tests {
 
     #[test]
     fn version_replacement_only_replaces_old_version() {
-        let dir = tempfile::tempdir().unwrap();
+        let (fs, dir) = crate::testing::memory();
         let docs = concat!(
             "//! kick = \"0.1.0\"\n",
             "//! other = \"4.1.1\"\n",
@@ -4596,8 +4595,8 @@ mod tests {
             "//! args = [\"--bind\", \"10.1.0.1:3004\"]\n",
             "//! args = [\"--bind\", \"10.0.1.0:3004\"]\n",
         );
-        std::fs::create_dir(dir.path().join("src")).unwrap();
-        std::fs::write(dir.path().join("src/main.rs"), docs).unwrap();
+        fs.create_dir_all(dir.join("src")).unwrap();
+        fs.write(dir.join("src/main.rs"), docs).unwrap();
 
         let replacement = Replacement {
             package_name: None,
@@ -4608,11 +4607,11 @@ mod tests {
             .unwrap(),
         };
 
-        let overlay = crate::overlay::Overlay::new(&crate::testing::real());
+        let overlay = crate::overlay::Overlay::new(&fs);
         let mut replaced = Vec::new();
 
         replacement
-            .replace_in(&overlay, dir.path(), "version", "0.1.0", "0.2.0", |r| {
+            .replace_in(&fs, &overlay, &dir, "version", "0.1.0", "0.2.0", |r| {
                 replaced.push(r);
                 Ok(())
             })

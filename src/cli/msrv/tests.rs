@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use fanfare::testing::Outcome;
@@ -10,6 +9,7 @@ use crate::cargo::{Manifest, RustVersion};
 use crate::ctxt::Paths;
 use crate::error::{Error, Message};
 use crate::restore::Restore;
+use crate::testing::memory;
 use crate::workspace::Crates;
 
 #[test]
@@ -142,7 +142,7 @@ fn every_package_is_tried() {
 }
 
 /// The lock files used for every package of the repo `repo` in `root`.
-fn locks(root: &Path, repo: &str, manifests: &[(&str, &str)]) -> Vec<PathBuf> {
+fn locks(fs: &Filesystem, root: &Path, repo: &str, manifests: &[(&str, &str)]) -> Vec<PathBuf> {
     let manifests = manifests
         .iter()
         .map(|(path, toml)| Manifest::parse_for_test(path, toml).unwrap())
@@ -158,9 +158,15 @@ fn locks(root: &Path, repo: &str, manifests: &[(&str, &str)]) -> Vec<PathBuf> {
         home: None,
     };
 
-    cargo_locks(paths, RelativePath::new(repo), &crates, crates.packages())
-        .into_iter()
-        .collect()
+    cargo_locks(
+        fs,
+        paths,
+        RelativePath::new(repo),
+        &crates,
+        crates.packages(),
+    )
+    .into_iter()
+    .collect()
 }
 
 const WORKSPACE: &str = "[workspace]\nmembers = [\"crates/*\"]\n";
@@ -174,6 +180,7 @@ fn lock_of_virtual_workspace_is_moved_aside() {
     fs.write(lock, "version = 4").unwrap();
 
     let found = locks(
+        &fs,
         Path::new("/root"),
         "repo",
         &[
@@ -202,10 +209,12 @@ fn lock_of_virtual_workspace_is_moved_aside() {
 
 #[test]
 fn every_workspace_has_a_lock() {
+    let fs = Filesystem::from(Memory::new());
     let root = Path::new("root");
 
     assert_eq!(
         locks(
+            &fs,
             root,
             "",
             &[
@@ -221,20 +230,20 @@ fn every_workspace_has_a_lock() {
 
 #[test]
 fn lock_of_workspace_which_is_not_loaded() {
-    let dir = tempfile::tempdir().unwrap();
-    fs::create_dir_all(dir.path().join("repo/crates/foo")).unwrap();
+    let (fs, dir) = memory();
+    fs.create_dir_all(dir.join("repo/crates/foo")).unwrap();
     // This is not in the repo.
-    fs::write(dir.path().join("Cargo.lock"), "").unwrap();
+    fs.write(dir.join("Cargo.lock"), "").unwrap();
 
     let foo = [("repo/crates/foo/Cargo.toml", PACKAGE)];
     assert_eq!(
-        locks(dir.path(), "repo", &foo),
-        [dir.path().join("repo/crates/foo/Cargo.lock")]
+        locks(&fs, &dir, "repo", &foo),
+        [dir.join("repo/crates/foo/Cargo.lock")]
     );
 
-    fs::write(dir.path().join("repo/Cargo.lock"), "").unwrap();
+    fs.write(dir.join("repo/Cargo.lock"), "").unwrap();
     assert_eq!(
-        locks(dir.path(), "repo", &foo),
-        [dir.path().join("repo/Cargo.lock")]
+        locks(&fs, &dir, "repo", &foo),
+        [dir.join("repo/Cargo.lock")]
     );
 }

@@ -14,6 +14,11 @@
 //!   is from a version of kick without locks. It is left alone until nothing has
 //!   changed in it for [`MAX_AGE`].
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "the programs of a session use its directory"
+)]
+
 use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::Path;

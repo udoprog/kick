@@ -783,7 +783,7 @@ fn known_secrets(
         env.github_tokens.push(GithubToken::path(&path, secret));
     }
 
-    let system = system::detect(scope)?;
+    let system = system::detect(scope, fs)?;
     let credentials = git_credentials(scope, &system);
     Ok(ctxt::secrets(&env, credentials.as_ref()))
 }
@@ -831,7 +831,7 @@ pub(crate) async fn entry(
             return Err(Error::new(Message::MissingConfigDir));
         };
 
-        let system = system::detect(scope)?;
+        let system = system::detect(scope, fs)?;
 
         let cx = self::init::Cx {
             dir: project_dirs.config_dir(),
@@ -853,7 +853,7 @@ pub(crate) async fn entry(
         };
 
         let current_dir = fs.current_dir().context(Message::GettingCurrentDir)?;
-        let system = system::detect(scope)?;
+        let system = system::detect(scope, fs)?;
 
         let cx = self::config::Cx {
             fs,
@@ -1079,7 +1079,7 @@ pub(crate) async fn entry(
         _ => Distribution::Other,
     };
 
-    let system = system::detect(scope)?;
+    let system = system::detect(scope, fs)?;
 
     if shared.list_tools {
         println!("Os: {os}, Dist: {dist}");
@@ -1100,7 +1100,8 @@ pub(crate) async fn entry(
         tracing::debug!("Os: {os}, Dist: {dist}");
     }
 
-    let (mut repos, from_group) = match collect_repos(scope, &config, &root, system.git.first()) {
+    let (mut repos, from_group) = match collect_repos(scope, fs, &config, &root, system.git.first())
+    {
         Ok(collected) => collected,
         Err(error) if inspecting => {
             report.selection_error = Some(error);
@@ -2506,7 +2507,7 @@ fn repo_names(
 
     let loaded = crate::config::load_all_with(fs, paths, templating, defaults, Some(global));
 
-    let Ok((repos, _)) = collect_repos(scope, &loaded.config, root, None) else {
+    let Ok((repos, _)) = collect_repos(scope, fs, &loaded.config, root, None) else {
         return Vec::new();
     };
 
@@ -2607,6 +2608,7 @@ fn load_discovered_urls(
 /// A discovered repo might not have a url, see [`load_discovered_urls`].
 pub(crate) fn collect_repos(
     scope: &Scope,
+    fs: &Filesystem,
     config: &Config<'_>,
     root: &Path,
     git: Option<&system::Git>,
@@ -2651,7 +2653,7 @@ pub(crate) fn collect_repos(
         return Ok((repos, true));
     }
 
-    if let Some((path, url)) = load_from_git(scope, root, git)? {
+    if let Some((path, url)) = load_from_git(scope, fs, root, git)? {
         repos.push(Repo::new(BTreeSet::from([RepoSource::Git]), path, url));
     }
 
@@ -3143,6 +3145,7 @@ groups = ["rust"]
         let git = Git::new("git".into());
         let (repos, from_group) = collect_repos(
             &fanfare::testing::Recorder::new(),
+            &real(),
             &config,
             root,
             Some(&git),
@@ -3164,7 +3167,10 @@ groups = ["rust"]
         let mut matched = Vec::new();
 
         for file in &deploy.files {
-            for source in Glob::new(&repo_root, &file.source).unwrap().matcher() {
+            for source in Glob::new(&real(), &repo_root, &file.source)
+                .unwrap()
+                .matcher()
+            {
                 let path = repo_root.join(source.unwrap().as_str());
                 assert!(path.is_file(), "{}", path.display());
                 matched.push(path);
@@ -3474,8 +3480,14 @@ groups = ["rust"]
         let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
         assert_eq!(keys, ["../elsewhere/c", "a", "b"]);
 
-        let (repos, from_group) =
-            collect_repos(&fanfare::testing::Recorder::new(), &config, &home, None).unwrap();
+        let (repos, from_group) = collect_repos(
+            &fanfare::testing::Recorder::new(),
+            &fs,
+            &config,
+            &home,
+            None,
+        )
+        .unwrap();
         assert!(from_group);
         assert_eq!(repos.len(), 3);
 
@@ -3585,8 +3597,14 @@ license = \"private\"\n",
         let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
         assert_eq!(keys, ["a", "repo/projects/b"]);
 
-        let (repos, _) =
-            collect_repos(&fanfare::testing::Recorder::new(), &config, &home, None).unwrap();
+        let (repos, _) = collect_repos(
+            &fanfare::testing::Recorder::new(),
+            &fs,
+            &config,
+            &home,
+            None,
+        )
+        .unwrap();
         let a = repos.iter().find(|r| r.path() == "a").unwrap();
 
         // Later layers override earlier ones.
@@ -3698,8 +3716,14 @@ license = \"private\"\n",
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let config = loaded.config;
 
-        let (repos, _) =
-            collect_repos(&fanfare::testing::Recorder::new(), &config, &home, None).unwrap();
+        let (repos, _) = collect_repos(
+            &fanfare::testing::Recorder::new(),
+            &fs,
+            &config,
+            &home,
+            None,
+        )
+        .unwrap();
         let pub_repo = repos.iter().find(|r| r.path() == "pub").unwrap();
         let priv_repo = repos.iter().find(|r| r.path() == "priv").unwrap();
 
@@ -3886,8 +3910,14 @@ license = \"private\"\n",
         let source = loaded.sources.iter().find(|s| s.global).unwrap();
         assert!(source.repos.iter().any(|r| r.path == "sync-root/repos/a"));
 
-        let (repos, _) =
-            collect_repos(&fanfare::testing::Recorder::new(), &config, &home, None).unwrap();
+        let (repos, _) = collect_repos(
+            &fanfare::testing::Recorder::new(),
+            &fs,
+            &config,
+            &home,
+            None,
+        )
+        .unwrap();
         let a = &repos[0];
         assert_eq!(a.path(), "sync-root/repos/a");
 
@@ -3964,8 +3994,14 @@ license = \"private\"\n",
         let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
         assert_eq!(keys, ["a", "work/repos/army"]);
 
-        let (repos, _) =
-            collect_repos(&fanfare::testing::Recorder::new(), &config, &home, None).unwrap();
+        let (repos, _) = collect_repos(
+            &fanfare::testing::Recorder::new(),
+            &fs,
+            &config,
+            &home,
+            None,
+        )
+        .unwrap();
         let army = repos.iter().find(|r| r.path() != "a").unwrap();
         let a = repos.iter().find(|r| r.path() == "a").unwrap();
 
@@ -4041,6 +4077,7 @@ license = \"private\"\n",
 
         let (repos, _) = collect_repos(
             &fanfare::testing::Recorder::new(),
+            &fs,
             &loaded.config,
             &root,
             None,
@@ -4094,8 +4131,14 @@ license = \"private\"\n",
         let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
         assert_eq!(keys, ["x"], "global repos are not merged into a project");
 
-        let (repos, _) =
-            collect_repos(&fanfare::testing::Recorder::new(), &config, &root, None).unwrap();
+        let (repos, _) = collect_repos(
+            &fanfare::testing::Recorder::new(),
+            &fs,
+            &config,
+            &root,
+            None,
+        )
+        .unwrap();
         let x = &repos[0];
 
         assert_eq!(config.deploy(x).user.as_deref(), Some("project"));
@@ -4278,8 +4321,14 @@ license = \"private\"\n",
         let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
         assert_eq!(keys, ["x"]);
 
-        let (repos, _) =
-            collect_repos(&fanfare::testing::Recorder::new(), &config, &root, None).unwrap();
+        let (repos, _) = collect_repos(
+            &fanfare::testing::Recorder::new(),
+            &fs,
+            &config,
+            &root,
+            None,
+        )
+        .unwrap();
         let root_repo = &Repo::new([RepoSource::Git], Default::default(), None);
         let x = repos.iter().find(|r| r.path() == "x").unwrap();
 
@@ -4357,8 +4406,14 @@ license = \"private\"\n",
         let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
         assert_eq!(keys, ["../home/elsewhere", "repos/kick"]);
 
-        let (repos, _) =
-            collect_repos(&fanfare::testing::Recorder::new(), &config, &root, None).unwrap();
+        let (repos, _) = collect_repos(
+            &fanfare::testing::Recorder::new(),
+            &fs,
+            &config,
+            &root,
+            None,
+        )
+        .unwrap();
         let kick = repos.iter().find(|r| r.path() == "repos/kick").unwrap();
 
         // `$$` is a literal `$`.
@@ -4424,8 +4479,14 @@ license = \"private\"\n",
         let keys = config.repos.keys().map(|k| k.as_str()).collect::<Vec<_>>();
         assert_eq!(keys, ["repo/~/other", "src/kick"]);
 
-        let (repos, _) =
-            collect_repos(&fanfare::testing::Recorder::new(), &config, &home, None).unwrap();
+        let (repos, _) = collect_repos(
+            &fanfare::testing::Recorder::new(),
+            &fs,
+            &config,
+            &home,
+            None,
+        )
+        .unwrap();
         let kick = repos.iter().find(|r| r.path() == "src/kick").unwrap();
 
         // The key is kept as written.
@@ -4810,6 +4871,7 @@ license = \"private\"\n",
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let (repos, from_group) = collect_repos(
             &fanfare::testing::Recorder::new(),
+            &fs,
             &loaded.config,
             &home,
             None,
@@ -5133,6 +5195,7 @@ license = \"private\"\n",
 
         let (repos, _) = collect_repos(
             &fanfare::testing::Recorder::new(),
+            fs,
             &loaded.config,
             home,
             None,
@@ -5556,6 +5619,7 @@ license = \"private\"\n",
 
         let (mut repos, _) = collect_repos(
             &fanfare::testing::Recorder::new(),
+            &real(),
             &loaded.config,
             &home,
             None,
@@ -5569,7 +5633,7 @@ license = \"private\"\n",
             .unwrap()
             .disable();
 
-        let system = crate::system::detect(&fanfare::testing::Recorder::new()).unwrap();
+        let system = crate::system::detect(&fanfare::testing::Recorder::new(), &real()).unwrap();
         super::load_discovered_urls(
             &fanfare::testing::Recorder::new(),
             &real(),

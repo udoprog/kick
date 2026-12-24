@@ -3,16 +3,17 @@ mod tests;
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::fs::{self, FileType};
 use std::io;
 use std::path::Path;
 
 use relative_path::{RelativePath, RelativePathBuf};
+use terrarium::{FileType, Filesystem};
 
 use crate::error::{Error, Message, Result};
 
 /// A compiled glob expression.
 pub(crate) struct Glob<'a> {
+    fs: &'a Filesystem,
     root: &'a Path,
     components: Vec<Component<'a>>,
 }
@@ -21,7 +22,7 @@ impl<'a> Glob<'a> {
     /// Construct a new glob pattern, which fails if it can't be parsed.
     ///
     /// Only `pattern` has wildcards, never `root`.
-    pub(crate) fn new<R, P>(root: &'a R, pattern: &'a P) -> Result<Self>
+    pub(crate) fn new<R, P>(fs: &'a Filesystem, root: &'a R, pattern: &'a P) -> Result<Self>
     where
         R: ?Sized + AsRef<Path>,
         P: ?Sized + AsRef<RelativePath>,
@@ -31,6 +32,7 @@ impl<'a> Glob<'a> {
             compile_pattern(pattern).ok_or_else(|| invalid_pattern(pattern.as_str()))?;
 
         Ok(Self {
+            fs,
             root: root.as_ref(),
             components,
         })
@@ -47,6 +49,7 @@ impl<'a> Glob<'a> {
     /// Construct a new matcher.
     pub(crate) fn matcher(&self) -> Matcher<'_> {
         Matcher {
+            fs: self.fs,
             root: self.root,
             queue: VecDeque::from([Pending {
                 path: RelativePathBuf::new(),
@@ -67,6 +70,7 @@ struct Pending<'a> {
 }
 
 pub(crate) struct Matcher<'a> {
+    fs: &'a Filesystem,
     root: &'a Path,
     queue: VecDeque<Pending<'a>>,
 }
@@ -80,7 +84,7 @@ impl<'a> Matcher<'a> {
         rest: &'a [Component<'a>],
         walked: bool,
     ) -> io::Result<()> {
-        for (name, _) in read_dir(&current.to_path(self.root))? {
+        for (name, _) in read_dir(self.fs, &current.to_path(self.root))? {
             if fragment.is_match(&name) {
                 self.queue.push_back(Pending {
                     path: current.join(name),
@@ -107,7 +111,7 @@ impl<'a> Matcher<'a> {
         });
 
         while let Some(dir) = dirs.pop_front() {
-            for (name, file_type) in read_dir(&dir.to_path(self.root))? {
+            for (name, file_type) in read_dir(self.fs, &dir.to_path(self.root))? {
                 let path = dir.join(name);
 
                 if file_type.is_dir() {
@@ -128,7 +132,7 @@ impl<'a> Matcher<'a> {
     }
 
     fn exists(&self, path: &RelativePath) -> io::Result<bool> {
-        match fs::symlink_metadata(path.to_path(self.root)) {
+        match self.fs.symlink_metadata(path.to_path(self.root)) {
             Ok(..) => Ok(true),
             Err(e) if is_missing(&e) => Ok(false),
             Err(e) => Err(e),
@@ -138,8 +142,8 @@ impl<'a> Matcher<'a> {
 
 /// The entries of the directory at `path` sorted by name, which are none if it
 /// is not a directory. Names which are not UTF-8 are left out.
-fn read_dir(path: &Path) -> io::Result<Vec<(String, FileType)>> {
-    let dir = match fs::read_dir(path) {
+fn read_dir(fs: &Filesystem, path: &Path) -> io::Result<Vec<(String, FileType)>> {
+    let dir = match fs.read_dir(path) {
         Ok(dir) => dir,
         Err(e) if is_missing(&e) => return Ok(Vec::new()),
         Err(e) => return Err(e),

@@ -1,11 +1,12 @@
 use core::fmt;
-use std::fs;
 use std::io;
+use std::path::Path;
 
 use clap::Parser;
 use fanfare::Scope;
 use relative_path::RelativePath;
 use semver::{Op, Version, VersionReq};
+use terrarium::Filesystem;
 
 use crate::cargo::{
     BUILD_DEPENDENCIES, DEPENDENCIES, DEPS, DEV_DEPENDENCIES, Dependencies, DependencyItem,
@@ -253,7 +254,7 @@ fn patched_entry(with_repos: &mut WithRepos<'_>, opts: &Opts) -> Result<()> {
 
 async fn outdated_entry(with_repos: &mut WithRepos<'_>, opts: &Opts) -> Result<()> {
     let spec = optional_spec(opts)?;
-    let index = Index::open(&opts.index)?;
+    let index = Index::open(with_repos.cx().fs, &opts.index)?;
     let (mut matches, mut repos) = (0usize, 0usize);
 
     with_repos
@@ -348,7 +349,7 @@ impl Counts {
 
 async fn transitive_entry(with_repos: &mut WithRepos<'_>, opts: &Opts) -> Result<()> {
     let spec = optional_spec(opts)?;
-    let index = Index::open(&opts.index)?;
+    let index = Index::open(with_repos.cx().fs, &opts.index)?;
     let (mut counts, mut repos) = (Counts::default(), 0usize);
 
     with_repos
@@ -365,7 +366,7 @@ async fn transitive_entry(with_repos: &mut WithRepos<'_>, opts: &Opts) -> Result
                 };
 
                 let lock_path = root.dir().join(CARGO_LOCK);
-                let lock = read_lock(&cx.to_path(&lock_path))?;
+                let lock = read_lock(cx.fs, &cx.to_path(&lock_path))?;
                 let lock_path = lock_path.strip_prefix(repo.path()).unwrap_or(&lock_path);
                 let repo_path = cx.display(repo.path());
 
@@ -491,8 +492,8 @@ pub(crate) struct LockedPackage {
     dependents: Vec<String>,
 }
 
-pub(crate) fn read_lock(path: &std::path::Path) -> Result<Option<Vec<LockedPackage>>> {
-    let input = match fs::read_to_string(path) {
+pub(crate) fn read_lock(fs: &Filesystem, path: &Path) -> Result<Option<Vec<LockedPackage>>> {
+    let input = match fs.read_to_string(path) {
         Ok(input) => input,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| Message::ReadingFile(path.to_owned())),
@@ -1501,24 +1502,27 @@ mod tests {
 
     #[tokio::test]
     async fn outdated_local_index() {
-        let dir = tempfile::tempdir().unwrap();
+        let (fs, dir) = crate::testing::memory();
 
         crate::cli::index::write_for_test(
-            dir.path(),
+            &fs,
+            &dir,
             "serde",
             &[("1.0.100", false), ("1.0.228", false), ("1.0.229", true)],
         );
         crate::cli::index::write_for_test(
-            dir.path(),
+            &fs,
+            &dir,
             "syn",
             &[("1.0.109", false), ("2.0.100", false)],
         );
         crate::cli::index::write_for_test(
-            dir.path(),
+            &fs,
+            &dir,
             "rand",
             &[("0.8.5", false), ("0.9.0-beta.1", false)],
         );
-        crate::cli::index::write_for_test(dir.path(), "bytes", &[("1.10.1", false)]);
+        crate::cli::index::write_for_test(&fs, &dir, "bytes", &[("1.10.1", false)]);
 
         let crates = crates(&[
             (
@@ -1552,7 +1556,7 @@ mod tests {
             ),
         ]);
 
-        let index = Index::open(&format!("file://{}", dir.path().display())).unwrap();
+        let index = Index::open(&fs, &format!("file://{}", dir.display())).unwrap();
 
         assert_eq!(
             search_outdated(&crates, None, &index).await,
@@ -1584,11 +1588,12 @@ mod tests {
 
     #[tokio::test]
     async fn outdated_only_compares_what_the_index_has() {
-        let dir = tempfile::tempdir().unwrap();
+        let (fs, dir) = crate::testing::memory();
 
         for name in ["member", "shared", "remote", "ahead", "elsewhere", "behind"] {
             crate::cli::index::write_for_test(
-                dir.path(),
+                &fs,
+                &dir,
                 name,
                 &[("0.4.0", false), ("0.5.0", false)],
             );
@@ -1625,7 +1630,7 @@ mod tests {
             ),
         ]);
 
-        let index = Index::open(&dir.path().display().to_string()).unwrap();
+        let index = Index::open(&fs, &dir.display().to_string()).unwrap();
         let expected = "a/Cargo.toml [dependencies] behind = \"0.4.0\" (latest 0.5.0)";
         assert_eq!(search_outdated(&crates, None, &index).await, [expected]);
 
@@ -1737,21 +1742,24 @@ mod tests {
 
     #[tokio::test]
     async fn transitive_local_index() {
-        let dir = tempfile::tempdir().unwrap();
+        let (fs, dir) = crate::testing::memory();
 
         crate::cli::index::write_for_test(
-            dir.path(),
+            &fs,
+            &dir,
             "serde",
             &[("1.0.100", false), ("1.0.228", false)],
         );
-        crate::cli::index::write_for_test(dir.path(), "serde_json", &[("1.0.100", false)]);
+        crate::cli::index::write_for_test(&fs, &dir, "serde_json", &[("1.0.100", false)]);
         crate::cli::index::write_for_test(
-            dir.path(),
+            &fs,
+            &dir,
             "itoa",
             &[("1.0.1", false), ("1.0.15", false)],
         );
         crate::cli::index::write_for_test(
-            dir.path(),
+            &fs,
+            &dir,
             "syn",
             &[("1.0.109", false), ("2.0.100", false)],
         );
@@ -1770,7 +1778,7 @@ mod tests {
         )]);
 
         let lock = parse_lock(LOCK).unwrap();
-        let index = Index::open(&dir.path().display().to_string()).unwrap();
+        let index = Index::open(&fs, &dir.display().to_string()).unwrap();
 
         assert_eq!(
             search_transitive(&crates, &lock, None, &index).await,

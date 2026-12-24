@@ -91,8 +91,9 @@ async fn run_plan<'repo>(
     let label = with_repos.cx().secrets().hide(&label).into_owned();
 
     let mut owned_execution = if existing.is_none() && repo_count > 0 {
-        let root = with_repos.cx().paths.root();
-        let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+        let cx = with_repos.cx();
+        let root = cx.paths.root();
+        let root = cx.fs.canonicalize(root).unwrap_or_else(|_| root.to_owned());
         let redirect = with_repos.cx().paths.redirect;
         let spec = ExecutionSpec::GithubAction(GithubActionSpec {
             id: opts.id.clone(),

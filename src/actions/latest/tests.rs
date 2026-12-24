@@ -10,6 +10,7 @@ use super::{
     CACHE_FILE, CACHE_VERSION, CacheFile, Entry, Latest, Options, Tally, failure_warnings,
     parse_uses, read_cache, refresh, write_cache,
 };
+use crate::testing::{memory, real};
 
 fn latest(refs: &[&str]) -> Latest {
     Latest::from_refs(refs.iter().map(|r| BStr::new(r.as_bytes())))
@@ -215,6 +216,7 @@ fn names(names: &[&str]) -> Tally {
 fn refresh_from_fixture_repos() {
     let remotes = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
+    let fs = real();
 
     fixture(
         remotes.path(),
@@ -228,6 +230,7 @@ fn refresh_from_fixture_repos() {
     let now = Utc.with_ymd_and_hms(2026, 11, 28, 12, 0, 0).unwrap();
 
     let options = Options {
+        fs: &fs,
         dir: cache.path().join("actions"),
         base: &base,
         now,
@@ -262,7 +265,7 @@ fn refresh_from_fixture_repos() {
     );
     assert_eq!(out.refreshed.len(), 3);
 
-    let cached = read_cache(&options.dir.join(CACHE_FILE));
+    let cached = read_cache(&fs, &options.dir.join(CACHE_FILE));
     assert_eq!(cached.version, CACHE_VERSION);
     assert_eq!(cached.actions.len(), 2);
     assert_eq!(cached.actions["acme/setup"].fetched_at, now);
@@ -299,7 +302,7 @@ fn refresh_from_fixture_repos() {
     assert_eq!(out.refreshed.len(), 1);
 
     // Entries for other actions are kept.
-    let cached = read_cache(&options.dir.join(CACHE_FILE));
+    let cached = read_cache(&fs, &options.dir.join(CACHE_FILE));
     assert!(cached.actions.contains_key("acme/plain"));
 }
 
@@ -307,6 +310,7 @@ fn refresh_from_fixture_repos() {
 fn refresh_keeps_cached_entry_on_failure() {
     let remotes = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
+    let fs = real();
     let dir = cache.path().join("actions");
     let now = Utc.with_ymd_and_hms(2026, 11, 28, 12, 0, 0).unwrap();
 
@@ -324,11 +328,12 @@ fn refresh_keeps_cached_entry_on_failure() {
     };
 
     file.actions.insert(String::from("acme/gone"), old.clone());
-    write_cache(&dir.join(CACHE_FILE), &file).unwrap();
+    write_cache(&fs, &dir.join(CACHE_FILE), &file).unwrap();
 
     let base = format!("file://{}", remotes.path().display());
 
     let options = Options {
+        fs: &fs,
         dir: dir.clone(),
         base: &base,
         now,
@@ -338,7 +343,10 @@ fn refresh_keeps_cached_entry_on_failure() {
     let out = refresh(&Recorder::new(), &options, names(&["acme/gone"])).unwrap();
     assert!(out.failed.contains_key("acme/gone"));
     assert_eq!(out.entries.get("acme/gone"), Some(&old));
-    assert_eq!(read_cache(&dir.join(CACHE_FILE)).actions["acme/gone"], old);
+    assert_eq!(
+        read_cache(&fs, &dir.join(CACHE_FILE)).actions["acme/gone"],
+        old
+    );
 }
 
 /// Offline, actions fall back to what is cached, and those never cached are
@@ -347,6 +355,7 @@ fn refresh_keeps_cached_entry_on_failure() {
 fn offline_falls_back_to_cache() {
     let remotes = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
+    let fs = real();
     let dir = cache.path().join("actions");
     let now = Utc.with_ymd_and_hms(2026, 11, 28, 12, 0, 0).unwrap();
 
@@ -366,12 +375,13 @@ fn offline_falls_back_to_cache() {
         },
     );
 
-    write_cache(&dir.join(CACHE_FILE), &file).unwrap();
+    write_cache(&fs, &dir.join(CACHE_FILE), &file).unwrap();
 
     // Neither exists, so both lookups fail like they would offline.
     let base = format!("file://{}", remotes.path().display());
 
     let options = Options {
+        fs: &fs,
         dir,
         base: &base,
         now,
@@ -414,12 +424,13 @@ fn offline_falls_back_to_cache() {
 
 #[test]
 fn unreadable_cache_is_empty() {
-    let cache = tempfile::tempdir().unwrap();
-    let path = cache.path().join(CACHE_FILE);
-    std::fs::write(&path, b"{ not json").unwrap();
-    assert!(read_cache(&path).actions.is_empty());
-    std::fs::write(&path, br#"{"version": 999, "actions": {}}"#).unwrap();
-    assert_eq!(read_cache(&path).version, 0);
+    let (fs, dir) = memory();
+    let path = dir.join(CACHE_FILE);
+    fs.write(&path, b"{ not json").unwrap();
+    assert!(read_cache(&fs, &path).actions.is_empty());
+    fs.write(&path, br#"{"version": 999, "actions": {}}"#)
+        .unwrap();
+    assert_eq!(read_cache(&fs, &path).version, 0);
 }
 
 #[test]

@@ -147,7 +147,7 @@ async fn run(
     let uploads = opts
         .upload
         .iter()
-        .map(|upload| Glob::new(&root, upload))
+        .map(|upload| Glob::new(cx.fs, &root, upload))
         .collect::<Result<Vec<_>>>()?;
 
     let git_sha;
@@ -292,10 +292,18 @@ async fn run(
 
             let m = m.to_path(&root);
 
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "tokio reads the file while it is uploaded"
+            )]
             let meta = tokio::fs::metadata(&m)
                 .await
                 .with_context(|| Message::ReadingMetadata(m.clone()))?;
 
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "tokio reads the file while it is uploaded"
+            )]
             let f = File::open(&m)
                 .await
                 .with_context(|| Message::OpeningFile(m.clone()))?;

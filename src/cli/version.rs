@@ -820,9 +820,15 @@ fn version(
             }
 
             replacement
-                .replace_in(&cx.overlay, &root, "version", &old, &new, |replaced| {
-                    cx.change(Change::Replace { replaced })
-                })
+                .replace_in(
+                    cx.fs,
+                    &cx.overlay,
+                    &root,
+                    "version",
+                    &old,
+                    &new,
+                    |replaced| cx.change(Change::Replace { replaced }),
+                )
                 .context(Message::VersionReplaceFailed)?;
         }
     }

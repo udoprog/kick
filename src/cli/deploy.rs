@@ -705,6 +705,10 @@ pub(crate) fn deploy(
     // The unit file is generated locally into a temporary directory so that it
     // can be uploaded under its expected name. Each host gets its own
     // directory, since the unit is rendered for the host it belongs to.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the files in it are uploaded with what cargo built"
+    )]
     let temp = tempfile::TempDir::new().context(ErrorMessage::CreatingTempDir)?;
 
     let mut checksums = HashMap::new();
@@ -713,6 +717,7 @@ pub(crate) fn deploy(
     if !opts.dry_run {
         step(scope, opts, "reading the files to install", |_| {
             for (path, name) in &files.uploads {
+                #[allow(clippy::disallowed_methods, reason = "cargo builds the binaries")]
                 let checksum = std::fs::File::open(path)
                     .and_then(Checksum::of)
                     .with_context(|| ErrorMessage::ReadingFile(path.clone()))?;
@@ -773,12 +778,20 @@ pub(crate) fn deploy(
 
                 let dir = temp.path().join(index.to_string());
 
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "in a temporary directory, uploaded with what cargo built"
+                )]
                 std::fs::create_dir_all(&dir)
                     .with_context(|| ErrorMessage::CreatingDir(dir.clone()))?;
 
                 for unit in units.socket.iter().chain([&units.service]) {
                     let path = dir.join(&unit.file_name);
 
+                    #[allow(
+                        clippy::disallowed_methods,
+                        reason = "in a temporary directory, uploaded with what cargo built"
+                    )]
                     std::fs::write(&path, &unit.contents)
                         .with_context(|| ErrorMessage::WritingFile(path.clone()))?;
 
@@ -794,6 +807,10 @@ pub(crate) fn deploy(
                     let conf = render_sysusers(plan, &units, file_name)?;
                     let path = dir.join(&conf.file_name);
 
+                    #[allow(
+                        clippy::disallowed_methods,
+                        reason = "in a temporary directory, uploaded with what cargo built"
+                    )]
                     std::fs::write(&path, &conf.contents)
                         .with_context(|| ErrorMessage::WritingFile(path.clone()))?;
 
@@ -1119,6 +1136,7 @@ fn run_configured(
 }
 
 /// The path of the built binary which is installed.
+#[allow(clippy::disallowed_methods, reason = "cargo builds the binary")]
 fn built_binary(opts: &Opts, plan: &Plan, target_dir: &Path, binary: &str) -> Result<PathBuf> {
     let mut path = target_dir.to_owned();
     path.push(profile_dir(&plan.cargo_profile));
@@ -1168,7 +1186,7 @@ fn collect_files(
     }
 
     for file in &plan.config.files {
-        let glob = Glob::new(root, &file.source)?;
+        let glob = Glob::new(cx.fs, root, &file.source)?;
         let mut matched = false;
 
         for source in glob.matcher() {
@@ -1187,7 +1205,7 @@ fn collect_files(
 
             let mode = match file.mode {
                 Some(mode) => mode,
-                None => packaging::infer(&path)?.mode,
+                None => packaging::infer(cx.fs, &path)?.mode,
             };
 
             installs.push((file_name.to_owned(), dest, mode));
@@ -1208,7 +1226,7 @@ fn collect_files(
     // necessarily run from the repo.
     if plan.kind == DeployKind::Local {
         for (path, _) in &mut uploads {
-            *path = std::path::absolute(&*path)
+            *path = crate::fs::absolute(cx.fs, path)
                 .with_context(|| ErrorMessage::MakingPathAbsolute(path.clone()))?;
         }
     }
@@ -1238,7 +1256,7 @@ fn configured_destinations(
     let mut out = Vec::new();
 
     for file in &plan.config.files {
-        let glob = Glob::new(root, &file.source)?;
+        let glob = Glob::new(cx.fs, root, &file.source)?;
 
         for relative in glob.matcher().filter_map(Result::ok) {
             if let Some(file_name) = relative.file_name() {
@@ -2569,6 +2587,7 @@ impl Client for ProcessClient {
         command.status(scope)
     }
 
+    #[allow(clippy::disallowed_methods, reason = "ssh makes the socket")]
     fn has_socket(&self, path: &Path) -> bool {
         path.exists()
     }
@@ -2609,6 +2628,7 @@ impl Ssh {
         let control = if multiplex {
             // NB: Control sockets are unix sockets, whose paths are limited to
             // around a hundred bytes, so they are kept short.
+            #[allow(clippy::disallowed_methods, reason = "ssh makes its sockets there")]
             let dir = tempfile::Builder::new()
                 .prefix("kick-ssh-")
                 .tempdir()

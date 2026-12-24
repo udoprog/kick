@@ -2,7 +2,6 @@
 //! so that item links into them can be resolved. Nothing is downloaded: a
 //! dependency whose sources are not unpacked there is not found.
 
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -11,6 +10,7 @@ use crate::manifest;
 use nondestructive::toml::Any;
 use relative_path::RelativePathBuf;
 use semver::{Version, VersionReq};
+use terrarium::Filesystem;
 
 /// The library of a registry package found in the cargo registry cache.
 #[derive(Debug, PartialEq, Eq)]
@@ -36,6 +36,7 @@ pub(super) fn cargo_home() -> Option<PathBuf> {
 /// under `cargo_home`, preferring a version in `locked` which matches
 /// `requirement`, else the newest one matching it.
 pub(super) fn find(
+    fs: &Filesystem,
     cargo_home: &Path,
     name: &str,
     requirement: Option<&VersionReq>,
@@ -43,7 +44,7 @@ pub(super) fn find(
 ) -> Result<Option<Source>> {
     let src = cargo_home.join("registry").join("src");
 
-    let registries = match fs::read_dir(&src) {
+    let registries = match fs.read_dir(&src) {
         Ok(registries) => registries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| Message::ReadingFile(src)),
@@ -55,7 +56,7 @@ pub(super) fn find(
     for registry in registries {
         let registry = registry.with_context(|| Message::ReadingFile(src.clone()))?;
 
-        let Ok(packages) = fs::read_dir(registry.path()) else {
+        let Ok(packages) = fs.read_dir(registry.path()) else {
             continue;
         };
 
@@ -88,7 +89,7 @@ pub(super) fn find(
         return Ok(None);
     };
 
-    library(root, name)
+    library(fs, root, name)
 }
 
 /// A dependency declared in the manifest of a package in the registry cache.
@@ -106,10 +107,10 @@ pub(super) struct Requirement {
 /// optional and target-specific ones, but not dev or build dependencies.
 /// Manifests in the registry cache are normalized, so they only name registry
 /// dependencies.
-pub(super) fn dependencies(root: &Path) -> Result<Vec<Requirement>> {
+pub(super) fn dependencies(fs: &Filesystem, root: &Path) -> Result<Vec<Requirement>> {
     let path = root.join("Cargo.toml");
 
-    let input = match fs::read_to_string(&path) {
+    let input = match fs.read_to_string(&path) {
         Ok(input) => input,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e).with_context(|| Message::ReadingFile(path)),
@@ -165,10 +166,10 @@ pub(super) fn dependencies(root: &Path) -> Result<Vec<Requirement>> {
 }
 
 /// The library target of the package unpacked in `root`.
-fn library(root: &Path, name: &str) -> Result<Option<Source>> {
+fn library(fs: &Filesystem, root: &Path, name: &str) -> Result<Option<Source>> {
     let path = root.join("Cargo.toml");
 
-    let input = match fs::read_to_string(&path) {
+    let input = match fs.read_to_string(&path) {
         Ok(input) => input,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| Message::ReadingFile(path)),
@@ -183,7 +184,7 @@ fn library(root: &Path, name: &str) -> Result<Option<Source>> {
     let crate_name = get("name").unwrap_or(name).replace('-', "_");
     let entry = RelativePathBuf::from(get("path").unwrap_or("src/lib.rs"));
 
-    if !entry.to_path(root).is_file() {
+    if !fs.is_file(entry.to_path(root)) {
         return Ok(None);
     }
 
@@ -197,27 +198,41 @@ fn library(root: &Path, name: &str) -> Result<Option<Source>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::memory;
 
-    fn package(home: &Path, registry: &str, dir: &str, manifest: &str, lib: Option<&str>) {
+    fn package(
+        fs: &Filesystem,
+        home: &Path,
+        registry: &str,
+        dir: &str,
+        manifest: &str,
+        lib: Option<&str>,
+    ) {
         let root = home.join("registry").join("src").join(registry).join(dir);
-        fs::create_dir_all(root.join("src")).unwrap();
-        fs::write(root.join("Cargo.toml"), manifest).unwrap();
+        fs.create_dir_all(root.join("src")).unwrap();
+        fs.write(root.join("Cargo.toml"), manifest).unwrap();
 
         if let Some(lib) = lib {
-            fs::write(root.join(lib), "pub struct Foo;\n").unwrap();
+            fs.write(root.join(lib), "pub struct Foo;\n").unwrap();
         }
     }
 
     #[test]
     fn finds_locked_or_newest_matching() {
-        let home = tempfile::tempdir().unwrap();
-        let home = home.path();
+        let (fs, home) = memory();
 
         let manifest = "[package]\nname = \"serde\"\n";
-        package(home, "a", "serde-1.0.1", manifest, Some("src/lib.rs"));
-        package(home, "b", "serde-1.0.3", manifest, Some("src/lib.rs"));
-        package(home, "a", "serde-2.0.0", manifest, Some("src/lib.rs"));
-        package(home, "a", "serde-json-1.0.9", manifest, Some("src/lib.rs"));
+        package(&fs, &home, "a", "serde-1.0.1", manifest, Some("src/lib.rs"));
+        package(&fs, &home, "b", "serde-1.0.3", manifest, Some("src/lib.rs"));
+        package(&fs, &home, "a", "serde-2.0.0", manifest, Some("src/lib.rs"));
+        package(
+            &fs,
+            &home,
+            "a",
+            "serde-json-1.0.9",
+            manifest,
+            Some("src/lib.rs"),
+        );
 
         let root = |version: &str| {
             home.join("registry")
@@ -229,31 +244,31 @@ mod tests {
         let req = VersionReq::parse("1.0.0").unwrap();
         let locked = Version::parse("1.0.1").unwrap();
 
-        let found = find(home, "serde", Some(&req), &[&locked])
+        let found = find(&fs, &home, "serde", Some(&req), &[&locked])
             .unwrap()
             .unwrap();
         assert_eq!(found.root, root("1.0.1"));
         assert_eq!(found.crate_name, "serde");
         assert_eq!(found.entry, "src/lib.rs");
 
-        let found = find(home, "serde", Some(&req), &[]).unwrap().unwrap();
+        let found = find(&fs, &home, "serde", Some(&req), &[]).unwrap().unwrap();
         assert_eq!(found.root, root("1.0.3"));
 
-        let found = find(home, "serde", None, &[]).unwrap().unwrap();
+        let found = find(&fs, &home, "serde", None, &[]).unwrap().unwrap();
         assert_eq!(found.root, root("2.0.0"));
 
         let req = VersionReq::parse("3").unwrap();
-        assert_eq!(find(home, "serde", Some(&req), &[]).unwrap(), None);
-        assert_eq!(find(home, "missing", None, &[]).unwrap(), None);
+        assert_eq!(find(&fs, &home, "serde", Some(&req), &[]).unwrap(), None);
+        assert_eq!(find(&fs, &home, "missing", None, &[]).unwrap(), None);
     }
 
     #[test]
     fn reads_dependencies() {
-        let home = tempfile::tempdir().unwrap();
-        let home = home.path();
+        let (fs, home) = memory();
 
         package(
-            home,
+            &fs,
+            &home,
             "a",
             "facade-1.0.0",
             r#"
@@ -292,7 +307,7 @@ build-only = "1"
         };
 
         assert_eq!(
-            dependencies(&root).unwrap(),
+            dependencies(&fs, &root).unwrap(),
             [
                 requirement("facade-core", "facade-core", "=1.0.0"),
                 requirement("plain", "plain", "0.2"),
@@ -302,36 +317,39 @@ build-only = "1"
             ]
         );
 
-        assert_eq!(dependencies(&home.join("missing")).unwrap(), []);
+        assert_eq!(dependencies(&fs, &home.join("missing")).unwrap(), []);
     }
 
     #[test]
     fn reads_library_target() {
-        let home = tempfile::tempdir().unwrap();
-        let home = home.path();
+        let (fs, home) = memory();
 
         package(
-            home,
+            &fs,
+            &home,
             "a",
             "my-lib-0.1.0",
             "[package]\nname = \"my-lib\"\n\n[lib]\nname = \"other_name\"\npath = \"src/main.rs\"\n",
             Some("src/main.rs"),
         );
         package(
-            home,
+            &fs,
+            &home,
             "a",
             "no-lib-0.1.0",
             "[package]\nname = \"no-lib\"\n",
             None,
         );
 
-        let found = find(home, "my-lib", None, &[]).unwrap().unwrap();
+        let found = find(&fs, &home, "my-lib", None, &[]).unwrap().unwrap();
         assert_eq!(found.crate_name, "other_name");
         assert_eq!(found.entry, "src/main.rs");
 
-        assert_eq!(find(home, "no-lib", None, &[]).unwrap(), None);
+        assert_eq!(find(&fs, &home, "no-lib", None, &[]).unwrap(), None);
 
-        let empty = tempfile::tempdir().unwrap();
-        assert_eq!(find(empty.path(), "my-lib", None, &[]).unwrap(), None);
+        assert_eq!(
+            find(&fs, &home.join("empty"), "my-lib", None, &[]).unwrap(),
+            None
+        );
     }
 }

@@ -1,7 +1,6 @@
 //! `kick config fix`, which updates outdated configuration files.
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use fanfare::{Diff, Scope};
@@ -100,7 +99,7 @@ fn outdated(cx: &Cx<'_>, global: &Global) -> Result<(BTreeSet<PathBuf>, usize)> 
 
 /// Update the configuration file at `path`, returning whether it changed.
 fn fix(ui: &Scope, cx: &Cx<'_>, global: &Global, path: &Path, dry_run: bool) -> Result<bool> {
-    let files = manifest::fix::update(path, Some(cx.home))?;
+    let files = manifest::fix::update(cx.fs, path, Some(cx.home))?;
 
     // NB: The first one is the configuration file.
     let Some((_, templates)) = files.split_first() else {
@@ -109,7 +108,9 @@ fn fix(ui: &Scope, cx: &Cx<'_>, global: &Global, path: &Path, dry_run: bool) -> 
 
     if dry_run {
         for file in &files {
-            let source = fs::read_to_string(&file.path)
+            let source = cx
+                .fs
+                .read_to_string(&file.path)
                 .with_context(|| Message::ReadingFile(file.path.clone()))?;
 
             let path = global::display(cx.home, &file.path);

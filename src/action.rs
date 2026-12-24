@@ -335,6 +335,10 @@ impl<'repo> ActionContext<'repo> {
 }
 
 /// Export the given directories and files of an action into `dir`.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the action is run from the directory"
+)]
 fn export_tree(
     dir: &Path,
     dirs: &[(RelativePathBuf, EntryMode)],

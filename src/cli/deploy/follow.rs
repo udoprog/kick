@@ -151,6 +151,10 @@ where
 /// owner only takes effect when the archive is unpacked as root, which is then
 /// who they should belong to, and the staged copies are only read by `install`
 /// which applies the mode they are actually installed with.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the files are built by cargo, or in a temporary directory"
+)]
 fn write_payload<W>(out: W, files: &[(PathBuf, String)], mut progress: impl FnMut(u64)) -> Result<W>
 where
     W: io::Write,
@@ -186,6 +190,10 @@ where
     builder.into_inner().context(ErrorMessage::SendingFiles)
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the files are built by cargo, or in a temporary directory"
+)]
 fn file_size(path: &Path) -> Result<u64> {
     let metadata = path
         .metadata()

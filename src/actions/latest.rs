@@ -15,7 +15,6 @@
 //! keeps whatever was cached before.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -26,9 +25,11 @@ use chrono::{DateTime, TimeDelta, Utc};
 use fanfare::Scope;
 use nondestructive::yaml;
 use serde::{Deserialize, Serialize};
+use terrarium::Filesystem;
 
 use crate::ctxt::Ctxt;
 use crate::error::{Context, Message, Result};
+use crate::fs::TempFile;
 use crate::model::Repo;
 use crate::tilde::Tilde;
 use crate::workflows::WorkflowManifests;
@@ -360,6 +361,7 @@ pub(crate) fn latest_versions<'a>(
     let tally = Tally::from_repos(cx, repos)?;
 
     let options = Options {
+        fs: cx.fs,
         dir: cache.join("actions"),
         base: GITHUB_BASE,
         now: Utc::now(),
@@ -370,6 +372,7 @@ pub(crate) fn latest_versions<'a>(
 }
 
 struct Options<'a> {
+    fs: &'a Filesystem,
     /// The actions cache directory.
     dir: PathBuf,
     /// Where action repos are looked up, `<base>/<owner>/<repo>`.
@@ -381,7 +384,7 @@ struct Options<'a> {
 /// Refresh the cache for every action in `tally`.
 fn refresh(scope: &Scope, options: &Options<'_>, tally: Tally) -> Result<LatestVersions> {
     let path = options.dir.join(CACHE_FILE);
-    let mut cache = read_cache(&path);
+    let mut cache = read_cache(options.fs, &path);
 
     let stale = tally
         .actions
@@ -428,7 +431,7 @@ fn refresh(scope: &Scope, options: &Options<'_>, tally: Tally) -> Result<LatestV
         }
 
         cache.version = CACHE_VERSION;
-        write_cache(&path, &cache)?;
+        write_cache(options.fs, &path, &cache)?;
     }
 
     for name in tally.actions.keys() {
@@ -442,8 +445,8 @@ fn refresh(scope: &Scope, options: &Options<'_>, tally: Tally) -> Result<LatestV
 }
 
 /// Read the cache file, treating a missing or unreadable one as empty.
-fn read_cache(path: &Path) -> CacheFile {
-    let bytes = match fs::read(path) {
+fn read_cache(fs: &Filesystem, path: &Path) -> CacheFile {
+    let bytes = match fs.read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return CacheFile::default(),
         Err(error) => {
@@ -471,14 +474,15 @@ fn read_cache(path: &Path) -> CacheFile {
 
 /// Write the cache file atomically, so that concurrent readers never see a
 /// partial file.
-fn write_cache(path: &Path, cache: &CacheFile) -> Result<()> {
+fn write_cache(fs: &Filesystem, path: &Path, cache: &CacheFile) -> Result<()> {
     let dir = path
         .parent()
         .with_context(|| Message::MissingParentDir(path.to_owned()))?;
 
-    fs::create_dir_all(dir).with_context(|| Message::CreatingDir(dir.to_owned()))?;
+    fs.create_dir_all(dir)
+        .with_context(|| Message::CreatingDir(dir.to_owned()))?;
 
-    let mut file = tempfile::NamedTempFile::new_in(dir)
+    let mut file = TempFile::new(fs, dir, ".kick-", 0o600)
         .with_context(|| Message::CreatingTempFile(dir.to_owned()))?;
 
     serde_json::to_writer_pretty(&mut file, cache)
@@ -493,6 +497,7 @@ fn write_cache(path: &Path, cache: &CacheFile) -> Result<()> {
 }
 
 /// Open or initialize the bare repo which lookups are configured with.
+#[allow(clippy::disallowed_methods, reason = "gix opens the repo itself")]
 fn open_ls_refs_repo(dir: &Path) -> Result<gix::ThreadSafeRepository> {
     let git_dir = dir.join(LS_REFS_REPO);
 
@@ -505,7 +510,7 @@ fn open_ls_refs_repo(dir: &Path) -> Result<gix::ThreadSafeRepository> {
         return Err(error).with_context(|| Message::OpeningGitRepo(git_dir));
     }
 
-    fs::create_dir_all(&git_dir).with_context(|| Message::CreatingDir(git_dir.clone()))?;
+    std::fs::create_dir_all(&git_dir).with_context(|| Message::CreatingDir(git_dir.clone()))?;
 
     match gix::init_bare(&git_dir) {
         Ok(r) => Ok(r.into_sync()),

@@ -208,7 +208,7 @@ impl Project {
         let config = Box::leak(Box::new(loaded.config));
 
         let repos: &[Repo] = Box::leak(
-            crate::cli::collect_repos(&fanfare::testing::Recorder::new(), config, root, None)
+            crate::cli::collect_repos(&fanfare::testing::Recorder::new(), fs, config, root, None)
                 .unwrap()
                 .0
                 .into_boxed_slice(),
@@ -1790,7 +1790,7 @@ fn already_published_crates_do_not_count_as_repos() {
     let project = Project::new();
     project.add_workspace("ws", &["a", "b"]);
     let index = tempfile::tempdir().unwrap();
-    crate::cli::index::write_for_test(index.path(), "proj", &[("0.1.0", false)]);
+    crate::cli::index::write_for_test(&real(), index.path(), "proj", &[("0.1.0", false)]);
 
     let cx = publish(&project, index.path(), &[]);
     assert_eq!(cx.changes().len(), 2);

@@ -13,8 +13,6 @@
 //! Records hold what is needed to run the command again, such as the values
 //! given with `-E`, so only the user can read them.
 
-#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
-
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};

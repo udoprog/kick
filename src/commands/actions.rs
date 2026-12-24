@@ -274,6 +274,7 @@ fn version_refs(version: &str) -> [BString; 2] {
 /// Open or initialize the bare git dir of an action repo.
 ///
 /// Returns the repository and whether it already existed.
+#[allow(clippy::disallowed_methods, reason = "gix opens the repo itself")]
 fn open_repo(repo_dir: &Path) -> Result<(gix::ThreadSafeRepository, bool)> {
     let git_dir = repo_dir.join(GIT);
 
@@ -296,6 +297,10 @@ fn open_repo(repo_dir: &Path) -> Result<(gix::ThreadSafeRepository, bool)> {
 }
 
 /// Take an exclusive lock on an action repo directory.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the lock is for a repo which gix opens itself"
+)]
 fn lock_repo(repo_dir: &Path) -> Result<Option<File>> {
     let path = repo_dir.join(LOCK);
 
@@ -450,6 +455,10 @@ fn fetch(
 /// If `remotes` is `None` or contains no action for `version`, the action is
 /// loaded from the id recorded in its cached workdir. Without one, this fails
 /// with why it couldn't be loaded from `remotes`.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the action is run from the directory"
+)]
 fn load_action(
     runners: &mut ActionRunners,
     eval: &Eval,
@@ -622,6 +631,10 @@ fn load_action(
     Ok(())
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "describes a directory which an action is run from"
+)]
 fn load_meta(path: &Path) -> Result<Option<KickMeta>> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
@@ -669,6 +682,10 @@ fn load_meta(path: &Path) -> Result<Option<KickMeta>> {
 }
 
 /// Write the meta file atomically, so that it is never left cut off.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "describes a directory which an action is run from"
+)]
 fn write_meta(path: &Path, value: KickMetaRef<'_>) -> Result<()> {
     let dir = path
         .parent()

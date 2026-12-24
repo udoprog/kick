@@ -2,6 +2,8 @@
 //! cloning a git repository holding kick configuration into it, or a
 //! configuration repo under `repos.d/<name>/` in it with `--id <name>`.
 
+#![allow(clippy::disallowed_methods, reason = "git clones into the directory")]
+
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};

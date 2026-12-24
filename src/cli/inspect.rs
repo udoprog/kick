@@ -378,11 +378,11 @@ const DEFAULTS: &str = "built-in defaults";
 
 fn build(cx: &Inspect<'_>, opts: &Opts) -> Report {
     let paths = cx.paths;
-    let root = absolute(paths.root);
+    let root = absolute(cx.fs, paths.root);
 
     let worktree = cx.worktree.map(|(repo, checkout)| WorktreeReport {
         repo: display_repo(repo),
-        path: absolute(&checkout.to_path(paths.root)),
+        path: absolute(cx.fs, &checkout.to_path(paths.root)),
     });
 
     let mut config = Vec::new();
@@ -409,7 +409,7 @@ fn build(cx: &Inspect<'_>, opts: &Opts) -> Report {
         config.push(SourceReport {
             kind: if source.global { "global" } else { "file" },
             name: source.config_path.to_string(),
-            path: Some(absolute(&source.path)),
+            path: Some(absolute(cx.fs, &source.path)),
             applies_to: (!source.dir.as_str().is_empty()).then(|| source.dir.to_string()),
             state: state_name(source.state),
             version: (source.version != ManifestVersion::UNVERSIONED)
@@ -436,7 +436,7 @@ fn build(cx: &Inspect<'_>, opts: &Opts) -> Report {
                 .iter()
                 .map(|d| DiscoveredReport {
                     entry: d.entry.clone(),
-                    path: absolute(&d.dir),
+                    path: absolute(cx.fs, &d.dir),
                     has_section: d.has_section,
                 })
                 .collect(),
@@ -447,7 +447,7 @@ fn build(cx: &Inspect<'_>, opts: &Opts) -> Report {
     }
 
     let user_config = UserConfigReport {
-        dir: paths.config.map(absolute),
+        dir: paths.config.map(|p| absolute(cx.fs, p)),
         files: cx
             .global
             .into_iter()
@@ -455,11 +455,14 @@ fn build(cx: &Inspect<'_>, opts: &Opts) -> Report {
             .chain(paths.config.into_iter().map(|p| p.join(GITHUB_TOKEN)))
             .chain((!provides_repos).then(|| paths.root.join(GITHUB_TOKEN)))
             .map(|p| FileReport {
-                exists: p.is_file(),
-                path: absolute(&p),
+                exists: cx.fs.is_file(&p),
+                path: absolute(cx.fs, &p),
             })
             .collect(),
-        layers: cx.global.map(global_layers).unwrap_or_default(),
+        layers: cx
+            .global
+            .map(|g| global_layers(cx.fs, g))
+            .unwrap_or_default(),
     };
 
     let errors = cx
@@ -564,21 +567,21 @@ fn build(cx: &Inspect<'_>, opts: &Opts) -> Report {
             (true, false) => "config",
             _ => "git",
         },
-        global: cx.global.map(|g| absolute(&g.path)),
+        global: cx.global.map(|g| absolute(cx.fs, &g.path)),
         repos,
     }
 }
 
 /// The layers of the global configuration, in load order.
-fn global_layers(global: &Global) -> Vec<GlobalLayerReport> {
+fn global_layers(fs: &Filesystem, global: &Global) -> Vec<GlobalLayerReport> {
     let file = |p: &Path| FileReport {
-        exists: p.is_file(),
-        path: absolute(p),
+        exists: fs.is_file(p),
+        path: absolute(fs, p),
     };
 
     let top = GlobalLayerReport {
         config_repo: None,
-        dir: absolute(global.dir()),
+        dir: absolute(fs, global.dir()),
         files: [global.path.as_path()]
             .into_iter()
             .chain(global.user_d.iter().map(PathBuf::as_path))
@@ -588,7 +591,7 @@ fn global_layers(global: &Global) -> Vec<GlobalLayerReport> {
 
     let repos = global.repos.iter().map(|repo| GlobalLayerReport {
         config_repo: Some(ConfigRepoReport::new(repo)),
-        dir: absolute(repo.path.parent().unwrap_or(&repo.path)),
+        dir: absolute(fs, repo.path.parent().unwrap_or(&repo.path)),
         files: repo.files().map(file).collect(),
     });
 
@@ -765,7 +768,7 @@ fn effective(
 ) -> EffectiveReport {
     let config = cx.config;
     let base_build = config.build(repo);
-    let repo_dir = absolute(&cx.paths.to_path(repo.path()));
+    let repo_dir = absolute(cx.fs, &cx.paths.to_path(repo.path()));
 
     let configured = |section: &str| {
         layers
@@ -776,6 +779,7 @@ fn effective(
     let globals = config.variables(repo);
 
     let install = section(
+        cx.fs,
         &config.install(repo),
         Section::Install,
         configured("install"),
@@ -786,6 +790,7 @@ fn effective(
     );
 
     let deploy = section(
+        cx.fs,
         &config.deploy(repo),
         Section::Deploy,
         configured("deploy"),
@@ -807,6 +812,7 @@ fn effective(
 }
 
 fn section(
+    fs: &Filesystem,
     base: &Deploy,
     section: Section,
     configured: bool,
@@ -958,7 +964,7 @@ fn section(
             );
 
             SocketReport {
-                template: s.template.as_ref().map(|t| absolute(&t.path)),
+                template: s.template.as_ref().map(|t| absolute(fs, &t.path)),
                 name: s.name.clone(),
                 unit: unit_report(
                     UnitKind::Socket,
@@ -974,7 +980,7 @@ fn section(
         });
 
         let sysusers = plan.sysusers().map(|s| SysusersReport {
-            file: s.file.as_ref().map(|f| absolute(&f.path)),
+            file: s.file.as_ref().map(|f| absolute(fs, &f.path)),
             dest: format!(
                 "{}/{}",
                 dirs.sysusers_dir,
@@ -986,7 +992,10 @@ fn section(
         });
 
         SystemdReport {
-            template: systemd_config.template.as_ref().map(|t| absolute(&t.path)),
+            template: systemd_config
+                .template
+                .as_ref()
+                .map(|t| absolute(fs, &t.path)),
             name: systemd_config.name.clone(),
             enable: systemd_config.enable,
             scope: scope.to_string(),
@@ -1162,12 +1171,12 @@ fn display_repo(path: &RelativePath) -> String {
 }
 
 /// Make a path absolute, resolving symlinks if it exists.
-fn absolute(path: &Path) -> PathBuf {
-    if let Ok(path) = path.canonicalize() {
+fn absolute(fs: &Filesystem, path: &Path) -> PathBuf {
+    if let Ok(path) = fs.canonicalize(path) {
         return path;
     }
 
-    normalize(&std::path::absolute(path).unwrap_or_else(|_| path.to_owned()))
+    normalize(&crate::fs::absolute(fs, path).unwrap_or_else(|_| path.to_owned()))
 }
 
 /// Lexically normalize a path, removing `.` and resolving `..` components.
@@ -1999,6 +2008,7 @@ mod tests {
             config::load_all_with(&real(), paths(root), &templating, &defaults, Some(global));
         let (repos, from_group) = collect_repos(
             &fanfare::testing::Recorder::new(),
+            &real(),
             &loaded.config,
             root,
             None,

@@ -133,7 +133,7 @@ fn expand_members(cx: &Ctxt<'_>, root: &Manifest) -> Result<Vec<RelativePathBuf>
         // that a repo redirected to a worktree is expanded in the worktree.
         let manifest_dir = cx.to_path(root.dir());
 
-        let mut paths = Glob::new(&manifest_dir, path)?
+        let mut paths = Glob::new(cx.fs, &manifest_dir, path)?
             .matcher()
             .collect::<io::Result<Vec<_>>>()
             .with_context(|| Message::ListingDir(manifest_dir.clone()))?;
@@ -151,7 +151,7 @@ fn expand_members(cx: &Ctxt<'_>, root: &Manifest) -> Result<Vec<RelativePathBuf>
 
             let path = root.dir().join(path);
 
-            if !cx.to_path(&path).is_dir() {
+            if !cx.fs.is_dir(cx.to_path(&path)) {
                 continue;
             }
 
@@ -341,7 +341,7 @@ fn dir_name(cx: &Ctxt<'_>, path: &RelativePath) -> Option<Box<str>> {
         return Some(Box::from(name));
     }
 
-    let root = cx.paths.root.canonicalize().ok()?;
+    let root = cx.fs.canonicalize(cx.paths.root).ok()?;
     Some(Box::from(root.file_name()?.to_str()?))
 }
 

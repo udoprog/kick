@@ -35,8 +35,6 @@
 //! root or the repo of the project it resolves to, over the rest of the global
 //! configuration and under the project's own. Other sections are ignored.
 
-#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
-
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::io;

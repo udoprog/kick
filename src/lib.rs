@@ -114,6 +114,8 @@
     test,
     allow(
         clippy::arithmetic_side_effects,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
         clippy::string_slice,
         clippy::unreachable
     )

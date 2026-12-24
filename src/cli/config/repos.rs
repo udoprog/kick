@@ -8,6 +8,7 @@ use std::path::Path;
 
 use clap::Subcommand;
 use fanfare::Scope;
+use terrarium::Filesystem;
 
 use crate::KICK_TOML;
 use crate::error::{Context, Error, Message, Result};
@@ -87,7 +88,7 @@ fn list(ui: &Scope, cx: &Cx<'_>, global: &Global) -> Result<()> {
             _ => "",
         };
 
-        let missing = if location.kick_toml().is_file() {
+        let missing = if cx.fs.is_file(location.kick_toml()) {
             ""
         } else {
             " (no Kick.toml)"
@@ -101,7 +102,7 @@ fn list(ui: &Scope, cx: &Cx<'_>, global: &Global) -> Result<()> {
         }
 
         if let Some(git) = cx.git
-            && let Some(remote) = remote(ui, git, location)?
+            && let Some(remote) = remote(ui, cx.fs, git, location)?
         {
             println!("  remote: {remote}");
         }
@@ -116,10 +117,15 @@ fn list(ui: &Scope, cx: &Cx<'_>, global: &Global) -> Result<()> {
 
 /// The url of the remote the checkout of `location` tracks, or else of
 /// `origin`, if it is a checkout.
-fn remote(ui: &Scope, git: &Git, location: Location<'_>) -> Result<Option<String>> {
+fn remote(
+    ui: &Scope,
+    fs: &Filesystem,
+    git: &Git,
+    location: Location<'_>,
+) -> Result<Option<String>> {
     let dir = location.dir();
 
-    if !is_checkout(ui, git, location)? {
+    if !is_checkout(ui, fs, git, location)? {
         return Ok(None);
     }
 
@@ -136,15 +142,19 @@ fn remote(ui: &Scope, git: &Git, location: Location<'_>) -> Result<Option<String
 
 /// Test if `location` is a git checkout: the top-level directory if it is
 /// inside of any work tree, and a repo if it is a checkout of its own.
-fn is_checkout(ui: &Scope, git: &Git, location: Location<'_>) -> Result<bool> {
+fn is_checkout(ui: &Scope, fs: &Filesystem, git: &Git, location: Location<'_>) -> Result<bool> {
     let dir = location.dir();
 
     match location.repo() {
-        Some(..) => Ok(dir.join(".git").exists()),
-        None => Ok(dir.is_dir() && git.is_work_tree(ui, dir)?),
+        Some(..) => Ok(fs.exists(dir.join(".git"))),
+        None => Ok(fs.is_dir(dir) && git.is_work_tree(ui, dir)?),
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "git clones into the directory, or makes a repository of it"
+)]
 fn add(ui: &Scope, cx: &Cx<'_>, global: &Global, name: &str, url: Option<&str>) -> Result<()> {
     global::check_repo_name(name)?;
 
@@ -240,6 +250,7 @@ fn ignore_hint(ui: &Scope, cx: &Cx<'_>, global: &Global, dir: &Path) -> Result<(
     Ok(())
 }
 
+#[allow(clippy::disallowed_methods, reason = "the directory is a git checkout")]
 fn remove(ui: &Scope, cx: &Cx<'_>, global: &Global, name: &str, force: bool) -> Result<()> {
     if name == TOP_LEVEL_ID {
         return Err(Error::new(Message::ConfigRepoCannotRemoveTopLevel {
@@ -296,7 +307,7 @@ fn keep_reason(
 
     let dir = location.dir();
 
-    if !is_checkout(ui, git, location)? {
+    if !is_checkout(ui, cx.fs, git, location)? {
         let top = global.dir();
 
         let reason = if git.is_work_tree(ui, top)? && !git.is_ignored(ui, top, dir)? {

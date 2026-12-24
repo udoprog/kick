@@ -21,6 +21,7 @@ const MAX_LINE: u64 = 4096;
 ///
 /// For an ELF file these are the libraries and symbol versions it needs itself,
 /// and for a script its interpreter. Any other file has none.
+#[allow(clippy::disallowed_methods, reason = "cargo builds the executable")]
 pub fn find(exe: impl AsRef<Path>) -> Result<Vec<String>> {
     let exe = exe.as_ref();
     let file = File::open(exe).with_context(|| Message::OpenFile(exe.to_owned()))?;

@@ -1,6 +1,6 @@
 //! The bin targets of a package, found the way Cargo finds them.
 
-use std::{fs, io};
+use std::io;
 
 use relative_path::{RelativePath, RelativePathBuf};
 
@@ -38,7 +38,7 @@ impl Files for Ctxt<'_> {
     fn entries(&self, dir: &RelativePath) -> Result<Vec<String>> {
         let dir = self.to_path(dir);
 
-        let entries = match fs::read_dir(&dir) {
+        let entries = match self.fs.read_dir(&dir) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => {
                 return Err(e).with_context(|| Message::Path(dir.clone()));

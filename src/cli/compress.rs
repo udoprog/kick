@@ -1,6 +1,5 @@
 use std::env::consts;
 use std::fmt;
-use std::fs::File;
 use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -9,6 +8,7 @@ use crate::error::{Context, Message, Result};
 use clap::Parser;
 use fanfare::Scope;
 use relative_path::RelativePath;
+use terrarium::{File, Filesystem};
 use time::{OffsetDateTime, PrimitiveDateTime};
 
 use crate::cli::WithRepos;
@@ -112,7 +112,10 @@ fn compress(
         }
     };
 
-    let mut packager = CompressPackager::default();
+    let mut packager = CompressPackager {
+        fs: cx.fs,
+        files: Vec::new(),
+    };
     packaging::install_files(scope, &mut packager, cx, repo, verbose)?;
 
     let output = opts.output.make_directory(cx, repo, ty.extension());
@@ -133,19 +136,20 @@ struct ArchiveFile {
     infer: Infer,
 }
 
-#[derive(Default)]
-struct CompressPackager {
+struct CompressPackager<'a> {
+    fs: &'a Filesystem,
     files: Vec<ArchiveFile>,
 }
 
-impl CompressPackager {
+impl CompressPackager<'_> {
     /// Files are compressed as they are appended.
     fn write_to(&self, scope: &Scope, archive: &mut dyn Archive) -> Result<()> {
         for (n, file) in self.files.iter().enumerate() {
             scope.progress(n, self.files.len());
             scope.activity(&file.name);
 
-            File::open(&file.path)
+            self.fs
+                .open(&file.path)
                 .with_context(|| Message::OpeningFile(file.path.clone()))
                 .and_then(|input| {
                     archive.append_file(
@@ -164,13 +168,13 @@ impl CompressPackager {
     }
 }
 
-impl Packager for CompressPackager {
+impl Packager for CompressPackager<'_> {
     fn binary_dir(&self) -> &'static str {
         ""
     }
 
     fn add_binary(&mut self, path: &Path, dest: &RelativePath) -> Result<()> {
-        let infer = infer(path)?;
+        let infer = infer(self.fs, path)?;
 
         self.files.push(ArchiveFile {
             path: path.to_owned(),
@@ -183,7 +187,7 @@ impl Packager for CompressPackager {
     }
 
     fn add_file(&mut self, file: &PackageFile, path: &Path, dest: &RelativePath) -> Result<()> {
-        let infer = infer(path)?;
+        let infer = infer(self.fs, path)?;
 
         self.files.push(ArchiveFile {
             path: path.to_owned(),

@@ -14,6 +14,7 @@ use relative_path::RelativePath;
 use reqwest::Url;
 use semver::VersionReq;
 use serde::Serialize;
+use terrarium::Filesystem;
 
 use crate::cargo::{self, DEPENDENCIES, Manifest};
 use crate::changes::{Change, Warning};
@@ -71,7 +72,7 @@ pub(crate) fn build(
 
     let entry = 'entry: {
         for entry in manifest.entries() {
-            if cx.to_path(&entry).is_file() {
+            if cx.fs.is_file(cx.to_path(&entry)) {
                 break 'entry entry;
             }
         }
@@ -143,6 +144,10 @@ struct Toolchain {
 }
 
 /// The active toolchain. Found once, by asking `rustc` for its sysroot.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "rustc is what says where its toolchain is"
+)]
 fn toolchain(scope: &Scope) -> &'static Toolchain {
     static TOOLCHAIN: OnceLock<Toolchain> = OnceLock::new();
 
@@ -281,7 +286,7 @@ fn dependency_crates(
 
                     let Some(entry) = member.entries().into_iter().find(|entry| {
                         (entry.file_name() == Some("lib.rs") || member.lib().is_some())
-                            && cx.to_path(entry).is_file()
+                            && cx.fs.is_file(cx.to_path(entry))
                     }) else {
                         continue;
                     };
@@ -294,7 +299,8 @@ fn dependency_crates(
                         None => lock.insert(read_lock(cx, manifest)?),
                     };
 
-                    let Some(source) = registry_source(lock, package, dep.version()?)? else {
+                    let Some(source) = registry_source(cx.fs, lock, package, dep.version()?)?
+                    else {
                         continue;
                     };
 
@@ -335,8 +341,8 @@ fn read_lock(cx: &Ctxt<'_>, manifest: &Manifest) -> Result<Vec<LockedPackage>> {
     while let Some(current) = dir {
         let path = cx.to_path(current.join("Cargo.lock"));
 
-        if path.is_file() {
-            return Ok(deps::read_lock(&path)?.unwrap_or_default());
+        if cx.fs.is_file(&path) {
+            return Ok(deps::read_lock(cx.fs, &path)?.unwrap_or_default());
         }
 
         dir = current.parent();
@@ -348,6 +354,7 @@ fn read_lock(cx: &Ctxt<'_>, manifest: &Manifest) -> Result<Vec<LockedPackage>> {
 /// Find the sources of the registry package `name` in the cargo registry
 /// cache, preferring the version locked in `lock`.
 fn registry_source(
+    fs: &Filesystem,
     lock: &[LockedPackage],
     name: &str,
     requirement: Option<&str>,
@@ -364,7 +371,7 @@ fn registry_source(
         .map(|p| &p.version)
         .collect::<Vec<_>>();
 
-    registry::find(&home, name, requirement.as_ref(), &locked)
+    registry::find(fs, &home, name, requirement.as_ref(), &locked)
 }
 
 #[derive(Default)]
@@ -1262,7 +1269,7 @@ struct CtxtSources<'a, 'cx> {
 impl CtxtSources<'_, '_> {
     /// The dependencies of a registry package unpacked in `root`.
     fn registry_dependencies(&self, root: &Path) -> Result<Vec<links::Dep>> {
-        let requirements = registry::dependencies(root)?;
+        let requirements = registry::dependencies(self.cx.fs, root)?;
 
         if requirements.is_empty() {
             return Ok(Vec::new());
@@ -1278,8 +1285,12 @@ impl CtxtSources<'_, '_> {
         let mut deps = Vec::new();
 
         for requirement in requirements {
-            let Some(source) =
-                registry_source(lock, &requirement.package, requirement.version.as_deref())?
+            let Some(source) = registry_source(
+                self.cx.fs,
+                lock,
+                &requirement.package,
+                requirement.version.as_deref(),
+            )?
             else {
                 continue;
             };

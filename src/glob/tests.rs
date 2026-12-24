@@ -1,7 +1,9 @@
-use std::fs;
 use std::path::Path;
 
+use terrarium::Filesystem;
+
 use super::{Fragment, Glob};
+use crate::testing::memory;
 
 #[test]
 fn test_fragment() {
@@ -101,13 +103,18 @@ fn sets_have_to_be_closed() {
     }
 
     // A set is part of a single name, and the whole pattern is in the error.
-    let error = Glob::new("root", "src/[a/b]").err().unwrap().to_string();
+    let (fs, _) = memory();
+    let error = Glob::new(&fs, "root", "src/[a/b]")
+        .err()
+        .unwrap()
+        .to_string();
     assert!(error.starts_with("Invalid pattern `src/[a/b]`:"), "{error}");
 }
 
 #[test]
 fn escaped_names_are_not_wildcards() {
-    let has_wildcard = |pattern: &str| Glob::new("root", pattern).unwrap().has_wildcard();
+    let (fs, _) = memory();
+    let has_wildcard = |pattern: &str| Glob::new(&fs, "root", pattern).unwrap().has_wildcard();
 
     for pattern in ["a/b", "[[]a]", "a[*]/[?]b"] {
         assert!(!has_wildcard(pattern), "{pattern}");
@@ -120,27 +127,33 @@ fn escaped_names_are_not_wildcards() {
 
 #[test]
 fn patterns_in_names_on_disk() {
-    let dir = tempfile::tempdir().unwrap();
+    let (fs, dir) = memory();
     // Neither the root nor directories which are found are patterns.
-    let root = dir.path().join("[root]");
-    write(&root, &["[a]/x1", "[a]/x2", "[a]/xy", "a/x1"]);
+    let root = dir.join("[root]");
+    write(&fs, &root, &["[a]/x1", "[a]/x2", "[a]/xy", "a/x1"]);
 
-    assert_eq!(matches(&root, "*/x[0-9]"), ["[a]/x1", "[a]/x2", "a/x1"]);
-    assert_eq!(matches(&root, "**/x1"), ["[a]/x1", "a/x1"]);
-    assert_eq!(matches(&root, "[[]a]/x?"), ["[a]/x1", "[a]/x2", "[a]/xy"]);
-    assert_eq!(matches(&root, "[a]/x1"), ["a/x1"]);
+    assert_eq!(
+        matches(&fs, &root, "*/x[0-9]"),
+        ["[a]/x1", "[a]/x2", "a/x1"]
+    );
+    assert_eq!(matches(&fs, &root, "**/x1"), ["[a]/x1", "a/x1"]);
+    assert_eq!(
+        matches(&fs, &root, "[[]a]/x?"),
+        ["[a]/x1", "[a]/x2", "[a]/xy"]
+    );
+    assert_eq!(matches(&fs, &root, "[a]/x1"), ["a/x1"]);
 }
 
-fn write(root: &Path, paths: &[&str]) {
+fn write(fs: &Filesystem, root: &Path, paths: &[&str]) {
     for path in paths {
         let path = root.join(path);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, "").unwrap();
+        fs.create_dir_all(path.parent().unwrap()).unwrap();
+        fs.write(path, "").unwrap();
     }
 }
 
-fn matches(root: &Path, pattern: &str) -> Vec<String> {
-    Glob::new(root, pattern)
+fn matches(fs: &Filesystem, root: &Path, pattern: &str) -> Vec<String> {
+    Glob::new(fs, root, pattern)
         .unwrap()
         .matcher()
         .map(|path| path.unwrap().into_string())
@@ -149,9 +162,10 @@ fn matches(root: &Path, pattern: &str) -> Vec<String> {
 
 #[test]
 fn matches_are_sorted() {
-    let dir = tempfile::tempdir().unwrap();
+    let (fs, dir) = memory();
     write(
-        dir.path(),
+        &fs,
+        &dir,
         &[
             "c-core/x",
             "my-lib-core/x",
@@ -162,16 +176,17 @@ fn matches_are_sorted() {
     );
 
     assert_eq!(
-        matches(dir.path(), "*-core"),
+        matches(&fs, &dir, "*-core"),
         ["a-core", "b-core", "c-core", "my-lib-core"]
     );
 }
 
 #[test]
 fn star_star_enters_directories_after_files() {
-    let dir = tempfile::tempdir().unwrap();
+    let (fs, dir) = memory();
     write(
-        dir.path(),
+        &fs,
+        &dir,
         &[
             "docs/a.txt",
             "docs/readme.txt",
@@ -186,7 +201,7 @@ fn star_star_enters_directories_after_files() {
     );
 
     assert_eq!(
-        matches(dir.path(), "docs/**/*.md"),
+        matches(&fs, &dir, "docs/**/*.md"),
         [
             "docs/top.md",
             "docs/b/1.md",
@@ -197,7 +212,7 @@ fn star_star_enters_directories_after_files() {
     );
 
     assert_eq!(
-        matches(dir.path(), "docs/b/**"),
+        matches(&fs, &dir, "docs/b/**"),
         [
             "docs/b",
             "docs/b/1.md",
@@ -213,45 +228,43 @@ fn star_star_enters_directories_after_files() {
 
 #[test]
 fn star_star_only_finds_names_which_exist() {
-    let dir = tempfile::tempdir().unwrap();
-    write(dir.path(), &["a/x/file", "b/x", "c/file", "d/y/file"]);
+    let (fs, dir) = memory();
+    write(&fs, &dir, &["a/x/file", "b/x", "c/file", "d/y/file"]);
 
     assert_eq!(
-        matches(dir.path(), "**/file"),
+        matches(&fs, &dir, "**/file"),
         ["c/file", "a/x/file", "d/y/file"]
     );
     // `b/x` is a file, which has nothing in it.
-    assert_eq!(matches(dir.path(), "**/x/file"), ["a/x/file"]);
-    assert_eq!(matches(dir.path(), "**/x/f*"), ["a/x/file"]);
-    assert!(matches(dir.path(), "missing/**").is_empty());
+    assert_eq!(matches(&fs, &dir, "**/x/file"), ["a/x/file"]);
+    assert_eq!(matches(&fs, &dir, "**/x/f*"), ["a/x/file"]);
+    assert!(matches(&fs, &dir, "missing/**").is_empty());
     // Without `**` a literal name is up to the caller to look for.
-    assert_eq!(matches(dir.path(), "missing/file"), ["missing/file"]);
+    assert_eq!(matches(&fs, &dir, "missing/file"), ["missing/file"]);
 }
 
 #[cfg(unix)]
 #[test]
 fn star_star_does_not_enter_links() {
-    use std::os::unix::fs::symlink;
-
-    let dir = tempfile::tempdir().unwrap();
-    write(dir.path(), &["docs/a/1.md", "docs/b/2.md"]);
-    symlink("..", dir.path().join("docs/a/parent")).unwrap();
-    symlink("..", dir.path().join("docs/b/parent")).unwrap();
-    symlink("a/1.md", dir.path().join("docs/link.md")).unwrap();
+    let (fs, dir) = memory();
+    write(&fs, &dir, &["docs/a/1.md", "docs/b/2.md"]);
+    fs.symlink("..", dir.join("docs/a/parent")).unwrap();
+    fs.symlink("..", dir.join("docs/b/parent")).unwrap();
+    fs.symlink("a/1.md", dir.join("docs/link.md")).unwrap();
 
     assert_eq!(
-        matches(dir.path(), "docs/**/*.md"),
+        matches(&fs, &dir, "docs/**/*.md"),
         ["docs/link.md", "docs/a/1.md", "docs/b/2.md"]
     );
 
     assert_eq!(
-        matches(dir.path(), "docs/a/**"),
+        matches(&fs, &dir, "docs/a/**"),
         ["docs/a", "docs/a/1.md", "docs/a/parent"]
     );
 
     // A link is entered when it is named.
     assert_eq!(
-        matches(dir.path(), "docs/a/parent/**/*.md"),
+        matches(&fs, &dir, "docs/a/parent/**/*.md"),
         [
             "docs/a/parent/link.md",
             "docs/a/parent/a/1.md",
@@ -266,10 +279,11 @@ fn names_which_are_not_utf8_are_skipped() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
-    let dir = tempfile::tempdir().unwrap();
-    write(dir.path(), &["a.md"]);
-    fs::write(dir.path().join(OsStr::from_bytes(b"b\xff.md")), "").unwrap();
+    let (fs, dir) = memory();
+    write(&fs, &dir, &["a.md"]);
+    fs.write(dir.join(OsStr::from_bytes(b"b\xff.md")), "")
+        .unwrap();
 
-    assert_eq!(matches(dir.path(), "*.md"), ["a.md"]);
-    assert_eq!(matches(dir.path(), "**/*.md"), ["a.md"]);
+    assert_eq!(matches(&fs, &dir, "*.md"), ["a.md"]);
+    assert_eq!(matches(&fs, &dir, "**/*.md"), ["a.md"]);
 }

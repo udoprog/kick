@@ -10,13 +10,13 @@ use std::env;
 use std::env::consts::{EXE_EXTENSION, EXE_SUFFIX};
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
 
 use fanfare::Scope;
+use terrarium::Filesystem;
 
 use crate::commands::Remediations;
 use crate::config::Distribution;
@@ -30,7 +30,7 @@ pub(crate) use self::node::{Node, NodeVersion};
 pub(crate) use self::wsl::Wsl;
 use crate::tilde::Tilde;
 
-type ProbeFn = fn(&Scope, &mut System, &Path) -> Result<()>;
+type ProbeFn = fn(&Scope, &Filesystem, &mut System, &Path) -> Result<()>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Name {
@@ -128,31 +128,31 @@ impl System {
     }
 
     #[cfg(windows)]
-    fn windows(&mut self, scope: &Scope) -> Result<()> {
+    fn windows(&mut self, scope: &Scope, fs: &Filesystem) -> Result<()> {
         let msys = Path::new("C:\\msys64");
 
-        if msys.is_dir() {
+        if fs.is_dir(msys) {
             let mut path = msys.to_owned();
             path.push("usr");
             path.push("bin");
-            self.test_paths(scope, &mut path, MSYS_TESTS)?;
+            self.test_paths(scope, fs, &mut path, MSYS_TESTS)?;
         }
 
         Ok(())
     }
 
     #[cfg(not(windows))]
-    fn windows(&mut self, _: &Scope) -> Result<()> {
+    fn windows(&mut self, _: &Scope, _: &Filesystem) -> Result<()> {
         Ok(())
     }
 
     /// Visit a full path with the given symbolic name.
-    fn should_visit_parent(&mut self, path: &Path, name: Name) -> bool {
+    fn should_visit_parent(&mut self, fs: &Filesystem, path: &Path, name: Name) -> bool {
         let Some(parent) = path.parent() else {
             return false;
         };
 
-        let Ok(parent) = parent.canonicalize() else {
+        let Ok(parent) = fs.canonicalize(parent) else {
             return false;
         };
 
@@ -162,6 +162,7 @@ impl System {
     fn probe_path(
         &mut self,
         scope: &Scope,
+        fs: &Filesystem,
         path: &Path,
         test_fn: ProbeFn,
         allow: Allow,
@@ -169,7 +170,7 @@ impl System {
         let mut ignored = false;
 
         if cfg!(windows)
-            && let Some(reason) = test_windows_ignored(path, allow)
+            && let Some(reason) = test_windows_ignored(fs, path, allow)
         {
             // Non-existant files will be I/O ignored, avoid
             // spamming log entries for it.
@@ -183,7 +184,7 @@ impl System {
         if !ignored {
             tracing::trace!(path = ?path.tilde(), "testing");
 
-            if let Err(error) = test_fn(scope, self, path) {
+            if let Err(error) = test_fn(scope, fs, self, path) {
                 tracing::trace!(path = ?path.tilde(), %error, "Failed test");
             }
         }
@@ -194,10 +195,11 @@ impl System {
     fn test_paths(
         &mut self,
         scope: &Scope,
+        fs: &Filesystem,
         path: &mut PathBuf,
         tests: &[(Name, ProbeFn, Allow)],
     ) -> Result<()> {
-        let Ok(canonical) = path.canonicalize() else {
+        let Ok(canonical) = fs.canonicalize(&*path) else {
             return Ok(());
         };
 
@@ -210,11 +212,11 @@ impl System {
                 Name::Exact(exact) => {
                     path.push(exact);
                     path.set_extension(EXE_EXTENSION);
-                    self.probe_path(scope, path, test_fn, allow)?;
+                    self.probe_path(scope, fs, path, test_fn, allow)?;
                     path.pop();
                 }
                 Name::Prefix(prefix) => {
-                    let iter = match fs::read_dir(&canonical) {
+                    let iter = match fs.read_dir(&canonical) {
                         Ok(iter) => iter,
                         Err(e) => {
                             tracing::debug!(path = ?canonical.tilde(), error = ?e, "Failed to read directory");
@@ -237,7 +239,7 @@ impl System {
                             && n.starts_with(prefix)
                         {
                             path.push(n);
-                            self.probe_path(scope, path, test_fn, allow)?;
+                            self.probe_path(scope, fs, path, test_fn, allow)?;
                             path.pop();
                         }
                     }
@@ -393,16 +395,16 @@ impl System {
 }
 
 /// Detect everything useful we can find in the environment.
-pub(crate) fn detect(scope: &Scope) -> Result<System> {
+pub(crate) fn detect(scope: &Scope, fs: &Filesystem) -> Result<System> {
     let mut system = System::default();
 
-    system.windows(scope)?;
+    system.windows(scope, fs)?;
 
     if let Some(path) = env::var_os("GIT_PATH") {
         let path = PathBuf::from(path);
 
-        if system.should_visit_parent(&path, Name::Exact("git"))
-            && probe(scope, &path, "--version")?
+        if system.should_visit_parent(fs, &path, Name::Exact("git"))
+            && probe(scope, fs, &path, "--version")?
         {
             system.git.push(Git::new(path));
         }
@@ -410,7 +412,7 @@ pub(crate) fn detect(scope: &Scope) -> Result<System> {
 
     if let Some(path) = env::var_os("PATH") {
         for mut path in env::split_paths(&path) {
-            system.test_paths(scope, &mut path, TESTS)?;
+            system.test_paths(scope, fs, &mut path, TESTS)?;
         }
     }
 
@@ -418,88 +420,90 @@ pub(crate) fn detect(scope: &Scope) -> Result<System> {
     Ok(system)
 }
 
-fn git_probe(scope: &Scope, s: &mut System, path: &Path) -> Result<()> {
-    if probe(scope, path, "--version")? {
+fn git_probe(scope: &Scope, fs: &Filesystem, s: &mut System, path: &Path) -> Result<()> {
+    if probe(scope, fs, path, "--version")? {
         s.git.push(Git::new(path.to_owned()))
     }
 
     Ok(())
 }
 
-fn wsl_probe(scope: &Scope, s: &mut System, path: &Path) -> Result<()> {
-    if probe(scope, path, "--version")? {
+fn wsl_probe(scope: &Scope, fs: &Filesystem, s: &mut System, path: &Path) -> Result<()> {
+    if probe(scope, fs, path, "--version")? {
         s.wsl.push(Wsl::new(path.to_owned()))
     }
 
     Ok(())
 }
 
-fn powershell_probe(scope: &Scope, s: &mut System, path: &Path) -> Result<()> {
-    if probe(scope, path, "-Help")? {
+fn powershell_probe(scope: &Scope, fs: &Filesystem, s: &mut System, path: &Path) -> Result<()> {
+    if probe(scope, fs, path, "-Help")? {
         s.powershell.push(Generic::new(path.to_owned()));
     }
 
     Ok(())
 }
 
-fn pwsh_probe(scope: &Scope, s: &mut System, path: &Path) -> Result<()> {
-    if probe(scope, path, "--version")? {
+fn pwsh_probe(scope: &Scope, fs: &Filesystem, s: &mut System, path: &Path) -> Result<()> {
+    if probe(scope, fs, path, "--version")? {
         s.pwsh.push(Generic::new(path.to_owned()));
     }
 
     Ok(())
 }
 
-fn node_probe(scope: &Scope, s: &mut System, path: &Path) -> Result<()> {
-    if let Some(version) = probe_with_out(scope, path, "--version")?.and_then(NodeVersion::parse) {
+fn node_probe(scope: &Scope, fs: &Filesystem, s: &mut System, path: &Path) -> Result<()> {
+    if let Some(version) =
+        probe_with_out(scope, fs, path, "--version")?.and_then(NodeVersion::parse)
+    {
         s.node.push(Node::new(path.to_owned(), version));
     }
 
     Ok(())
 }
 
-fn bash_probe(scope: &Scope, s: &mut System, path: &Path) -> Result<()> {
-    if probe(scope, path, "--version")? {
+fn bash_probe(scope: &Scope, fs: &Filesystem, s: &mut System, path: &Path) -> Result<()> {
+    if probe(scope, fs, path, "--version")? {
         s.bash.push(Generic::new(path.to_owned()));
     }
 
     Ok(())
 }
 
-fn podman_probe(scope: &Scope, s: &mut System, path: &Path) -> Result<()> {
-    if probe(scope, path, "--version")? {
+fn podman_probe(scope: &Scope, fs: &Filesystem, s: &mut System, path: &Path) -> Result<()> {
+    if probe(scope, fs, path, "--version")? {
         s.podman.push(Generic::new(path.to_owned()));
     }
 
     Ok(())
 }
 
-fn dnf_probe(scope: &Scope, s: &mut System, path: &Path) -> Result<()> {
-    if probe(scope, path, "--version")? {
+fn dnf_probe(scope: &Scope, fs: &Filesystem, s: &mut System, path: &Path) -> Result<()> {
+    if probe(scope, fs, path, "--version")? {
         s.dnf.push(Dnf::new(path.to_owned()));
     }
 
     Ok(())
 }
 
-fn sudo_probe(scope: &Scope, s: &mut System, path: &Path) -> Result<()> {
-    if probe(scope, path, "--version")? {
+fn sudo_probe(scope: &Scope, fs: &Filesystem, s: &mut System, path: &Path) -> Result<()> {
+    if probe(scope, fs, path, "--version")? {
         s.sudo.push(Generic::new(path.to_owned()));
     }
 
     Ok(())
 }
 
-fn dpkg_query_probe(scope: &Scope, s: &mut System, path: &Path) -> Result<()> {
-    if probe(scope, path, "--version")? {
+fn dpkg_query_probe(scope: &Scope, fs: &Filesystem, s: &mut System, path: &Path) -> Result<()> {
+    if probe(scope, fs, path, "--version")? {
         s.dpkg_query.push(Generic::new(path.to_owned()));
     }
 
     Ok(())
 }
 
-fn apt_probe(scope: &Scope, s: &mut System, path: &Path) -> Result<()> {
-    if probe(scope, path, "--version")? {
+fn apt_probe(scope: &Scope, fs: &Filesystem, s: &mut System, path: &Path) -> Result<()> {
+    if probe(scope, fs, path, "--version")? {
         s.apt.push(Generic::new(path.to_owned()));
     }
 
@@ -507,8 +511,8 @@ fn apt_probe(scope: &Scope, s: &mut System, path: &Path) -> Result<()> {
 }
 
 #[cfg_attr(not(windows), allow(unused))]
-fn bash_msys64_probe(scope: &Scope, s: &mut System, path: &Path) -> Result<()> {
-    if probe(scope, path, "--version")? {
+fn bash_msys64_probe(scope: &Scope, fs: &Filesystem, s: &mut System, path: &Path) -> Result<()> {
+    if probe(scope, fs, path, "--version")? {
         let mut generic = Generic::new(path.to_owned());
 
         if let Some(path) = path.parent() {
@@ -545,7 +549,7 @@ impl fmt::Display for IgnoreReason {
 }
 
 /// Test if the path should be ignored through the policy.
-fn test_windows_ignored(path: &Path, allow: Allow) -> Option<IgnoreReason> {
+fn test_windows_ignored(fs: &Filesystem, path: &Path, allow: Allow) -> Option<IgnoreReason> {
     if allow != Allow::System32
         && let Some(dir) = path.parent().and_then(|p| p.file_name())
         && dir.eq_ignore_ascii_case("System32")
@@ -553,7 +557,7 @@ fn test_windows_ignored(path: &Path, allow: Allow) -> Option<IgnoreReason> {
         return Some(IgnoreReason::System32);
     }
 
-    let Ok(m) = fs::metadata(path) else {
+    let Ok(m) = fs.metadata(path) else {
         return Some(IgnoreReason::Io);
     };
 
@@ -596,9 +600,9 @@ fn missing(
 
 /// Fail if there is no such program, so that it isn't shown as a command which
 /// could not be started.
-fn ensure_present(command: &OsStr) -> Result<()> {
+fn ensure_present(fs: &Filesystem, command: &OsStr) -> Result<()> {
     // NB: A dangling link is there, so starting it gets to say what is wrong.
-    let look_up = |path: &Path| fs::symlink_metadata(path).map(drop);
+    let look_up = |path: &Path| fs.symlink_metadata(path).map(drop);
 
     match missing(Path::new(command), EXE_SUFFIX, look_up) {
         Some(error) => Err(error).with_context(|| Message::ProbingCommand {
@@ -608,11 +612,16 @@ fn ensure_present(command: &OsStr) -> Result<()> {
     }
 }
 
-fn probe(scope: &Scope, command: impl AsRef<OsStr>, arg: impl AsRef<OsStr>) -> Result<bool> {
+fn probe(
+    scope: &Scope,
+    fs: &Filesystem,
+    command: impl AsRef<OsStr>,
+    arg: impl AsRef<OsStr>,
+) -> Result<bool> {
     let command = command.as_ref();
     let arg = arg.as_ref();
 
-    ensure_present(command)?;
+    ensure_present(fs, command)?;
 
     match Command::new(command)
         .arg(arg)
@@ -631,13 +640,14 @@ fn probe(scope: &Scope, command: impl AsRef<OsStr>, arg: impl AsRef<OsStr>) -> R
 
 fn probe_with_out(
     scope: &Scope,
+    fs: &Filesystem,
     command: impl AsRef<OsStr>,
     arg: impl AsRef<OsStr>,
 ) -> Result<Option<String>> {
     let command = command.as_ref();
     let arg = arg.as_ref();
 
-    ensure_present(command)?;
+    ensure_present(fs, command)?;
 
     match Command::new(command)
         .arg(arg)
@@ -730,6 +740,7 @@ mod tests {
         parse_dpkg_query, probe, probe_with_out,
     };
     use crate::terminal;
+    use crate::testing::real;
 
     #[test]
     fn installed_debian_packages() {
@@ -780,11 +791,11 @@ mod tests {
     fn probing_a_missing_program_shows_nothing() {
         let path = env::temp_dir().join("kick-test-no-such-program");
 
-        let (result, shown) = probed(|scope| probe(scope, &path, "--version"));
+        let (result, shown) = probed(|scope| probe(scope, &real(), &path, "--version"));
         assert!(result.is_err());
         assert_eq!(shown, "");
 
-        let (result, shown) = probed(|scope| probe_with_out(scope, &path, "--version"));
+        let (result, shown) = probed(|scope| probe_with_out(scope, &real(), &path, "--version"));
         assert!(result.is_err());
         assert_eq!(shown, "");
     }
@@ -793,16 +804,16 @@ mod tests {
     fn probing_a_program_shows_its_exit_code() {
         let path = env::current_exe().unwrap();
 
-        let (result, shown) = probed(|scope| probe(scope, &path, "--help"));
+        let (result, shown) = probed(|scope| probe(scope, &real(), &path, "--help"));
         assert!(result.unwrap());
         assert!(shown.ends_with("\nended with exit code 0\n"), "{shown}");
 
-        let (result, shown) = probed(|scope| probe(scope, &path, "--no-such-option"));
+        let (result, shown) = probed(|scope| probe(scope, &real(), &path, "--no-such-option"));
         assert!(!result.unwrap());
         assert!(shown.contains("\nended with exit code "), "{shown}");
         assert!(!shown.contains("exit code 0\n"), "{shown}");
 
-        let (result, shown) = probed(|scope| probe_with_out(scope, &path, "--help"));
+        let (result, shown) = probed(|scope| probe_with_out(scope, &real(), &path, "--help"));
         assert!(result.unwrap().is_some());
         assert!(shown.ends_with("\nended with exit code 0\n"), "{shown}");
     }
@@ -811,7 +822,7 @@ mod tests {
     fn probing_what_can_not_be_started_says_why() {
         let directory = env::temp_dir();
 
-        let (result, shown) = probed(|scope| probe(scope, &directory, "--version"));
+        let (result, shown) = probed(|scope| probe(scope, &real(), &directory, "--version"));
         assert!(result.is_err());
         assert!(shown.contains("\nended with not started: "), "{shown}");
     }

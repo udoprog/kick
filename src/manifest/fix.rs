@@ -1,12 +1,12 @@
 //! Updating configuration files to the latest version of the format.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use musli::{Decode, Encode};
 use nondestructive::toml::{self, TableMut, ValueMut};
+use terrarium::Filesystem;
 
 use crate::error::{Context, Message, Result};
 use crate::global;
@@ -34,8 +34,12 @@ pub(crate) struct UpdatedFile {
 /// Returns the files which have to be written together, the configuration file
 /// itself and the templates it refers to which change. This is empty if the
 /// file is not outdated or does not exist.
-pub(crate) fn update(path: &Path, home: Option<&Path>) -> Result<Vec<UpdatedFile>> {
-    let Some(source) = read(path)? else {
+pub(crate) fn update(
+    fs: &Filesystem,
+    path: &Path,
+    home: Option<&Path>,
+) -> Result<Vec<UpdatedFile>> {
+    let Some(source) = read(fs, path)? else {
         return Ok(Vec::new());
     };
 
@@ -52,6 +56,7 @@ pub(crate) fn update(path: &Path, home: Option<&Path>) -> Result<Vec<UpdatedFile
         let templating = Templating::new()?;
 
         let mut cx = Cx {
+            fs,
             dir: path.parent().unwrap_or(Path::new("")),
             home,
             templating: &templating,
@@ -148,8 +153,8 @@ pub(crate) fn depends_on_version(table: &toml::Table<'_>) -> bool {
 }
 
 /// Read a file, `None` if it does not exist.
-fn read(path: &Path) -> Result<Option<String>> {
-    match fs::read_to_string(path) {
+fn read(fs: &Filesystem, path: &Path) -> Result<Option<String>> {
+    match fs.read_to_string(path) {
         Ok(source) => Ok(Some(source)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| Message::ReadingFile(path.to_owned())),
@@ -166,6 +171,7 @@ fn table_at<'a>(table: &'a mut TableMut<'_>, key: &str) -> Option<TableMut<'a>> 
 }
 
 struct Cx<'a> {
+    fs: &'a Filesystem,
     /// The directory of the configuration file.
     dir: &'a Path,
     home: Option<&'a Path>,
@@ -236,7 +242,7 @@ impl Cx<'_> {
             return Ok(());
         }
 
-        let Some(source) = read(&path)? else {
+        let Some(source) = read(self.fs, &path)? else {
             return Ok(());
         };
 
@@ -293,9 +299,8 @@ fn strings(table: &mut TableMut<'_>, prefix: &str, keys: &[&str]) -> Result<()> 
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use super::{update, with_version};
+    use crate::testing::memory;
 
     #[test]
     fn version_is_first() {
@@ -319,8 +324,7 @@ mod tests {
 
     #[test]
     fn updates_settings_and_templates() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let (fs, root) = memory();
         let path = root.join("Kick.toml");
 
         let source = r##"# Defaults.
@@ -348,15 +352,16 @@ wordmark = { src = "{{{logo}}}", height = "64" }
 lib = "./lib.md"
 "##;
 
-        fs::write(&path, source).unwrap();
-        fs::write(root.join("ci.yml"), "group: ${{ github.ref }}\n").unwrap();
-        fs::write(
+        fs.write(&path, source).unwrap();
+        fs.write(root.join("ci.yml"), "group: ${{ github.ref }}\n")
+            .unwrap();
+        fs.write(
             root.join("lib.md"),
             "{{#if body}}\n{{literal body}}\n{{/if}}\n",
         )
         .unwrap();
 
-        let files = update(&path, None).unwrap();
+        let files = update(&fs, &path, None).unwrap();
 
         let expected = source
             .replace("# Defaults.", "kick = \"1.0\"\n\n# Defaults.")
@@ -373,16 +378,15 @@ lib = "./lib.md"
         assert_eq!(files[1].content, "{% if body %}\n{{body}}\n{% endif %}\n");
 
         for file in files {
-            fs::write(file.path, file.content).unwrap();
+            fs.write(file.path, file.content).unwrap();
         }
 
-        assert_eq!(update(&path, None).unwrap(), []);
+        assert_eq!(update(&fs, &path, None).unwrap(), []);
     }
 
     #[test]
     fn updates_settings_of_crates() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let (fs, root) = memory();
         let path = root.join("Kick.toml");
 
         let source = "[crate.a]\n\
@@ -391,10 +395,11 @@ lib = "./lib.md"
             [repo.\"b\".crate.c]\n\
             wordmark = { src = \"{{{logo}}}\" }\n";
 
-        fs::write(&path, source).unwrap();
-        fs::write(root.join("readme.md"), "{{#if body}}{{body}}{{/if}}\n").unwrap();
+        fs.write(&path, source).unwrap();
+        fs.write(root.join("readme.md"), "{{#if body}}{{body}}{{/if}}\n")
+            .unwrap();
 
-        let files = update(&path, None).unwrap();
+        let files = update(&fs, &path, None).unwrap();
         assert_eq!(files.len(), 2, "{files:?}");
 
         let expected = source
@@ -407,43 +412,43 @@ lib = "./lib.md"
     /// A template which is shared is only converted along with the first file.
     #[test]
     fn converts_shared_templates_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let (fs, root) = memory();
         let shared = root.join("shared.md");
         let workflow = root.join("ci.yml");
 
-        fs::write(
+        fs.write(
             &shared,
             "# {{package.name}}\n{{#if body}}\n{{body}}\n{{/if}}\n\\{{a}}\n",
         )
         .unwrap();
-        fs::write(&workflow, "a: {{{{raw}}}}{{b}}{{{{/raw}}}}\n").unwrap();
+        fs.write(&workflow, "a: {{{{raw}}}}{{b}}{{{{/raw}}}}\n")
+            .unwrap();
 
         let source = "readme = \"../shared.md\"\n\
             [workflows.ci]\ntemplate = \"../ci.yml\"\n";
 
         for (name, count) in [("a", 3), ("b", 1)] {
             let path = root.join(name).join("Kick.toml");
-            fs::create_dir(root.join(name)).unwrap();
-            fs::write(&path, source).unwrap();
+            fs.create_dir_all(root.join(name)).unwrap();
+            fs.write(&path, source).unwrap();
 
-            let files = update(&path, None).unwrap();
+            let files = update(&fs, &path, None).unwrap();
             assert_eq!(files.len(), count, "{files:?}");
 
             for file in files {
-                fs::write(file.path, file.content).unwrap();
+                fs.write(file.path, file.content).unwrap();
             }
 
             assert_eq!(
-                fs::read_to_string(&path).unwrap(),
+                fs.read_to_string(&path).unwrap(),
                 format!("kick = \"1.0\"\n{source}")
             );
             assert_eq!(
-                fs::read_to_string(&shared).unwrap(),
+                fs.read_to_string(&shared).unwrap(),
                 "# {{package.name}}\n{% if body %}\n{{body}}\n{% endif %}\n{{ \"{{\" }}a}}\n"
             );
             assert_eq!(
-                fs::read_to_string(&workflow).unwrap(),
+                fs.read_to_string(&workflow).unwrap(),
                 "a: {%+ raw +%}{{b}}{%+ endraw +%}\n"
             );
         }
@@ -452,47 +457,51 @@ lib = "./lib.md"
     /// `{{this.body}}` is also valid in the new syntax, but undefined there.
     #[test]
     fn converts_shared_this_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let (fs, root) = memory();
         let shared = root.join("shared.md");
-        fs::write(&shared, "{{this.body}}\n").unwrap();
+        fs.write(&shared, "{{this.body}}\n").unwrap();
 
         for (name, count) in [("a", 2), ("b", 1)] {
             let path = root.join(name).join("Kick.toml");
-            fs::create_dir(root.join(name)).unwrap();
-            fs::write(&path, "readme = \"../shared.md\"\n").unwrap();
+            fs.create_dir_all(root.join(name)).unwrap();
+            fs.write(&path, "readme = \"../shared.md\"\n").unwrap();
 
-            let files = update(&path, None).unwrap();
+            let files = update(&fs, &path, None).unwrap();
             assert_eq!(files.len(), count, "{files:?}");
 
             for file in files {
-                fs::write(file.path, file.content).unwrap();
+                fs.write(file.path, file.content).unwrap();
             }
 
-            assert_eq!(fs::read_to_string(&shared).unwrap(), "{{body}}\n");
+            assert_eq!(fs.read_to_string(&shared).unwrap(), "{{body}}\n");
         }
     }
 
     #[test]
     fn leaves_unclear_templates() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("Kick.toml");
-        fs::write(&path, "lib = \"lib.md\"\n").unwrap();
-        fs::write(dir.path().join("lib.md"), "{% if body %}\n{{body}}\n").unwrap();
+        let (fs, dir) = memory();
+        let path = dir.join("Kick.toml");
+        fs.write(&path, "lib = \"lib.md\"\n").unwrap();
+        fs.write(dir.join("lib.md"), "{% if body %}\n{{body}}\n")
+            .unwrap();
 
-        let files = update(&path, None).unwrap();
+        let files = update(&fs, &path, None).unwrap();
         assert_eq!(files.len(), 1, "{files:?}");
         assert_eq!(files[0].path, path);
     }
 
     #[test]
     fn errors_name_the_setting() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("Kick.toml");
-        assert_eq!(update(&path, None).unwrap(), []);
+        let (fs, dir) = memory();
+        let path = dir.join("Kick.toml");
+        assert_eq!(update(&fs, &path, None).unwrap(), []);
 
-        fs::write(&path, "[[badge]]\nid = \"a\"\nsrc = \"{{> partial}}\"\n").unwrap();
-        let error = update(&path, None).unwrap_err().display_chain().to_string();
+        fs.write(&path, "[[badge]]\nid = \"a\"\nsrc = \"{{> partial}}\"\n")
+            .unwrap();
+        let error = update(&fs, &path, None)
+            .unwrap_err()
+            .display_chain()
+            .to_string();
         assert!(error.contains("badge[0].src"), "{error}");
         assert!(error.contains("partial"), "{error}");
     }

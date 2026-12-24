@@ -3,7 +3,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -12,6 +11,7 @@ use crate::error::{Context, Error, Message, Result};
 use futures_util::StreamExt;
 use reqwest::{StatusCode, Url};
 use semver::Version;
+use terrarium::Filesystem;
 use tokio::sync::OnceCell;
 
 /// The crates.io sparse index.
@@ -82,7 +82,7 @@ fn parse_releases(input: &str) -> std::result::Result<Vec<Release>, serde_json::
 
 enum Source {
     Sparse { client: reqwest::Client, base: Url },
-    Local(PathBuf),
+    Local { fs: Filesystem, root: PathBuf },
 }
 
 #[derive(Default)]
@@ -101,7 +101,7 @@ pub(crate) struct Index {
 }
 
 impl Index {
-    pub(crate) fn open(index: &str) -> Result<Self> {
+    pub(crate) fn open(fs: &Filesystem, index: &str) -> Result<Self> {
         let source = if let Some(url) = index.strip_prefix("sparse+") {
             let mut base = Url::parse(url).with_context(|| Message::InvalidIndex {
                 index: index.to_owned(),
@@ -128,14 +128,20 @@ impl Index {
                 })
             })?;
 
-            Source::Local(path)
+            Source::Local {
+                fs: fs.clone(),
+                root: path,
+            }
         } else if index.contains("://") {
             return Err(Message::UnsupportedIndex {
                 index: index.to_owned(),
             }
             .into());
         } else {
-            Source::Local(PathBuf::from(index))
+            Source::Local {
+                fs: fs.clone(),
+                root: PathBuf::from(index),
+            }
         };
 
         Ok(Self {
@@ -260,10 +266,10 @@ impl Index {
                             url: url.to_string(),
                         })?
                 }
-                Source::Local(root) => {
+                Source::Local { fs, root } => {
                     let path = root.join(&path);
 
-                    match fs::read_to_string(&path) {
+                    match fs.read_to_string(&path) {
                         Ok(input) => input,
                         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
                         Err(e) => {
@@ -283,9 +289,14 @@ impl Index {
 /// Write the index entry of crate `name` with the given versions and whether
 /// each is yanked.
 #[cfg(test)]
-pub(crate) fn write_for_test(root: &std::path::Path, name: &str, versions: &[(&str, bool)]) {
+pub(crate) fn write_for_test(
+    fs: &Filesystem,
+    root: &std::path::Path,
+    name: &str,
+    versions: &[(&str, bool)],
+) {
     let path = root.join(index_path(name));
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs.create_dir_all(path.parent().unwrap()).unwrap();
 
     let lines = versions
         .iter()
@@ -294,12 +305,13 @@ pub(crate) fn write_for_test(root: &std::path::Path, name: &str, versions: &[(&s
         })
         .collect::<String>();
 
-    fs::write(path, lines).unwrap();
+    fs.write(path, lines).unwrap();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::memory;
 
     #[test]
     fn index_paths() {
@@ -339,23 +351,25 @@ mod tests {
 
     #[test]
     fn index_sources() {
+        let (fs, _) = memory();
+
         assert!(matches!(
-            Index::open(CRATES_IO).unwrap().source,
+            Index::open(&fs, CRATES_IO).unwrap().source,
             Source::Sparse { ref base, .. } if base.as_str() == "https://index.crates.io/"
         ));
         assert!(matches!(
-            Index::open("sparse+http://localhost/index").unwrap().source,
+            Index::open(&fs, "sparse+http://localhost/index").unwrap().source,
             Source::Sparse { ref base, .. } if base.as_str() == "http://localhost/index/"
         ));
         assert!(matches!(
-            Index::open("file:///srv/index").unwrap().source,
-            Source::Local(ref path) if path == std::path::Path::new("/srv/index")
+            Index::open(&fs, "file:///srv/index").unwrap().source,
+            Source::Local { ref root, .. } if root == std::path::Path::new("/srv/index")
         ));
         assert!(matches!(
-            Index::open("some/index").unwrap().source,
-            Source::Local(ref path) if path == std::path::Path::new("some/index")
+            Index::open(&fs, "some/index").unwrap().source,
+            Source::Local { ref root, .. } if root == std::path::Path::new("some/index")
         ));
-        assert!(Index::open("https://index.crates.io/").is_err());
+        assert!(Index::open(&fs, "https://index.crates.io/").is_err());
     }
 
     #[tokio::test]
@@ -406,7 +420,8 @@ mod tests {
             above_limit
         });
 
-        let index = Index::open(&url).unwrap();
+        let (fs, _) = memory();
+        let index = Index::open(&fs, &url).unwrap();
         let names = (0..CONCURRENCY + EXTRA)
             .map(|n| format!("crate-{n}"))
             .collect::<Vec<_>>();
@@ -426,10 +441,10 @@ mod tests {
 
     #[tokio::test]
     async fn published_versions() {
-        let dir = tempfile::tempdir().unwrap();
-        write_for_test(dir.path(), "foo", &[("0.1.0", false), ("0.2.0", true)]);
+        let (fs, dir) = memory();
+        write_for_test(&fs, &dir, "foo", &[("0.1.0", false), ("0.2.0", true)]);
 
-        let index = Index::open(dir.path().to_str().unwrap())
+        let index = Index::open(&fs, dir.to_str().unwrap())
             .unwrap()
             .without_missing_warning();
         let v = |v: &str| Version::parse(v).unwrap();
