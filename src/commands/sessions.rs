@@ -48,7 +48,19 @@ const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Keeps other runs from removing a directory for as long as it isn't dropped.
 #[derive(Default)]
 pub(super) struct Claim {
-    _lock: Option<File>,
+    lock: Option<File>,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        // NB: A program which is being started on another thread has the file
+        // open until it runs, so closing it wouldn't release the lock yet.
+        if let Some(lock) = &self.lock
+            && let Err(error) = lock.unlock()
+        {
+            tracing::warn!("Failed to unlock the directory of a session: {error}");
+        }
+    }
 }
 
 /// Make the directory of a session, which no other run removes while it is
@@ -81,7 +93,7 @@ pub(super) fn claim(dir: &Path, keep: bool) -> Result<Claim> {
         to: path.clone(),
     })?;
 
-    Ok(Claim { _lock: Some(lock) })
+    Ok(Claim { lock: Some(lock) })
 }
 
 /// Remove the directories of sessions which ended without doing so, such as
@@ -161,7 +173,7 @@ fn abandoned(dir: &Path, now: SystemTime) -> io::Result<Option<Claim>> {
     };
 
     match lock.try_lock() {
-        Ok(()) => Ok(Some(Claim { _lock: Some(lock) })),
+        Ok(()) => Ok(Some(Claim { lock: Some(lock) })),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(error)) => Err(error),
     }
@@ -278,6 +290,18 @@ mod tests {
         drop(claimed);
         sweep(sessions.path(), now);
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn lock_is_released_while_its_file_is_still_open_elsewhere() {
+        let (_sessions, dir) = sessions();
+        let claimed = claim(&dir, false).unwrap();
+
+        // As a program which is being started has it for a moment.
+        let _copy = claimed.lock.as_ref().unwrap().try_clone().unwrap();
+
+        drop(claimed);
+        assert!(abandoned(&dir, SystemTime::now()).unwrap().is_some());
     }
 
     #[test]
