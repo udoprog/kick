@@ -67,7 +67,7 @@ syntree = "0.20.1"
 tar = "0.4.40"
 tempfile = "3.5.0"
 termcolor = "1.4.1"
-terrarium = "0.10.1"
+terrarium = "0.11.1"
 time = "0.3.30"
 tokio = { version = "1.27.0", features = ["full"] }
 tracing = "0.1.37"

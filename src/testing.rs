@@ -18,7 +18,7 @@ use crate::templates::Templating;
 /// The real filesystem, for tests which share files with something which can't be
 /// given another one.
 pub(crate) fn real() -> Filesystem {
-    Filesystem::from(Real)
+    Filesystem::from(Real::new())
 }
 
 /// A filesystem in memory, with the absolute path of an empty directory in it.

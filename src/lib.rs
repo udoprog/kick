@@ -203,7 +203,11 @@ static USER_AGENT: reqwest::header::HeaderValue =
 #[tokio::main]
 pub async fn main() -> ExitCode {
     let opts = cli::parse();
-    let fs = Filesystem::from(Real);
+    #[allow(
+        clippy::disallowed_types,
+        reason = "main makes the filesystem which is passed down"
+    )]
+    let fs = Filesystem::from(Real::new());
 
     let app = fanfare::App::builder("kick")
         .flags(opts.flags())
