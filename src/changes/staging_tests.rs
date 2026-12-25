@@ -2598,6 +2598,131 @@ fn release_of_committed_version_commits_fixes_from_check() {
     assert_eq!(git_lines(&project, &["tag", "--points-at"]), ["0.1.0"]);
 }
 
+#[test]
+fn release_with_same_tags_head() {
+    let project = Project::new();
+    init_git(&project);
+    let head = git_lines(&project, &["rev-parse", "HEAD"]);
+
+    let args = ["--same", "--no-check", "--commit"];
+    let ((), cx) = project.with_cx(|r| crate::cli::version::entry(r, &version(&args)));
+    assert_eq!(described_releases(&cx), ["proj: Tag `HEAD` as `0.1.0`"]);
+
+    let (log, failed) = apply_logged(&cx, false, false);
+    assert_eq!(failed, 0, "{log}");
+    assert!(log.contains("would tag `HEAD`"), "{log}");
+    assert!(log.contains("Would make tag `0.1.0`"), "{log}");
+    assert!(!log.contains("Would make commit"), "{log}");
+    assert!(git_lines(&project, &["tag"]).is_empty());
+    drop(cx);
+
+    for _ in 0..2 {
+        let ((), cx) = project.with_cx(|r| crate::cli::version::entry(r, &version(&args)));
+        let (log, failed) = apply_logged(&cx, true, false);
+        assert_eq!(failed, 0, "{log}");
+        assert_eq!(git_lines(&project, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git_lines(&project, &["tag", "--points-at"]), ["0.1.0"]);
+    }
+}
+
+#[test]
+fn release_with_same_tags_per_crate_and_mixed_versions() {
+    let project = Project::new();
+    add_sub_crate(&project, "0.3.0");
+    init_git(&project);
+    let head = git_lines(&project, &["rev-parse", "HEAD"]);
+
+    // Naming one crate tags only that crate.
+    let ((), cx) = project.with_cx(|r| {
+        crate::cli::version::entry(r, &version(&["--same", "sub", "--no-check", "--commit"]))
+    });
+    let (log, failed) = apply_logged(&cx, true, false);
+    assert_eq!(failed, 0, "{log}");
+    assert_eq!(git_lines(&project, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git_lines(&project, &["tag", "--points-at"]), ["sub-0.3.0"]);
+    drop(cx);
+
+    // Releasing all crates with distinct versions tags each missing one.
+    let ((), cx) = project.with_cx(|r| {
+        crate::cli::version::entry(r, &version(&["--same", "--no-check", "--commit"]))
+    });
+    let (log, failed) = apply_logged(&cx, true, false);
+    assert_eq!(failed, 0, "{log}");
+    assert_eq!(git_lines(&project, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        git_lines(&project, &["tag", "--points-at"]),
+        ["proj-0.1.0", "sub-0.3.0"]
+    );
+}
+
+#[test]
+fn release_of_committed_version_ignores_modified_unrelated_manifest() {
+    let project = Project::new();
+    add_sub_crate(&project, "0.1.0");
+    init_git(&project);
+    let head = git_lines(&project, &["rev-parse", "HEAD"]);
+
+    // Modify `sub/Cargo.toml` while leaving `proj/Cargo.toml` clean.
+    fs::write(
+        project.path("sub/Cargo.toml"),
+        format!("{}\n", project.read("sub/Cargo.toml")),
+    )
+    .unwrap();
+
+    // `proj` is clean in `HEAD`, so it can still be tagged.
+    let ((), cx) = project.with_cx(|r| {
+        crate::cli::version::entry(r, &version(&["--same", "proj", "--no-check", "--commit"]))
+    });
+    let (log, failed) = apply_logged(&cx, true, false);
+    assert_eq!(failed, 0, "{log}");
+    assert_eq!(git_lines(&project, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git_lines(&project, &["tag", "--points-at"]), ["proj-0.1.0"]);
+    drop(cx);
+
+    // `sub` has a modified manifest, so it is still refused.
+    let ((), cx) = project.with_cx(|r| {
+        crate::cli::version::entry(r, &version(&["--same", "sub", "--no-check", "--commit"]))
+    });
+    let (log, failed) = apply_logged(&cx, true, false);
+    assert_eq!(failed, 1, "{log}");
+    assert!(log.contains("kick wrote no changes to commit"), "{log}");
+    assert_eq!(git_lines(&project, &["tag", "--points-at"]), ["proj-0.1.0"]);
+}
+
+#[test]
+fn release_with_same_and_patch_commits_and_tags_both() {
+    let project = Project::new();
+    add_sub_crate(&project, "0.3.0");
+    init_git(&project);
+
+    let args = ["--same", "proj", "--patch", "sub", "--no-check", "--commit"];
+    let ((), cx) = project.with_cx(|r| crate::cli::version::entry(r, &version(&args)));
+    let (log, failed) = apply_logged(&cx, true, false);
+    assert_eq!(failed, 0, "{log}");
+    assert_eq!(last_commit(&project).0, "Release proj-0.1.0, sub-0.3.1");
+    assert_eq!(
+        git_lines(&project, &["tag", "--points-at"]),
+        ["proj-0.1.0", "sub-0.3.1"]
+    );
+}
+
+#[test]
+fn release_with_same_and_pre_only_is_refused() {
+    let project = Project::new();
+    init_git(&project);
+
+    for args in [
+        &["--same", "--pre", "rc.1", "--no-check", "--commit"][..],
+        &["--same", "proj", "--pre", "rc.1", "--no-check", "--commit"][..],
+    ] {
+        let error = version_error(&project, args);
+        assert!(
+            error.contains("`--same` cannot be combined with `--pre`"),
+            "{error}"
+        );
+    }
+}
+
 /// Publishes to nowhere, recording what it was asked to do.
 #[cfg(unix)]
 #[derive(Default)]

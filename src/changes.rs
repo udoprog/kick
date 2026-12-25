@@ -2441,13 +2441,44 @@ impl ReleaseLeft {
         let mut tags = release_tags(version, packages);
         let mut existing = git.existing_tags(scope, &dir, &tags)?;
 
-        // The version is not in place while a file is yet to be saved, or a
-        // manifest is not as it is in the commit.
-        let in_place = files.commit.is_empty()
-            && !files
+        // The version is not in place while a file is yet to be saved, or one
+        // of the released manifests is not as it is in the commit.
+        let has_modified_manifest = if files.left_out.is_empty() {
+            false
+        } else if manifests.is_empty() {
+            files
                 .left_out
                 .iter()
                 .any(|path| RelativePath::new(path).file_name() == Some(CARGO_TOML))
+        } else {
+            let root = canonicalize(cx.fs, &git.toplevel(scope, &dir)?);
+            let mut modified = false;
+
+            for manifest in manifests
+                .iter()
+                .flat_map(|m| std::iter::once(&m.path).chain(m.workspace.as_ref()))
+            {
+                let abs = canonicalize_new(cx.fs, &cx.to_path(manifest));
+                let Some(rel) = abs
+                    .strip_prefix(&root)
+                    .ok()
+                    .and_then(|p| RelativePathBuf::from_path(p).ok())
+                else {
+                    modified = true;
+                    break;
+                };
+
+                if files.left_out.iter().any(|p| RelativePath::new(p) == rel) {
+                    modified = true;
+                    break;
+                }
+            }
+
+            modified
+        };
+
+        let in_place = files.commit.is_empty()
+            && !has_modified_manifest
             && !cx
                 .overlay
                 .pending()

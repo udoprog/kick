@@ -104,11 +104,12 @@ the commit is made but tagging it fails, fix the cause and run
 release commit is the last one.
 
 If the last commit already has the versions being released, because they were
-changed by hand or in another commit, give them with `--exact`. There is then
-nothing to commit, so kick tags the last commit instead of making one:
+changed by hand or in another commit, pass `--same` (or give them with
+`--exact`). There is then nothing to commit, so kick tags the last commit
+instead of making one:
 
 ```sh
-kick version --exact hello=0.2.0 --commit --save
+kick version --same --commit --save
 ```
 
 ```text
@@ -117,9 +118,11 @@ kick version --exact hello=0.2.0 --commit --save
 ✓   0.0s tagging · `0.2.0`
 ```
 
-This is refused while a `Cargo.toml` has changes which are not committed. If
-the check fixes something, there is something to commit, and a release commit is
-made as usual.
+`--same` takes crate names like the bump flags (`kick version --same hello
+--commit --save`), so you can tag a subset of crates or combine it with bumps
+for other crates. This is refused while a released crate's `Cargo.toml` has
+changes which are not committed. If the check fixes something, there is
+something to commit, and a release commit is made as usual.
 
 When you name only some of the crates, as arguments, after a level flag or with
 `--exact <crate>=<version>`, the release commit names every crate
@@ -200,9 +203,9 @@ and with each other for [different crates](#bump-crates-at-different-levels).
 
 ### Bump crates at different levels
 
-Every level flag (`--major`, `--minor`, `--patch`, `--breaking`, `--feature`
-and `--fix`) takes the crates which get that level, so one run can bump some
-crates more than others:
+Every level flag (`--major`, `--minor`, `--patch`, `--breaking`, `--feature`,
+`--fix` and `--same`) takes the crates which get that level, so one run can
+bump some crates more than others:
 
 ```sh
 kick version --fix hello --feature hello-cli hello-test --commit --dry-run

@@ -1281,13 +1281,15 @@ pub(crate) enum Message {
     #[message("No level given for {crates}")]
     VersionMissingLevelForCrates { crates: String, example: String },
     #[message(
-        "`--verify` cannot be combined with `--major`, `--minor`, `--patch`, `--breaking`, `--feature`, `--fix`, `--pre`, `--exact`, `--commit` or `--dry-run`"
+        "`--verify` cannot be combined with `--major`, `--minor`, `--patch`, `--breaking`, `--feature`, `--fix`, `--same`, `--pre`, `--exact`, `--commit` or `--dry-run`"
     )]
     VersionVerifyConflictingFlags,
     #[message(
-        "`--commit` requires one of `--major`, `--minor`, `--patch`, `--breaking`, `--feature`, `--fix`, `--pre` or `--exact`"
+        "`--commit` requires one of `--major`, `--minor`, `--patch`, `--breaking`, `--feature`, `--fix`, `--same`, `--pre` or `--exact`"
     )]
     VersionCommitRequiresChange,
+    #[message("`--same` cannot be combined with `--pre` without bumping another crate")]
+    VersionSameWithPre,
     #[message("Invalid prerelease `{0}`")]
     VersionInvalidPrerelease(String),
     #[message("Invalid version `{0}`")]

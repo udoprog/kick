@@ -35,11 +35,11 @@ pub(crate) struct Opts {
     /// Perform a major version bump.
     ///
     /// The level flags, `--major`, `--minor`, `--patch`, `--breaking`,
-    /// `--feature` and `--fix`, each take the crates which get that level, so
-    /// `--patch foo --minor bar baz` bumps `foo` by patch and `bar` and `baz` by
-    /// minor in one run. One level flag may be given without crates, which
-    /// applies it to the crates given as arguments, or else to every
-    /// publishable crate not named by another level flag.
+    /// `--feature`, `--fix` and `--same`, each take the crates which get that
+    /// level, so `--patch foo --minor bar baz` bumps `foo` by patch and `bar`
+    /// and `baz` by minor in one run. One level flag may be given without
+    /// crates, which applies it to the crates given as arguments, or else to
+    /// every publishable crate not named by another level flag.
     #[arg(long, num_args = 0.., value_name = "CRATE")]
     major: Option<Vec<String>>,
     /// Perform a minor version bump. Takes crates like `--major`.
@@ -61,6 +61,10 @@ pub(crate) struct Opts {
     /// `0.0.z`, where every bump is breaking. Takes crates like `--major`.
     #[arg(long, num_args = 0.., value_name = "CRATE")]
     fix: Option<Vec<String>>,
+    /// Keep the current version without bumping it, to tag the current commit
+    /// with `--commit`. Takes crates like `--major`.
+    #[arg(long, num_args = 0.., value_name = "CRATE")]
+    same: Option<Vec<String>>,
     /// Set a prerelease string.
     #[arg(long)]
     pre: Option<String>,
@@ -137,6 +141,7 @@ impl Opts {
             (Level::Intent(Intent::Breaking), &self.breaking),
             (Level::Intent(Intent::Feature), &self.feature),
             (Level::Intent(Intent::Fix), &self.fix),
+            (Level::Same, &self.same),
         ]
         .into_iter()
         .map(|(level, crates)| (level, crates.as_deref()))
@@ -226,6 +231,10 @@ pub(crate) fn entry<'repo>(with_repos: &mut WithRepos<'repo>, opts: &Opts) -> Re
 
     if version_set.any.is_some() && version_set.has_levels() {
         return Err(Error::new(Message::VersionExactWithLevel));
+    }
+
+    if version_set.pre.is_some() && version_set.has_same() && !version_set.has_bump_levels() {
+        return Err(Error::new(Message::VersionSameWithPre));
     }
 
     if !opts.verify {
@@ -596,6 +605,18 @@ fn plan<'a>(
                 continue;
             };
 
+            if level == Some(Level::Same) {
+                versions.insert(
+                    name.to_string(),
+                    VersionChange {
+                        old: current.unwrap_or(base).clone(),
+                        new: base.clone(),
+                    },
+                );
+
+                continue;
+            }
+
             if let Some(level) = level
                 && level.part(base).is_none()
             {
@@ -853,6 +874,10 @@ fn version(
         let Some(VersionChange { old, new }) = versions.get(name) else {
             continue;
         };
+
+        if old == new {
+            continue;
+        }
 
         let root = cx.to_path(manifest.dir());
         let old = old.to_string();
@@ -1292,19 +1317,27 @@ impl Intent {
     }
 }
 
-/// The level of a bump: a part of the version, or a kind of change.
+/// The level of a bump: a part of the version, a kind of change, or keeping
+/// the current version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Level {
     Part(Part),
     Intent(Intent),
+    Same,
 }
 
 impl Level {
+    /// Whether this level changes the version.
+    fn is_bump(self) -> bool {
+        !matches!(self, Level::Same)
+    }
+
     /// The part to bump on `from`, or `None` if there is no compatible bump.
     fn part(self, from: &Version) -> Option<Part> {
         match self {
             Level::Part(part) => Some(part),
             Level::Intent(intent) => intent.part(from),
+            Level::Same => None,
         }
     }
 
@@ -1315,6 +1348,7 @@ impl Level {
             Level::Part(Part::Minor) => "--minor",
             Level::Part(Part::Patch) => "--patch",
             Level::Intent(intent) => intent.flag(),
+            Level::Same => "--same",
         }
     }
 }
@@ -1337,6 +1371,18 @@ impl VersionSet {
     /// Test if any level flag is given.
     fn has_levels(&self) -> bool {
         self.level.is_some() || !self.levels.is_empty()
+    }
+
+    /// Test if `--same` is given.
+    fn has_same(&self) -> bool {
+        self.level == Some(Level::Same)
+            || self.levels.iter().any(|(_, level)| *level == Level::Same)
+    }
+
+    /// Test if any level flag which changes a version is given.
+    fn has_bump_levels(&self) -> bool {
+        self.level.is_some_and(Level::is_bump)
+            || self.levels.iter().any(|(_, level)| level.is_bump())
     }
 
     /// Bump the given version at `level`, or only set the prerelease without
@@ -2578,6 +2624,7 @@ a = "^2.0.0" # Target.
     const MAJOR: Level = Level::Part(Part::Major);
     const FEATURE: Level = Level::Intent(Intent::Feature);
     const FIX: Level = Level::Intent(Intent::Fix);
+    const SAME: Level = Level::Same;
 
     fn named(levels: &[(&str, Level)]) -> Vec<(String, Level)> {
         levels.iter().map(|(n, l)| ((*n).to_owned(), *l)).collect()
@@ -2662,6 +2709,7 @@ a = "^2.0.0" # Target.
             "--major",
             "--minor",
             "--patch",
+            "--same",
         ];
 
         for (i, a) in flags.iter().enumerate() {
@@ -2976,6 +3024,114 @@ a = "^2.0.0" # Target.
         assert_eq!(
             error,
             "`--fix` has no compatible bump for a 0.0.z version: `a` (0.0.1), `b` (0.0.2)"
+        );
+    }
+
+    #[test]
+    fn same_keeps_current_versions() {
+        let candidates = [
+            explicit("a", "0.0.1"),
+            explicit("b", "1.2.3-rc.1"),
+            explicit("c", "1.0.0"),
+        ];
+        let groups = ResolvedGroups::default();
+        let none = HashSet::new();
+
+        let same_all = set(Some(SAME), &[]);
+        let planned = plan(&candidates, &groups, &none, &same_all).unwrap();
+        assert_eq!(planned.versions["a"], change("0.0.1", "0.0.1"));
+        assert_eq!(planned.versions["b"], change("1.2.3-rc.1", "1.2.3-rc.1"));
+        assert_eq!(planned.versions["c"], change("1.0.0", "1.0.0"));
+        assert!(is_per_crate_release(
+            &candidates,
+            &groups,
+            &none,
+            &same_all,
+            &planned.versions
+        ));
+
+        // Combined with a bumped crate and `--pre`, `--same` leaves its crate
+        // untouched while the bumped crate gets the prerelease.
+        let mixed = VersionSet {
+            pre: Some(semver::Prerelease::new("alpha.1").unwrap()),
+            ..set(None, &[("a", SAME), ("c", PATCH)])
+        };
+        let planned = plan(&candidates, &groups, &none, &mixed).unwrap();
+        assert_eq!(planned.versions.len(), 2);
+        assert_eq!(planned.versions["a"], change("0.0.1", "0.0.1"));
+        assert_eq!(planned.versions["c"], change("1.0.0", "1.0.1-alpha.1"));
+
+        // All crates at one version stay a bare release.
+        let uniform = [explicit("a", "0.1.0"), explicit("b", "0.1.0")];
+        let planned = plan(&uniform, &groups, &none, &same_all).unwrap();
+        assert!(!is_per_crate_release(
+            &uniform,
+            &groups,
+            &none,
+            &same_all,
+            &planned.versions
+        ));
+
+        // Naming a subset releases per crate.
+        let subset = set(None, &[("a", SAME)]);
+        let planned = plan(&uniform, &groups, &none, &subset).unwrap();
+        assert_eq!(planned.versions.len(), 1);
+        assert!(is_per_crate_release(
+            &uniform,
+            &groups,
+            &none,
+            &subset,
+            &planned.versions
+        ));
+    }
+
+    #[test]
+    fn same_with_groups_and_workspace() {
+        let candidates = [
+            explicit("foo", "1.0.0"),
+            explicit("foo-macros", "1.0.0"),
+            explicit("bar", "0.1.0"),
+        ];
+        let groups = groups(&candidates, &[&["foo", "foo-macros"]]);
+        let none = HashSet::new();
+
+        let subset = set(None, &[("foo", SAME)]);
+        let planned = plan(&candidates, &groups, &none, &subset).unwrap();
+        assert_eq!(planned.versions.len(), 2);
+        assert_eq!(planned.versions["foo"], change("1.0.0", "1.0.0"));
+        assert_eq!(planned.versions["foo-macros"], change("1.0.0", "1.0.0"));
+
+        let inherited_candidates = [inherited("a", "0.2.0"), inherited("b", "0.2.0")];
+        let subset = set(None, &[("a", SAME)]);
+        let planned = plan(
+            &inherited_candidates,
+            &ResolvedGroups::default(),
+            &none,
+            &subset,
+        )
+        .unwrap();
+        assert_eq!(planned.workspace, Some(v("0.2.0")));
+        assert_eq!(planned.versions.len(), 2);
+        assert!(!is_per_crate_release(
+            &inherited_candidates,
+            &ResolvedGroups::default(),
+            &none,
+            &subset,
+            &planned.versions
+        ));
+    }
+
+    #[test]
+    fn same_parses_like_level_flag() {
+        let opts = parse(&["--same", "--commit"]).unwrap();
+        assert!(opts.is_change());
+        assert_eq!(opts.levels().unwrap(), (Some(SAME), Vec::new()));
+
+        let opts = parse(&["--same", "a", "b", "--commit"]).unwrap();
+        assert!(opts.is_change());
+        assert_eq!(
+            opts.levels().unwrap(),
+            (None, named(&[("a", SAME), ("b", SAME)]))
         );
     }
 }
