@@ -103,7 +103,26 @@ the commit is made but tagging it fails, fix the cause and run
 `kick changes --save`, which goes on with the tags that are missing as long as the
 release commit is the last one.
 
-When you name only some of the crates, the release commit names every crate
+If the last commit already has the versions being released, because they were
+changed by hand or in another commit, give them with `--exact`. There is then
+nothing to commit, so kick tags the last commit instead of making one:
+
+```sh
+kick version --exact hello=0.2.0 --commit --save
+```
+
+```text
+...
+✓   0.0s committing · nothing to commit, tagging `HEAD`
+✓   0.0s tagging · `0.2.0`
+```
+
+This is refused while a `Cargo.toml` has changes which are not committed. If
+the check fixes something, there is something to commit, and a release commit is
+made as usual.
+
+When you name only some of the crates, as arguments, after a level flag or with
+`--exact <crate>=<version>`, the release commit names every crate
 whose version changes and tags each of them as `<crate>-<version>` rather than
 with the bare version, so releases of different crates in one repo don't share
 a tag:

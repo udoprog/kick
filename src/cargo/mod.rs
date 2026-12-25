@@ -61,11 +61,7 @@ pub(crate) fn open(cx: &Ctxt<'_>, manifest_path: &RelativePath) -> Result<Option
         return Ok(None);
     };
 
-    Ok(Some(Manifest {
-        doc: nondestructive::toml::from_slice(&input)
-            .with_context(|| Message::RelativePath(manifest_path.to_string()))?,
-        path: manifest_path.into(),
-    }))
+    Ok(Some(Manifest::parse(manifest_path, input.as_ref())?))
 }
 
 /// A parsed `Cargo.toml`.
@@ -77,6 +73,15 @@ pub(crate) struct Manifest {
 }
 
 impl Manifest {
+    /// Parse the content of the manifest at `path`.
+    pub(crate) fn parse(path: &RelativePath, input: &[u8]) -> Result<Self> {
+        Ok(Self {
+            doc: nondestructive::toml::from_slice(input)
+                .with_context(|| Message::RelativePath(path.to_string()))?,
+            path: path.into(),
+        })
+    }
+
     /// Path of the manifest.
     pub(crate) fn path(&self) -> &RelativePath {
         self.path.as_ref()
@@ -460,11 +465,7 @@ impl Manifest {
     /// Construct a manifest from a string for testing.
     #[cfg(test)]
     pub(crate) fn parse_for_test(path: &str, input: &str) -> Result<Self> {
-        Ok(Self {
-            doc: nondestructive::toml::from_slice(input)
-                .with_context(|| Message::RelativePath(path.to_owned()))?,
-            path: RelativePath::new(path).into(),
-        })
+        Self::parse(RelativePath::new(path), input.as_bytes())
     }
 
     /// Render the manifest to a string.

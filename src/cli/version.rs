@@ -6,7 +6,7 @@ use nondestructive::toml::{TableMut, Value};
 use semver::{Comparator, Op, Prerelease, Version, VersionReq};
 
 use crate::cargo;
-use crate::changes::{self, Change, ReleasePackage};
+use crate::changes::{self, Change, ReleaseManifest, ReleasePackage};
 use crate::cli::WithRepos;
 use crate::cli::check;
 use crate::cli::crate_names;
@@ -16,6 +16,7 @@ use crate::model::Repo;
 use crate::release::{Date, ReleaseOpts};
 use crate::urls::Urls;
 use crate::version_groups::{self, PackageVersion, ResolvedGroups};
+use crate::workspace::Crates;
 
 #[derive(Default, Debug, Parser)]
 pub(crate) struct Opts {
@@ -25,6 +26,10 @@ pub(crate) struct Opts {
     /// when none are named) to that version, while `--exact <crate>=<version>`
     /// sets a single crate. Either way, a crate in a `[[version_group]]` pulls
     /// in its whole group unless `--no-group` is given.
+    ///
+    /// The version may be the one a crate already has, to release it with
+    /// `--commit`. A crate set through `--exact <crate>=<version>` counts as
+    /// named there.
     #[arg(long, alias = "override")]
     exact: Vec<String>,
     /// Perform a major version bump.
@@ -72,6 +77,9 @@ pub(crate) struct Opts {
     /// named after the group's `name` or else its first published crate.
     /// Naming every crate which changes with none named, all at one version,
     /// makes the same release as naming none.
+    ///
+    /// If the last commit already has every version being released, and kick
+    /// has nothing to write, no commit is made and that one is tagged instead.
     #[arg(long)]
     commit: bool,
     /// Print the planned version changes, the files which would be saved and
@@ -329,6 +337,42 @@ fn release_packages(
         .collect()
 }
 
+/// The manifests of the crates in `versions`, which have the version each of
+/// them is released as.
+fn release_manifests(
+    workspace: &Crates,
+    versions: &HashMap<String, VersionChange>,
+) -> Result<Vec<ReleaseManifest>> {
+    let mut manifests = Vec::new();
+
+    for manifest in workspace.packages() {
+        let package = manifest.ensure_package()?;
+
+        let Some(change) = versions.get(package.name()?) else {
+            continue;
+        };
+
+        let inherited = version_groups::package_version(package, None)?.is_inherited();
+
+        let workspace = if inherited {
+            workspace
+                .workspace_of(manifest.dir())
+                .and_then(|(index, _)| workspace.manifests().nth(index))
+                .map(|manifest| manifest.path().to_owned())
+        } else {
+            None
+        };
+
+        manifests.push(ReleaseManifest {
+            path: manifest.path().to_owned(),
+            workspace,
+            version: change.new.clone(),
+        });
+    }
+
+    Ok(manifests)
+}
+
 /// Test if the release commit names its entries, which it does when the
 /// changed crates end up with different versions, or when the named crates
 /// don't cover every crate which would change with no crates named.
@@ -351,10 +395,10 @@ fn is_per_crate_release(
         return true;
     }
 
-    // With crates named by a level flag there is no one bump to compare
-    // against, so the release is per crate unless it changes every crate which
-    // has a version.
-    if !version_set.levels.is_empty() {
+    // With crates named by a level flag or `--exact <crate>=<version>` there is
+    // no one bump to compare against, so the release is per crate unless it
+    // covers every crate which has a version.
+    if !version_set.levels.is_empty() || !version_set.crates.is_empty() {
         return candidates
             .iter()
             .any(|c| c.version.version().is_some() && !versions.contains_key(&c.name));
@@ -909,7 +953,7 @@ fn version(
         .step("updating Cargo.lock")
         .run(|step| update_locks(step, cx, workspace, &changed))?;
 
-    if opts.commit {
+    let release = if opts.commit {
         let per_crate = is_per_crate_release(&candidates, &groups, filter, version_set, &versions);
 
         let (path, version, packages) = if !per_crate {
@@ -933,14 +977,13 @@ fn version(
             (repo.path().to_owned(), first.version.clone(), packages)
         };
 
-        changes::check_release_tags(scope, cx, &path, &version, &packages)?;
+        let manifests = release_manifests(workspace, &versions)?;
 
-        cx.change(Change::ReleaseCommit {
-            path,
-            version,
-            packages,
-        })?;
-    }
+        changes::check_release_tags(scope, cx, &path, &version, &packages, &manifests)?;
+        Some((path, version, packages, manifests))
+    } else {
+        None
+    };
 
     if !opts.no_check {
         // Check the workspace as it is with the staged version changes, so
@@ -952,6 +995,21 @@ fn version(
         // latest versions.
         check::check_crates(scope, cx, repo, &crates, &mut urls, None)
             .context(Message::VersionCheckWithChanged)?;
+    }
+
+    if let Some((path, version, packages, manifests)) = release {
+        // NB: Fixes staged by the check have to be committed, even if the
+        // versions already are.
+        let tag_only =
+            changes::check_release_tags(scope, cx, &path, &version, &packages, &manifests)?;
+
+        cx.change(Change::ReleaseCommit {
+            path,
+            version,
+            packages,
+            manifests,
+            tag_only,
+        })?;
     }
 
     Ok(())
@@ -978,7 +1036,7 @@ const CARGO_LOCK: &str = "Cargo.lock";
 fn update_locks(
     scope: &Scope,
     cx: &Ctxt<'_>,
-    workspace: &crate::workspace::Crates,
+    workspace: &Crates,
     versions: &HashMap<String, VersionChange>,
 ) -> Result<()> {
     if versions.is_empty() {
@@ -1901,6 +1959,66 @@ mod tests {
             release_packages(&versions, &groups),
             [package("foo", "1.0.1")]
         );
+    }
+
+    /// Set the version of each crate, like `--exact <crate>=<version>`.
+    fn exact(crates: &[(&str, &str)]) -> VersionSet {
+        VersionSet {
+            crates: crates
+                .iter()
+                .map(|(name, version)| ((*name).to_owned(), v(version)))
+                .collect(),
+            ..VersionSet::default()
+        }
+    }
+
+    #[test]
+    fn exact_crates_release_per_crate_unless_all_are_covered() {
+        let candidates = [explicit("foo", "1.0.0"), explicit("bar", "1.0.0")];
+        let ungrouped = ResolvedGroups::default();
+        let grouped = groups(&candidates, &[&["foo", "bar"]]);
+        let none = HashSet::new();
+
+        let one = exact(&[("foo", "1.1.0")]);
+        let all = exact(&[("foo", "1.1.0"), ("bar", "1.1.0")]);
+        let different = exact(&[("foo", "1.1.0"), ("bar", "1.2.0")]);
+        let same = exact(&[("bar", "1.0.0")]);
+
+        for (candidates, groups, set, expected) in [
+            (&candidates[..], &ungrouped, &one, true),
+            (&candidates[..], &ungrouped, &same, true),
+            (&candidates[..], &ungrouped, &all, false),
+            (&candidates[..], &ungrouped, &different, true),
+            (&candidates[..], &grouped, &one, false),
+            (&candidates[..1], &ungrouped, &one, false),
+        ] {
+            let Plan { versions, .. } = plan(candidates, groups, &none, set).unwrap();
+
+            assert_eq!(
+                is_per_crate_release(candidates, groups, &none, set, &versions),
+                expected,
+                "{versions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_crate_covers_workspace_version() {
+        let candidates = [inherited("foo", "1.0.0"), inherited("bar", "1.0.0")];
+        let groups = ResolvedGroups::default();
+        let none = HashSet::new();
+        let set = exact(&[("foo", "1.1.0")]);
+
+        let Plan { versions, .. } = plan(&candidates, &groups, &none, &set).unwrap();
+
+        assert_eq!(versions.len(), 2);
+        assert!(!is_per_crate_release(
+            &candidates,
+            &groups,
+            &none,
+            &set,
+            &versions
+        ));
     }
 
     #[test]

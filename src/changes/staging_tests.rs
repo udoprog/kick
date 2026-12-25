@@ -2250,6 +2250,7 @@ fn release_with_existing_tag_changes_nothing() {
         RelativePath::new("proj"),
         &semver::Version::new(0, 2, 0),
         &[],
+        &[],
     )
     .unwrap_err()
     .to_string();
@@ -2402,6 +2403,12 @@ fn release_commit_without_written_files_fails() {
             path: "proj".into(),
             version: semver::Version::new(0, 2, 0),
             packages: Vec::new(),
+            manifests: vec![super::ReleaseManifest {
+                path: "proj/Cargo.toml".into(),
+                workspace: None,
+                version: semver::Version::new(0, 2, 0),
+            }],
+            tag_only: false,
         })
     });
 
@@ -2410,6 +2417,185 @@ fn release_commit_without_written_files_fails() {
     assert!(log.contains("kick wrote no changes to commit"), "{log}");
     assert_eq!(last_commit(&project).0, "initial");
     assert!(git_lines(&project, &["tag"]).is_empty());
+}
+
+/// Set the exact version `set` and release it, without checking the repo.
+fn release_exact<'a>(project: &'a Project, set: &str) -> Ctxt<'a> {
+    let args = ["--exact", set, "--no-check", "--commit"];
+    let ((), cx) = project.with_cx(|r| crate::cli::version::entry(r, &version(&args)));
+    cx
+}
+
+/// The descriptions of the staged releases.
+fn described_releases(cx: &Ctxt<'_>) -> Vec<String> {
+    cx.changes()
+        .iter()
+        .filter(|c| matches!(c.change, Change::ReleaseCommit { .. }))
+        .map(|c| c.change.to_string())
+        .collect()
+}
+
+#[test]
+fn release_of_exact_crate_is_per_crate() {
+    for (set, tag) in [("sub=0.2.0", "sub-0.2.0"), ("proj=0.2.0", "proj-0.2.0")] {
+        let project = Project::new();
+        add_sub_crate(&project, "0.1.0");
+        init_git(&project);
+
+        let cx = release_exact(&project, set);
+        let (log, failed) = apply_logged(&cx, true, false);
+        assert_eq!(failed, 0, "{log}");
+        assert_eq!(last_commit(&project).0, format!("Release {tag}"));
+        assert_eq!(git_lines(&project, &["tag"]), [tag]);
+    }
+}
+
+/// A version which is already committed is released by tagging the last commit,
+/// also of a crate which is not the primary one.
+#[test]
+fn release_of_committed_version_tags_head() {
+    for (set, tag) in [("sub=0.1.0", "sub-0.1.0"), ("proj=0.1.0", "proj-0.1.0")] {
+        let project = Project::new();
+        add_sub_crate(&project, "0.1.0");
+        init_git(&project);
+        fs::write(project.path("notes.txt"), "edited\n").unwrap();
+        let head = git_lines(&project, &["rev-parse", "HEAD"]);
+
+        let cx = release_exact(&project, set);
+        assert_eq!(
+            described_releases(&cx),
+            [format!("proj: Tag `HEAD` as `{tag}`")]
+        );
+
+        let (log, failed) = apply_logged(&cx, false, false);
+        assert_eq!(failed, 0, "{log}");
+        assert!(log.contains("would tag `HEAD`"), "{log}");
+        assert!(log.contains(&format!("Would make tag `{tag}`")), "{log}");
+        assert!(!log.contains("Would make commit"), "{log}");
+        assert!(git_lines(&project, &["tag"]).is_empty());
+        drop(cx);
+
+        // Once it is tagged there is nothing left to do.
+        for _ in 0..2 {
+            let cx = release_exact(&project, set);
+            let (log, failed) = apply_logged(&cx, true, false);
+            assert_eq!(failed, 0, "{log}");
+            assert_eq!(git_lines(&project, &["rev-parse", "HEAD"]), head);
+            assert_eq!(git_lines(&project, &["tag", "--points-at"]), [tag]);
+        }
+    }
+}
+
+#[test]
+fn release_of_committed_version_of_only_crate_is_bare() {
+    let project = Project::new();
+    init_git(&project);
+
+    let cx = release_exact(&project, "proj=0.1.0");
+    let (log, failed) = apply_logged(&cx, true, false);
+    assert_eq!(failed, 0, "{log}");
+    assert_eq!(last_commit(&project).0, "initial");
+    assert_eq!(git_lines(&project, &["tag", "--points-at"]), ["0.1.0"]);
+}
+
+#[test]
+fn release_of_committed_workspace_version_tags_head() {
+    let project = Project::new();
+    fs::write(
+        project.path("Cargo.toml"),
+        "[workspace]\n\
+         members = [\"sub\"]\n\
+         \n\
+         [workspace.package]\n\
+         version = \"0.1.0\"\n\
+         \n\
+         [package]\n\
+         name = \"proj\"\n\
+         version.workspace = true\n\
+         edition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(project.path("sub/src")).unwrap();
+    fs::write(project.path("sub/src/lib.rs"), "").unwrap();
+    fs::write(
+        project.path("sub/Cargo.toml"),
+        "[package]\nname = \"sub\"\nversion.workspace = true\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    init_git(&project);
+
+    let cx = release_exact(&project, "sub=0.1.0");
+    let (log, failed) = apply_logged(&cx, true, false);
+    assert_eq!(failed, 0, "{log}");
+    assert_eq!(last_commit(&project).0, "initial");
+    assert_eq!(git_lines(&project, &["tag", "--points-at"]), ["0.1.0"]);
+}
+
+#[test]
+fn release_of_committed_version_is_refused_with_modified_manifest() {
+    let project = Project::new();
+    init_git(&project);
+    fs::write(
+        project.path("Cargo.toml"),
+        format!("{}\n", project.read("Cargo.toml")),
+    )
+    .unwrap();
+
+    let cx = release_exact(&project, "0.1.0");
+    let (log, failed) = apply_logged(&cx, true, false);
+    assert_eq!(failed, 1, "{log}");
+    assert!(log.contains("kick wrote no changes to commit"), "{log}");
+    assert!(git_lines(&project, &["tag"]).is_empty());
+}
+
+#[test]
+fn release_of_committed_version_is_refused_with_tag_of_another_commit() {
+    let project = Project::new();
+    init_git(&project);
+    let proj = project.path("");
+    git(&proj, &["tag", "0.1.0"]);
+    git(&proj, &["commit", "-q", "--allow-empty", "-m", "next"]);
+
+    let cx = release_exact(&project, "0.1.0");
+    assert_eq!(failed_repos(&cx), ["proj"]);
+    assert!(cx.changes().is_empty());
+}
+
+/// What `HEAD` has is looked at again when the tag is made.
+#[test]
+fn release_of_committed_version_is_refused_once_head_has_another() {
+    let project = Project::new();
+    init_git(&project);
+
+    let cx = release_exact(&project, "0.1.0");
+
+    let manifest = project.read("Cargo.toml").replace("0.1.0", "0.1.1");
+    fs::write(project.path("Cargo.toml"), manifest).unwrap();
+    git(&project.path(""), &["commit", "-q", "-a", "-m", "next"]);
+
+    let (log, failed) = apply_logged(&cx, true, false);
+    assert_eq!(failed, 1, "{log}");
+    assert!(log.contains("kick wrote no changes to commit"), "{log}");
+    assert!(git_lines(&project, &["tag"]).is_empty());
+}
+
+/// Fixes from the check are something to commit, even if the version is not.
+#[test]
+fn release_of_committed_version_commits_fixes_from_check() {
+    let project = Project::new();
+    init_git(&project);
+
+    let args = ["--exact", "0.1.0", "--commit"];
+    let ((), cx) = project.with_cx(|r| crate::cli::version::entry(r, &version(&args)));
+    assert_eq!(
+        described_releases(&cx),
+        ["proj: Release commit `Release 0.1.0`"]
+    );
+
+    let (log, failed) = apply_logged(&cx, true, false);
+    assert_eq!(failed, 0, "{log}");
+    assert_eq!(last_commit(&project).0, "Release 0.1.0");
+    assert_eq!(git_lines(&project, &["tag", "--points-at"]), ["0.1.0"]);
 }
 
 /// Publishes to nowhere, recording what it was asked to do.

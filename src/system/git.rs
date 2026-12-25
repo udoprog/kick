@@ -8,6 +8,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use bstr::ByteSlice;
 use fanfare::Scope;
+use relative_path::RelativePath;
 use reqwest::Url;
 
 use crate::env::SecretString;
@@ -203,6 +204,28 @@ impl Git {
             dir,
             &["log", "-1", "--no-show-signature", "--format=%s", "HEAD"],
         )
+    }
+
+    /// The content of the file at `path`, relative to `dir`, in the commit
+    /// `HEAD` is at, or `None` if it has no such file.
+    #[tracing::instrument(skip_all, fields(dir = ?dir.as_ref(), command = ?self.path))]
+    pub(crate) fn head_file(
+        &self,
+        scope: &Scope,
+        dir: impl AsRef<Path>,
+        path: &RelativePath,
+    ) -> Result<Option<Vec<u8>>> {
+        let dir = dir.as_ref();
+        // NB: Without the `./`, the path is relative to the root of the
+        // checkout.
+        let rev = format!("HEAD:./{path}");
+
+        if !self.rev_exists(scope, dir, &rev)? {
+            return Ok(None);
+        }
+
+        let output = self.query_checked(scope, dir, &["cat-file", "blob", &rev])?;
+        Ok(Some(output.stdout))
     }
 
     /// Run git with the given arguments in `dir`, capturing its output.

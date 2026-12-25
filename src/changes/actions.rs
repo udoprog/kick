@@ -12,8 +12,8 @@ use relative_path::{RelativePath, RelativePathBuf};
 use semver::Version;
 
 use super::{
-    AllowDirty, Change, ChangeWrapper, NoVerify, ReleaseFiles, ReleaseLeft, ReleasePackage,
-    RepoMatcher, log_error, release_message,
+    AllowDirty, Change, ChangeWrapper, CommitLeft, NoVerify, ReleaseFiles, ReleaseLeft,
+    ReleaseManifest, ReleasePackage, RepoMatcher, log_error, release_message,
 };
 use crate::cli::publish::{self, CargoPublish, CircularDev, ManifestBackup};
 use crate::ctxt::Ctxt;
@@ -538,9 +538,11 @@ where
                     path,
                     version,
                     packages,
+                    manifests,
+                    ..
                 } => {
                     self.clean.releases = self.clean.releases.saturating_add(1);
-                    self.release(&task, path, version, packages)
+                    self.release(&task, path, version, packages, manifests)
                 }
                 Change::Publish {
                     name, manifest_dir, ..
@@ -582,6 +584,7 @@ where
         path: &RelativePath,
         version: &Version,
         packages: &[ReleasePackage],
+        manifests: &[ReleaseManifest],
     ) -> Result<()> {
         let message = release_message(version, packages);
         let dir = self.cx.display(path);
@@ -610,12 +613,24 @@ where
                 rel,
                 version,
                 packages,
+                manifests,
                 &release,
             )?;
 
-            if left.committed {
-                step.result(format!("`{message}`, already made"));
-                return Ok(left.tags);
+            match left.commit {
+                CommitLeft::Missing => {}
+                CommitLeft::Made => {
+                    step.result(format!("`{message}`, already made"));
+                    return Ok(left.tags);
+                }
+                CommitLeft::Unneeded => {
+                    step.result(if left.tags.is_empty() {
+                        "nothing to commit, `HEAD` is already tagged"
+                    } else {
+                        "nothing to commit, tagging `HEAD`"
+                    });
+                    return Ok(left.tags);
+                }
             }
 
             if release.commit.is_empty() {

@@ -31,6 +31,7 @@ use crate::model::RepoRef;
 use crate::overlay::{self, Expected, PendingWrite};
 use crate::system::Git;
 use crate::tilde::Tilde;
+use crate::version_groups::{PackageVersion, package_version};
 use crate::workspace::{CARGO_TOML, Crates};
 
 use self::actions::{Actions, Cargo, SystemCargo};
@@ -1762,6 +1763,8 @@ fn preview_action(
             path,
             version,
             packages,
+            manifests,
+            ..
         } => {
             let message = release_message(version, packages);
             let dir = cx.display(path);
@@ -1773,7 +1776,9 @@ fn preview_action(
             let left = match release {
                 Ok(release) => {
                     release.warn_left_out(&dir);
-                    ReleaseLeft::find(scope, cx, matcher, path, version, packages, &release)?
+                    ReleaseLeft::find(
+                        scope, cx, matcher, path, version, packages, manifests, &release,
+                    )?
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -1782,16 +1787,21 @@ fn preview_action(
                     );
 
                     ReleaseLeft {
-                        committed: false,
+                        commit: CommitLeft::Missing,
                         tags: release_tags(version, packages),
                     }
                 }
             };
 
-            if left.committed {
-                tracing::info!("Commit `{message}` is already made");
-            } else {
-                tracing::info!("Would make commit `{message}`");
+            match left.commit {
+                CommitLeft::Missing => tracing::info!("Would make commit `{message}`"),
+                CommitLeft::Made => tracing::info!("Commit `{message}` is already made"),
+                CommitLeft::Unneeded if left.tags.is_empty() => {
+                    tracing::info!("Nothing to commit, and `HEAD` is already tagged");
+                }
+                CommitLeft::Unneeded => {
+                    tracing::info!("Nothing to commit, would tag `HEAD`");
+                }
             }
 
             for tag in left.tags {
@@ -2222,6 +2232,16 @@ pub(crate) enum Change {
         /// existed still load and encode the same.
         #[musli(default, skip_encoding_if = Vec::is_empty)]
         packages: Vec<ReleasePackage>,
+        /// The manifests of every crate released. If the commit `HEAD` is at
+        /// already has their versions, it is tagged without making another.
+        ///
+        /// This and `tag_only` are left out of the encoding like `packages`.
+        #[musli(default, skip_encoding_if = Vec::is_empty)]
+        manifests: Vec<ReleaseManifest>,
+        /// If there was nothing to commit when the release was staged. This
+        /// only describes the change, it is found out again when applied.
+        #[musli(default, skip_encoding_if = is_false)]
+        tag_only: bool,
     },
     /// Perform a publish action somewhere.
     Publish {
@@ -2287,6 +2307,58 @@ pub(crate) struct ReleasePackage {
     pub(crate) version: Version,
 }
 
+/// The manifest of a crate which is released.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+pub(crate) struct ReleaseManifest {
+    /// The path of the manifest.
+    pub(crate) path: RelativePathBuf,
+    /// The path of the workspace manifest, if the version is inherited from it.
+    pub(crate) workspace: Option<RelativePathBuf>,
+    /// The version the crate is released as.
+    #[musli(with = musli::serde)]
+    pub(crate) version: Version,
+}
+
+impl ReleaseManifest {
+    /// Test if the crate has the version it is released as in the commit
+    /// `HEAD` is at, for the repo in `path`.
+    ///
+    /// A manifest which can't be made sense of doesn't have it.
+    fn is_in_head(
+        &self,
+        scope: &Scope,
+        cx: &Ctxt<'_>,
+        git: &Git,
+        path: &RelativePath,
+    ) -> Result<bool> {
+        let open = |manifest: &RelativePath| -> Result<Option<Manifest>> {
+            let content = git.head_file(scope, cx.to_path(path), &path.relative(manifest))?;
+            Ok(content.and_then(|content| Manifest::parse(manifest, &content).ok()))
+        };
+
+        let workspace = match &self.workspace {
+            Some(workspace) => open(workspace)?.and_then(|manifest| {
+                Version::parse(manifest.as_workspace()?.package_version()?).ok()
+            }),
+            None => None,
+        };
+
+        let Some(manifest) = open(&self.path)? else {
+            return Ok(false);
+        };
+
+        let version = manifest
+            .as_package()
+            .and_then(|package| package_version(package, workspace.as_ref()).ok());
+
+        Ok(version.as_ref().and_then(PackageVersion::version) == Some(&self.version))
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// The message of a release commit: `Release <version>`, or with packages
 /// `Release <package>-<version>, ..`.
 fn release_message(version: &Version, packages: &[ReleasePackage]) -> String {
@@ -2321,11 +2393,23 @@ fn release_tag(package: &ReleasePackage) -> String {
     format!("{}-{}", package.name, package.version)
 }
 
+/// If the commit of a release is yet to be made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommitLeft {
+    /// It is yet to be made.
+    Missing,
+    /// It is already made, and is what `HEAD` is at.
+    Made,
+    /// There is nothing to commit, since the commit `HEAD` is at has every
+    /// version of the release.
+    Unneeded,
+}
+
 /// What is left to make of a release.
 #[derive(Debug, PartialEq, Eq)]
 struct ReleaseLeft {
-    /// The release commit is already made, and is what `HEAD` is at.
-    committed: bool,
+    /// The commit which is tagged.
+    commit: CommitLeft,
     /// The tags which are yet to be made.
     tags: Vec<String>,
 }
@@ -2334,9 +2418,11 @@ impl ReleaseLeft {
     /// Find what is left to make of the release in `path`, where `files` are
     /// those which would be committed.
     ///
-    /// It is an error if any of the tags exist, except for those of a release
-    /// commit which has already been made. Making the tags of one can fail, and
-    /// is then picked up from there.
+    /// It is an error if any of the tags exist, except for those of `HEAD` when
+    /// that is what is tagged: either a release commit which has already been
+    /// made, since making the tags of one can fail and is then picked up from
+    /// there, or one where the `manifests` already have the released versions.
+    #[allow(clippy::too_many_arguments)]
     fn find(
         scope: &Scope,
         cx: &Ctxt<'_>,
@@ -2344,6 +2430,7 @@ impl ReleaseLeft {
         path: &RelativePath,
         version: &Version,
         packages: &[ReleasePackage],
+        manifests: &[ReleaseManifest],
         files: &ReleaseFiles,
     ) -> Result<Self> {
         let git = cx.require_git()?;
@@ -2367,10 +2454,17 @@ impl ReleaseLeft {
                 .iter()
                 .any(|w| !w.is_unchanged() && matcher.match_path(&w.path) == repo);
 
-        let committed =
-            in_place && git.head_subject(scope, &dir)?.as_deref() == Some(message.as_str());
+        let commit = if !in_place {
+            CommitLeft::Missing
+        } else if git.head_subject(scope, &dir)?.as_deref() == Some(message.as_str()) {
+            CommitLeft::Made
+        } else if is_released_in_head(scope, cx, git, path, manifests)? {
+            CommitLeft::Unneeded
+        } else {
+            CommitLeft::Missing
+        };
 
-        if committed {
+        if commit != CommitLeft::Missing {
             let made = git.head_tags(scope, &dir)?;
             tags.retain(|tag| !made.contains(tag));
             existing.retain(|tag| !made.contains(tag));
@@ -2388,11 +2482,31 @@ impl ReleaseLeft {
             }));
         }
 
-        Ok(Self { committed, tags })
+        Ok(Self { commit, tags })
     }
 }
 
-/// Fail if the release commit can't be tagged, before anything is staged.
+/// Test if the commit `HEAD` is at has the versions of all `manifests`. Without
+/// any there is nothing to go by, so it does not.
+fn is_released_in_head(
+    scope: &Scope,
+    cx: &Ctxt<'_>,
+    git: &Git,
+    path: &RelativePath,
+    manifests: &[ReleaseManifest],
+) -> Result<bool> {
+    for manifest in manifests {
+        if !manifest.is_in_head(scope, cx, git, path)? {
+            return Ok(false);
+        }
+    }
+
+    Ok(!manifests.is_empty())
+}
+
+/// Fail if the release can't be tagged with the changes staged so far.
+///
+/// Returns `true` if there is nothing to commit, so that `HEAD` is tagged.
 ///
 /// This leaves it to making the commit to fail without a git repository.
 pub(crate) fn check_release_tags(
@@ -2401,21 +2515,24 @@ pub(crate) fn check_release_tags(
     path: &RelativePath,
     version: &Version,
     packages: &[ReleasePackage],
-) -> Result<()> {
+    manifests: &[ReleaseManifest],
+) -> Result<bool> {
     let Some(git) = cx.system.git.first() else {
-        return Ok(());
+        return Ok(false);
     };
 
     let dir = cx.to_path(path);
 
     if !git.is_work_tree(scope, &dir)? {
-        return Ok(());
+        return Ok(false);
     }
 
     let files = ReleaseFiles::find(scope, cx.fs, git, &dir, &[])?;
     let matcher = RepoMatcher::new(cx);
-    ReleaseLeft::find(scope, cx, &matcher, path, version, packages, &files)?;
-    Ok(())
+    let left = ReleaseLeft::find(
+        scope, cx, &matcher, path, version, packages, manifests, &files,
+    )?;
+    Ok(left.commit != CommitLeft::Missing)
 }
 
 /// The modified tracked files of a repo a release commit is made in, relative
@@ -2630,6 +2747,22 @@ impl fmt::Display for Change {
                 path,
                 version,
                 packages,
+                tag_only: true,
+                ..
+            } => {
+                let tags = release_tags(version, packages)
+                    .iter()
+                    .map(|tag| format!("`{tag}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+
+                write!(f, "{path}: Tag `HEAD` as {tags}")
+            }
+            Change::ReleaseCommit {
+                path,
+                version,
+                packages,
+                ..
             } => {
                 write!(
                     f,
@@ -2740,8 +2873,9 @@ mod tests {
 
     use super::{
         AllowDirty, Change, ChangeWrapper, ChangesFile, ENCODING, Expected, NoVerify,
-        ReleasePackage, Target, apply_all, escape_path, load_changes, release_message,
-        release_tags, save_changes, save_changes_v2, with_rust_version, without_rust_version,
+        ReleaseManifest, ReleasePackage, Target, apply_all, escape_path, load_changes,
+        release_message, release_tags, save_changes, save_changes_v2, with_rust_version,
+        without_rust_version,
     };
     use crate::cargo::{Manifest, RustVersion};
     use crate::workspace::Crates;
@@ -2752,6 +2886,8 @@ mod tests {
                 path: RelativePathBuf::from(path),
                 version: Version::new(1, 0, 0),
                 packages: Vec::new(),
+                manifests: Vec::new(),
+                tag_only: false,
             },
             written,
         }
@@ -2800,23 +2936,53 @@ mod tests {
 
         let change = Change::ReleaseCommit {
             path: RelativePathBuf::from("crates/foo"),
-            version,
+            version: version.clone(),
             packages: packages.to_vec(),
+            manifests: Vec::new(),
+            tag_only: false,
         };
 
         assert_eq!(
             change.to_string(),
             "crates/foo: Release commit `Release foo-0.2.1, bar-0.3.0-alpha.1`"
         );
+
+        let change = Change::ReleaseCommit {
+            path: RelativePathBuf::from("crates/foo"),
+            version,
+            packages: packages.to_vec(),
+            manifests: Vec::new(),
+            tag_only: true,
+        };
+
+        assert_eq!(
+            change.to_string(),
+            "crates/foo: Tag `HEAD` as `foo-0.2.1`, `bar-0.3.0-alpha.1`"
+        );
     }
 
     #[test]
     fn release_commit_packages_round_trip() {
+        let manifests = vec![
+            ReleaseManifest {
+                path: RelativePathBuf::from("crates/foo/Cargo.toml"),
+                workspace: None,
+                version: Version::new(0, 2, 1),
+            },
+            ReleaseManifest {
+                path: RelativePathBuf::from("crates/foo-macros/Cargo.toml"),
+                workspace: Some(RelativePathBuf::from("Cargo.toml")),
+                version: Version::new(0, 2, 1),
+            },
+        ];
+
         let changes = vec![ChangeWrapper {
             change: Change::ReleaseCommit {
                 path: RelativePathBuf::from("crates/foo"),
                 version: Version::new(0, 2, 1),
                 packages: vec![package("foo", "0.2.1"), package("foo-macros", "0.2.1")],
+                manifests: manifests.clone(),
+                tag_only: true,
             },
             written: false,
         }];
@@ -2824,9 +2990,18 @@ mod tests {
         let bytes = ENCODING.to_vec(&changes).unwrap();
         let decoded: Vec<ChangeWrapper> = ENCODING.from_slice(&bytes).unwrap();
 
-        let Change::ReleaseCommit { packages, .. } = &decoded[0].change else {
+        let Change::ReleaseCommit {
+            packages,
+            manifests: decoded_manifests,
+            tag_only,
+            ..
+        } = &decoded[0].change
+        else {
             panic!("expected a release commit");
         };
+
+        assert_eq!(*decoded_manifests, manifests);
+        assert!(*tag_only);
 
         assert_eq!(
             packages,
@@ -3020,6 +3195,8 @@ mod tests {
                     path: RelativePathBuf::from("crates/a"),
                     version: Version::parse("1.2.3-alpha.1+build").unwrap(),
                     packages: Vec::new(),
+                    manifests: Vec::new(),
+                    tag_only: false,
                 },
                 written: true,
             },
