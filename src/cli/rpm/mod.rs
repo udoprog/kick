@@ -142,7 +142,7 @@ impl Packager for RpmPackager<'_> {
     fn add_binary(&mut self, path: &Path, dest: &RelativePath) -> Result<()> {
         self.builder
             .insert_file(dest)
-            .from_path(path)
+            .from_filesystem(self.fs, path)
             .context(Message::RpmAddFile)?
             .mode(u32::from(Mode::EXECUTABLE.regular_file()));
 
@@ -172,7 +172,7 @@ impl Packager for RpmPackager<'_> {
         let file = self
             .builder
             .insert_file(dest)
-            .from_path(path)
+            .from_filesystem(self.fs, path)
             .context(Message::RpmAddFile)?
             .mode(u32::from(mode.regular_file()));
 
@@ -181,5 +181,67 @@ impl Packager for RpmPackager<'_> {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::io::Read;
+    use std::time::{Duration, SystemTime};
+
+    use kolli::rpm;
+    use relative_path::RelativePath;
+
+    use super::RpmPackager;
+    use crate::config::PackageFile;
+    use crate::packaging::Packager;
+    use crate::testing;
+
+    // Only files which aren't executable, since the requirements of those which
+    // are get read from disk.
+    #[test]
+    fn packages_files_from_the_filesystem() {
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let (fs, path) = testing::memory_file(b"contents", modified);
+
+        let file = PackageFile {
+            mode: Some("640".parse().unwrap()),
+            ..PackageFile::default()
+        };
+
+        let mut builder = rpm::Builder::new("tool", "noarch");
+        builder.version("1.0.0");
+        let mut requires = BTreeSet::new();
+
+        RpmPackager {
+            fs: &fs,
+            builder: &mut builder,
+            requires: &mut requires,
+        }
+        .add_file(&file, &path, RelativePath::new("usr/share/tool/notes"))
+        .unwrap();
+
+        let mut out = Vec::new();
+        builder.write_to(&mut out).unwrap();
+
+        let mut reader = rpm::Reader::new(out.as_slice()).unwrap();
+        let mut files = reader.files().unwrap();
+        let mut found = Vec::new();
+
+        while let Some(mut file) = files.next_file().unwrap() {
+            if !matches!(file.kind(), rpm::FileKind::File) {
+                continue;
+            }
+
+            let mut contents = Vec::new();
+            file.read_to_end(&mut contents).unwrap();
+            assert_eq!(contents, b"contents");
+            assert_eq!(file.mtime(), 1_700_000_000);
+            found.push((file.path().to_owned(), file.mode()));
+        }
+
+        assert_eq!(found, [("usr/share/tool/notes".to_owned(), 0o100640)]);
+        assert!(requires.is_empty());
     }
 }

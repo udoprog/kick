@@ -4,8 +4,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
-use terrarium::{Filesystem, Memory, Real};
+use terrarium::{FileTimes, Filesystem, Memory, Real};
 
 use crate::config::{self, Distribution, Os};
 use crate::ctxt::{Ctxt, Paths};
@@ -27,6 +28,16 @@ pub(crate) fn memory() -> (Filesystem, PathBuf) {
     let dir = PathBuf::from(if cfg!(windows) { r"C:\dir" } else { "/dir" });
     fs.create_dir_all(&dir).unwrap();
     (fs, dir)
+}
+
+/// A file in memory with the given contents and modification time.
+pub(crate) fn memory_file(contents: &[u8], modified: SystemTime) -> (Filesystem, PathBuf) {
+    let (fs, dir) = memory();
+    let path = dir.join("file");
+    fs.write(&path, contents).unwrap();
+    fs.set_times(&path, FileTimes::new().set_modified(modified))
+        .unwrap();
+    (fs, path)
 }
 
 /// Call `f` with a repo in the directory `app` of a temporary root, which is

@@ -171,7 +171,7 @@ impl Packager for DebianPackager<'_> {
         let file = self
             .builder
             .insert_file(dest)
-            .from_path(path)
+            .from_filesystem(self.fs, path)
             .context(Message::DebAddFile)?
             .mode(u32::from(Mode::EXECUTABLE.regular_file()));
 
@@ -189,7 +189,7 @@ impl Packager for DebianPackager<'_> {
         let file = self
             .builder
             .insert_file(dest)
-            .from_path(path)
+            .from_filesystem(self.fs, path)
             .context(Message::DebAddFile)?
             .mode(u32::from(mode.regular_file()));
 
@@ -207,10 +207,71 @@ impl Packager for DebianPackager<'_> {
 
 #[cfg(test)]
 mod tests {
-    use kolli::deb;
+    use std::io::Read;
+    use std::time::{Duration, SystemTime};
 
-    use super::{architecture, debian_name, maintainer, relation};
-    use crate::config::VersionRequirement;
+    use kolli::deb;
+    use relative_path::RelativePath;
+
+    use super::{DebianPackager, architecture, debian_name, maintainer, relation};
+    use crate::config::{PackageFile, VersionRequirement};
+    use crate::packaging::Packager;
+    use crate::testing;
+
+    #[test]
+    fn packages_files_from_the_filesystem() {
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let (fs, path) = testing::memory_file(b"contents", modified);
+
+        let file = PackageFile {
+            mode: Some("640".parse().unwrap()),
+            ..PackageFile::default()
+        };
+
+        let mut builder = deb::Builder::new("tool", deb::Architecture::Amd64);
+        builder.version("1.0.0");
+
+        let mut packager = DebianPackager {
+            fs: &fs,
+            builder: &mut builder,
+        };
+
+        packager
+            .add_binary(&path, RelativePath::new("usr/bin/tool"))
+            .unwrap();
+        packager
+            .add_file(&file, &path, RelativePath::new("usr/share/tool/notes"))
+            .unwrap();
+
+        let mut out = Vec::new();
+        builder.write_to(&mut out).unwrap();
+
+        let mut reader = deb::Reader::new(out.as_slice()).unwrap();
+        let mut files = reader.files().unwrap();
+        let mut found = Vec::new();
+
+        while let Some(mut file) = files.next_file().unwrap() {
+            if !matches!(file.kind(), deb::FileKind::File) {
+                continue;
+            }
+
+            let mut contents = Vec::new();
+            file.read_to_end(&mut contents).unwrap();
+            assert_eq!(contents, b"contents", "{}", file.path());
+            assert_eq!(file.mtime(), 1_700_000_000, "{}", file.path());
+            found.push((file.path().to_owned(), file.mode() & 0o7777));
+        }
+
+        found.sort();
+
+        assert_eq!(
+            found,
+            [
+                ("usr/bin/tool".to_owned(), 0o755),
+                ("usr/share/tool/notes".to_owned(), 0o640),
+            ]
+        );
+    }
 
     #[test]
     fn debian_architectures() {

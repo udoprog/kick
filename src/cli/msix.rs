@@ -6,6 +6,7 @@ use clap::Parser;
 use fanfare::Scope;
 use kolli::msix;
 use relative_path::RelativePath;
+use terrarium::Filesystem;
 
 use crate::cli::WithRepos;
 use crate::config::PackageFile;
@@ -94,6 +95,7 @@ fn msix(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) -
     }
 
     let mut packager = MsixPackager {
+        fs: cx.fs,
         builder: &mut builder,
     };
 
@@ -122,6 +124,7 @@ fn msix_description(description: &str) -> String {
 }
 
 struct MsixPackager<'a> {
+    fs: &'a Filesystem,
     builder: &'a mut msix::Builder,
 }
 
@@ -144,7 +147,7 @@ impl Packager for MsixPackager<'_> {
 
         self.builder
             .insert_binary(dest)
-            .from_path(path)
+            .from_filesystem(self.fs, path)
             .context(Message::MsixAddFile)?;
         Ok(())
     }
@@ -152,7 +155,7 @@ impl Packager for MsixPackager<'_> {
     fn add_file(&mut self, _file: &PackageFile, path: &Path, dest: &RelativePath) -> Result<()> {
         self.builder
             .insert_file(dest)
-            .from_path(path)
+            .from_filesystem(self.fs, path)
             .context(Message::MsixAddFile)?;
         Ok(())
     }
@@ -160,13 +163,60 @@ impl Packager for MsixPackager<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Cursor, Read};
     use std::path::Path;
+    use std::time::SystemTime;
 
     use kolli::msix;
     use relative_path::RelativePath;
 
     use super::{MAX_DESCRIPTION, MsixPackager, msix_description};
+    use crate::config::PackageFile;
     use crate::packaging::Packager;
+    use crate::testing;
+
+    #[test]
+    fn packages_files_from_the_filesystem() {
+        let (fs, path) = testing::memory_file(b"contents", SystemTime::UNIX_EPOCH);
+
+        let mut builder = msix::Builder::new("tool", msix::Architecture::X64);
+        builder.version("1.0.0.0");
+
+        let mut packager = MsixPackager {
+            fs: &fs,
+            builder: &mut builder,
+        };
+
+        packager
+            .add_binary(&path, RelativePath::new("bin/tool.exe"))
+            .unwrap();
+        packager
+            .add_file(
+                &PackageFile::default(),
+                &path,
+                RelativePath::new("share/notes.txt"),
+            )
+            .unwrap();
+
+        let mut out = Vec::new();
+        builder.write_to(&mut out).unwrap();
+
+        let mut reader = msix::Reader::new(Cursor::new(out)).unwrap();
+        let mut files = reader.files().unwrap();
+        let mut found = Vec::new();
+
+        while let Some(mut file) = files.next_file().unwrap() {
+            let mut contents = Vec::new();
+            file.read_to_end(&mut contents).unwrap();
+
+            if contents == b"contents" {
+                found.push(file.path().to_owned());
+            }
+        }
+
+        found.sort();
+        assert_eq!(found, ["bin/tool.exe", "share/notes.txt"]);
+    }
 
     #[test]
     fn descriptions_fit_the_schema() {
@@ -185,9 +235,11 @@ mod tests {
 
     #[test]
     fn binaries_have_to_be_for_windows() {
+        let (fs, _) = testing::memory();
         let mut builder = msix::Builder::new("tool", msix::Architecture::X64);
 
         let error = MsixPackager {
+            fs: &fs,
             builder: &mut builder,
         }
         .add_binary(Path::new("tool"), RelativePath::new("bin/tool"))

@@ -6,6 +6,7 @@ use clap::Parser;
 use fanfare::Scope;
 use kolli::msi;
 use relative_path::RelativePath;
+use terrarium::Filesystem;
 
 use crate::cli::WithRepos;
 use crate::config::PackageFile;
@@ -68,6 +69,7 @@ fn msi(scope: &Scope, cx: &Ctxt<'_>, repo: &Repo, opts: &Opts, verbose: bool) ->
     }
 
     let mut packager = MsiPackager {
+        fs: cx.fs,
         builder: &mut builder,
     };
 
@@ -93,6 +95,7 @@ fn msi_description(description: &str) -> String {
 }
 
 struct MsiPackager<'a> {
+    fs: &'a Filesystem,
     builder: &'a mut msi::Builder,
 }
 
@@ -108,7 +111,7 @@ impl Packager for MsiPackager<'_> {
     fn add_binary(&mut self, path: &Path, dest: &RelativePath) -> Result<()> {
         self.builder
             .insert_file(dest)
-            .from_path(path)
+            .from_filesystem(self.fs, path)
             .context(Message::MsiAddFile)?;
         Ok(())
     }
@@ -116,7 +119,7 @@ impl Packager for MsiPackager<'_> {
     fn add_file(&mut self, _file: &PackageFile, path: &Path, dest: &RelativePath) -> Result<()> {
         self.builder
             .insert_file(dest)
-            .from_path(path)
+            .from_filesystem(self.fs, path)
             .context(Message::MsiAddFile)?;
         Ok(())
     }
@@ -124,9 +127,59 @@ impl Packager for MsiPackager<'_> {
 
 #[cfg(test)]
 mod tests {
-    use kolli::msi;
+    use std::io::{Cursor, Read};
+    use std::time::SystemTime;
 
-    use super::msi_description;
+    use kolli::msi;
+    use relative_path::RelativePath;
+
+    use super::{MsiPackager, msi_description};
+    use crate::config::PackageFile;
+    use crate::packaging::Packager;
+    use crate::testing;
+
+    #[test]
+    fn packages_files_from_the_filesystem() {
+        let (fs, path) = testing::memory_file(b"contents", SystemTime::UNIX_EPOCH);
+
+        let mut builder = msi::Builder::new("tool", msi::Architecture::X64);
+        builder.version("1.0.0");
+
+        let mut packager = MsiPackager {
+            fs: &fs,
+            builder: &mut builder,
+        };
+
+        packager
+            .add_binary(&path, RelativePath::new("bin/tool.exe"))
+            .unwrap();
+        packager
+            .add_file(
+                &PackageFile::default(),
+                &path,
+                RelativePath::new("share/notes.txt"),
+            )
+            .unwrap();
+
+        let mut out = Vec::new();
+        builder.write_to(&mut out).unwrap();
+
+        let mut reader = msi::Reader::new(Cursor::new(out)).unwrap();
+        let mut files = reader.files().unwrap();
+        let mut found = Vec::new();
+
+        while let Some(mut file) = files.next_file().unwrap() {
+            let mut contents = Vec::new();
+            file.read_to_end(&mut contents).unwrap();
+
+            if contents == b"contents" {
+                found.push(file.path().to_owned());
+            }
+        }
+
+        found.sort();
+        assert_eq!(found, ["tool/bin/tool.exe", "tool/share/notes.txt"]);
+    }
 
     #[test]
     fn descriptions_are_in_the_code_page() {
