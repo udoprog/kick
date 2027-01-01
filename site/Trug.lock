@@ -547,9 +547,9 @@ dependencies = [
 
 [[package]]
 name = "trug-manual"
-version = "0.4.2"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca5a57494f2950b1511407cf0718debdc3fb34e842911595cf6cc45120eb6a55"
+checksum = "b0a030c350dbc0254658d8effc0ba10daa5e6ec8fcdca894bc85eac9ae5b2a49"
 dependencies = [
  "musli",
  "pulldown-cmark",
@@ -560,9 +560,9 @@ dependencies = [
 
 [[package]]
 name = "trug-module"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1492863f9de3b5311837dd474fa76d03cff86a26bbdf5d8441ce8f7b92a099b"
+checksum = "749bff19b4107930981b6d1ae9c44c1ae9e4f47962a904cdb5dc9b0f24f585bf"
 dependencies = [
  "musli",
 ]

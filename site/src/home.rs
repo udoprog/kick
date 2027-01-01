@@ -1,7 +1,7 @@
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use yew::prelude::*;
 
-use sockel::{
+use sockel_yew023::{
     Button, ButtonVariant, Card, CardGrid, Cluster, CodeSnippet, Gap, GridSize, Inset, SectionHead,
     Stack,
 };
@@ -192,7 +192,7 @@ pub fn Home() -> Html {
                         { ":" }
                     </p>
                     <Cluster nowrap=true class={class::COMMAND}>
-                        <CodeSnippet code={INSTALL} class={classes!(class::TERMINAL, sockel::class::GROW)} />
+                        <CodeSnippet code={INSTALL} class={classes!(class::TERMINAL, sockel_yew023::class::GROW)} />
                         <CopyButton text={INSTALL} />
                     </Cluster>
                     <p class={class::MUTED}>
@@ -204,7 +204,7 @@ pub fn Home() -> Html {
                     </p>
                     <p>{ "Or build it from source with cargo:" }</p>
                     <Cluster nowrap=true class={class::COMMAND}>
-                        <CodeSnippet code={FROM_SOURCE} class={classes!(class::TERMINAL, sockel::class::GROW)} />
+                        <CodeSnippet code={FROM_SOURCE} class={classes!(class::TERMINAL, sockel_yew023::class::GROW)} />
                         <CopyButton text={FROM_SOURCE} />
                     </Cluster>
                     <p>

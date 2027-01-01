@@ -19,15 +19,16 @@ config = { name = "kick", repo = "udoprog/kick", platforms = ["x86_64-linux", "a
 # compiled in through build.rs.
 [[module]]
 package = "trug-manual"
-version = "0.4"
+version = "0.5"
 root = ".."
 read = ["manual/**/*.md"]
 config = { source = "manual", blob = "https://github.com/udoprog/kick/blob/main/" }
 
-# GitHub's logo for the links to the repository, from sockel's `github` set
-# (shipped under GitHub's terms) and shown with sockel's `BrandLogo`.
+# GitHub's logo for the links to the repository, from the `github` set of
+# sockel-style (shipped under GitHub's terms) and shown with sockel's
+# `BrandLogo`.
 [[module]]
 package = "trug-icons"
 version = "0.2.2"
-read = ["pkg:sockel/brands/github/*.svg"]
-config = { sets = { "sockel:github" = ["github-invertocat-black", "github-invertocat-white"] } }
+read = ["pkg:sockel-style/brands/github/*.svg"]
+config = { sets = { "sockel-style:github" = ["github-invertocat-black", "github-invertocat-white"] } }

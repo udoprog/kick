@@ -50,9 +50,9 @@ pub const TERMINAL: &str = "site-terminal";
 /// `--icon` custom property is `url(<url>)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Icon {
-    /// `pkg:sockel/brands/github/github-invertocat-black.svg`
+    /// `pkg:sockel-style/brands/github/github-invertocat-black.svg`
     GithubInvertocatBlack,
-    /// `pkg:sockel/brands/github/github-invertocat-white.svg`
+    /// `pkg:sockel-style/brands/github/github-invertocat-white.svg`
     GithubInvertocatWhite,
 }
 

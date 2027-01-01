@@ -15,7 +15,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use yew::prelude::*;
 
-use sockel::{BrandLogo, Button, ButtonVariant, Cluster, Gap, Justify};
+use sockel_yew023::{BrandLogo, Button, ButtonVariant, Cluster, Gap, Justify};
 
 use route::Route;
 
@@ -93,7 +93,7 @@ fn App() -> Html {
         Route::Home { .. } => html! { <home::Home /> },
         Route::Manual { page, .. } => html! {
             <div class={class::MANUAL}>
-                <sockel::Manual manual={manual::manual()} route={AttrValue::from(page.clone())} />
+                <sockel_yew023::Manual manual={manual::manual()} route={AttrValue::from(page.clone())} />
             </div>
         },
     };
