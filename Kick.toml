@@ -3,4 +3,4 @@ documentation = "https://udoprog.github.io/kick/#/manual/"
 badges = ["-crates.io", "-docs.rs"]
 
 [package]
-binaries = true
+binaries = { exclude = ["kick-site"] }
